@@ -122,18 +122,24 @@ pub enum NativeEvent {
 
 #[cfg(not(target_os = "macos"))]
 static ACTIVE_WAKER_TX: Mutex<Vec<Sender>> = Mutex::new(Vec::new());
-static CEF_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static CEF_INIT: std::sync::Once = std::sync::Once::new();
+static CEF_READY: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 static LIBRARY_LOADER: std::sync::OnceLock<library_loader::LibraryLoader> =
     std::sync::OnceLock::new();
 
-/// Set up CEF once at app start.
-pub fn ensure_cef_initialized() {
-    if CEF_INITIALIZED.load(Ordering::SeqCst) {
-        return;
-    }
+/// Set up CEF once at app start. Returns whether CEF is usable. A failed
+/// `initialize` is not retried: a second `CefInitialize` in one process is a
+/// Chromium CHECK, not an error code.
+pub fn ensure_cef_initialized() -> bool {
+    CEF_INIT.call_once(|| {
+        CEF_READY.store(init_cef(), Ordering::SeqCst);
+    });
+    CEF_READY.load(Ordering::SeqCst)
+}
 
+fn init_cef() -> bool {
     #[cfg(target_os = "macos")]
     LIBRARY_LOADER.get_or_init(|| {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("keel"));
@@ -200,29 +206,50 @@ pub fn ensure_cef_initialized() {
         std::ptr::null_mut(),
     );
     if code == 1 {
-        CEF_INITIALIZED.store(true, Ordering::SeqCst);
         tracing::info!("CEF initialized successfully");
+        true
     } else {
         tracing::warn!("CEF initialization returned {code}");
+        false
     }
 }
 
 fn resolve_helper_path(exe: &Path) -> Option<String> {
-    // If inside an app bundle:
-    // target/KeelDebug.app/Contents/MacOS/keel -> target/KeelDebug.app/Contents/Frameworks/Keel Debug Helper.app/Contents/MacOS/keel-helper
-    let in_bundle = exe
-        .parent()
-        .and_then(|m| m.parent())
-        .map(|c| c.join("Frameworks/Keel Debug Helper.app/Contents/MacOS/keel-helper"));
-    if let Some(p) = in_bundle.filter(|p| p.is_file()) {
-        return Some(p.to_string_lossy().into_owned());
+    // If inside an app bundle, the helper lives in Contents/Frameworks:
+    //   target/KeelDebug.app/Contents/MacOS/keel
+    //     -> .../Contents/Frameworks/Keel Debug Helper.app/Contents/MacOS/keel-helper
+    //   /Applications/Keel.app/Contents/MacOS/keel
+    //     -> .../Contents/Frameworks/Keel Helper.app/Contents/MacOS/keel-helper
+    //
+    // CEF only derives the path itself when the executable is literally
+    // `<app> Helper`, and the bundled executable is `keel-helper` inside the
+    // .app. Leaving `browser_subprocess_path` empty makes CEF look for
+    // `Contents/Frameworks/Keel Helper.app/Contents/MacOS/Keel Helper`, which
+    // does not exist, and every subprocess launch (GPU, network, renderer)
+    // fails with error_code=1003. Find the real executable instead. The bundle
+    // name differs by build, so try both known names and then any helper .app.
+    let mut candidates = Vec::new();
+    if let Some(contents) = exe.parent().and_then(|m| m.parent()) {
+        let frameworks = contents.join("Frameworks");
+        candidates.push(frameworks.join("Keel Helper.app/Contents/MacOS/keel-helper"));
+        candidates.push(frameworks.join("Keel Debug Helper.app/Contents/MacOS/keel-helper"));
+        if let Ok(entries) = std::fs::read_dir(&frameworks) {
+            for entry in entries.flatten() {
+                let app = entry.path();
+                if app.extension().is_some_and(|e| e == "app") {
+                    candidates.push(app.join("Contents/MacOS/keel-helper"));
+                }
+            }
+        }
     }
     // Beside executable:
-    let beside = exe.parent().map(|d| d.join("keel-helper"));
-    if let Some(p) = beside.filter(|p| p.is_file()) {
-        return Some(p.to_string_lossy().into_owned());
+    if let Some(dir) = exe.parent() {
+        candidates.push(dir.join("keel-helper"));
     }
-    None
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn resolve_framework_path(exe: &Path) -> Option<String> {
@@ -911,7 +938,9 @@ pub struct NativePage {
 
 impl NativePage {
     pub fn new(_window: &gpui::Window, tx: Sender, _radius: f32) -> Result<Self, String> {
-        ensure_cef_initialized();
+        if !ensure_cef_initialized() {
+            return Err("CEF failed to initialize".into());
+        }
 
         let (init_w, init_h) = (BACKGROUND_SIZE.0 as u32, BACKGROUND_SIZE.1 as u32);
         let frame_state = Arc::new(Mutex::new(FrameState {
@@ -2956,5 +2985,59 @@ mod settle_tests {
             translate_key_down(&emoji, false),
             TranslatedKeyDown::CommitText(ref s) if s == "🚀"
         ));
+    }
+}
+
+#[cfg(test)]
+mod helper_path_tests {
+    use super::resolve_helper_path;
+    use std::path::{Path, PathBuf};
+
+    /// A bundle laid out like both real ones: `Contents/MacOS/keel` plus
+    /// `Contents/Frameworks/<helper app>/Contents/MacOS/keel-helper`.
+    fn bundle(root: &Path, helper_app: &str) -> PathBuf {
+        let app = root.join("App.app");
+        let macos = app.join("Contents/MacOS");
+        let helper = app
+            .join("Contents/Frameworks")
+            .join(helper_app)
+            .join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&helper).unwrap();
+        std::fs::write(macos.join("keel"), b"keel").unwrap();
+        std::fs::write(helper.join("keel-helper"), b"helper").unwrap();
+        macos.join("keel")
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("keel-helper-path-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_release_helper() {
+        let dir = scratch("release");
+        let exe = bundle(&dir, "Keel Helper.app");
+        let want = dir
+            .join("App.app/Contents/Frameworks/Keel Helper.app/Contents/MacOS/keel-helper")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(resolve_helper_path(&exe), Some(want));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_debug_helper() {
+        let dir = scratch("debug");
+        let exe = bundle(&dir, "Keel Debug Helper.app");
+        let want = dir
+            .join("App.app/Contents/Frameworks/Keel Debug Helper.app/Contents/MacOS/keel-helper")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(resolve_helper_path(&exe), Some(want));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
