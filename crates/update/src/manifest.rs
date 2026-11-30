@@ -40,7 +40,7 @@ pub struct Offer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Check {
-    /// Equal, older, or a prerelease in the feed.
+    /// Equal to or older than the running version.
     UpToDate,
     /// Newer, but no asset for this arch.
     NoBuild { version: String },
@@ -59,14 +59,17 @@ pub fn evaluate(
     let bad = |detail: String| UpdateError::new(msg::UNREACHABLE, detail);
     let manifest: Manifest =
         serde_json::from_str(body).map_err(|e| bad(format!("manifest: {e}")))?;
+    // Prereleases are ordered by semver, so a feed version of
+    // `0.3.0-beta.2` is an update from `0.2.6` and `0.3.0-beta.1`, and
+    // `0.3.0` is an update from any `0.3.0-*`. The feed is authoritative:
+    // publishing a prerelease as `latest` offers it to every client.
     let offered = semver::Version::parse(manifest.version.trim())
         .map_err(|e| bad(format!("manifest version {:?}: {e}", manifest.version)))?;
-    if !offered.pre.is_empty() || !offered.build.is_empty() {
-        return Ok(Check::UpToDate);
-    }
     let running = semver::Version::parse(current)
         .map_err(|e| bad(format!("running version {current:?}: {e}")))?;
-    if offered <= running {
+    // Precedence, not `Ord`: build metadata is informational and must not
+    // turn `0.2.3+build5` into an update over `0.2.3`.
+    if offered.cmp_precedence(&running) != std::cmp::Ordering::Greater {
         return Ok(Check::UpToDate);
     }
     let version = offered.to_string();
@@ -161,11 +164,26 @@ mod tests {
     }
 
     #[test]
-    fn equal_older_and_prerelease_are_not_updates() {
-        for v in ["0.2.3", "0.2.2", "0.1.9", "0.2.4-beta.1", "0.3.0-rc1", "0.2.4+build5"] {
+    fn equal_and_older_are_not_updates() {
+        for v in ["0.2.3", "0.2.2", "0.1.9", "0.2.3+build5"] {
             let got = evaluate(&feed(v, "darwin-aarch64", URL, 10), "0.2.3", "darwin-aarch64", false).unwrap();
             assert_eq!(got, Check::UpToDate, "{v}");
         }
+    }
+
+    #[test]
+    fn prereleases_order_by_semver() {
+        let offers = |offered: &str, running: &str| {
+            evaluate(&feed(offered, "darwin-aarch64", URL, 10), running, "darwin-aarch64", false).unwrap()
+        };
+        // A newer core version wins even when it is a prerelease.
+        assert!(matches!(offers("0.3.0-beta.2", "0.2.6"), Check::Update(_)));
+        // Newer prerelease, and stable supersedes its own prereleases.
+        assert!(matches!(offers("0.3.0-beta.2", "0.3.0-beta.1"), Check::Update(_)));
+        assert!(matches!(offers("0.3.0", "0.3.0-beta.2"), Check::Update(_)));
+        // Older or equal does not.
+        assert_eq!(offers("0.3.0-beta.1", "0.3.0-beta.2"), Check::UpToDate);
+        assert_eq!(offers("0.3.0-beta.2", "0.3.0-beta.2"), Check::UpToDate);
     }
 
     #[test]

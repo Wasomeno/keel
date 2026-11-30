@@ -64,7 +64,7 @@ The designated requirement of a certificate-signed app is the certificate leaf h
 
 Rules:
 
-- `version` is plain semver: `MAJOR.MINOR.PATCH`. No prerelease, no build metadata. The client uses the `semver` crate. A prerelease in the feed is ignored. Equal or older is not an update.
+- `version` is semver. Prereleases and build metadata are accepted, and the client orders them with the `semver` crate. Equal or older is not an update. The feed is authoritative: a prerelease published as `latest` is offered to every client, so only publish one there when stable users should receive it.
 - Asset key is `darwin-` plus `std::env::consts::ARCH` (`aarch64` or `x86_64`). A missing key is "no build for this Mac", not a failed download. Do not install an arm64 archive over an x86_64 app. When a universal binary exists, publish it under both keys with the same url, or add `darwin-universal` and let either arch select it. v1 can ship arm64 only, matching the current GitHub assets.
 - `url` is the versioned release asset, never `releases/latest/download/...`. The manifest is the only thing fetched from the floating `latest` URL.
 - `signature` is the full minisign `.minisig` text for those exact bytes.
@@ -221,7 +221,7 @@ Document the first-time minisign key in a comment at the top of `publish-mac.sh`
 
 Unit tests, no network, no GUI:
 
-- Manifest parse. Missing asset for this arch. `size` over the cap. Non-https url. Version older, equal, newer, prerelease.
+- Manifest parse. Missing asset for this arch. `size` over the cap. Non-https url. Version older, equal, newer, and prerelease ordering.
 - Tar entry check accepts `Keel.app/Contents/MacOS/keel` and rejects `../Keel.app`, an absolute path, a second top-level name, and a symlink whose target escapes the bundle.
 - Bundle gate: a fake `Keel.app` layout is accepted; a path containing `AppTranslocation` is not; a binary that is not `Contents/MacOS/keel` is not.
 - Plist program-argument compare: the same path restarts; a different path does not. Use the fixture string from `scripts/sh.keel.engine.plist` filled in by `render_plist`.
