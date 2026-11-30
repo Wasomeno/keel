@@ -14,11 +14,12 @@
 //! - **Secondary Action & Appeal**: Dr. Keelee's eureka stars & lab sparkles, natural
 //!   irregular double-blinks, eye catchlights, and dynamic shrinking floor shadow.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Bounds, Hsla, PathBuilder, Pixels, Point, Window, div, fill, point, prelude::*, px,
-    size,
+    AnimationExt as _, AnyElement, Bounds, Hsla, PaintQuad, Path, PathBuilder, Pixels, Point,
+    Window, div, fill, point, prelude::*, px, size,
 };
 use keel_proto::bots::{
     BotAppearance, BotAttire, BotColor, BotEyes, BotHair, BotMustache, BotSize,
@@ -38,6 +39,223 @@ pub enum BotMood {
     Awaiting,
     /// Static/resting pose for compact non-distracting places (e.g. historical message bubbles).
     Still,
+}
+
+#[derive(Clone)]
+enum CachedShape {
+    Quad(PaintQuad),
+    Path(Path<Pixels>, Hsla),
+}
+
+trait PaintSink {
+    fn paint_quad(&mut self, quad: PaintQuad);
+    fn paint_path(&mut self, path: Path<Pixels>, color: Hsla);
+}
+
+impl PaintSink for Window {
+    fn paint_quad(&mut self, quad: PaintQuad) {
+        Window::paint_quad(self, quad);
+    }
+
+    fn paint_path(&mut self, path: Path<Pixels>, color: Hsla) {
+        Window::paint_path(self, path, color);
+    }
+}
+
+impl PaintSink for Vec<CachedShape> {
+    fn paint_quad(&mut self, quad: PaintQuad) {
+        self.push(CachedShape::Quad(quad));
+    }
+
+    fn paint_path(&mut self, path: Path<Pixels>, color: Hsla) {
+        self.push(CachedShape::Path(path, color));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraitCacheKey {
+    Size(BotAppearance, bool),
+    Attire(BotAttire, BotColor),
+    Eyes(BotEyes, BotColor),
+    Hair(BotHair, BotColor),
+    Mustache(BotMustache, BotColor),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewCacheId {
+    trait_key: TraitCacheKey,
+    ox_bits: u32,
+    oy_bits: u32,
+    w_bits: u32,
+    h_bits: u32,
+    dark: bool,
+}
+
+const TRAIT_CACHE_CAP: usize = 64;
+
+thread_local! {
+    static TRAIT_PREVIEW_CACHE: RefCell<Vec<(PreviewCacheId, Vec<CachedShape>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn replay_shapes(shapes: &[CachedShape], window: &mut Window) {
+    for shape in shapes {
+        match shape {
+            CachedShape::Quad(quad) => window.paint_quad(quad.clone()),
+            CachedShape::Path(path, color) => window.paint_path(path.clone(), *color),
+        }
+    }
+}
+
+/// Which trait a studio picker tile renders as its live 3D model swatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraitPreview {
+    Size(BotSize),
+    Attire(BotAttire),
+    Eyes(BotEyes),
+    Hair(BotHair),
+    Mustache(BotMustache),
+}
+
+/// Render a static, crisp 3D model preview for a single trait option in the Bot Customizer.
+pub fn render_trait_preview(
+    trait_kind: TraitPreview,
+    appearance: BotAppearance,
+    is_creator: bool,
+    width: f32,
+    height: f32,
+    t: Tokens,
+) -> AnyElement {
+    div()
+        .w(zpx(width))
+        .h(zpx(height))
+        .flex_none()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            gpui::canvas(
+                move |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_trait_preview(bounds, trait_kind, appearance, is_creator, t, window);
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Render a bot's avatar: custom image/GIF when `avatar_path` is provided,
+/// otherwise the live 3D matte-vinyl creature.
+#[allow(clippy::too_many_arguments)]
+pub fn render_bot_avatar(
+    bot_id: &str,
+    appearance: BotAppearance,
+    avatar_path: Option<&std::path::Path>,
+    is_creator: bool,
+    mood: BotMood,
+    logical_size: f32,
+    clock_epoch: Instant,
+    t: Tokens,
+    reduced: bool,
+) -> AnyElement {
+    if let Some(path) = avatar_path {
+        let accent = c(appearance.color.accent_rgba());
+        let border = match mood {
+            BotMood::Working | BotMood::Awaiting => accent.opacity(0.45),
+            BotMood::Idle | BotMood::Still => c(t.border).opacity(0.45),
+        };
+        return div()
+            .size(zpx(logical_size))
+            .flex_none()
+            .rounded_full()
+            .overflow_hidden()
+            .bg(accent.opacity(0.10))
+            .border_1()
+            .border_color(border)
+            .child(
+                gpui::img(path.to_path_buf())
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover),
+            )
+            .into_any_element();
+    }
+    render_creature_avatar(
+        bot_id,
+        appearance,
+        is_creator,
+        mood,
+        logical_size,
+        clock_epoch,
+        t,
+        reduced,
+    )
+}
+
+/// Render a larger bot stage portrait (welcome screen or customizer): custom
+/// image/GIF with squircle framing when `avatar_path` is provided, otherwise the
+/// 3D creature stage.
+#[allow(clippy::too_many_arguments)]
+pub fn render_bot_stage(
+    bot_id: &str,
+    appearance: BotAppearance,
+    avatar_path: Option<&std::path::Path>,
+    is_creator: bool,
+    mood: BotMood,
+    logical_size: f32,
+    clock_epoch: Instant,
+    pop_at: Option<Instant>,
+    t: Tokens,
+    reduced: bool,
+) -> AnyElement {
+    if let Some(path) = avatar_path {
+        let accent = c(appearance.color.accent_rgba());
+        let radius = (logical_size * 0.19).round().max(16.);
+        let frame = div()
+            .size(zpx(logical_size))
+            .flex_none()
+            .rounded(zpx(radius))
+            .overflow_hidden()
+            .bg(c(t.window))
+            .border_1()
+            .border_color(accent.opacity(0.32))
+            .shadow_md()
+            .child(
+                gpui::img(path.to_path_buf())
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover),
+            );
+        if !reduced && let Some(at) = pop_at {
+            let pop_id = at
+                .checked_duration_since(clock_epoch)
+                .map_or(0usize, |d| d.as_nanos() as usize);
+            return frame
+                .with_animation(
+                    ("bot-stage-media-pop", pop_id),
+                    gpui::Animation::new(crate::motion::BASE)
+                        .with_easing(crate::motion::ease_out_strong),
+                    |el, delta| {
+                        el.opacity(0.65 + 0.35 * delta)
+                            .relative()
+                            .top(zpx(6. * (1.0 - delta)))
+                    },
+                )
+                .into_any_element();
+        }
+        return frame.into_any_element();
+    }
+    render_creature_stage(
+        bot_id,
+        appearance,
+        is_creator,
+        mood,
+        logical_size,
+        clock_epoch,
+        pop_at,
+        t,
+        reduced,
+    )
 }
 
 /// Render a live 3D matte-vinyl bot creature framelessly (no circular background or border).
@@ -159,13 +377,17 @@ pub const BOT_LOADER_H: f32 = 46.0;
 
 /// Render the messaging-app Bot typing/working loader:
 /// a crisp chat bubble (`• • •`) with staggered bouncing dots matching the bot reply bubble's
-/// exact curvature and alignment. Honors `look` (`RowLook`) so entering and handing off to a
-/// bot reply smoothly glide in height, vertical offset, and opacity instead of snapping.
+/// exact curvature and alignment. In shared chats (`show_avatar`), places the bot's working 3D
+/// creature beside the bubble so the user knows which bot is responding. Honors `look` (`RowLook`)
+/// so entering and handing off to a bot reply smoothly glide in height, vertical offset, and
+/// opacity instead of snapping.
 #[allow(clippy::too_many_arguments)]
 pub fn render_bot_typing_loader(
-    _bot_id: &str,
+    bot_id: &str,
     appearance: BotAppearance,
-    _is_creator: bool,
+    avatar_path: Option<&std::path::Path>,
+    is_creator: bool,
+    show_avatar: bool,
     clock_epoch: Instant,
     t: Tokens,
     reduced: bool,
@@ -238,6 +460,29 @@ pub fn render_bot_typing_loader(
             .h(zpx(14.)),
         );
 
+    let content = if show_avatar {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(render_bot_avatar(
+                bot_id,
+                appearance,
+                avatar_path,
+                is_creator,
+                BotMood::Working,
+                20.,
+                clock_epoch,
+                t,
+                reduced,
+            ))
+            .child(bubble)
+            .into_any_element()
+    } else {
+        bubble.into_any_element()
+    };
+
     div()
         .w_full()
         .flex_none()
@@ -254,7 +499,7 @@ pub fn render_bot_typing_loader(
                 .opacity(look.opacity)
                 .pt_2()
                 .pb_1()
-                .child(bubble),
+                .child(content),
         )
         .into_any_element()
 }
@@ -701,113 +946,273 @@ fn eval_dr_keelee_working_pose(time: f32) -> BotPose3D {
     }
 }
 
-/// Created Bot Idle (4.0 s): gentle living breathing, soft curious 3D look-around, natural blinks.
-fn eval_bot_idle_pose(time: f32) -> BotPose3D {
-    let u = time.rem_euclid(4.0) / 4.0;
-    let breath = (time * 1.75).sin();
-    let lag = ((time - 0.16) * 1.75).sin();
-    let (sx, sy) = squash_stretch(breath * 0.034);
+fn organic_breath(t: f32) -> f32 {
+    0.72 * t.sin() - 0.18 * (t * 2.0).sin()
+}
 
-    let mut yaw = -0.15 + breath * 0.03;
-    let mut roll = 0.0;
-    let mut gaze_x = 0.0;
-    let mut hair_dx = -lag * 0.14;
-
-    if u > 0.35 && u < 0.68 {
-        let k = (u - 0.35) / 0.33;
-        let turn = (k * std::f32::consts::PI).sin();
-        yaw = lerp(-0.15, 0.18, ease_in_out_cubic(turn));
-        roll = 0.05 * turn;
-        gaze_x = 0.55 * turn;
-        hair_dx = -0.35 * turn;
-    }
-
-    BotPose3D {
-        bob_y: -breath * 0.30,
-        lean_x: breath * 0.12,
-        sx,
-        sy,
-        yaw,
-        pitch: 0.08 - breath * 0.025,
-        roll,
-        gaze_x,
-        gaze_y: 0.0,
-        eye_scale: 1.0,
-        hair_dx,
-        hair_dy: -lag * 0.20,
-        stache_wiggle: breath * 0.15,
-        fx: 0.0,
-        cheer: 0.45,
+/// Smooth 0 -> 1 -> 0 envelope with `rise` and `fall` fractions inside `0..=1`.
+fn smooth_window(k: f32, rise: f32, fall: f32) -> f32 {
+    let k = k.clamp(0.0, 1.0);
+    if k < rise {
+        ease_in_out_cubic(k / rise)
+    } else if k > 1.0 - fall {
+        1.0 - ease_in_out_cubic((k - (1.0 - fall)) / fall)
+    } else {
+        1.0
     }
 }
 
-/// Created Bot Working (2.1 s): buoyant figure-8 3D float with yaw/roll turns & overlapping follow-through.
-fn eval_bot_working_pose(time: f32) -> BotPose3D {
-    let u = time.rem_euclid(2.1) / 2.1;
-    let theta = u * std::f32::consts::TAU;
-    let lean_x = theta.sin() * 0.85;
-    let hop = theta.sin().abs();
-    let bob_y = -hop.powf(0.85) * 1.35 + 0.25;
-    let squash = (1.0 - hop).powi(2);
-    let (sx, sy) = squash_stretch(-0.085 * squash + 0.065 * hop);
-    let vel_x = theta.cos();
+/// Created Bot Idle (5.2 s, alternating look direction across 10.4 s):
+/// asymmetric lung-like breathing, eye-lead curious glance with overlapping hair lag,
+/// and a tiny buoyant perk-nod so the creature feels quietly alive.
+fn eval_bot_idle_pose(time: f32) -> BotPose3D {
+    let long_u = time.rem_euclid(10.4) / 10.4;
+    let dir = if long_u < 0.5 { 1.0 } else { -1.0 };
+    let u = (long_u * 2.0).fract();
+    let breath = organic_breath(time * 1.65);
+    let lag = organic_breath((time - 0.18) * 1.65);
+
+    let mut stretch = breath * 0.030;
+    let mut bob_y = -breath * 0.24;
+    let mut lean_x = breath * 0.08;
+    let mut yaw = -0.15 + breath * 0.025;
+    let mut pitch = 0.08 - breath * 0.02;
+    let mut roll = 0.0;
+    let mut gaze_x = 0.0;
+    let mut gaze_y = 0.0;
+    let mut eye_scale = 1.0;
+    let mut hair_dx = -lag * 0.14;
+    let mut hair_dy = -lag * 0.20;
+    let mut stache_wiggle = lag * 0.12;
+    let mut cheer = 0.42;
+
+    // Beat 1: Eye-lead curious glance (eyes dart first, then head follows with overlapping hair lag)
+    if u > 0.26 && u < 0.62 {
+        let k = (u - 0.26) / 0.36;
+        let eye_env = smooth_window(k, 0.16, 0.24);
+        let head_k = ((k - 0.08) / 0.92).clamp(0.0, 1.0);
+        let head_env = smooth_window(head_k, 0.26, 0.28);
+        let lag_k = ((k - 0.16) / 0.84).clamp(0.0, 1.0);
+        let lag_env = smooth_window(lag_k, 0.30, 0.28);
+
+        gaze_x = dir * 0.68 * eye_env;
+        gaze_y = -0.14 * eye_env;
+        yaw = lerp(-0.15, -0.15 + dir * 0.30, head_env);
+        pitch = lerp(0.08, 0.02, head_env);
+        roll = dir * 0.055 * head_env;
+        lean_x += dir * 0.26 * head_env;
+        // Overlapping hair follow-through lags behind head motion
+        hair_dx += (lag_env - head_env) * dir * 1.15 - dir * 0.18 * head_env;
+        stache_wiggle += (lag_env - head_env) * dir * 0.45;
+        cheer = lerp(0.42, 0.62, head_env);
+    } else if u > 0.72 && u < 0.90 {
+        // Beat 2: Subtle anticipation dip -> gentle happy perk-nod
+        let k = (u - 0.72) / 0.18;
+        if k < 0.25 {
+            let a = ease_in_out_cubic(k / 0.25);
+            stretch -= 0.055 * a;
+            bob_y += 0.34 * a;
+            pitch += 0.06 * a;
+            hair_dy += 0.18 * a;
+        } else {
+            let hk = (k - 0.25) / 0.75;
+            let hop = arc(hk);
+            stretch += 0.055 * hop;
+            bob_y += lerp(0.34, 0.0, ease_out_cubic(hk)) - hop * 0.68;
+            pitch -= 0.10 * hop;
+            eye_scale = 1.0 + 0.06 * hop;
+            hair_dy -= hop * 0.42;
+            stache_wiggle += hop * 0.35;
+            cheer = 0.42 + 0.38 * hop;
+        }
+    }
+
+    let (sx, sy) = squash_stretch(stretch);
     BotPose3D {
         bob_y,
         lean_x,
         sx,
         sy,
-        yaw: theta.sin() * 0.34,
-        pitch: 0.06 - hop * 0.14,
-        roll: -theta.sin() * 0.11,
-        gaze_x: lean_x * 0.72,
-        gaze_y: -hop * 0.28,
-        eye_scale: 1.0 + hop * 0.07,
-        hair_dx: -vel_x * 1.15,
-        hair_dy: (theta * 2.0 - 0.6).cos() * 0.42,
-        stache_wiggle: theta.sin() * 0.45,
-        fx: (u * 2.0).fract(),
-        cheer: 0.75,
+        yaw,
+        pitch,
+        roll,
+        gaze_x,
+        gaze_y,
+        eye_scale,
+        hair_dx,
+        hair_dy,
+        stache_wiggle,
+        fx: 0.0,
+        cheer,
     }
 }
 
-/// Awaiting input: attentive head tilt, wide curious eyes, gentle bounce.
+/// Created Bot Working (2.6 s): Pose-to-Pose "Focused Scan -> Anticipation Crouch -> Arc Hop -> Elastic Settle".
+fn eval_bot_working_pose(time: f32) -> BotPose3D {
+    let u = time.rem_euclid(2.6) / 2.6;
+    if u < 0.34 {
+        // Phase 1: Focused scanning & tinkering (eye-led scan left-right with subtle lean)
+        let k = u / 0.34;
+        let scan = (k * std::f32::consts::TAU).sin();
+        let eye_lead = ((k + 0.06) * std::f32::consts::TAU).sin();
+        let (sx, sy) = squash_stretch(-0.03 + scan.abs() * 0.025);
+        BotPose3D {
+            bob_y: 0.18 + scan.abs() * 0.22,
+            lean_x: scan * 0.48,
+            sx,
+            sy,
+            yaw: -0.10 + scan * 0.28,
+            pitch: 0.12 - scan.abs() * 0.05,
+            roll: -scan * 0.08,
+            gaze_x: eye_lead * 0.80,
+            gaze_y: -0.18,
+            eye_scale: 0.96,
+            hair_dx: -scan * 0.82,
+            hair_dy: 0.12,
+            stache_wiggle: (k * std::f32::consts::TAU * 2.0).sin() * 0.35,
+            fx: 0.0,
+            cheer: 0.50,
+        }
+    } else if u < 0.46 {
+        // Phase 2: Anticipation wind-up crouch before buoyant work hop
+        let k = ease_in_out_cubic((u - 0.34) / 0.12);
+        let (sx, sy) = squash_stretch(-0.125 * k);
+        BotPose3D {
+            bob_y: lerp(0.18, 0.92, k),
+            lean_x: -0.28 * k,
+            sx,
+            sy,
+            yaw: lerp(-0.10, -0.24, k),
+            pitch: lerp(0.12, 0.21, k),
+            roll: -0.06 * k,
+            gaze_x: -0.18 * k,
+            gaze_y: 0.22 * k,
+            eye_scale: 0.92,
+            hair_dx: 0.22 * k,
+            hair_dy: 0.40 * k,
+            stache_wiggle: -0.28 * k,
+            fx: 0.0,
+            cheer: 0.45,
+        }
+    } else if u < 0.72 {
+        // Phase 3: Parabolic arc hop + expressive 3D turn + smooth bell-curve spark
+        let k = (u - 0.46) / 0.26;
+        let hop = arc(k);
+        let (sx, sy) = squash_stretch(0.13 * hop);
+        BotPose3D {
+            bob_y: lerp(0.92, 0.0, ease_out_cubic(k)) - hop * 1.85,
+            lean_x: lerp(-0.28, 0.24, ease_in_out_cubic(k)),
+            sx,
+            sy,
+            yaw: lerp(-0.24, 0.22, ease_in_out_cubic(k)),
+            pitch: lerp(0.21, -0.18, hop),
+            roll: lerp(-0.06, 0.09, k),
+            gaze_x: 0.18 * hop,
+            gaze_y: -0.45 * hop,
+            eye_scale: 1.0 + 0.14 * hop,
+            hair_dx: -0.62 * hop,
+            hair_dy: -0.82 * hop,
+            stache_wiggle: hop * 0.72,
+            fx: hop * 0.92,
+            cheer: 0.95,
+        }
+    } else {
+        // Phase 4: Elastic landing squash & satisfied double-nod settle
+        let k = (u - 0.72) / 0.28;
+        let rec = ease_out_back(k);
+        let nod = (k * std::f32::consts::TAU * 1.25).sin() * (1.0 - k);
+        let (sx, sy) = squash_stretch(-0.095 * (1.0 - k).powi(2) + nod * 0.025);
+        BotPose3D {
+            bob_y: 0.48 * (1.0 - rec.clamp(0.0, 1.12)) + nod * 0.18,
+            lean_x: lerp(0.24, 0.0, ease_out_cubic(k)),
+            sx,
+            sy,
+            yaw: lerp(0.22, -0.10, ease_out_cubic(k)),
+            pitch: lerp(0.04, 0.12, k) + nod * 0.12,
+            roll: lerp(0.09, 0.0, ease_out_cubic(k)),
+            gaze_x: lerp(0.18, 0.0, ease_out_cubic(k)),
+            gaze_y: lerp(0.0, -0.18, k),
+            eye_scale: 1.0,
+            hair_dx: lerp(-0.35, 0.0, ease_out_cubic(k)),
+            hair_dy: 0.52 * (1.0 - k).powi(2),
+            stache_wiggle: nod * 0.45,
+            fx: (1.0 - k).powi(2) * 0.35,
+            cheer: 0.72,
+        }
+    }
+}
+
+/// Awaiting input (3.2 s): attentive forward tilt & wide eyes with an eager perk-hop beat.
 fn eval_awaiting_pose(time: f32) -> BotPose3D {
-    let b = (time * 2.8).sin();
-    let (sx, sy) = squash_stretch(b * 0.045);
+    let u = time.rem_euclid(3.2) / 3.2;
+    let breath = organic_breath(time * 2.1);
+    let mut stretch = breath * 0.028;
+    let mut bob_y = -breath * 0.22;
+    let mut pitch = -0.06 - breath * 0.02;
+    let roll = 0.07 + (time * 1.1).sin() * 0.04;
+    let yaw = -0.08 + (time * 1.1).sin() * 0.12;
+    let mut hair_dy = -breath * 0.18;
+
+    if u > 0.55 && u < 0.85 {
+        let k = (u - 0.55) / 0.30;
+        if k < 0.24 {
+            let a = ease_in_out_cubic(k / 0.24);
+            stretch -= 0.06 * a;
+            bob_y += 0.38 * a;
+        } else {
+            let hk = (k - 0.24) / 0.76;
+            let hop = arc(hk);
+            stretch += 0.07 * hop;
+            bob_y += lerp(0.38, 0.0, ease_out_cubic(hk)) - hop * 0.92;
+            pitch -= 0.08 * hop;
+            hair_dy -= hop * 0.45;
+        }
+    }
+
+    let (sx, sy) = squash_stretch(stretch);
     BotPose3D {
-        bob_y: -b.abs() * 0.65,
-        lean_x: (time * 1.4).sin() * 0.32,
+        bob_y,
+        lean_x: (time * 1.1).sin() * 0.22,
         sx,
         sy,
-        yaw: (time * 1.4).sin() * 0.22,
-        pitch: -0.06 + b * 0.06,
-        roll: (time * 1.4).sin() * 0.09,
-        gaze_x: (time * 1.4).sin() * 0.35,
-        gaze_y: -0.35,
+        yaw,
+        pitch,
+        roll,
+        gaze_x: (time * 1.1).sin() * 0.26,
+        gaze_y: -0.30,
         eye_scale: 1.14,
-        hair_dx: -(time * 1.4).cos() * 0.35,
-        hair_dy: -b * 0.25,
-        stache_wiggle: b * 0.3,
+        hair_dx: -(time * 1.1).cos() * 0.28,
+        hair_dy,
+        stache_wiggle: breath * 0.22,
         fx: 0.0,
-        cheer: 0.55,
+        cheer: 0.62,
     }
 }
 
-/// Natural irregular blink factor in `0.18..=1.0` with occasional double-blink.
+/// Natural asymmetric blink factor in `0.18..=1.0` across a 7.6 s compound rhythm
+/// (single blink + later quick double-blink; eyelids close faster than they open).
 fn compute_blink(time: f32, animate: bool) -> f32 {
     if !animate {
         return 1.0;
     }
-    let cycle = time.rem_euclid(4.4);
+    let cycle = time.rem_euclid(7.6);
     let blink_at = |start: f32, dur: f32| -> f32 {
         if cycle > start && cycle < start + dur {
             let u = (cycle - start) / dur;
-            1.0 - 0.82 * (u * std::f32::consts::PI).sin()
+            // Fast close (first 38%), softer open (remaining 62%)
+            let shaped = if u < 0.38 {
+                ease_out_cubic(u / 0.38)
+            } else {
+                1.0 - ease_in_out_cubic((u - 0.38) / 0.62)
+            };
+            1.0 - 0.82 * shaped
         } else {
             1.0
         }
     };
-    blink_at(3.75, 0.16).min(blink_at(4.02, 0.14))
+    blink_at(2.20, 0.17)
+        .min(blink_at(5.55, 0.15))
+        .min(blink_at(5.82, 0.14))
 }
 
 // ---------------------------------------------------------------------------
@@ -825,7 +1230,7 @@ fn paint_bot_3d(
     pop_age: Option<f32>,
     animate: bool,
     t: Tokens,
-    window: &mut Window,
+    sink: &mut dyn PaintSink,
 ) {
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
@@ -849,12 +1254,20 @@ fn paint_bot_3d(
     let hz = 4.2;
     let radius = 2.4;
 
+    // Grounded squash anchor: when squashing on or near the floor, keep the base planted
+    // against the shadow rather than pulling the feet upward toward the center.
+    let floor_anchor = if pose.bob_y >= -0.05 {
+        (1.0 - pose.sy).max(0.0) * hy * 0.55
+    } else {
+        0.0
+    };
+
     let cam = Cam3D {
         ox,
         oy,
         scale: s,
         cx: vp * 0.5 + pose.lean_x,
-        cy: 12.1 + pose.bob_y,
+        cy: 12.1 + pose.bob_y + floor_anchor,
         sx: pose.sx,
         sy: pose.sy,
         yaw: pose.yaw,
@@ -870,9 +1283,10 @@ fn paint_bot_3d(
     };
     let catchlight = c(0xFFFF_FFFF).opacity(0.95);
 
-    // 1. Dynamic floor shadow (shrinks & softens as the creature hops!).
+    // 1. Dynamic floor shadow (widens slightly under squash, shrinks & softens as the creature hops!).
     let lift_norm = (-pose.bob_y).max(0.0) / 2.2;
-    let shadow_w = (12.4 - lift_norm * 3.6).max(5.5);
+    let squash_widen = (pose.sx - 1.0).max(0.0) * 6.5;
+    let shadow_w = (12.4 + squash_widen - lift_norm * 3.6).max(5.5);
     let shadow_h = (2.15 - lift_norm * 0.55).max(1.0);
     let shadow_bounds = Bounds::new(
         point(
@@ -882,41 +1296,23 @@ fn paint_bot_3d(
         size(px(shadow_w * s), px(shadow_h * s)),
     );
     let shadow_alpha = (if dark { 0.36 } else { 0.16 }) * (1.0 - lift_norm * 0.42);
-    window.paint_quad(
+    sink.paint_quad(
         fill(shadow_bounds, c(0x0000_00FF).opacity(shadow_alpha))
             .corner_radii(px(shadow_h * 0.5 * s)),
     );
 
     // 2. Back layers behind the 3D rounded box (hero cape drape, Einstein back halo tufts, Bob back).
     if appearance.attire == BotAttire::Cape {
-        paint_3d_cape_back(&cam, hx, hy, hz, pose.hair_dx, pose.hair_dy, dark, window);
+        paint_3d_cape_back(&cam, hx, hy, hz, pose.hair_dx, pose.hair_dy, dark, sink);
     }
     if appearance.hair == BotHair::Einstein {
-        paint_3d_einstein_hair_back(&cam, hx, hy, hz, pose.hair_dx, pose.hair_dy, dark, window);
+        paint_3d_einstein_hair_back(&cam, hx, hy, hz, pose.hair_dx, pose.hair_dy, dark, sink);
     } else if appearance.hair == BotHair::Bob {
-        paint_3d_bob_back(&cam, hx, hy, hz, dark, window);
+        paint_3d_bob_back(&cam, hx, hy, hz, dark, sink);
     }
 
-    // 3. Far depth-sorted ear.
-    let left_ear_z = cam.xform(Vec3::new(-(hx + 0.75), 0.1, 0.0)).z;
-    let right_ear_z = cam.xform(Vec3::new(hx + 0.75, 0.1, 0.0)).z;
-    if left_ear_z < 0.0 {
-        paint_3d_ear(&cam, hx, -1.0, body_color, window);
-    }
-    if right_ear_z < 0.0 {
-        paint_3d_ear(&cam, hx, 1.0, body_color, window);
-    }
-
-    // 4. The 3D Matte-Vinyl Rounded-Corner Box body!
-    paint_3d_rounded_box(&cam, hx, hy, hz, radius, body_color, dark, window);
-
-    // 5. Near depth-sorted ear(s).
-    if left_ear_z >= 0.0 {
-        paint_3d_ear(&cam, hx, -1.0, body_color, window);
-    }
-    if right_ear_z >= 0.0 {
-        paint_3d_ear(&cam, hx, 1.0, body_color, window);
-    }
+    // 3–5. Depth-sorted ears + 3D Matte-Vinyl Rounded-Corner Box body!
+    paint_3d_body_with_ears(&cam, hx, hy, hz, radius, 7, body_color, dark, sink);
 
     // 6. 3D Attire layer fitted cleanly onto the lower rounded-box contour.
     paint_3d_attire(
@@ -928,7 +1324,7 @@ fn paint_bot_3d(
         radius,
         pose.hair_dx,
         dark,
-        window,
+        sink,
     );
 
     // 7. Expressive 3D Face projected onto the front plane (`z = hz + 0.14`).
@@ -946,7 +1342,7 @@ fn paint_bot_3d(
         eye_color,
         catchlight,
         dark,
-        window,
+        sink,
     );
 
     // Friendly smile (hidden beneath big full mustaches so the face stays clean).
@@ -954,7 +1350,7 @@ fn paint_bot_3d(
         appearance.mustache,
         BotMustache::Einstein | BotMustache::Goatee
     ) {
-        paint_3d_smile(&cam, face_z, pose.gaze_x * 0.35, pose.cheer, mood, eye_color, window);
+        paint_3d_smile(&cam, face_z, pose.gaze_x * 0.35, pose.cheer, mood, eye_color, sink);
     }
 
     // 8. 3D Mustache layer floating crisply in front of the mouth plane!
@@ -964,7 +1360,7 @@ fn paint_bot_3d(
         face_z + 0.18,
         pose.stache_wiggle,
         dark,
-        window,
+        sink,
     );
 
     // 9. Front 3D Hair / Headwear layer (depth-sorted over the forehead & temples!).
@@ -978,7 +1374,7 @@ fn paint_bot_3d(
         pose.hair_dx,
         pose.hair_dy,
         dark,
-        window,
+        sink,
     );
 
     // 10. Secondary Action FX (Disney appeal!): eureka star on Dr. Keelee / pop sparkle / awaiting pip.
@@ -997,7 +1393,7 @@ fn paint_bot_3d(
             star_pt,
             (1.35 + pose.fx * 1.35) * s,
             star_col.opacity(pose.fx.clamp(0.0, 1.0) * 0.92),
-            window,
+            sink,
         );
         if is_creator && pose.fx > 0.35 {
             // Secondary tiny companion sparkle!
@@ -1006,7 +1402,7 @@ fn paint_bot_3d(
                 spark2,
                 (0.75 + pose.fx * 0.65) * s,
                 c(0x7AE5_D8FF).opacity(pose.fx * 0.8),
-                window,
+                sink,
             );
         }
     }
@@ -1019,7 +1415,7 @@ fn paint_bot_3d(
         };
         let pip = cam.pt(Vec3::new(hx + 0.9, -hy - 0.6, hz));
         let d = 3.4 * s;
-        window.paint_quad(
+        sink.paint_quad(
             fill(
                 Bounds::new(point(pip.x - px(d * 0.5), pip.y - px(d * 0.5)), size(px(d), px(d))),
                 c(t.warning).opacity(pulse),
@@ -1027,6 +1423,221 @@ fn paint_bot_3d(
             .corner_radii(px(d * 0.5)),
         );
     }
+}
+
+/// Paint depth-sorted ears + 3D matte-vinyl rounded box body.
+#[allow(clippy::too_many_arguments)]
+fn paint_3d_body_with_ears(
+    cam: &Cam3D,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    radius: f32,
+    slices: usize,
+    body_color: Hsla,
+    dark: bool,
+    sink: &mut dyn PaintSink,
+) {
+    let left_ear_z = cam.xform(Vec3::new(-(hx + 0.75), 0.1, 0.0)).z;
+    let right_ear_z = cam.xform(Vec3::new(hx + 0.75, 0.1, 0.0)).z;
+    if left_ear_z < 0.0 {
+        paint_3d_ear(cam, hx, -1.0, body_color, sink);
+    }
+    if right_ear_z < 0.0 {
+        paint_3d_ear(cam, hx, 1.0, body_color, sink);
+    }
+    paint_3d_rounded_box(cam, hx, hy, hz, radius, slices, body_color, dark, sink);
+    if left_ear_z >= 0.0 {
+        paint_3d_ear(cam, hx, -1.0, body_color, sink);
+    }
+    if right_ear_z >= 0.0 {
+        paint_3d_ear(cam, hx, 1.0, body_color, sink);
+    }
+}
+
+/// Paint a zoomed-in or cropped real 3D model preview for a single customizer trait tile,
+/// culling offscreen scroll tiles and caching tessellated shapes across 60fps stage frames.
+fn paint_trait_preview(
+    bounds: Bounds<Pixels>,
+    trait_kind: TraitPreview,
+    appearance: BotAppearance,
+    is_creator: bool,
+    t: Tokens,
+    window: &mut Window,
+) {
+    if !bounds.intersects(&window.content_mask().bounds) {
+        return;
+    }
+    let dark = is_dark(t.window);
+    let trait_key = match trait_kind {
+        TraitPreview::Size(size) => TraitCacheKey::Size(BotAppearance { size, ..appearance }, is_creator),
+        TraitPreview::Attire(attire) => TraitCacheKey::Attire(attire, appearance.color),
+        TraitPreview::Eyes(eyes) => TraitCacheKey::Eyes(eyes, appearance.color),
+        TraitPreview::Hair(hair) => TraitCacheKey::Hair(hair, appearance.color),
+        TraitPreview::Mustache(mustache) => TraitCacheKey::Mustache(mustache, appearance.color),
+    };
+    let cache_id = PreviewCacheId {
+        trait_key,
+        ox_bits: f32::from(bounds.origin.x).to_bits(),
+        oy_bits: f32::from(bounds.origin.y).to_bits(),
+        w_bits: f32::from(bounds.size.width).to_bits(),
+        h_bits: f32::from(bounds.size.height).to_bits(),
+        dark,
+    };
+    let cached = TRAIT_PREVIEW_CACHE.with(|cache| {
+        let mut list = cache.borrow_mut();
+        if let Some(pos) = list.iter().position(|(k, _)| *k == cache_id) {
+            let entry = list.remove(pos);
+            let shapes = entry.1.clone();
+            list.push(entry);
+            Some(shapes)
+        } else {
+            None
+        }
+    });
+    if let Some(shapes) = cached {
+        replay_shapes(&shapes, window);
+        return;
+    }
+
+    let mut recorded: Vec<CachedShape> = Vec::with_capacity(24);
+    if let TraitPreview::Size(size) = trait_kind {
+        let sized = BotAppearance { size, ..appearance };
+        paint_bot_3d(
+            bounds,
+            sized,
+            is_creator,
+            BotMood::Still,
+            0.0,
+            0.0,
+            None,
+            false,
+            t,
+            &mut recorded,
+        );
+    } else {
+        let w = f32::from(bounds.size.width);
+        let h = f32::from(bounds.size.height);
+        let (vp, cx_off, cy_off, yaw, pitch) = match trait_kind {
+            TraitPreview::Attire(_) => (19.5, 0.0, -1.7, -0.18, 0.10),
+            TraitPreview::Eyes(_) => (14.2, 0.0, 0.85, -0.10, 0.04),
+            TraitPreview::Hair(_) => (21.5, 0.0, 3.6, -0.16, 0.08),
+            TraitPreview::Mustache(_) => (13.4, 0.0, -2.15, -0.10, 0.06),
+            TraitPreview::Size(_) => unreachable!(),
+        };
+        let s = w.min(h) / vp;
+        if s <= 0.05 {
+            return;
+        }
+        let ox = f32::from(bounds.origin.x) + (w - vp * s) * 0.5;
+        let oy = f32::from(bounds.origin.y) + (h - vp * s) * 0.5;
+
+        let hx = 5.9;
+        let hy = 5.4;
+        let hz = 4.2;
+        let radius = 2.4;
+
+        let cam = Cam3D {
+            ox,
+            oy,
+            scale: s,
+            cx: vp * 0.5 + cx_off,
+            cy: vp * 0.5 + cy_off,
+            sx: 1.0,
+            sy: 1.0,
+            yaw,
+            pitch,
+            roll: 0.0,
+        };
+
+        let body_color = bot_body_palette(appearance.color, dark);
+        let eye_color = if dark { c(0x1112_16FF) } else { c(0x1C1B_1AFF) };
+        let catchlight = c(0xFFFF_FFFF).opacity(0.95);
+        let face_z = hz + 0.14;
+        let sink: &mut dyn PaintSink = &mut recorded;
+
+        match trait_kind {
+            TraitPreview::Attire(attire) => {
+                if attire == BotAttire::Cape {
+                    paint_3d_cape_back(&cam, hx, hy, hz, 0.0, 0.0, dark, sink);
+                }
+                paint_3d_body_with_ears(&cam, hx, hy, hz, radius, 3, body_color, dark, sink);
+                paint_3d_attire(attire, &cam, hx, hy, hz, radius, 0.0, dark, sink);
+                paint_3d_eyes(
+                    BotEyes::Dot,
+                    &cam,
+                    hx,
+                    face_z,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    eye_color,
+                    catchlight,
+                    dark,
+                    sink,
+                );
+                paint_3d_smile(&cam, face_z, 0.0, 0.35, BotMood::Still, eye_color, sink);
+            }
+            TraitPreview::Eyes(eyes) => {
+                paint_3d_rounded_box(&cam, hx, hy, hz, radius, 0, body_color, dark, sink);
+                paint_3d_eyes(
+                    eyes,
+                    &cam,
+                    hx,
+                    face_z,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    eye_color,
+                    catchlight,
+                    dark,
+                    sink,
+                );
+            }
+            TraitPreview::Hair(hair) => {
+                if hair == BotHair::Einstein {
+                    paint_3d_einstein_hair_back(&cam, hx, hy, hz, 0.0, 0.0, dark, sink);
+                } else if hair == BotHair::Bob {
+                    paint_3d_bob_back(&cam, hx, hy, hz, dark, sink);
+                }
+                paint_3d_body_with_ears(&cam, hx, hy, hz, radius, 3, body_color, dark, sink);
+                paint_3d_eyes(
+                    BotEyes::Dot,
+                    &cam,
+                    hx,
+                    face_z,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    eye_color,
+                    catchlight,
+                    dark,
+                    sink,
+                );
+                paint_3d_hair_front(hair, &cam, hx, hy, hz, body_color, 0.0, 0.0, dark, sink);
+            }
+            TraitPreview::Mustache(mustache) => {
+                paint_3d_rounded_box(&cam, hx, hy, hz, radius, 0, body_color, dark, sink);
+                if !matches!(mustache, BotMustache::Einstein | BotMustache::Goatee) {
+                    paint_3d_smile(&cam, face_z, 0.0, 0.35, BotMood::Still, eye_color, sink);
+                }
+                paint_3d_mustache(mustache, &cam, face_z + 0.18, 0.0, dark, sink);
+            }
+            TraitPreview::Size(_) => unreachable!(),
+        }
+    }
+
+    replay_shapes(&recorded, window);
+    TRAIT_PREVIEW_CACHE.with(|cache| {
+        let mut list = cache.borrow_mut();
+        if list.len() >= TRAIT_CACHE_CAP {
+            list.remove(0);
+        }
+        list.push((cache_id, recorded));
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,7 +1652,7 @@ fn paint_rounded_plane(
     radius: f32,
     z_plane: f32,
     color: Hsla,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let r = radius.min(hx).min(hy);
     let corners = [
@@ -1082,7 +1693,7 @@ fn paint_lower_box_wrap(
     y_top: f32,
     z_plane: f32,
     color: Hsla,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let r = radius.min(hx).min((hy - y_top).max(0.5));
     let mut pb = PathBuilder::fill();
@@ -1124,48 +1735,50 @@ fn paint_3d_rounded_box(
     hy: f32,
     hz: f32,
     radius: f32,
+    slices: usize,
     base: Hsla,
     dark_theme: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
-    const SLICES: usize = 7;
-    for i in 0..SLICES {
-        let t = i as f32 / (SLICES - 1) as f32;
-        let z = lerp(-hz, hz * 0.88, t);
-        let inset = if i == 0 { 0.35 } else { 0.0 };
-        let shade = lerp(-0.18, -0.07, t);
-        let slice_col = adjust_lightness(base, shade);
-        paint_rounded_plane(
-            cam,
-            hx - inset,
-            hy - inset,
-            (radius - inset * 0.5).max(0.5),
-            z,
-            slice_col,
-            window,
-        );
-    }
-
-    if cam.pitch > 0.01 {
-        let top_vis = (cam.pitch * 3.5).clamp(0.0, 1.0);
-        let top_col =
-            adjust_lightness(base, if dark_theme { 0.12 } else { 0.10 }).opacity(0.65 * top_vis);
-        let mut pb = PathBuilder::fill();
-        let ix = hx - radius * 0.45;
-        let iz = hz - 0.5;
-        let pts = [
-            Vec3::new(-ix, -hy + 0.05, -iz),
-            Vec3::new(ix, -hy + 0.05, -iz),
-            Vec3::new(ix, -hy + 0.05, iz),
-            Vec3::new(-ix, -hy + 0.05, iz),
-        ];
-        pb.move_to(cam.pt(pts[0]));
-        for &v in &pts[1..] {
-            pb.line_to(cam.pt(v));
+    if slices >= 2 {
+        for i in 0..slices {
+            let t = i as f32 / (slices - 1) as f32;
+            let z = lerp(-hz, hz * 0.88, t);
+            let inset = if i == 0 { 0.35 } else { 0.0 };
+            let shade = lerp(-0.18, -0.07, t);
+            let slice_col = adjust_lightness(base, shade);
+            paint_rounded_plane(
+                cam,
+                hx - inset,
+                hy - inset,
+                (radius - inset * 0.5).max(0.5),
+                z,
+                slice_col,
+                window,
+            );
         }
-        pb.close();
-        if let Ok(path) = pb.build() {
-            window.paint_path(path, top_col);
+
+        if cam.pitch > 0.01 {
+            let top_vis = (cam.pitch * 3.5).clamp(0.0, 1.0);
+            let top_col =
+                adjust_lightness(base, if dark_theme { 0.12 } else { 0.10 }).opacity(0.65 * top_vis);
+            let mut pb = PathBuilder::fill();
+            let ix = hx - radius * 0.45;
+            let iz = hz - 0.5;
+            let pts = [
+                Vec3::new(-ix, -hy + 0.05, -iz),
+                Vec3::new(ix, -hy + 0.05, -iz),
+                Vec3::new(ix, -hy + 0.05, iz),
+                Vec3::new(-ix, -hy + 0.05, iz),
+            ];
+            pb.move_to(cam.pt(pts[0]));
+            for &v in &pts[1..] {
+                pb.line_to(cam.pt(v));
+            }
+            pb.close();
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, top_col);
+            }
         }
     }
 
@@ -1195,7 +1808,7 @@ fn paint_3d_sphere(
     radius: f32,
     base: Hsla,
     dark_theme: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let (pt, persp, _) = cam.project(center);
     let r = radius * persp * cam.scale;
@@ -1235,7 +1848,7 @@ fn paint_3d_sphere(
     );
 }
 
-fn paint_3d_ear(cam: &Cam3D, hx: f32, side: f32, base: Hsla, window: &mut Window) {
+fn paint_3d_ear(cam: &Cam3D, hx: f32, side: f32, base: Hsla, window: &mut dyn PaintSink) {
     let ear_col = adjust_lightness(base, -0.10);
     let ear_hi = adjust_lightness(base, 0.04);
     let (pt, persp, _) = cam.project(Vec3::new(side * (hx + 0.75), 0.1, 0.0));
@@ -1275,7 +1888,7 @@ fn paint_3d_cape_back(
     sway_x: f32,
     sway_y: f32,
     dark: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let cape_col = c(if dark { 0xC83A_4AFF } else { 0xB82E_3EFF });
     let cape_sh = adjust_lightness(cape_col, -0.14);
@@ -1310,7 +1923,7 @@ fn paint_3d_attire(
     radius: f32,
     sway_x: f32,
     dark: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     match attire {
         BotAttire::Naked => {}
@@ -1583,7 +2196,7 @@ fn paint_3d_eyes(
     eye_color: Hsla,
     catchlight: Hsla,
     dark: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let eye_y = -0.75 + gaze_y * 0.85;
     let xs = [-2.35 + gaze_x * 0.75, 2.35 + gaze_x * 0.75];
@@ -1766,7 +2379,7 @@ fn paint_3d_round_glasses(
     z: f32,
     y: f32,
     tint: Hsla,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let r = 2.25;
     let sw = (0.52 * cam.scale).max(1.0);
@@ -1828,7 +2441,7 @@ fn paint_3d_smile(
     cheer: f32,
     mood: BotMood,
     eye_color: Hsla,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let my = 1.45;
     if mood == BotMood::Awaiting {
@@ -1864,7 +2477,7 @@ fn paint_3d_mustache(
     z: f32,
     wiggle: f32,
     dark: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let my = 1.05;
     let dy = wiggle * 0.22;
@@ -1876,7 +2489,7 @@ fn paint_3d_mustache(
             let sh = c(if dark { 0xB8C2_D4FF } else { 0xC4CD_DDFF });
             let bristle = c(if dark { 0x9AA5_B8FF } else { 0xAEB8_C9FF }).opacity(0.62);
 
-            let paint_walrus = |z_off: f32, y_off: f32, col: Hsla, window: &mut Window| {
+            let paint_walrus = |z_off: f32, y_off: f32, col: Hsla, window: &mut dyn PaintSink| {
                 let mut pb = PathBuilder::fill();
                 let pts = [
                     // Upper arch under nose
@@ -1998,7 +2611,7 @@ fn paint_3d_einstein_hair_back(
     lag_x: f32,
     lag_y: f32,
     dark: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let silver_back = c(if dark { 0xC6CF_E0FF } else { 0xD2DAE8FF });
     let silver_mid = c(if dark { 0xDFE5_F0FF } else { 0xE8EDF6FF });
@@ -2067,7 +2680,7 @@ fn paint_3d_bob_back(
     hy: f32,
     hz: f32,
     _dark: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     let col = c(0x2F25_2DFF);
     paint_rounded_plane(cam, hx + 1.05, hy * 0.85, 3.0, -hz * 0.45, col, window);
@@ -2084,7 +2697,7 @@ fn paint_3d_hair_front(
     lag_x: f32,
     lag_y: f32,
     dark: bool,
-    window: &mut Window,
+    window: &mut dyn PaintSink,
 ) {
     match hair {
         BotHair::None => {}
@@ -2299,7 +2912,7 @@ fn paint_3d_hair_front(
     }
 }
 
-fn paint_four_point_star(center: Point<Pixels>, radius: f32, color: Hsla, window: &mut Window) {
+fn paint_four_point_star(center: Point<Pixels>, radius: f32, color: Hsla, window: &mut dyn PaintSink) {
     let r = radius;
     let inner = radius * 0.32;
     let mut pb = PathBuilder::fill();
@@ -2383,6 +2996,26 @@ mod tests {
         let eureka = evaluate_bot_pose(true, BotSize::Medium, BotMood::Working, 2.7 * 0.55, None, true);
         assert!(eureka.bob_y < -0.8, "expected upward eureka arc hop");
         assert!(eureka.fx > 0.5, "expected eureka star burst");
+    }
+
+    #[test]
+    fn created_bot_working_cycle_hits_anticipation_arc_and_smooth_fx() {
+        let crouch = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 2.6 * 0.45, None, true);
+        assert!(crouch.sy < 0.94, "expected anticipation crouch squash");
+        let hop = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 2.6 * 0.59, None, true);
+        assert!(hop.bob_y < -0.8, "expected buoyant arc hop");
+        assert!(hop.fx > 0.5, "expected smooth bell-shaped secondary spark");
+        let seam_start = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 0.0, None, true);
+        let seam_end = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 2.599, None, true);
+        assert!((seam_start.fx - seam_end.fx).abs() < 0.05, "fx should settle continuously across cycle seam");
+    }
+
+    #[test]
+    fn created_bot_idle_leads_glance_with_eyes() {
+        // Right after Beat 1 begins (`u ≈ 0.284`, `k ≈ 0.067`), eyes dart ahead before the head turns (`head_k == 0`).
+        let lead = evaluate_bot_pose(false, BotSize::Medium, BotMood::Idle, 10.4 * 0.142, None, true);
+        assert!(lead.gaze_x.abs() > 0.15, "expected eye-lead gaze ({})", lead.gaze_x);
+        assert!((lead.yaw + 0.15).abs() < 0.04, "head should still lag behind eye dart ({})", lead.yaw);
     }
 
     #[test]

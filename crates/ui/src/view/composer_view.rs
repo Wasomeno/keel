@@ -352,7 +352,7 @@ impl KeelWindow {
             let model_menu = self
                 .menu_phase(Picker::Model.menu_id(), model_open, cx)
                 .map(|leaving| self.render_picker_menu(Picker::Model, leaving, true, t, cx));
-            let model_label = self.model_roll_label("bot-model-chip-roll", window, None);
+            let model_label = self.model_roll_label("bot-model-chip-roll", window, None, t);
 
             let has_effort = self.effort_stops().len() > 1;
             let effort_open = self.show_effort_menu;
@@ -404,6 +404,11 @@ impl KeelWindow {
                         })),
                 );
 
+            let effort_w = f32::from(zpx(EFFORT_CHIP_LABEL_W)).max(measure_label(
+                window,
+                &effort_label(&self.selected_effort),
+                gpui::FontWeight::NORMAL,
+            ));
             let effort_chip_bounds = self.effort_chip_bounds.clone();
             let effort_chip = has_effort.then(|| {
                 div()
@@ -437,7 +442,7 @@ impl KeelWindow {
                             .hover_fade(c(t.hover), None)
                             .child(
                                 div()
-                                    .w(zpx(EFFORT_CHIP_LABEL_W))
+                                    .w(px(effort_w))
                                     .text_color(c(t.text_muted))
                                     .child(self.effort_roll("bot-effort-chip-roll", false)),
                             )
@@ -478,7 +483,10 @@ impl KeelWindow {
 
         let primary = {
             let has_images = !self.pending_images.is_empty();
-            let enabled = self.attaching == 0
+            let chat_ready = !self.bots.page_open
+                || self.active_bot().map(|b| b.id.as_str()) == Some(bot.id.as_str());
+            let enabled = chat_ready
+                && self.attaching == 0
                 && (action == PrimaryButtonAction::Stop
                     || !text.trim().is_empty()
                     || (has_images && action == PrimaryButtonAction::Send));
@@ -576,10 +584,13 @@ impl KeelWindow {
             .child(bottom_bar);
 
         let cap = f32::from(self.column_max() - crate::style::column_gutter());
-        let viewport = f32::from(window.viewport_size().width);
-        let sidebar = self.state.sidebar_width() * self.sidebar_open_now();
+        let pane_w = self.chat_pane_width(window).unwrap_or_else(|| {
+            let viewport = f32::from(window.viewport_size().width);
+            let sidebar = self.state.sidebar_width() * self.sidebar_open_now();
+            (viewport - sidebar).max(200.)
+        });
         let gutters = f32::from(crate::style::column_gutter());
-        let max = px((viewport - sidebar - gutters).min(cap).max(200.));
+        let max = px((pane_w - gutters).min(cap).max(200.));
         self.composer_max.set(f32::from(max));
 
         div()
@@ -638,7 +649,7 @@ impl KeelWindow {
                 .menu_phase(Picker::Model.menu_id(), model_open, cx)
                 .map(|leaving| self.render_picker_menu(Picker::Model, leaving, true, t, cx));
             let model_cap = (!hero && fit.compact >= 2).then(|| f32::from(zpx(88.)));
-            let model_label = self.model_roll_label("model-chip-roll", window, model_cap);
+            let model_label = self.model_roll_label("model-chip-roll", window, model_cap, t);
 
             let has_effort = self.effort_stops().len() > 1;
             let effort_open = self.show_effort_menu;
@@ -690,6 +701,11 @@ impl KeelWindow {
                         })),
                 );
 
+            let effort_w = f32::from(zpx(EFFORT_CHIP_LABEL_W)).max(measure_label(
+                window,
+                &effort_label(&self.selected_effort),
+                gpui::FontWeight::NORMAL,
+            ));
             let effort_chip_bounds = self.effort_chip_bounds.clone();
             let effort_chip = has_effort.then(|| {
                 div()
@@ -723,7 +739,7 @@ impl KeelWindow {
                             .hover_fade(c(t.hover), None)
                             .child(
                                 div()
-                                    .w(zpx(EFFORT_CHIP_LABEL_W))
+                                    .w(px(effort_w))
                                     .text_color(c(t.text_muted))
                                     .child(self.effort_roll("effort-chip-roll", false)),
                             )
@@ -1761,11 +1777,12 @@ impl KeelWindow {
                 .text_color(c(t.text_faint))
                 .child(text)
         };
-        let (mut issue_rows, mut file_rows, mut command_rows): (
+        let (mut bot_rows, mut issue_rows, mut file_rows, mut command_rows): (
             Vec<AnyElement>,
             Vec<AnyElement>,
             Vec<AnyElement>,
-        ) = (Vec::new(), Vec::new(), Vec::new());
+            Vec<AnyElement>,
+        ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (ix, item) in matches.into_iter().enumerate() {
             let active = ix == mention.active;
             let pick = item.clone();
@@ -1774,6 +1791,50 @@ impl KeelWindow {
             });
             let cascade_in = |r: gpui::Stateful<gpui::Div>| r.into_any_element();
             match item {
+                super::MentionItem::Bot(bot) => {
+                    let avatar_path = self.bot_avatar_path(&bot);
+                    let mut row = row(format!("mention-bot-{}", bot.id), active)
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(zpx(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(crate::creature::render_bot_avatar(
+                                    &bot.id,
+                                    bot.appearance,
+                                    avatar_path.as_deref(),
+                                    bot.is_creator(),
+                                    crate::creature::BotMood::Idle,
+                                    18.,
+                                    self.clock_epoch,
+                                    t,
+                                    reduced,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(c(t.text))
+                                .child(bot.name.clone()),
+                        );
+                    if let Some(model) = self.bot_model_label(&bot) {
+                        row = row.child(
+                            div()
+                                .flex_none()
+                                .px_1()
+                                .rounded(zpx(4.))
+                                .bg(c(t.surface))
+                                .t_caption()
+                                .text_color(c(t.text_faint))
+                                .child(model),
+                        );
+                    }
+                    bot_rows.push(cascade_in(
+                        row.child(faint(bot.tagline.clone())).on_click(accept),
+                    ))
+                }
                 super::MentionItem::Command(command) => {
                     command_rows.push(cascade_in(
                         row(format!("mention-cmd-{}", command.insert), active)
@@ -1885,7 +1946,17 @@ impl KeelWindow {
             items.extend(command_rows);
             420.
         } else {
-            // Issues first, only with a repo picked; files as always below.
+            // Bots first: `@` hands the turn to a created bot.
+            let created_bots = self.bots.store.bots.iter().any(|bot| !bot.builtin);
+            if created_bots {
+                items.push(menu_label("Bots", t).into_any_element());
+                if bot_rows.is_empty() {
+                    items.push(menu_label("No matching bots", t).into_any_element());
+                }
+                items.extend(bot_rows);
+                items.push(menu_separator(t).into_any_element());
+            }
+            // Issues next, only with a repo picked; files as always below.
             if let Some((_, project)) = &self.issue_repo {
                 items.push(menu_label(format!("Issues · {}", project.name), t).into_any_element());
                 if self.repo_issues.is_none() {
@@ -2066,16 +2137,34 @@ impl KeelWindow {
         let key = item.key();
         let (icon, tint, tag, label) = match &item {
             super::MentionItem::Command(cmd) => (
-                if cmd.skill { Icon::Brain } else { Icon::Tool },
+                (if cmd.skill { Icon::Brain } else { Icon::Tool })
+                    .el(zpx(13.))
+                    .into_any_element(),
                 t.text_muted,
                 None,
                 cmd.name.clone(),
             ),
             super::MentionItem::Issue(i) => (
-                Icon::FileText,
+                Icon::FileText.el(zpx(13.)).into_any_element(),
                 t.success,
                 Some(format!("#{}", i.iid)),
                 i.title.clone(),
+            ),
+            super::MentionItem::Bot(bot) => (
+                crate::creature::render_bot_avatar(
+                    &bot.id,
+                    bot.appearance,
+                    self.bot_avatar_path(bot).as_deref(),
+                    bot.is_creator(),
+                    crate::creature::BotMood::Idle,
+                    16.,
+                    self.clock_epoch,
+                    t,
+                    reduced,
+                ),
+                t.text_muted,
+                None,
+                bot.name.clone(),
             ),
             super::MentionItem::Path(path) => {
                 let name = path
@@ -2085,7 +2174,7 @@ impl KeelWindow {
                     .unwrap_or(path);
                 let folder = path.ends_with('/');
                 (
-                    Icon::for_path(path),
+                    Icon::for_path(path).el(zpx(13.)).into_any_element(),
                     if folder { t.accent } else { t.text_muted },
                     None,
                     if folder {
@@ -2118,12 +2207,7 @@ impl KeelWindow {
             .border_1()
             .border_color(c(t.border))
             .t_small()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(c(tint))
-                    .child(icon.el(zpx(13.))),
-            )
+            .child(div().flex_none().text_color(c(tint)).child(icon))
             .children(tag.map(|tag| div().flex_none().text_color(c(t.text_faint)).child(tag)))
             .child(
                 div()
@@ -2797,24 +2881,60 @@ impl KeelWindow {
         id: &'static str,
         window: &gpui::Window,
         cap: Option<f32>,
+        t: Tokens,
     ) -> AnyElement {
-        let current = self.model_label();
-        let target = measure_label(window, &current, gpui::FontWeight::MEDIUM);
+        let current = self.model_chip_parts();
+        let prefix_w = current.0.as_deref().map_or(0., |p| {
+            measure_label(window, p, gpui::FontWeight::NORMAL)
+                + measure_label(window, "/", gpui::FontWeight::NORMAL)
+                + f32::from(zpx(8.))
+        });
+        let target = prefix_w + measure_label(window, &current.1, gpui::FontWeight::MEDIUM);
         let target = cap.map(|cap| target.min(cap)).unwrap_or(target);
-        let prev = self.model_prev.clone();
+        let prev = (self.model_prev_provider.clone(), self.model_prev.clone());
         let (roll, up) = (self.model_roll, self.model_roll_up);
-        let line = move |text: String| {
-            div().h_full().flex().items_center().child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(text),
-            )
+        let line = move |(prov, text): (Option<String>, String)| {
+            div()
+                .h_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .when_some(prov, |d, p| {
+                    d.child(
+                        div()
+                            .flex_initial()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .text_color(c(t.text_muted))
+                            .child(p),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(zpx(4.))
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .text_color(c(t.text_faint))
+                            .child("/"),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(text),
+                )
         };
-        let key = current.clone();
+        let key = match &current.0 {
+            Some(p) => format!("{p}/{}", current.1),
+            None => current.1.clone(),
+        };
         self.chip_label(
             ChipLabel::Model,
             id,
@@ -2822,7 +2942,7 @@ impl KeelWindow {
             target,
             roll,
             up,
-            line(current.clone()),
+            line(current),
             line(prev),
         )
     }
@@ -3619,10 +3739,10 @@ const EFFORT_CHIP_LABEL_W: f32 = 50.;
 
 /// An effort level as shown: "" is the harness default.
 fn effort_label(level: &str) -> String {
-    if level.is_empty() {
-        "Default".into()
-    } else {
-        capitalize(level)
+    match level {
+        "" => "Default".into(),
+        "xhigh" => "Extra high".into(),
+        _ => capitalize(level),
     }
 }
 
@@ -4264,5 +4384,7 @@ mod slider_tests {
             (0., 1., 0.)
         );
         assert_eq!(effort_label(""), "Default");
+        assert_eq!(effort_label("xhigh"), "Extra high");
+        assert_eq!(effort_label("max"), "Max");
     }
 }

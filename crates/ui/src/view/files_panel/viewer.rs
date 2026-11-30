@@ -646,6 +646,9 @@ impl KeelWindow {
             current_citations: None,
             subagent_info: Default::default(),
             bot_theme: None,
+            bot_messages: Rc::new(std::collections::HashMap::new()),
+            mention_bots: Rc::new(Vec::new()),
+            bot_avatars: Rc::new(std::collections::HashMap::new()),
             probe: None,
         });
         let items = md.items.clone();

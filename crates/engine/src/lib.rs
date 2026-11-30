@@ -61,6 +61,10 @@ pub use limits::{
 use journal::{Journal, delete_older, journal_path, replay};
 use limits::select_warm;
 
+/// Automatic bot-to-bot handoffs allowed after one human send/steer. Two
+/// covers main -> bot -> specialist; a third would let bots ping-pong.
+const MAX_AUTO_BOT_HOPS: u32 = 2;
+
 /// Why a command or a chat call failed.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -146,6 +150,9 @@ struct State {
     dirty: bool,
     next_stream: u64,
     flush_count: u64,
+    /// Automatic assistant-mention handoffs since the last human send/steer,
+    /// per chat. Bounded so bots cannot ping-pong forever.
+    auto_bot_hops: HashMap<String, u32>,
 }
 
 struct Live {
@@ -163,6 +170,9 @@ struct Live {
     interrupt_sent: bool,
     interrupt_at: Option<i64>,
     watchdog: bool,
+    /// The bot answering this turn in a shared chat (`@Bot`), if any. Its
+    /// assistant messages carry this attribution; the chat's main runs do not.
+    bot_id: Option<String>,
     assistant_id: Option<String>,
     /// Splits text and thinking into one part per run between other events.
     segments: Segments,
@@ -202,6 +212,9 @@ struct Start {
     harness_id: HarnessId,
     spec: SessionSpec,
     inbound: mpsc::UnboundedReceiver<ControlMsg>,
+    /// Participant and transcript length this turn read, advanced once the
+    /// harness has started.
+    seen: Option<(String, i64)>,
 }
 
 struct Queued {
@@ -284,6 +297,7 @@ impl Engine {
                     dirty: false,
                     next_stream: 1,
                     flush_count: 0,
+                    auto_bot_hops: HashMap::new(),
                     last_maintenance_ms: i64::MIN / 2,
                     sweep_due: false,
                 }),
@@ -380,6 +394,9 @@ impl Engine {
     ) -> Result<QueueStatus, EngineError> {
         if self.ensure_session(chat_id).is_none() {
             return Err(EngineError::UnknownChat);
+        }
+        if matches!(&command, UserCommand::Send { .. } | UserCommand::Steer { .. }) {
+            self.lock().auto_bot_hops.remove(chat_id);
         }
         let now = self.now();
         let queued = {
@@ -947,6 +964,29 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn testing_put_native(&self, chat_id: &str, native_id: &str, file: &str) {
         self.store_native(chat_id, native_id, Some(file));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing_put_bot_native(&self, chat_id: &str, bot_id: &str, value: &str) {
+        let mut state = self.lock();
+        if let Some(doc) = state.store.session(chat_id) {
+            let _ = doc.set_bot_native_session(bot_id, value);
+        }
+        state.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing_store_bot_native(&self, chat_id: &str, bot_id: &str, value: &str) {
+        self.store_bot_native(chat_id, bot_id, value, Some(value));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn testing_bot_native_meta(&self, chat_id: &str, bot_id: &str) -> String {
+        self.lock()
+            .store
+            .session(chat_id)
+            .map(|doc| doc.bot_native_session(bot_id))
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -2124,6 +2164,13 @@ impl Engine {
         now: i64,
     ) -> Vec<Start> {
         self.flush_folds(state, chat_id, now, true);
+        // Capture the turn before the live entry is cleared and removed: a
+        // completed reply's mention may sit in an earlier assistant message.
+        let (from_bot, turn_messages) = state
+            .live
+            .get(chat_id)
+            .map(|live| (live.bot_id.clone(), live.turn_messages.clone()))
+            .unwrap_or_default();
         if matches!(status, TurnStatus::Interrupted {} | TurnStatus::Aborted {}) {
             let messages = state
                 .live
@@ -2167,6 +2214,7 @@ impl Engine {
             .get(chat_id)
             .map(|live| live.watchdog)
             .unwrap_or(false);
+        let completed = matches!(&status, TurnStatus::Completed {});
         let (run_id, carry) = state
             .live
             .remove(chat_id)
@@ -2184,7 +2232,100 @@ impl Engine {
         self.touch(state, chat_id, now);
         let _ = save(state, now, true, self.inner.compaction_bytes);
         tracing::info!(target: "keel_engine", chat_id, run_id = %run_id, "run end");
-        self.after_run(state, chat_id, carry, now)
+        let mut starts = self.after_run(state, chat_id, carry, now);
+        // If the human queued nothing, a completed reply that names a bot
+        // hands the next turn to it. The hop cap bounds bot-to-bot chains.
+        if completed && starts.is_empty()
+            && let Some(start) = self.auto_bot_start(
+                state,
+                chat_id,
+                from_bot.as_deref(),
+                &turn_messages,
+                now,
+            )
+        {
+            starts.push(start);
+        }
+        starts
+    }
+
+    /// Start a created bot's turn when the just-finished reply addresses it
+    /// with `@Name`. One handoff per turn; `auto_bot_hops` bounds a chain.
+    fn auto_bot_start(
+        &self,
+        state: &mut State,
+        chat_id: &str,
+        from_bot: Option<&str>,
+        turn_messages: &[String],
+        now: i64,
+    ) -> Option<Start> {
+        let bots = self.bots();
+        // Bot DMs are one-to-one; assistant mentions do not start other bots.
+        if bots.by_chat_id(chat_id).is_some() || state.live.len() >= MAX_LIVE_RUNS {
+            return None;
+        }
+        let hops = state.auto_bot_hops.get(chat_id).copied().unwrap_or(0);
+        if hops >= MAX_AUTO_BOT_HOPS {
+            return None;
+        }
+        let created: Vec<&keel_proto::bots::Bot> = bots
+            .bots
+            .iter()
+            .filter(|bot| !bot.builtin)
+            .filter(|bot| Some(bot.id.as_str()) != from_bot)
+            .collect();
+        if created.is_empty() {
+            return None;
+        }
+        let view = state.store.session(chat_id)?.view();
+        // The mention may sit in any assistant message of the turn, not only
+        // the last one: a harness can start a fresh message after each tool.
+        let (next, text) = turn_messages.iter().rev().find_map(|id| {
+            let message = view
+                .messages
+                .iter()
+                .find(|message| &message.id == id && message.role == "assistant")?;
+            keel_proto::bots::mentioned_bot(&message.text, created.iter().copied())
+                .map(|bot| (bot.clone(), message.text.clone()))
+        })?;
+        state.auto_bot_hops.insert(chat_id.to_string(), hops + 1);
+        let from = from_bot
+            .and_then(|id| bots.by_id(id))
+            .map(|bot| bot.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("{name} addressed you"))
+            .unwrap_or_else(|| "The main agent addressed you".to_string());
+        let prompt = format!(
+            "{from} in this chat:\n\n{}\n\nReply to that message.",
+            clip_context(&text)
+        );
+        let command = keel_doc::CommandView {
+            command_id: Uuid::new_v4(),
+            kind: "send".to_string(),
+            origin_device: self.inner.device_id.clone(),
+            created_at: now,
+            message_id: String::new(),
+            text: prompt,
+            question_id: String::new(),
+            answers: String::new(),
+            attachments: Vec::new(),
+            target_bot: Some(next.id.clone()),
+            outcome: None,
+            shown: false,
+        };
+        match self.begin_run(state, chat_id, &command, now) {
+            Ok(start) => Some(start),
+            Err(err) => {
+                tracing::warn!(
+                    target: "keel_engine",
+                    chat_id,
+                    bot = %next.id,
+                    error = %err,
+                    "automatic bot handoff could not start"
+                );
+                None
+            }
+        }
     }
 
     /// Running tools of this turn become `cancelled`. Completed and errored
@@ -2296,6 +2437,7 @@ impl Engine {
                 live.turn_messages.push(message_id.to_string());
             }
         }
+        let bot_id = state.live.get(chat_id).and_then(|live| live.bot_id.clone());
         let created = {
             let Some(doc) = state.store.session(chat_id) else {
                 return;
@@ -2308,7 +2450,12 @@ impl Engine {
             {
                 false
             } else {
-                let _ = doc.append_message(message_id, "assistant", now);
+                let _ = doc.append_message_attributed(
+                    message_id,
+                    "assistant",
+                    bot_id.as_deref(),
+                    now,
+                );
                 true
             }
         };
@@ -2745,6 +2892,44 @@ impl Engine {
         command: &keel_doc::CommandView,
         now: i64,
     ) -> Result<Start, EngineError> {
+        // A bot DM answers with its own bot. A regular chat answers with its
+        // main agent unless the send picked one created bot with `@`.
+        let bots = self.bots();
+        let dm_bot = bots.by_chat_id(chat_id).cloned();
+        let requested_bot = if dm_bot.is_none() {
+            let picked = command
+                .target_bot
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            match picked {
+                // An explicit target is authoritative: an unknown id is an
+                // error, not a reason to fall back to text in the message.
+                Some(id) => Some(id.to_string()),
+                None => {
+                    // Typed `@Name` without opening the menu still addresses
+                    // the bot. Only created bots take part.
+                    let created = bots.bots.iter().filter(|bot| !bot.builtin);
+                    keel_proto::bots::mentioned_bot(&command.text, created)
+                        .map(|bot| bot.id.clone())
+                }
+            }
+        } else {
+            None
+        };
+        let target_bot = requested_bot
+            .as_deref()
+            .and_then(|id| bots.by_id(id))
+            .filter(|bot| !bot.builtin)
+            .cloned();
+        let tagged_bot_id = target_bot.as_ref().map(|b| b.id.clone());
+        let bot_error = requested_bot.as_deref().and_then(|id| {
+            target_bot.is_none().then(|| {
+                format!(
+                    "@{id} is not available here. Pick a bot you created with @, or send without one."
+                )
+            })
+        });
         let (meta, harness_id) = {
             let doc = state
                 .store
@@ -2779,6 +2964,27 @@ impl Engine {
             }
             (meta, harness_id)
         };
+        if let Some(error) = bot_error {
+            // The user's message stays visible; an error row says why no bot
+            // answered, instead of the send failing silently.
+            let doc = state
+                .store
+                .session(chat_id)
+                .ok_or(EngineError::UnknownChat)?;
+            let error_id = format!("bot-error-{}", command.command_id);
+            if !doc
+                .view()
+                .messages
+                .iter()
+                .any(|message| message.id == error_id)
+            {
+                let _ = doc.append_message(&error_id, "error", now);
+                let _ = doc.append_text(&error_id, "body", &error);
+                state.dirty = true;
+                self.push_message(state, chat_id, &error_id);
+            }
+            return Err(EngineError::Harness(error));
+        }
         // The chat row's mode, if this harness honours it; else Ask.
         let permission = state
             .store
@@ -2824,6 +3030,7 @@ impl Engine {
                 interrupt_sent: false,
                 interrupt_at: None,
                 watchdog: false,
+                bot_id: None,
                 assistant_id: None,
                 segments: Segments::default(),
                 turn_messages: Vec::new(),
@@ -2831,6 +3038,12 @@ impl Engine {
                 asked: Vec::new(),
             },
         );
+        if dm_bot.is_none()
+            && let Some(bot) = target_bot.as_ref()
+            && let Some(live) = state.live.get_mut(chat_id)
+        {
+            live.bot_id = Some(bot.id.clone());
+        }
         self.set_status(state, chat_id, ChatStatus::Running);
         if command.shown {
             self.title_untitled(state, chat_id, &command.text, harness_id, &meta.model);
@@ -2849,22 +3062,6 @@ impl Engine {
             command_id = %command_id,
             "run start"
         );
-        let resume = state
-            .store
-            .native_session(chat_id)
-            .ok()
-            .flatten()
-            .and_then(|row| {
-                let value = row
-                    .file_path
-                    .filter(|path| !path.is_empty())
-                    .unwrap_or(row.native_id);
-                if value.is_empty() {
-                    None
-                } else {
-                    Some(NativeSessionId(value))
-                }
-            });
         let data_dir = compute_data_dir(&self.inner.profile);
         let scratch_parent = repo::scratch_root(&data_dir);
         let canon_parent = scratch_parent
@@ -2907,22 +3104,72 @@ impl Engine {
         } else {
             initial_text
         };
+        // A tagged bot runs on the model and effort saved on its own DM
+        // chat, falling back field by field to this chat's choices.
+        let bot_chat = target_bot
+            .as_ref()
+            .and_then(|bot| bot.chat_id.as_deref())
+            .and_then(|bot_chat_id| {
+                state
+                    .store
+                    .registry()
+                    .view()
+                    .chats
+                    .into_iter()
+                    .find(|chat| chat.id == bot_chat_id)
+            });
+        // The registry row is the live pick; the bot DM's own session meta is
+        // the fallback if that row is missing or was never stamped.
+        let bot_meta = target_bot
+            .as_ref()
+            .and_then(|bot| bot.chat_id.as_deref())
+            .and_then(|bot_chat_id| state.store.session(bot_chat_id))
+            .map(|doc| doc.view().meta);
+        let model = bot_chat
+            .as_ref()
+            .map(|chat| chat.model.trim())
+            .filter(|model| !model.is_empty())
+            .or_else(|| {
+                bot_meta
+                    .as_ref()
+                    .map(|meta| meta.model.trim())
+                    .filter(|model| !model.is_empty())
+            })
+            .unwrap_or(meta.model.as_str())
+            .to_string();
+        let configured_reasoning = bot_chat
+            .as_ref()
+            .map(|chat| chat.reasoning.trim())
+            .filter(|reasoning| !reasoning.is_empty())
+            .or_else(|| {
+                bot_meta
+                    .as_ref()
+                    .map(|meta| meta.reasoning.trim())
+                    .filter(|reasoning| !reasoning.is_empty())
+            })
+            .unwrap_or(meta.reasoning.as_str());
         // A session saved on the retired poteto effort runs at `high` (else
         // the model's top level); the harness default when the list isn't
         // loaded.
-        let reasoning = if meta.reasoning == keel_proto::RETIRED_POTETO {
+        let reasoning = if configured_reasoning == keel_proto::RETIRED_POTETO {
             keel_proto::migrate_effort(
-                &meta.reasoning,
-                &self.cached_levels(&meta.harness, &meta.model),
+                configured_reasoning,
+                &self.cached_levels(&meta.harness, &model),
             )
         } else {
-            meta.reasoning
+            configured_reasoning.to_string()
         };
         let reasoning = (!reasoning.is_empty()).then_some(ReasoningLevel(reasoning));
         let reported_chat = chat_id.to_string();
+        let reported_bot = tagged_bot_id.clone();
         let engine = self.clone();
         let report_session: Option<SessionReport> = Some(Arc::new(move |native_id, file| {
-            engine.store_native(&reported_chat, &native_id, file.as_deref());
+            match reported_bot.as_deref() {
+                Some(bot_id) => {
+                    engine.store_bot_native(&reported_chat, bot_id, &native_id, file.as_deref())
+                }
+                None => engine.store_native(&reported_chat, &native_id, file.as_deref()),
+            }
         }));
         let reported_chat_for_usage = chat_id.to_string();
         let engine_for_usage = self.clone();
@@ -2948,8 +3195,19 @@ impl Engine {
         self.inner
             .browser
             .set_root(chat_id, PathBuf::from(&meta.cwd));
-        let bot = self.bots().by_chat_id(chat_id).cloned();
-        let bot_creator = bot.as_ref().is_some_and(|b| b.is_creator());
+        let bot = dm_bot.clone().or_else(|| target_bot.clone());
+        let available_bots = dm_bot
+            .is_none()
+            .then(|| available_bots_block(&bots, tagged_bot_id.as_deref()))
+            .flatten();
+        // A tagged bot resumes its own harness session; the chat's main
+        // session must survive every `@Bot` turn untouched.
+        let resume = self.resume_for(state, chat_id, tagged_bot_id.as_deref());
+        let participant = tagged_bot_id
+            .as_ref()
+            .map(|id| format!("bot:{id}"))
+            .unwrap_or_else(|| "main".to_string());
+        let bot_creator = dm_bot.as_ref().is_some_and(|b| b.is_creator());
         let bot_spec = bot.as_ref().map(|b| keel_harness::BotSessionSpec {
             id: b.id.clone(),
             name: b.name.clone(),
@@ -2958,22 +3216,49 @@ impl Engine {
             anti_jobs: b.anti_jobs.clone(),
             memory_dir: data_dir.join("bots").join(&b.id).join("memory"),
         });
-        let permission = if bot.is_some() {
+        // A bot DM keeps its own FullAccess, plan-off execution. A tagged bot
+        // in a regular chat runs with that chat's folder and permission.
+        let permission = if dm_bot.is_some() {
             keel_proto::PermissionMode::FullAccess
         } else {
             permission
         };
-        let plan_mode = if bot.is_some() { false } else { plan_mode };
+        let plan_mode = if dm_bot.is_some() { false } else { plan_mode };
+        // Shared-chat turns: hand each participant the other participants'
+        // messages since its last turn, out of band. The cursor moves only
+        // once the harness has actually started (see `launch`), so a run that
+        // fails to start does not swallow the context it never saw.
+        // A bot DM is one participant and needs none.
+        let (chat_context, seen) = if dm_bot.is_none() {
+            let doc = state.store.session(chat_id);
+            doc.map(|doc| {
+                let view = doc.view();
+                let block = chat_context_block(
+                    &view,
+                    &participant,
+                    &command.message_id,
+                    &bots,
+                    resume.is_some(),
+                );
+                let seen = Some((participant.clone(), view.messages.len() as i64));
+                ((!block.is_empty()).then_some(block), seen)
+            })
+            .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
         Ok(Start {
             chat_id: chat_id.to_string(),
             run_id: run_id,
             harness_id,
             spec: SessionSpec {
                 cwd: PathBuf::from(meta.cwd),
-                model: ModelId(meta.model),
+                model: ModelId(model),
                 reasoning,
                 resume,
                 initial_text,
+                chat_context,
+                available_bots,
                 // Only images stored on this device; a send from elsewhere whose
                 // bytes never arrived runs without them.
                 attachments: command
@@ -2998,6 +3283,7 @@ impl Engine {
                 permission,
                 plan_mode,
                 scratch: is_scratch,
+                allow_external_paths: dm_bot.is_some(),
                 project,
                 longer_cache,
                 keep_cache_warm,
@@ -3006,6 +3292,7 @@ impl Engine {
                 bot_creator,
             },
             inbound,
+            seen,
         })
     }
 
@@ -3124,6 +3411,65 @@ impl Engine {
         state.dirty = true;
     }
 
+    /// The harness session to resume for this turn: a tagged bot's own
+    /// session, or the chat's main session. `None` starts a fresh history.
+    fn resume_for(
+        &self,
+        state: &State,
+        chat_id: &str,
+        bot_id: Option<&str>,
+    ) -> Option<NativeSessionId> {
+        if let Some(bot_id) = bot_id {
+            let stored = state
+                .store
+                .session(chat_id)
+                .map(|doc| doc.bot_native_session(bot_id))
+                .unwrap_or_default();
+            (!stored.is_empty()).then(|| NativeSessionId(stored))
+        } else {
+            state
+                .store
+                .native_session(chat_id)
+                .ok()
+                .flatten()
+                .and_then(|row| {
+                    let value = row
+                        .file_path
+                        .filter(|path| !path.is_empty())
+                        .unwrap_or(row.native_id);
+                    if value.is_empty() {
+                        None
+                    } else {
+                        Some(NativeSessionId(value))
+                    }
+                })
+        }
+    }
+
+    /// Moves one participant's shared-chat cursor after its harness has
+    /// accepted the turn.
+    fn advance_seen(&self, chat_id: &str, participant: &str, count: i64) {
+        let mut state = self.lock();
+        if let Some(doc) = state.store.session(chat_id) {
+            let _ = doc.set_seen(participant, count);
+        }
+        state.dirty = true;
+    }
+
+    /// A tagged bot's harness session, kept beside the chat's own session in
+    /// the document so the main agent's `native_session` is never replaced.
+    fn store_bot_native(&self, chat_id: &str, bot_id: &str, native_id: &str, file: Option<&str>) {
+        let mut state = self.lock();
+        let shown = file
+            .filter(|path| !path.is_empty())
+            .unwrap_or(native_id)
+            .to_string();
+        if let Some(doc) = state.store.session(chat_id) {
+            let _ = doc.set_bot_native_session(bot_id, &shown);
+        }
+        state.dirty = true;
+    }
+
     /// [`Self::mark`] plus a store commit, for marks that precede an execution.
     fn mark_committed(
         &self,
@@ -3172,6 +3518,7 @@ impl Engine {
         let engine = self.clone();
         let chat_id = start.chat_id.clone();
         let run_id = start.run_id.clone();
+        let seen = start.seen.clone();
         tokio::spawn(async move {
             let stream = match harness
                 .run(
@@ -3188,6 +3535,11 @@ impl Engine {
                     return;
                 }
             };
+            // The harness took the turn: the participant has now been handed
+            // everything up to this point in the transcript.
+            if let Some((participant, count)) = seen {
+                engine.advance_seen(&chat_id, &participant, count);
+            }
             let task = tokio::spawn(consume(chat_id.clone(), run_id.clone(), stream, tx));
             engine.attach_task(&chat_id, &run_id, task);
         });
@@ -5268,6 +5620,7 @@ impl Engine {
                 .collect(),
             chat_id: Some(chat_id.clone()),
             appearance: keel_proto::bots::BotAppearance::naked_default(),
+            avatar: None,
             created_at: self.now().max(0) as u64,
         };
         store.bots.push(bot.clone());
@@ -5288,6 +5641,14 @@ impl Engine {
     }
 
     fn rpc_bots_update(&self, id: &str, params: &Value) -> String {
+        fn deserialize_nullable<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Ok(Some(
+                <Option<String> as serde::Deserialize>::deserialize(deserializer)?,
+            ))
+        }
         #[derive(serde::Deserialize)]
         struct UpdateBotParams {
             id: String,
@@ -5301,18 +5662,30 @@ impl Engine {
             anti_jobs: Option<Vec<String>>,
             #[serde(default)]
             appearance: Option<keel_proto::bots::BotAppearance>,
+            #[serde(default, deserialize_with = "deserialize_nullable")]
+            avatar: Option<Option<String>>,
         }
         let Ok(params) = serde_json::from_value::<UpdateBotParams>(params.clone()) else {
             return failure(id, RpcErrorCode::BadParams, "bad params");
         };
         if params.id == keel_proto::bots::DR_KEELEE_ID
-            && (params.name.is_some() || params.appearance.is_some())
+            && (params.name.is_some() || params.appearance.is_some() || params.avatar.is_some())
         {
             return failure(
                 id,
                 RpcErrorCode::BadParams,
                 "Dr. Keelee is built-in and cannot be customized",
             );
+        }
+        if let Some(Some(ref avatar_name)) = params.avatar {
+            let trimmed = avatar_name.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('/')
+                || trimmed.contains('\\')
+                || trimmed.contains("..")
+            {
+                return failure(id, RpcErrorCode::BadParams, "invalid bot avatar filename");
+            }
         }
         let mut store = self.bots();
         let Some(bot) = store.by_id_mut(&params.id) else {
@@ -5343,6 +5716,28 @@ impl Engine {
         }
         if let Some(appearance) = params.appearance {
             bot.appearance = appearance;
+        }
+        let avatar_dir = compute_data_dir(&self.inner.profile)
+            .join("bots")
+            .join(&params.id)
+            .join("avatar");
+        if let Some(avatar_opt) = params.avatar {
+            let next = avatar_opt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            bot.avatar = next.clone();
+            match next {
+                None => {
+                    let _ = std::fs::remove_dir_all(&avatar_dir);
+                }
+                Some(keep) => {
+                    for entry in std::fs::read_dir(&avatar_dir).into_iter().flatten().flatten() {
+                        if entry.file_name().to_str() != Some(keep.as_str()) {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
         }
         let updated = bot.clone();
         if let Some((cid, title)) = renamed_chat {
@@ -6116,6 +6511,7 @@ impl EngineHost for Engine {
                     let _ = state.store.delete_native_session(chat_id);
                     if let Some(doc) = state.store.session(chat_id) {
                         let _ = doc.set_native_session("");
+                        let _ = doc.clear_bot_sessions();
                     }
                     drop(state);
                     self.evict_chat(chat_id);
@@ -6988,10 +7384,125 @@ fn part_json(part: &keel_doc::PartView) -> Option<Value> {
     })
 }
 
+/// Turns per participant context block: recent enough to follow the thread,
+/// short enough not to crowd the prompt.
+const CHAT_CONTEXT_MESSAGES: usize = 12;
+/// Bytes kept per message in a context block.
+const CHAT_CONTEXT_CHARS: usize = 2_000;
+
+/// The roster a shared-chat participant sees out of band. It names the
+/// created bots it may address with `@Name`; `exclude` keeps a bot from
+/// listing itself.
+fn available_bots_block(
+    bots: &keel_proto::bots::BotsStore,
+    exclude: Option<&str>,
+) -> Option<String> {
+    let lines: Vec<String> = bots
+        .bots
+        .iter()
+        .filter(|bot| !bot.builtin)
+        .filter(|bot| Some(bot.id.as_str()) != exclude)
+        .filter_map(|bot| {
+            let name = bot.name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let tagline = bot.tagline.trim();
+            Some(if tagline.is_empty() {
+                format!("- @{name}")
+            } else {
+                format!("- @{name} — {tagline}")
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Created bots you can hand a turn to by writing their @Name in a reply:\n{}\n\
+         Mentioning a bot starts that bot's next turn in this chat. Do not answer on its behalf; \
+         its reply follows yours.",
+        lines.join("\n")
+    ))
+}
+
+/// The other participants' messages a shared-chat participant missed since
+/// its last turn: user messages and assistant replies from the main agent or
+/// another bot. Its own replies are already in its harness history.
+fn chat_context_block(
+    view: &keel_doc::SessionView,
+    participant: &str,
+    current_message_id: &str,
+    bots: &keel_proto::bots::BotsStore,
+    has_history: bool,
+) -> String {
+    let own_bot = has_history
+        .then(|| participant.strip_prefix("bot:"))
+        .flatten();
+    let start = view
+        .meta
+        .seen
+        .get(participant)
+        .copied()
+        .unwrap_or(0)
+        .max(0) as usize;
+    let mut lines: Vec<String> = Vec::new();
+    for message in view.messages.iter().skip(start) {
+        if message.id == current_message_id {
+            continue;
+        }
+        if !matches!(message.role.as_str(), "user" | "assistant") {
+            continue;
+        }
+        // With no history to resume, the participant needs its own old
+        // replies too; a resumed one already has them.
+        if message.role == "assistant" && has_history {
+            let own_reply = match own_bot {
+                Some(id) => message.bot_id.as_deref() == Some(id),
+                None => message.bot_id.is_none(),
+            };
+            if own_reply {
+                continue;
+            }
+        }
+        let text = message.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let label = if message.role == "user" {
+            "User".to_string()
+        } else {
+            match message.bot_id.as_deref() {
+                Some(id) => bots
+                    .by_id(id)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_else(|| "Bot".to_string()),
+                None => "Main agent".to_string(),
+            }
+        };
+        lines.push(format!("{label}: {}", clip_context(text)));
+    }
+    let start = lines.len().saturating_sub(CHAT_CONTEXT_MESSAGES);
+    lines.drain(..start);
+    lines.join("\n")
+}
+
+fn clip_context(text: &str) -> String {
+    if text.len() <= CHAT_CONTEXT_CHARS {
+        return text.to_string();
+    }
+    let mut end = CHAT_CONTEXT_CHARS;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 fn message_json(message: &keel_doc::MessageView, profile: &Path) -> Value {
     serde_json::json!({
         "id": message.id,
         "role": message.role,
+        "bot_id": message.bot_id,
         "created_at": message.created_at,
         "parts": message.parts.iter().filter_map(part_json).collect::<Vec<_>>(),
         // `path` is set when the image is on this device, for thumbnails.

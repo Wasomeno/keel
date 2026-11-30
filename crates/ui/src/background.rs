@@ -10,8 +10,14 @@ use keel_proto::{DEFAULT_SOUND, SoundChoice};
 
 /// Longest edge kept for an imported background, in pixels.
 pub const MAX_EDGE: u32 = 2560;
+/// Longest edge kept for a static custom bot avatar, in pixels.
+pub const BOT_AVATAR_MAX_EDGE: u32 = 512;
+/// Maximum file size accepted for an animated GIF bot avatar (16 MiB).
+pub const BOT_AVATAR_MAX_GIF_BYTES: usize = 16 * 1024 * 1024;
 /// Picture types the chooser offers.
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "heic", "heif", "webp"];
+/// Picture and animated GIF types accepted for bot avatars.
+pub const BOT_AVATAR_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"];
 /// Sound types the chooser offers (NSSound plays them all).
 pub const SOUND_EXTENSIONS: &[&str] = &["aiff", "aif", "wav", "mp3", "m4a", "caf"];
 const SYSTEM_SOUNDS: &str = "/System/Library/Sounds";
@@ -22,6 +28,14 @@ pub fn backgrounds_dir(data_dir: &Path) -> PathBuf {
 
 pub fn sounds_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("sounds")
+}
+
+pub fn bot_avatar_dir(data_dir: &Path, bot_id: &str) -> PathBuf {
+    data_dir.join("bots").join(bot_id).join("avatar")
+}
+
+fn is_safe_segment(s: &str) -> bool {
+    !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..")
 }
 
 fn extension(path: &Path) -> String {
@@ -50,37 +64,116 @@ pub fn import_background(data_dir: &Path, src: &Path) -> io::Result<String> {
         return Err(invalid(format!("not a supported picture: .{ext}")));
     }
     let dir = backgrounds_dir(data_dir);
-    fs::create_dir_all(&dir)?;
-    let bytes = if matches!(ext.as_str(), "heic" | "heif") {
-        heic_to_jpeg(src, &dir)?
+    let name = import_static_image(src, &ext, &dir, "bg", MAX_EDGE)?;
+    remove_others(&dir, &name);
+    Ok(name)
+}
+
+/// Imports a custom image or animated GIF for `bot_id` into
+/// `{data_dir}/bots/{bot_id}/avatar/` and returns its file name.
+///
+/// Animated GIFs are validated and stored with their original frames intact so
+/// GPUI plays them live; static images are scaled to at most
+/// [`BOT_AVATAR_MAX_EDGE`]. Existing files are left untouched until saved or
+/// pruned via [`prune_bot_avatars`].
+pub fn import_bot_avatar(data_dir: &Path, bot_id: &str, src: &Path) -> io::Result<String> {
+    if !is_safe_segment(bot_id) {
+        return Err(invalid("invalid bot id"));
+    }
+    let ext = extension(src);
+    if !BOT_AVATAR_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(invalid(format!(
+            "use a PNG, JPEG, WebP, GIF, or HEIC file (got .{ext})"
+        )));
+    }
+    let dir = bot_avatar_dir(data_dir, bot_id);
+    if ext == "gif" {
+        fs::create_dir_all(&dir)?;
+        let bytes = fs::read(src)?;
+        if bytes.len() > BOT_AVATAR_MAX_GIF_BYTES {
+            return Err(invalid("GIF is larger than 16 MB"));
+        }
+        if !is_valid_gif(&bytes) {
+            return Err(invalid("couldn't read the GIF file"));
+        }
+        let name = format!("avatar-{}.gif", stamp());
+        fs::write(dir.join(&name), &bytes)?;
+        return Ok(name);
+    }
+    import_static_image(src, &ext, &dir, "avatar", BOT_AVATAR_MAX_EDGE)
+}
+
+/// The imported custom bot avatar on disk, if it is still there.
+pub fn bot_avatar_path(data_dir: &Path, bot_id: &str, name: Option<&str>) -> Option<PathBuf> {
+    let name = name?;
+    if !is_safe_segment(bot_id) || !is_safe_segment(name) {
+        return None;
+    }
+    Some(bot_avatar_dir(data_dir, bot_id).join(name)).filter(|p| p.is_file())
+}
+
+/// Removes unused avatar files for `bot_id`, keeping only `keep` (if any).
+pub fn prune_bot_avatars(data_dir: &Path, bot_id: &str, keep: Option<&str>) {
+    if !is_safe_segment(bot_id) {
+        return;
+    }
+    let dir = bot_avatar_dir(data_dir, bot_id);
+    match keep.filter(|k| is_safe_segment(k)) {
+        Some(name) => remove_others(&dir, name),
+        None => {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+fn is_valid_gif(bytes: &[u8]) -> bool {
+    if bytes.len() < 14 {
+        return false;
+    }
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return false;
+    }
+    let w = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let h = u16::from_le_bytes([bytes[8], bytes[9]]);
+    w > 0 && h > 0
+}
+
+fn import_static_image(
+    src: &Path,
+    ext: &str,
+    dir: &Path,
+    prefix: &str,
+    max_edge: u32,
+) -> io::Result<String> {
+    fs::create_dir_all(dir)?;
+    let bytes = if matches!(ext, "heic" | "heif") {
+        heic_to_jpeg(src, dir, max_edge)?
     } else {
         fs::read(src)?
     };
     let image = image::load_from_memory(&bytes)
         .map_err(|e| invalid(format!("couldn't read the picture: {e}")))?;
-    let image = if image.width().max(image.height()) > MAX_EDGE {
-        image.resize(MAX_EDGE, MAX_EDGE, image::imageops::FilterType::Lanczos3)
+    let image = if image.width().max(image.height()) > max_edge {
+        image.resize(max_edge, max_edge, image::imageops::FilterType::Lanczos3)
     } else {
         image
     };
-    let name = if image.color().has_alpha() {
-        let name = format!("bg-{}.png", stamp());
+    if image.color().has_alpha() {
+        let name = format!("{prefix}-{}.png", stamp());
         image
             .save_with_format(dir.join(&name), image::ImageFormat::Png)
             .map_err(|e| invalid(e.to_string()))?;
-        name
+        Ok(name)
     } else {
-        let name = format!("bg-{}.jpg", stamp());
+        let name = format!("{prefix}-{}.jpg", stamp());
         let file = fs::File::create(dir.join(&name))?;
         let mut encoder =
             image::codecs::jpeg::JpegEncoder::new_with_quality(io::BufWriter::new(file), 90);
         encoder
             .encode_image(&image.to_rgb8())
             .map_err(|e| invalid(e.to_string()))?;
-        name
-    };
-    remove_others(&dir, &name);
-    Ok(name)
+        Ok(name)
+    }
 }
 
 /// The imported background on disk, if it is still there.
@@ -107,10 +200,10 @@ fn remove_others(dir: &Path, keep: &str) {
 }
 
 #[cfg(target_os = "macos")]
-fn heic_to_jpeg(src: &Path, dir: &Path) -> io::Result<Vec<u8>> {
+fn heic_to_jpeg(src: &Path, dir: &Path, max_edge: u32) -> io::Result<Vec<u8>> {
     let out = dir.join(format!(".import-{}.jpg", stamp()));
     let status = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", "jpeg", "-Z", &MAX_EDGE.to_string()])
+        .args(["-s", "format", "jpeg", "-Z", &max_edge.to_string()])
         .arg(src)
         .arg("--out")
         .arg(&out)
@@ -127,7 +220,7 @@ fn heic_to_jpeg(src: &Path, dir: &Path) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn heic_to_jpeg(_src: &Path, _dir: &Path) -> io::Result<Vec<u8>> {
+fn heic_to_jpeg(_src: &Path, _dir: &Path, _max_edge: u32) -> io::Result<Vec<u8>> {
     Err(invalid("HEIC pictures need macOS"))
 }
 
@@ -297,6 +390,45 @@ mod tests {
             assert!(system_sounds().iter().any(|s| s == "Glass"));
             assert!(sound_path(&dir, &SoundChoice::Default).is_some());
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_avatar_import_scales_static_preserves_gif_and_prunes() {
+        let dir = tmp("bot-avatar");
+        let png_src = dir.join("tall.png");
+        image::RgbaImage::from_pixel(1024, 512, image::Rgba([20, 140, 220, 200]))
+            .save(&png_src)
+            .unwrap();
+        let png_name = import_bot_avatar(&dir, "scout", &png_src).unwrap();
+        assert!(png_name.ends_with(".png"), "{png_name}");
+        let png_path = bot_avatar_path(&dir, "scout", Some(&png_name)).expect("png imported");
+        assert_eq!(image::image_dimensions(&png_path).unwrap(), (512, 256));
+
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let gif_bytes = b"GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x05\x00\x00\x00,\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x02D\x01\x00;";
+        let gif_src = dir.join("dance.gif");
+        fs::write(&gif_src, gif_bytes).unwrap();
+        let gif_name = import_bot_avatar(&dir, "scout", &gif_src).unwrap();
+        assert!(gif_name.ends_with(".gif"), "{gif_name}");
+        let gif_path = bot_avatar_path(&dir, "scout", Some(&gif_name)).expect("gif imported");
+        assert_eq!(fs::read(&gif_path).unwrap(), gif_bytes);
+
+        // Existing png stays until pruned (so Cancel preserves the previous avatar).
+        assert!(bot_avatar_path(&dir, "scout", Some(&png_name)).is_some());
+        prune_bot_avatars(&dir, "scout", Some(&gif_name));
+        assert!(bot_avatar_path(&dir, "scout", Some(&png_name)).is_none());
+        assert!(bot_avatar_path(&dir, "scout", Some(&gif_name)).is_some());
+
+        // Reject bad files and path traversal.
+        let bad_gif = dir.join("fake.gif");
+        fs::write(&bad_gif, b"not a gif").unwrap();
+        assert!(import_bot_avatar(&dir, "scout", &bad_gif).is_err());
+        assert!(bot_avatar_path(&dir, "scout", Some("../bots.json")).is_none());
+        assert!(bot_avatar_path(&dir, "../etc", Some(&gif_name)).is_none());
+
+        prune_bot_avatars(&dir, "scout", None);
+        assert!(bot_avatar_path(&dir, "scout", Some(&gif_name)).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

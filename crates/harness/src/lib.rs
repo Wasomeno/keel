@@ -175,6 +175,13 @@ pub struct SessionSpec {
     pub resume: Option<NativeSessionId>,
     /// The Send, or a steer promoted while the session is idle.
     pub initial_text: String,
+    /// Turns this participant missed in a shared chat (the other
+    /// participants' messages since its last turn), as one compact block.
+    /// Pushed into the harness history out of sight of the transcript.
+    pub chat_context: Option<String>,
+    /// Created bots this participant can address with `@Name` in a shared
+    /// chat. Rendered as an out-of-band roster; never shown in the transcript.
+    pub available_bots: Option<String>,
     /// Images on the Send, resolved to files on this device.
     pub attachments: Vec<AttachmentFile>,
     /// The engine stores the CLI session file. Drivers that have none ignore it.
@@ -210,6 +217,9 @@ pub struct SessionSpec {
     /// True when the chat runs in Keel's isolated per-chat scratch directory
     /// rather than a user project folder.
     pub scratch: bool,
+    /// True for Bot 1:1 DMs so file, search, and shell tools can access explicit
+    /// external paths while defaulting relative paths to the scratch `cwd`.
+    pub allow_external_paths: bool,
     /// Persistent bot identity and isolated OptMem directory when this chat is a bot DM.
     pub bot: Option<BotSessionSpec>,
     /// True only for Dr. Keelee, exposing `create_bot`, `list_bots`, `update_bot`, and `delete_bot`.
@@ -1057,6 +1067,10 @@ pub const PLAN_MODE_PROMPT: &str = include_str!("../../../prompts/plan-mode.md")
 
 /// Told to the agent only when the chat runs in a no-project scratch folder.
 pub const SCRATCH_PROMPT: &str = include_str!("../../../prompts/scratch.md").trim_ascii_end();
+
+/// Told to a Bot 1:1 DM so it keeps relative paths in scratch while having full
+/// access to explicit paths mentioned by the user.
+pub const BOT_DM_PROMPT: &str = include_str!("../../../prompts/bot-dm.md").trim_ascii_end();
 
 /// The `keel_cards` prompt section, added on turns whose tools include the
 /// cards. The tools' own descriptions say how to call each one; this says

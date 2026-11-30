@@ -13,7 +13,13 @@
       "branch": "main",
       "path": "skills/frontend-design",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/frontend-design",
-      "commit": ""
+      "commit": "",
+      "tldr": "Steers the agent away from generic SaaS templates by making it plan palette, typography, and layout from the product's subject matter before coding.",
+      "when_to_use": [
+        "Designing a new web page or app screen that shouldn't look like a stock template",
+        "Reshaping an existing UI that feels generic, flat, or overly uniform",
+        "Setting up deliberate typography, color tokens, and layout hierarchy"
+      ]
     },
     {
       "id": "anthropics/skills/skills/pdf",
@@ -26,7 +32,13 @@
       "branch": "main",
       "path": "skills/pdf",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/pdf",
-      "commit": ""
+      "commit": "",
+      "tldr": "Gives the agent tested Python and CLI recipes (pypdf, pdfplumber, reportlab) for reading, editing, generating, and OCR-ing PDF files.",
+      "when_to_use": [
+        "Extracting text, tables, metadata, or images from a PDF",
+        "Merging, splitting, rotating, watermarking, or encrypting .pdf files",
+        "Generating new PDFs or filling out interactive PDF forms"
+      ]
     },
     {
       "id": "vercel-labs/agent-skills/skills/react-best-practices",
@@ -39,7 +51,13 @@
       "branch": "main",
       "path": "skills/react-best-practices",
       "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/react-best-practices",
-      "commit": ""
+      "commit": "",
+      "tldr": "Applies 70 prioritized Vercel Engineering rules across waterfalls, bundle size, server rendering, and React re-renders when writing or reviewing apps.",
+      "when_to_use": [
+        "Writing or refactoring React components and Next.js pages or API routes",
+        "Eliminating sequential data-fetching waterfalls and shrinking client bundles",
+        "Auditing an existing React/Next.js codebase for slow renders or hydration cost"
+      ]
     },
     {
       "id": "obra/superpowers/skills/systematic-debugging",
@@ -52,7 +70,13 @@
       "branch": "main",
       "path": "skills/systematic-debugging",
       "source_url": "https://github.com/obra/superpowers/tree/main/skills/systematic-debugging",
-      "commit": ""
+      "commit": "",
+      "tldr": "Enforces a four-phase root-cause workflow\u2014investigate logs, compare patterns, test one hypothesis, then fix\u2014before the agent writes any patch.",
+      "when_to_use": [
+        "Hunting down a test failure, production bug, or unexpected build error",
+        "Previous quick fixes didn't hold or the root cause isn't clear yet",
+        "Debugging flaky multi-component or integration failures under time pressure"
+      ]
     },
     {
       "id": "supabase/agent-skills/skills/supabase-postgres-best-practices",
@@ -65,7 +89,13 @@
       "branch": "main",
       "path": "skills/supabase-postgres-best-practices",
       "source_url": "https://github.com/supabase/agent-skills/tree/main/skills/supabase-postgres-best-practices",
-      "commit": ""
+      "commit": "",
+      "tldr": "Guides Postgres schema design, indexing, RLS policies, connection pooling, and query tuning using Supabase's prioritized SQL rulebook.",
+      "when_to_use": [
+        "Creating or altering Postgres tables, indexes, functions, or migrations",
+        "Writing or auditing Row-Level Security (RLS) policies and tenant isolation",
+        "Diagnosing slow SQL queries, EXPLAIN plans, lock contention, or connection limits"
+      ]
     },
     {
       "id": "nextlevelbuilder/ui-ux-pro-max-skill/.claude/skills/ui-ux-pro-max",
@@ -78,7 +108,13 @@
       "branch": "main",
       "path": ".claude/skills/ui-ux-pro-max",
       "source_url": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/tree/main/.claude/skills/ui-ux-pro-max",
-      "commit": ""
+      "commit": "",
+      "tldr": "Pairs a prioritized UI/UX checklist with a local searchable database of styles, palettes, font pairings, chart types, and stack rules.",
+      "when_to_use": [
+        "Choosing an overall visual direction, palette, and font pairing for a new product",
+        "Checking web, mobile, or desktop components for accessibility and touch-target rules",
+        "Picking appropriate chart types, navigation patterns, or form error layouts"
+      ]
     },
     {
       "id": "anthropics/skills/skills/docx",
@@ -91,7 +127,13 @@
       "branch": "main",
       "path": "skills/docx",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/docx",
-      "commit": ""
+      "commit": "",
+      "tldr": "Handles creating .docx files with docx-js, editing unpacked Word XML cleanly, and visually verifying rendered pages via LibreOffice.",
+      "when_to_use": [
+        "Creating formatted Word reports, memos, or templates from scratch",
+        "Editing existing .docx files, tracked changes, or comments without breaking XML",
+        "Extracting structured markdown content or images out of .docx/.dotx files"
+      ]
     },
     {
       "id": "anthropics/skills/skills/xlsx",
@@ -104,7 +146,13 @@
       "branch": "main",
       "path": "skills/xlsx",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/xlsx",
-      "commit": ""
+      "commit": "",
+      "tldr": "Builds and edits spreadsheets with openpyxl and pandas, writes live Excel formulas instead of hardcoded numbers, and recalculates via LibreOffice to catch errors.",
+      "when_to_use": [
+        "Creating financial models, multi-sheet workbooks, or formatted .xlsx reports",
+        "Editing existing spreadsheets while preserving formulas and designated input cells",
+        "Cleaning messy .csv/.tsv tables or inspecting formula values and errors"
+      ]
     },
     {
       "id": "anthropics/skills/skills/pptx",
@@ -117,7 +165,13 @@
       "branch": "main",
       "path": "skills/pptx",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/pptx",
-      "commit": ""
+      "commit": "",
+      "tldr": "Creates structured PowerPoint decks with pptxgenjs, edits existing slide XML, and renders slide thumbnails for visual QA.",
+      "when_to_use": [
+        "Building a new slide deck with native PowerPoint charts and consistent themes",
+        "Updating text, layouts, or speaker notes inside an existing .pptx or .potx",
+        "Extracting slide copy or reviewing rendered slide thumbnails for layout bugs"
+      ]
     },
     {
       "id": "anthropics/skills/skills/doc-coauthoring",
@@ -130,7 +184,13 @@
       "branch": "main",
       "path": "skills/doc-coauthoring",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/doc-coauthoring",
-      "commit": ""
+      "commit": "",
+      "tldr": "Walks you through writing specs, PRDs, and RFCs in three passes: context gathering, iterative section drafting, and blind reader testing.",
+      "when_to_use": [
+        "Drafting a technical spec, PRD, RFC, or architecture decision doc from rough notes",
+        "Structuring a complex proposal so teammates without context can follow it",
+        "Stress-testing an existing draft for missing context or unclear arguments"
+      ]
     },
     {
       "id": "anthropics/skills/skills/canvas-design",
@@ -143,7 +203,13 @@
       "branch": "main",
       "path": "skills/canvas-design",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/canvas-design",
-      "commit": ""
+      "commit": "",
+      "tldr": "Creates static posters and visual artwork in .png and .pdf by authoring a concise visual philosophy first, then rendering composition-led layouts.",
+      "when_to_use": [
+        "Making a poster, cover graphic, print layout, or standalone visual piece",
+        "Producing design-led .png or .pdf artifacts with minimal text and strong composition",
+        "Exploring original visual directions without reusing existing artists' work"
+      ]
     },
     {
       "id": "anthropics/skills/skills/brand-guidelines",
@@ -156,7 +222,13 @@
       "branch": "main",
       "path": "skills/brand-guidelines",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/brand-guidelines",
-      "commit": ""
+      "commit": "",
+      "tldr": "Applies Anthropic's exact color tokens (#141413, #faf9f5, #d97757, #6a9bcc, #788c5d) and Poppins/Lora typography rules to generated artifacts.",
+      "when_to_use": [
+        "Styling slides, docs, or web artifacts with Anthropic's official brand palette",
+        "Formatting headings and body text with Poppins/Lora and clean system fallbacks",
+        "Ensuring shapes and accents follow the brand's color contrast rules"
+      ]
     },
     {
       "id": "anthropics/skills/skills/mcp-builder",
@@ -169,7 +241,13 @@
       "branch": "main",
       "path": "skills/mcp-builder",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/mcp-builder",
-      "commit": ""
+      "commit": "",
+      "tldr": "Guides designing and testing TypeScript or Python MCP servers with clean tool naming, paginated outputs, actionable errors, and agent evals.",
+      "when_to_use": [
+        "Building a new Model Context Protocol (MCP) server for an API or local service",
+        "Designing tool schemas, streamable HTTP vs. stdio transports, and error messages",
+        "Writing evaluation prompts to test how reliably agents use your MCP tools"
+      ]
     },
     {
       "id": "anthropics/skills/skills/webapp-testing",
@@ -182,7 +260,13 @@
       "branch": "main",
       "path": "skills/webapp-testing",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/webapp-testing",
-      "commit": ""
+      "commit": "",
+      "tldr": "Tests running local web apps via Python Playwright scripts and a bundled multi-server lifecycle helper, inspecting rendered DOM and screenshots before asserting.",
+      "when_to_use": [
+        "Verifying UI flows, forms, or console logs in a local frontend/backend app",
+        "Spinning up dev servers automatically to run headless Playwright checks",
+        "Capturing browser screenshots and inspecting rendered selectors on dynamic pages"
+      ]
     },
     {
       "id": "anthropics/skills/skills/claude-api",
@@ -195,7 +279,13 @@
       "branch": "main",
       "path": "skills/claude-api",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/claude-api",
-      "commit": ""
+      "commit": "",
+      "tldr": "Provides up-to-date Anthropic SDK patterns, current Claude model IDs, adaptive thinking, streaming tool-use validation, and migration/prompt-audit workflows.",
+      "when_to_use": [
+        "Writing or debugging code that calls the Claude API (@anthropic-ai/sdk or anthropic)",
+        "Checking current model IDs, prompt caching, adaptive thinking, or tool streaming",
+        "Migrating older Claude API code or auditing prompts and tool schemas for drift"
+      ]
     },
     {
       "id": "anthropics/skills/skills/skill-creator",
@@ -208,7 +298,13 @@
       "branch": "main",
       "path": "skills/skill-creator",
       "source_url": "https://github.com/anthropics/skills/tree/main/skills/skill-creator",
-      "commit": ""
+      "commit": "",
+      "tldr": "Helps author new agent skills, refine SKILL.md instructions, run prompt evaluations, and tune skill descriptions so they trigger reliably.",
+      "when_to_use": [
+        "Turning a repeated workflow from a chat into a reusable SKILL.md skill",
+        "Writing test cases and qualitative/quantitative evals for an existing skill",
+        "Improving a skill's description so agents trigger it at the right times"
+      ]
     },
     {
       "id": "vercel-labs/agent-skills/skills/web-design-guidelines",
@@ -221,7 +317,13 @@
       "branch": "main",
       "path": "skills/web-design-guidelines",
       "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/web-design-guidelines",
-      "commit": ""
+      "commit": "",
+      "tldr": "Audits UI source files against Vercel's bundled Web Interface Guidelines and reports concrete violations in terse file:line format.",
+      "when_to_use": [
+        "Reviewing components or pages for accessibility, contrast, and UX pitfalls",
+        "Checking a frontend diff against Web Interface Guidelines before merging",
+        "Running a fast, line-by-line UI compliance pass on specific files or globs"
+      ]
     },
     {
       "id": "vercel-labs/agent-skills/skills/react-view-transitions",
@@ -234,7 +336,13 @@
       "branch": "main",
       "path": "skills/react-view-transitions",
       "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/react-view-transitions",
-      "commit": ""
+      "commit": "",
+      "tldr": "Implements native <ViewTransition> animations, addTransitionType directionality, and shared-element morphs in React 19.3+ and Next.js.",
+      "when_to_use": [
+        "Adding forward/back route transitions or shared-element morphs without heavy libraries",
+        "Animating Suspense reveals, list reorders, or state swaps in React 19.3+ / Next.js",
+        "Wiring directional CSS view-transition classes for hierarchical vs. tab navigation"
+      ]
     },
     {
       "id": "vercel-labs/agent-skills/skills/deploy-to-vercel",
@@ -247,7 +355,13 @@
       "branch": "main",
       "path": "skills/deploy-to-vercel",
       "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/deploy-to-vercel",
-      "commit": ""
+      "commit": "",
+      "tldr": "Inspects git and .vercel/ state, selects the right team scope, and deploys preview or production builds to Vercel (with a temporary-deploy fallback).",
+      "when_to_use": [
+        "Creating a Vercel preview deployment and getting a live URL to test",
+        "Linking an unlinked local repo to a Vercel project or team cleanly",
+        "Shipping a static or framework project live with git-push or vercel deploy"
+      ]
     },
     {
       "id": "obra/superpowers/skills/brainstorming",
@@ -260,7 +374,13 @@
       "branch": "main",
       "path": "skills/brainstorming",
       "source_url": "https://github.com/obra/superpowers/tree/main/skills/brainstorming",
-      "commit": ""
+      "commit": "",
+      "tldr": "Pauses implementation until the agent clarifies the user's real goal, compares approaches, and gets sign-off on a concise design.",
+      "when_to_use": [
+        "Starting a new feature or product idea where requirements aren't fully settled",
+        "Exploring trade-offs between multiple architectures before writing code",
+        "Turning a rough prompt into a focused design spec"
+      ]
     },
     {
       "id": "obra/superpowers/skills/writing-plans",
@@ -273,7 +393,13 @@
       "branch": "main",
       "path": "skills/writing-plans",
       "source_url": "https://github.com/obra/superpowers/tree/main/skills/writing-plans",
-      "commit": ""
+      "commit": "",
+      "tldr": "Breaks an approved spec into bite-sized, independently testable tasks with exact file paths, signatures, and TDD verification steps.",
+      "when_to_use": [
+        "Turning a design doc or spec into a step-by-step engineering plan",
+        "Splitting a multi-file change into clear, reviewable implementation tasks",
+        "Preparing tasks so a subagent or engineer can execute without guessing"
+      ]
     },
     {
       "id": "obra/superpowers/skills/executing-plans",
@@ -286,7 +412,13 @@
       "branch": "main",
       "path": "skills/executing-plans",
       "source_url": "https://github.com/obra/superpowers/tree/main/skills/executing-plans",
-      "commit": ""
+      "commit": "",
+      "tldr": "Drives inline, task-by-task execution of an implementation plan with TDD verification per step and a ledger of any spec rulings.",
+      "when_to_use": [
+        "Executing a multi-step written plan in the current conversation without subagents",
+        "Keeping long implementation runs disciplined with per-task test checks",
+        "Recording unambiguous rulings when small edge cases arise mid-plan"
+      ]
     },
     {
       "id": "obra/superpowers/skills/test-driven-development",
@@ -299,7 +431,13 @@
       "branch": "main",
       "path": "skills/test-driven-development",
       "source_url": "https://github.com/obra/superpowers/tree/main/skills/test-driven-development",
-      "commit": ""
+      "commit": "",
+      "tldr": "Enforces strict Red-Green-Refactor: write a failing test first, verify it fails for the right reason, write minimal code to pass, then clean up.",
+      "when_to_use": [
+        "Implementing new features or business logic where behavior must be verified",
+        "Fixing a bug by locking in a failing regression test before patching code",
+        "Refactoring modules safely with continuous green test coverage"
+      ]
     },
     {
       "id": "obra/superpowers/skills/requesting-code-review",
@@ -312,7 +450,13 @@
       "branch": "main",
       "path": "skills/requesting-code-review",
       "source_url": "https://github.com/obra/superpowers/tree/main/skills/requesting-code-review",
-      "commit": ""
+      "commit": "",
+      "tldr": "Packages git SHAs, requirements, and context to dispatch a focused code-review pass and triage critical vs. minor findings before proceeding.",
+      "when_to_use": [
+        "Reviewing a completed feature or task against its original spec before merging",
+        "Getting a fresh-context sanity check after fixing a subtle bug",
+        "Catching regressions or missed requirements early in a multi-task branch"
+      ]
     },
     {
       "id": "obra/superpowers/skills/using-git-worktrees",
@@ -325,7 +469,13 @@
       "branch": "main",
       "path": "skills/using-git-worktrees",
       "source_url": "https://github.com/obra/superpowers/tree/main/skills/using-git-worktrees",
-      "commit": ""
+      "commit": "",
+      "tldr": "Checks whether you're already isolated, prefers native workspace tools, and sets up clean git worktrees with verified test baselines when needed.",
+      "when_to_use": [
+        "Starting parallel feature work that shouldn't touch your main working tree",
+        "Setting up an isolated branch and verified test baseline before executing a plan",
+        "Detecting worktree vs. submodule state safely before creating new directories"
+      ]
     },
     {
       "id": "cloudflare/skills/skills/workers-best-practices",
@@ -338,7 +488,13 @@
       "branch": "main",
       "path": "skills/workers-best-practices",
       "source_url": "https://github.com/cloudflare/skills/tree/main/skills/workers-best-practices",
-      "commit": ""
+      "commit": "",
+      "tldr": "Reviews and guides Cloudflare Workers code against current runtime rules: streaming bodies, ctx.waitUntil(), Wrangler types, observability, and anti-patterns.",
+      "when_to_use": [
+        "Writing or reviewing Cloudflare Workers handlers and wrangler.jsonc configs",
+        "Checking Workers code for memory leaks, dropped async work, or secret handling bugs",
+        "Configuring Workers Logs, Traces, compatibility dates, or regional placement"
+      ]
     },
     {
       "id": "cloudflare/skills/skills/agents-sdk",
@@ -351,7 +507,13 @@
       "branch": "main",
       "path": "skills/agents-sdk",
       "source_url": "https://github.com/cloudflare/skills/tree/main/skills/agents-sdk",
-      "commit": ""
+      "commit": "",
+      "tldr": "Points the agent to live Cloudflare Agents SDK docs for building stateful Agent / AIChatAgent classes, @callable RPCs, schedules, and MCP servers.",
+      "when_to_use": [
+        "Building stateful AI agents on Cloudflare with SQLite persistence and WebSockets",
+        "Implementing @callable() methods, cron schedules, AgentWorkflow, or runFiber()",
+        "Wiring React clients (useAgent) or MCP servers/clients into an Agents SDK app"
+      ]
     },
     {
       "id": "cloudflare/skills/skills/durable-objects",
@@ -364,7 +526,13 @@
       "branch": "main",
       "path": "skills/durable-objects",
       "source_url": "https://github.com/cloudflare/skills/tree/main/skills/durable-objects",
-      "commit": ""
+      "commit": "",
+      "tldr": "Guides Durable Objects design and debugging\u2014strong consistency, SQLite storage, RPC, alarms, WebSocket hibernation, and Wrangler migrations.",
+      "when_to_use": [
+        "Building stateful coordinators like chat rooms, multiplayer state, or rate limiters",
+        "Implementing Durable Object storage, alarms, RPC methods, or WebSockets",
+        "Configuring wrangler.jsonc bindings, migrations, and Vitest tests for DOs"
+      ]
     },
     {
       "id": "cloudflare/skills/skills/frameworks-on-cloudflare",
@@ -377,7 +545,13 @@
       "branch": "main",
       "path": "skills/frameworks-on-cloudflare",
       "source_url": "https://github.com/cloudflare/skills/tree/main/skills/frameworks-on-cloudflare",
-      "commit": ""
+      "commit": "",
+      "tldr": "Routes web frameworks (TanStack Start, React Router, SvelteKit, Astro, Nuxt, Hono, SPAs) onto Cloudflare Workers Static Assets and current adapters.",
+      "when_to_use": [
+        "Deploying a React, Vue, Astro, SvelteKit, Nuxt, or Hono app onto Cloudflare Workers",
+        "Migrating an existing framework project from Pages or another host to Workers",
+        "Configuring Vite plugin / Wrangler adapters without breaking existing framework setups"
+      ]
     },
     {
       "id": "cloudflare/skills/skills/web-perf",
@@ -390,7 +564,13 @@
       "branch": "main",
       "path": "skills/web-perf",
       "source_url": "https://github.com/cloudflare/skills/tree/main/skills/web-perf",
-      "commit": ""
+      "commit": "",
+      "tldr": "Runs structured Core Web Vitals, network, and bundler audits (via DevTools traces and source inspection) with concrete, impact-quantified fixes.",
+      "when_to_use": [
+        "Diagnosing slow LCP, high INP, or layout shifts (CLS) on a website",
+        "Auditing network waterfalls, unused JS/CSS, and unoptimized images",
+        "Inspecting a frontend bundler setup for tree-shaking and compression gaps"
+      ]
     },
     {
       "id": "mattpocock/skills/skills/engineering/codebase-design",
@@ -403,7 +583,13 @@
       "branch": "main",
       "path": "skills/engineering/codebase-design",
       "source_url": "https://github.com/mattpocock/skills/tree/main/skills/engineering/codebase-design",
-      "commit": ""
+      "commit": "",
+      "tldr": "Applies John Ousterhout's deep-module framing\u2014precise interfaces, clean seams, and high leverage per method\u2014when designing or restructuring code.",
+      "when_to_use": [
+        "Designing module boundaries, public interfaces, and adapter seams",
+        "Spotting shallow pass-through wrappers or over-fragmented abstractions",
+        "Making subsystems easier to test through a small, stable interface"
+      ]
     },
     {
       "id": "mattpocock/skills/skills/engineering/domain-modeling",
@@ -416,7 +602,13 @@
       "branch": "main",
       "path": "skills/engineering/domain-modeling",
       "source_url": "https://github.com/mattpocock/skills/tree/main/skills/engineering/domain-modeling",
-      "commit": ""
+      "commit": "",
+      "tldr": "Sharpens domain terminology by challenging ambiguous words, probing edge-case scenarios, and maintaining GLOSSARY.md and ADRs alongside code.",
+      "when_to_use": [
+        "Aligning on exact domain terms (Order vs. Cart, User vs. Account) while designing",
+        "Creating or updating a project's GLOSSARY.md or architecture decision records",
+        "Checking whether codebase behavior contradicts the team's domain definitions"
+      ]
     },
     {
       "id": "mattpocock/skills/skills/engineering/improve-codebase-architecture",
@@ -429,7 +621,13 @@
       "branch": "main",
       "path": "skills/engineering/improve-codebase-architecture",
       "source_url": "https://github.com/mattpocock/skills/tree/main/skills/engineering/improve-codebase-architecture",
-      "commit": ""
+      "commit": "",
+      "tldr": "Scans recently changed hotspots for shallow modules and leaked seams, outputs a visual HTML before/after report, and refactors your chosen pick.",
+      "when_to_use": [
+        "Finding high-impact refactoring targets in a codebase that feels fragmented",
+        "Generating a visual before/after architecture review of module seams",
+        "Consolidating scattered helper modules into deeper, more testable units"
+      ]
     },
     {
       "id": "mattpocock/skills/skills/engineering/code-review",
@@ -442,7 +640,13 @@
       "branch": "main",
       "path": "skills/engineering/code-review",
       "source_url": "https://github.com/mattpocock/skills/tree/main/skills/engineering/code-review",
-      "commit": ""
+      "commit": "",
+      "tldr": "Runs a two-axis diff review\u2014project standards plus classic code smells on one track, and spec fidelity on the other\u2014in parallel.",
+      "when_to_use": [
+        "Reviewing a branch, PR, or set of commits since a baseline against a spec",
+        "Checking a diff against repo conventions and common refactoring smells",
+        "Getting a structured pass/fail check before opening or merging a pull request"
+      ]
     },
     {
       "id": "mattpocock/skills/skills/engineering/grill-with-docs",
@@ -455,7 +659,13 @@
       "branch": "main",
       "path": "skills/engineering/grill-with-docs",
       "source_url": "https://github.com/mattpocock/skills/tree/main/skills/engineering/grill-with-docs",
-      "commit": ""
+      "commit": "",
+      "tldr": "Pairs a relentless design interview with live domain modeling so ambiguities get resolved and captured in ADRs and a glossary as you go.",
+      "when_to_use": [
+        "Stress-testing a new feature plan or system design before implementation",
+        "Capturing key decisions in ADRs and GLOSSARY.md during a design review",
+        "Uncovering edge cases in requirements you haven't thought through yet"
+      ]
     },
     {
       "id": "addyosmani/agent-skills/skills/accessibility-engineering",
@@ -468,7 +678,13 @@
       "branch": "main",
       "path": "skills/accessibility-engineering",
       "source_url": "https://github.com/addyosmani/agent-skills/tree/main/skills/accessibility-engineering",
-      "commit": ""
+      "commit": "",
+      "tldr": "Audits existing web interfaces for WCAG 2.2 AA compliance using axe-core, pa11y, and manual keyboard/screen-reader checks, then fixes verified issues.",
+      "when_to_use": [
+        "Auditing a page or component for WCAG 2.2 AA contrast, ARIA, and keyboard issues",
+        "Triaging axe-core or pa11y findings to separate real bugs from false positives",
+        "Verifying focus order, modal Escape handling, and screen-reader labels before shipping"
+      ]
     },
     {
       "id": "addyosmani/agent-skills/skills/api-and-interface-design",
@@ -481,7 +697,13 @@
       "branch": "main",
       "path": "skills/api-and-interface-design",
       "source_url": "https://github.com/addyosmani/agent-skills/tree/main/skills/api-and-interface-design",
-      "commit": ""
+      "commit": "",
+      "tldr": "Applies contract-first design, consistent error semantics, idempotency, and Hyrum's Law awareness to REST/GraphQL endpoints and module APIs.",
+      "when_to_use": [
+        "Designing new REST or GraphQL endpoints, pagination, and error responses",
+        "Defining TypeScript boundaries, discriminated unions, or branded ID types",
+        "Changing a public interface without breaking existing consumers"
+      ]
     },
     {
       "id": "addyosmani/agent-skills/skills/code-simplification",
@@ -494,7 +716,13 @@
       "branch": "main",
       "path": "skills/code-simplification",
       "source_url": "https://github.com/addyosmani/agent-skills/tree/main/skills/code-simplification",
-      "commit": ""
+      "commit": "",
+      "tldr": "Reduces nesting, duplication, and incidental complexity in working code while strictly preserving behavior and matching repo conventions.",
+      "when_to_use": [
+        "Cleaning up working code that feels over-nested or hard to read after a rush",
+        "Consolidating duplicate logic across nearby functions or files",
+        "Addressing readability feedback in code review without changing outputs"
+      ]
     },
     {
       "id": "addyosmani/agent-skills/skills/context-engineering",
@@ -507,7 +735,13 @@
       "branch": "main",
       "path": "skills/context-engineering",
       "source_url": "https://github.com/addyosmani/agent-skills/tree/main/skills/context-engineering",
-      "commit": ""
+      "commit": "",
+      "tldr": "Structures rules files (CLAUDE.md), specs, and selective file context so coding agents stay focused without drowning in irrelevant history.",
+      "when_to_use": [
+        "Setting up CLAUDE.md or project rules files for a new repository",
+        "Fixing agent drift when it forgets conventions or hallucinates project APIs",
+        "Organizing multi-session context and specs for large features"
+      ]
     },
     {
       "id": "addyosmani/agent-skills/skills/browser-testing-with-devtools",
@@ -520,7 +754,13 @@
       "branch": "main",
       "path": "skills/browser-testing-with-devtools",
       "source_url": "https://github.com/addyosmani/agent-skills/tree/main/skills/browser-testing-with-devtools",
-      "commit": ""
+      "commit": "",
+      "tldr": "Connects the agent to Chrome DevTools MCP to inspect the live DOM, console errors, network requests, styles, and performance traces.",
+      "when_to_use": [
+        "Debugging layout, CSS, or interaction bugs in a live browser",
+        "Checking console errors, failed network payloads, or API responses at runtime",
+        "Verifying UI fixes visually with real screenshots and accessibility snapshots"
+      ]
     },
     {
       "id": "supabase/agent-skills/skills/supabase",
@@ -533,7 +773,13 @@
       "branch": "main",
       "path": "skills/supabase",
       "source_url": "https://github.com/supabase/agent-skills/tree/main/skills/supabase",
-      "commit": ""
+      "commit": "",
+      "tldr": "Keeps Supabase implementations aligned with current docs and security rules\u2014covering RLS, supabase-js/SSR auth, Edge Functions, Storage, and CLI workflows.",
+      "when_to_use": [
+        "Building or debugging Supabase Auth, @supabase/ssr cookies, and JWT claims",
+        "Setting up tables, declarative schemas, migrations, or Storage/Realtime features",
+        "Diagnosing RLS permission denied errors, auth.uid() pitfalls, or Edge Function logs"
+      ]
     },
     {
       "id": "better-auth/skills/better-auth/best-practices",
@@ -546,7 +792,13 @@
       "branch": "main",
       "path": "better-auth/best-practices",
       "source_url": "https://github.com/better-auth/skills/tree/main/better-auth/best-practices",
-      "commit": ""
+      "commit": "",
+      "tldr": "Matches your installed better-auth version to configure auth.ts, Drizzle/Prisma migrations, sessions, security settings, and plugins cleanly.",
+      "when_to_use": [
+        "Configuring Better Auth server/client instances, env vars, and database adapters",
+        "Running npx auth schema generation or migrations for Prisma and Drizzle",
+        "Adding or troubleshooting Better Auth plugins, OAuth, or session behavior"
+      ]
     },
     {
       "id": "better-auth/skills/better-auth/create-auth",
@@ -559,7 +811,13 @@
       "branch": "main",
       "path": "better-auth/create-auth",
       "source_url": "https://github.com/better-auth/skills/tree/main/better-auth/create-auth",
-      "commit": ""
+      "commit": "",
+      "tldr": "Scans your framework and database setup, asks targeted auth planning questions, and scaffolds end-to-end Better Auth login, OAuth, and UI routes.",
+      "when_to_use": [
+        "Adding login, sign-up, OAuth, magic links, or passkeys to a TypeScript app",
+        "Setting up Better Auth from scratch in Next.js, SvelteKit, Nuxt, Astro, Express, or Hono",
+        "Scaffolding matching auth.ts, client hooks, route handlers, and auth screens"
+      ]
     },
     {
       "id": "expo/skills/plugins/expo/skills/expo-animation",
@@ -572,7 +830,13 @@
       "branch": "main",
       "path": "plugins/expo/skills/expo-animation",
       "source_url": "https://github.com/expo/skills/tree/main/plugins/expo/skills/expo-animation",
-      "commit": ""
+      "commit": "",
+      "tldr": "Builds 60\u2013120fps React Native/Expo animations using Reanimated worklets, Gesture Handler, and expo-haptics\u2014gating motion by frequency and UI-thread safety.",
+      "when_to_use": [
+        "Adding press feedback, bottom sheets, or gesture-driven UI in React Native / Expo",
+        "Moving stuttery Animated or setState animations onto the Reanimated UI thread",
+        "Wiring spring physics, momentum handoff, haptics, and reduced-motion fallbacks on mobile"
+      ]
     },
     {
       "id": "expo/skills/plugins/expo/skills/eas-workflows",
@@ -585,7 +849,13 @@
       "branch": "main",
       "path": "plugins/expo/skills/eas-workflows",
       "source_url": "https://github.com/expo/skills/tree/main/plugins/expo/skills/eas-workflows",
-      "commit": ""
+      "commit": "",
+      "tldr": "Fetches live EAS YAML schemas and docs so the agent writes valid .eas/workflows/*.yml CI/CD pipelines for builds, tests, and store submissions.",
+      "when_to_use": [
+        "Creating or editing .eas/workflows/ YAML files for Expo CI/CD",
+        "Configuring pre-packaged EAS build, update, or app-store submission jobs",
+        "Fixing workflow trigger syntax, runner configs, or ${{ }} expressions"
+      ]
     },
     {
       "id": "remotion-dev/skills/skills/remotion-best-practices",
@@ -598,7 +868,13 @@
       "branch": "main",
       "path": "skills/remotion-best-practices",
       "source_url": "https://github.com/remotion-dev/skills/tree/main/skills/remotion-best-practices",
-      "commit": ""
+      "commit": "",
+      "tldr": "Routes Remotion video tasks\u2014new projects, React video markup, maps, trimming/matting, Studio previewing, and rendering\u2014to the right reference specs.",
+      "when_to_use": [
+        "Creating programmatic videos, animations, or compositions in Remotion",
+        "Adding animated maps, captions, or video/audio trimming inside a Remotion project",
+        "Opening Remotion Studio previews or rendering compositions to video files"
+      ]
     },
     {
       "id": "pbakaus/impeccable/.agents/skills/impeccable",
@@ -611,7 +887,13 @@
       "branch": "main",
       "path": ".agents/skills/impeccable",
       "source_url": "https://github.com/pbakaus/impeccable/tree/main/.agents/skills/impeccable",
-      "commit": ""
+      "commit": "",
+      "tldr": "Routes product UI, marketing, and docs design work through targeted sub-commands (shape, critique, polish, distill, harden) with live visual checks.",
+      "when_to_use": [
+        "Building, critiquing, or polishing dashboards, settings, onboarding, or web pages",
+        "Running focused passes to simplify cluttered UI (distill) or fix edge cases (harden)",
+        "Documenting or extracting design tokens and DESIGN.md guidelines"
+      ]
     },
     {
       "id": "Leonxlnx/taste-skill/skills/taste-skill",
@@ -624,7 +906,13 @@
       "branch": "main",
       "path": "skills/taste-skill",
       "source_url": "https://github.com/Leonxlnx/taste-skill/tree/main/skills/taste-skill",
-      "commit": ""
+      "commit": "",
+      "tldr": "Drives bespoke company and product website builds\u2014from art-direction selection to real photography, motion, and browser-verified layout/copy lint gates.",
+      "when_to_use": [
+        "Building a company, SaaS, studio, or product landing page from scratch",
+        "Replacing generic template aesthetics with a distinct visual direction and palette",
+        "Auditing a web build against strict layout, typography, copy, and render checks"
+      ]
     },
     {
       "id": "nextlevelbuilder/ui-ux-pro-max-skill/.claude/skills/design-system",
@@ -637,7 +925,13 @@
       "branch": "main",
       "path": ".claude/skills/design-system",
       "source_url": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/tree/main/.claude/skills/design-system",
-      "commit": ""
+      "commit": "",
+      "tldr": "Organizes three-layer design tokens (primitive, semantic, component), CSS variables, component specs, and brand-consistent slide decks.",
+      "when_to_use": [
+        "Structuring primitive, semantic, and component design tokens or Tailwind themes",
+        "Writing component state specs and design-to-code handoff docs",
+        "Generating design-token-compliant presentations and brand guidelines"
+      ]
     },
     {
       "id": "JuliusBrussee/caveman/skills/caveman",
@@ -650,7 +944,13 @@
       "branch": "main",
       "path": "skills/caveman",
       "source_url": "https://github.com/JuliusBrussee/caveman/tree/main/skills/caveman",
-      "commit": ""
+      "commit": "",
+      "tldr": "Switches the agent into terse, zero-fluff caveman mode\u2014stripping greetings, hedging, and filler while keeping technical facts, code, and commands intact.",
+      "when_to_use": [
+        "Cutting response length and token usage when you just want direct technical facts",
+        "Working fast in a terminal-heavy session without conversational padding",
+        "Getting concise answers where every file path, command, and error stays exact"
+      ]
     },
     {
       "id": "JuliusBrussee/caveman/skills/caveman-commit",
@@ -663,7 +963,13 @@
       "branch": "main",
       "path": "skills/caveman-commit",
       "source_url": "https://github.com/JuliusBrussee/caveman/tree/main/skills/caveman-commit",
-      "commit": ""
+      "commit": "",
+      "tldr": "Formats terse Conventional Commits messages focused on the non-obvious why, keeping subject lines under 50 chars with zero AI boilerplate.",
+      "when_to_use": [
+        "Drafting a clean Conventional Commits message for staged changes",
+        "Writing concise breaking-change or migration notes in a commit body",
+        "Avoiding verbose commit descriptions that just restate filenames"
+      ]
     }
   ]
 }

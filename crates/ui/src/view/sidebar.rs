@@ -278,9 +278,11 @@ impl KeelWindow {
                 keel_proto::DisplayStatus::AwaitingInput => crate::creature::BotMood::Awaiting,
                 _ => crate::creature::BotMood::Idle,
             };
-            crate::creature::render_creature_avatar(
+            let avatar_path = self.bot_avatar_path(bot);
+            crate::creature::render_bot_avatar(
                 &bot.id,
                 bot.appearance,
+                avatar_path.as_deref(),
                 bot.is_creator(),
                 mood,
                 size,
@@ -439,8 +441,16 @@ impl KeelWindow {
                     .children(bots_indicator)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if this.bots.page_open && !this.settings_open {
-                            this.close_pages();
-                            cx.notify();
+                            if this.bots.selected_bot.is_some() {
+                                this.bots.selected_bot = None;
+                                this.bots.show_header_menu = false;
+                                this.bots.right_pane_gen =
+                                    this.bots.right_pane_gen.wrapping_add(1);
+                                cx.notify();
+                            } else if this.active_bot().is_none() {
+                                this.close_pages();
+                                cx.notify();
+                            }
                         } else {
                             this.open_bots_page(cx);
                         }
@@ -883,7 +893,7 @@ impl KeelWindow {
             self.state.new_chat_no_project = false;
             self.state.new_chat_space = Some(space_id);
         }
-        self.create_new_session(None, cx);
+        self.create_new_session(None, None, cx);
     }
 
     fn render_overflow_menu(
@@ -1708,11 +1718,9 @@ impl KeelWindow {
             .chats
             .get(&chat.id)
             .filter(|c| !c.model.is_empty())
-            .map(|c| {
-                self.model_name(&c.harness, &c.model)
-                    .unwrap_or_else(|| crate::model_menu::format_name(&c.model))
-            });
+            .map(|c| self.model_display_parts(&c.harness, &c.model));
         let git = self.git_badge(&chat.id);
+        let has_git = git.is_some();
         let group = format!("chat-row-{}", chat.id);
         let chat_id = chat.id.clone();
         div()
@@ -1886,17 +1894,43 @@ impl KeelWindow {
                     .text_size(zpx(11.5))
                     .line_height(zpx(15.))
                     .text_color(c(t.text_faint))
-                    .children(model.map(|name| {
+                    .children(model.map(|(provider, name)| {
                         div()
-                            .flex_none()
-                            .max_w(zpx(140.))
+                            .flex_initial()
+                            .min_w_0()
+                            .when(has_git, |d| d.max_w(zpx(140.)))
                             .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(name)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .when_some(provider, |d, p| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .text_color(c(t.text_faint).opacity(0.85))
+                                        .child(p),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(zpx(3.))
+                                        .text_color(c(t.text_faint).opacity(0.6))
+                                        .child("/"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_initial()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(name),
+                            )
                     }))
                     // The space is the section header now; the branch gets the room.
-                    .child(
+                    .children(git.map(|git| {
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1904,8 +1938,8 @@ impl KeelWindow {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .font_family(crate::style::MONO)
-                            .children(git),
-                    ),
+                            .child(git)
+                    })),
                 ),
             )
             .children(status_dot(status, &chat.id, t, self.reduced()))

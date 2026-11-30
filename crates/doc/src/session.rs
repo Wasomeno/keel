@@ -4,7 +4,7 @@
 //! is sealed and the rest is written to a new part. Readers concatenate text
 //! parts in order. The mirror replaces only the message arcs a diff names.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +50,13 @@ pub struct SessionMeta {
     pub model: String,
     pub reasoning: String,
     pub native_session: String,
+    /// Per-bot harness sessions used by `@Bot` turns in this chat, so a bot
+    /// reply never overwrites the chat's own `native_session`.
+    pub bot_sessions: BTreeMap<String, String>,
+    /// Messages already delivered into each participant's harness history:
+    /// `main` or `bot:<id>` -> count of transcript messages seen. A later
+    /// turn gets the messages past its count as out-of-band context.
+    pub seen: BTreeMap<String, i64>,
     pub created_at: i64,
     pub schema: i64,
 }
@@ -157,6 +164,9 @@ pub enum PartView {
 pub struct MessageView {
     pub id: String,
     pub role: String,
+    /// The bot that wrote this assistant message, on an `@Bot` turn. `None`
+    /// for the chat's main agent (and for user messages).
+    pub bot_id: Option<String>,
     pub created_at: i64,
     pub parts: Vec<PartView>,
     pub text: String,
@@ -177,6 +187,8 @@ pub struct CommandView {
     pub answers: String,
     /// Images on a send.
     pub attachments: Vec<Attachment>,
+    /// The bot an `@Bot` send is addressed to. `None` for the main agent.
+    pub target_bot: Option<String>,
     pub outcome: Option<String>,
     /// False for an implement turn the transcript does not draw. Absent in
     /// older commands, which are shown.
@@ -394,6 +406,17 @@ impl SessionDoc {
     }
 
     pub fn append_message(&self, id: &str, role: &str, created_at: i64) -> Result<(), DocError> {
+        self.append_message_attributed(id, role, None, created_at)
+    }
+
+    /// [`Self::append_message`] with the bot that wrote it, for `@Bot` turns.
+    pub fn append_message_attributed(
+        &self,
+        id: &str,
+        role: &str,
+        bot_id: Option<&str>,
+        created_at: i64,
+    ) -> Result<(), DocError> {
         let doc = &self.inner.doc;
         if message_pos(doc, id).is_some() {
             return Err(DocError::DuplicateMessage(id.to_string()));
@@ -402,6 +425,9 @@ impl SessionDoc {
         let message = messages.push_container(LoroMap::new())?;
         message.insert("id", id)?;
         message.insert("role", role)?;
+        if let Some(bot_id) = bot_id.filter(|id| !id.trim().is_empty()) {
+            message.insert("bot_id", bot_id)?;
+        }
         message.insert("created_at", created_at)?;
         message.insert_container("parts", LoroList::new())?;
         doc.commit();
@@ -738,6 +764,7 @@ impl SessionDoc {
                 text,
                 attachments,
                 shown,
+                target_bot,
                 ..
             } => {
                 entry.insert("kind", "send")?;
@@ -745,6 +772,9 @@ impl SessionDoc {
                 entry.insert("text", text.as_str())?;
                 if !attachments.is_empty() {
                     entry.insert("attachments", encode_attachments(attachments)?.as_str())?;
+                }
+                if let Some(bot_id) = target_bot.as_deref().filter(|id| !id.trim().is_empty()) {
+                    entry.insert("target_bot", bot_id)?;
                 }
                 if !shown {
                     entry.insert("shown", false)?;
@@ -781,6 +811,58 @@ impl SessionDoc {
         let doc = &self.inner.doc;
         doc.get_map("meta")
             .insert("native_session", native_session)?;
+        doc.commit();
+        Ok(())
+    }
+
+    /// Writes one bot's harness session for `@Bot` turns in this chat. The
+    /// map rides inside `meta` as one JSON string, so the mirror's meta
+    /// refresh sees it.
+    pub fn set_bot_native_session(&self, bot_id: &str, native_session: &str) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let mut sessions = read_meta(doc).bot_sessions;
+        sessions.insert(bot_id.to_string(), native_session.to_string());
+        doc.get_map("meta").insert(
+            "bot_sessions",
+            serde_json::to_string(&sessions)
+                .map_err(|err| DocError::Encode(err.to_string()))?
+                .as_str(),
+        )?;
+        doc.commit();
+        Ok(())
+    }
+
+    /// Forgets every bot harness session of this chat ("start fresh").
+    pub fn clear_bot_sessions(&self) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let meta = doc.get_map("meta");
+        meta.insert("bot_sessions", "{}")?;
+        meta.insert("seen", "{}")?;
+        doc.commit();
+        Ok(())
+    }
+
+    /// The bot's harness session in this chat, or empty when it has none.
+    pub fn bot_native_session(&self, bot_id: &str) -> String {
+        read_meta(&self.inner.doc)
+            .bot_sessions
+            .get(bot_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Records how many transcript messages a participant (`main` or
+    /// `bot:<id>`) has been given. Later turns get the ones past it.
+    pub fn set_seen(&self, participant: &str, count: i64) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let mut seen = read_meta(doc).seen;
+        seen.insert(participant.to_string(), count);
+        doc.get_map("meta").insert(
+            "seen",
+            serde_json::to_string(&seen)
+                .map_err(|err| DocError::Encode(err.to_string()))?
+                .as_str(),
+        )?;
         doc.commit();
         Ok(())
     }
@@ -966,6 +1048,8 @@ fn write_new(doc: &LoroDoc, fields: &NewSession) -> Result<(), DocError> {
     meta.insert("native_session", fields.native_session.as_str())?;
     meta.insert("created_at", fields.created_at)?;
     meta.insert("schema", SCHEMA_VERSION)?;
+    meta.insert("bot_sessions", "{}")?;
+    meta.insert("seen", "{}")?;
     doc.get_list("messages");
     doc.get_list("commands");
     doc.get_map("subagents");
@@ -1013,9 +1097,28 @@ fn read_meta(doc: &LoroDoc) -> SessionMeta {
         model: map_str(&meta, "model"),
         reasoning: map_str(&meta, "reasoning"),
         native_session: map_str(&meta, "native_session"),
+        bot_sessions: decode_string_map(&map_str(&meta, "bot_sessions")),
+        seen: decode_seen(&map_str(&meta, "seen")),
         created_at: map_i64(&meta, "created_at"),
         schema: map_i64(&meta, "schema"),
     }
+}
+
+/// Unknown or malformed maps read as empty; blank values are dropped.
+fn decode_string_map(raw: &str) -> BTreeMap<String, String> {
+    serde_json::from_str::<BTreeMap<String, String>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, value)| !key.trim().is_empty() && !value.trim().is_empty())
+        .collect()
+}
+
+fn decode_seen(raw: &str) -> BTreeMap<String, i64> {
+    serde_json::from_str::<BTreeMap<String, i64>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(key, count)| !key.trim().is_empty() && *count > 0)
+        .collect()
 }
 
 fn read_message(doc: &LoroDoc, index: usize) -> MessageView {
@@ -1036,6 +1139,7 @@ fn read_message(doc: &LoroDoc, index: usize) -> MessageView {
     MessageView {
         id: map_str(&message, "id"),
         role: map_str(&message, "role"),
+        bot_id: map_opt_str(&message, "bot_id").filter(|id| !id.trim().is_empty()),
         created_at: map_i64(&message, "created_at"),
         parts,
         text,
@@ -1080,6 +1184,8 @@ fn read_commands(doc: &LoroDoc) -> Vec<CommandView> {
             question_id: map_str(&entry, "question_id"),
             answers: map_str(&entry, "answers"),
             attachments: decode_attachments(&map_str(&entry, "attachments")),
+            target_bot: map_opt_str(&entry, "target_bot")
+                .filter(|id| !id.trim().is_empty()),
             outcome: map_opt_str(&entry, "outcome"),
             shown: match entry.get("shown") {
                 Some(loro::ValueOrContainer::Value(loro::LoroValue::Bool(value))) => value,
@@ -1581,6 +1687,7 @@ mod tests {
             text: text.into(),
             attachments: Vec::new(),
             shown: true,
+            target_bot: None,
         }
     }
 
@@ -1595,15 +1702,42 @@ mod tests {
             text: "look".into(),
             attachments: vec![good.clone(), bad.clone()],
             shown: true,
+            target_bot: Some("scout".into()),
         };
         doc.append_command("phone", "phone", &command, 5).expect("append");
         let stored = doc.view().commands.into_iter().find(|c| c.message_id == "m77").expect("command");
         assert_eq!(stored.attachments, vec![good.clone()]);
+        assert_eq!(stored.target_bot.as_deref(), Some("scout"));
 
         doc.append_message("m77", "user", 5).expect("message");
         doc.set_attachments("m77", &[good.clone(), bad]).expect("attach");
         let message = doc.view().messages.into_iter().find(|m| m.id == "m77").expect("message view");
         assert_eq!(message.attachments, vec![good]);
+    }
+
+    #[test]
+    fn bot_attribution_and_per_bot_sessions_round_trip() {
+        let doc = session();
+        doc.append_message_attributed("a1", "assistant", Some("scout"), 3)
+            .expect("attributed message");
+        let view = doc.view();
+        assert_eq!(view.messages[0].bot_id.as_deref(), Some("scout"));
+
+        doc.set_bot_native_session("scout", "/tmp/scout.jsonl")
+            .expect("bot session");
+        doc.set_seen("bot:scout", 4).expect("seen");
+        let meta = doc.view().meta;
+        assert_eq!(
+            meta.bot_sessions.get("scout").map(String::as_str),
+            Some("/tmp/scout.jsonl")
+        );
+        assert_eq!(meta.seen.get("bot:scout"), Some(&4));
+        assert_eq!(doc.bot_native_session("scout"), "/tmp/scout.jsonl");
+
+        doc.clear_bot_sessions().expect("clear");
+        let meta = doc.view().meta;
+        assert!(meta.bot_sessions.is_empty());
+        assert!(meta.seen.is_empty());
     }
 
     fn steer(id: u128, text: &str) -> UserCommand {

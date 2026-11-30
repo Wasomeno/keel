@@ -36,6 +36,7 @@ pub(crate) const REMEMBERED: usize = 64;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Pushed {
     role: Value,
+    bot_id: Value,
     attachments: Value,
     parts: Vec<Value>,
 }
@@ -44,6 +45,7 @@ impl Pushed {
     pub(crate) fn of(full: &Value) -> Self {
         Self {
             role: full.get("role").cloned().unwrap_or(Value::Null),
+            bot_id: full.get("bot_id").cloned().unwrap_or(Value::Null),
             attachments: full.get("attachments").cloned().unwrap_or(Value::Null),
             // Capped like the frames, so a capped part compares equal next time.
             parts: full
@@ -67,6 +69,7 @@ pub(crate) fn message_frames(prev: Option<&Pushed>, full: &Value) -> Vec<Value> 
     let old = prev.unwrap_or(&empty);
     let same_meta = prev.is_some()
         && full.get("role").unwrap_or(&Value::Null) == &old.role
+        && full.get("bot_id").unwrap_or(&Value::Null) == &old.bot_id
         && full.get("attachments").unwrap_or(&Value::Null) == &old.attachments;
     let mut from = old
         .parts
@@ -90,7 +93,7 @@ pub(crate) fn message_frames(prev: Option<&Pushed>, full: &Value) -> Vec<Value> 
     let mut frames = Vec::new();
     let head = |from: usize, len: usize, body_from: Option<usize>, slice: Vec<Value>| {
         let mut frame = Map::new();
-        for key in ["id", "role", "created_at", "attachments"] {
+        for key in ["id", "role", "bot_id", "created_at", "attachments"] {
             frame.insert(key.into(), full.get(key).cloned().unwrap_or(Value::Null));
         }
         frame.insert("parts_from".into(), json!(from));
@@ -227,7 +230,7 @@ mod tests {
         if parts.len() != frame["parts_len"].as_u64()? as usize {
             return None;
         }
-        for key in ["id", "role", "created_at", "attachments"] {
+        for key in ["id", "role", "bot_id", "created_at", "attachments"] {
             view[key] = frame[key].clone();
         }
         view["parts"] = Value::Array(parts);

@@ -13,8 +13,8 @@ use crate::repo;
 use keel_doc::{ChatRow, NewSession, Outcome, PartView, SpaceRow, ToolRow};
 use keel_harness::{ControlMsg, MockHarness, Step};
 use keel_proto::{
-    AgentEvent, HarnessId, QuestionKind, RpcRequest, SubagentRef, TurnStatus, UserCommand,
-    UserInputAnswer, UserInputQuestion,
+    AgentEvent, HarnessId, PermissionMode, QuestionKind, RpcRequest, SubagentRef, TurnStatus,
+    UserCommand, UserInputAnswer, UserInputQuestion,
 };
 use keel_rpc::{
     BootConfig, EngineHost, Identity, LockResult, Mode, Outbound, Outcome as BootOutcome, boot,
@@ -92,6 +92,7 @@ fn send(text: &str) -> UserCommand {
         text: text.to_string(),
         attachments: Vec::new(),
         shown: true,
+        target_bot: None,
     }
 }
 
@@ -385,6 +386,7 @@ fn crash_after_the_mark_inserts_one_aborted_turn() {
             text: "go".to_string(),
             attachments: Vec::new(),
             shown: true,
+            target_bot: None,
         },
         5_000,
     )
@@ -447,6 +449,7 @@ fn non_terminal_journal_does_not_add_a_second_abort_message() {
             text: "go".to_string(),
             attachments: Vec::new(),
             shown: true,
+            target_bot: None,
         },
         5_000,
     )
@@ -1415,6 +1418,7 @@ fn subscribe_and_live_events_cross_the_duplex() {
         text: "hello".to_string(),
         attachments: Vec::new(),
         shown: true,
+        target_bot: None,
     };
     let (queued, mut queued_events) = rpc(
         &guard,
@@ -1859,6 +1863,7 @@ fn recovery_stamps_once_and_skips_live_steers_and_old_commands() {
                 text: "x".into(),
                 attachments: Vec::new(),
                 shown: true,
+                target_bot: None,
             }
         } else {
             UserCommand::Steer {
@@ -2885,6 +2890,7 @@ fn message_json_carries_parts_for_every_push() {
     let message = keel_doc::MessageView {
         id: "m".to_string(),
         role: "assistant".to_string(),
+        bot_id: None,
         created_at: 1,
         parts: vec![
             PartView::Text {
@@ -2941,6 +2947,7 @@ async fn attached_image_reaches_the_harness_and_the_user_message() {
                 text: "what is this".to_string(),
                 attachments: vec![attachment.clone()],
                 shown: true,
+                target_bot: None,
             },
         )
         .expect("send");
@@ -3395,6 +3402,7 @@ fn suggestion_prompt_keeps_the_reply_ending_and_the_goal() {
         Arc::new(keel_doc::MessageView {
             id: String::new(),
             role: role.into(),
+            bot_id: None,
             created_at: 0,
             parts: Vec::new(),
             text,
@@ -4114,6 +4122,30 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
     assert_eq!(updated["result"]["bot"]["appearance"]["attire"], json!("cape"));
     assert_eq!(updated["result"]["bot"]["appearance"]["size"], json!("large"));
 
+    // 4b. Custom image/GIF avatar persists, survives unrelated updates, and clears on null.
+    let avatar_dir = tmp.path().join("profile").join("bots").join("scout").join("avatar");
+    std::fs::create_dir_all(&avatar_dir).expect("avatar dir");
+    std::fs::write(avatar_dir.join("avatar-1.gif"), b"GIF89a").expect("gif");
+    std::fs::write(avatar_dir.join("stale.png"), b"old").expect("stale");
+
+    let with_avatar = call(
+        "bots_update",
+        json!({ "id": "scout", "avatar": "avatar-1.gif" }),
+    );
+    assert_eq!(with_avatar["result"]["bot"]["avatar"], json!("avatar-1.gif"));
+    assert!(avatar_dir.join("avatar-1.gif").exists());
+    assert!(!avatar_dir.join("stale.png").exists());
+
+    let renamed = call("bots_update", json!({ "id": "scout", "name": "Scout Prime" }));
+    assert_eq!(renamed["result"]["bot"]["avatar"], json!("avatar-1.gif"));
+
+    let bad_avatar = call("bots_update", json!({ "id": "scout", "avatar": "../escape.gif" }));
+    assert_eq!(bad_avatar["error"]["code"], json!("bad_params"));
+
+    let cleared = call("bots_update", json!({ "id": "scout", "avatar": null }));
+    assert_eq!(cleared["result"]["bot"]["avatar"], Value::Null);
+    assert!(!avatar_dir.exists());
+
     // 5. Resetting DM creates a fresh 1:1 chat id while preserving per-bot OptMem data.
     let scout_mem_dir = tmp.path().join("profile").join("bots").join("scout").join("memory");
     std::fs::create_dir_all(&scout_mem_dir).expect("create bot memory dir");
@@ -4137,4 +4169,487 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
     );
     let final_list = call("bots_list", json!({}));
     assert_eq!(final_list["result"]["bots"].as_array().unwrap().len(), 1);
+}
+
+fn send_to(text: &str, bot: &str) -> UserCommand {
+    let mut command = send(text);
+    if let UserCommand::Send { target_bot, .. } = &mut command {
+        *target_bot = Some(bot.to_string());
+    }
+    command
+}
+
+fn write_bot(profile: &Path, id: &str, name: &str) {
+    write_bots(profile, &[(id, name, None)]);
+}
+
+fn write_bots(profile: &Path, bots: &[(&str, &str, Option<&str>)]) {
+    let bots: Vec<Value> = bots
+        .iter()
+        .map(|(id, name, chat_id)| {
+            json!({
+                "id": id,
+                "name": name,
+                "tagline": "Finds things",
+                "chat_id": chat_id,
+            })
+        })
+        .collect();
+    let path = profile.join(keel_proto::bots::FILE);
+    fs::write(&path, json!({ "bots": bots }).to_string()).expect("bots.json");
+}
+
+fn text_reply(message_id: &str, text: &str) -> Vec<Step> {
+    vec![
+        Step::Emit(AgentEvent::Text {
+            message_id: message_id.to_string(),
+            part_id: "p".to_string(),
+            delta: text.to_string(),
+            subagent: None,
+        }),
+        Step::Emit(AgentEvent::Done {
+            status: TurnStatus::Completed {},
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn tagged_bot_turn_uses_chat_folder_permission_and_own_session() {
+    let tmp = Tmp::new("tagged-bot");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(vec![
+            Step::Emit(AgentEvent::Text {
+                message_id: "bot-reply".to_string(),
+                part_id: "p".to_string(),
+                delta: "ok".to_string(),
+                subagent: None,
+            }),
+            Step::Emit(AgentEvent::Done {
+                status: TurnStatus::Completed {},
+            }),
+        ])
+        .with_all_permissions(),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "scout", "Scout");
+    engine
+        .set_chat_permission(&chat, "auto_edit")
+        .expect("permission");
+    engine.testing_put_native(&chat, "main-id", "/tmp/main.jsonl");
+    engine.testing_put_bot_native(&chat, "scout", "/tmp/scout.jsonl");
+
+    engine
+        .queue_command(&chat, send_to("find it", "scout"))
+        .expect("send");
+    until(&engine, || harness.runs() == 1).await;
+    assert_eq!(harness.bot().as_deref(), Some("scout"));
+    assert_eq!(
+        harness.model(),
+        "mock",
+        "a bot without its own model falls back to the chat"
+    );
+    assert_eq!(
+        harness.cwd(),
+        Path::new("/tmp/keel-work").canonicalize().expect("work dir")
+    );
+    assert_eq!(harness.permission(), PermissionMode::AutoEdit);
+    assert!(!harness.allow_external_paths());
+    assert_eq!(harness.resumed().as_deref(), Some("/tmp/scout.jsonl"));
+    assert_eq!(
+        engine.testing_native_meta(&chat),
+        "/tmp/main.jsonl",
+        "a tagged bot turn must not take over the chat's own session"
+    );
+
+    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    {
+        let state = engine.lock();
+        let view = state.store.session(&chat).expect("session").view();
+        let reply = view
+            .messages
+            .iter()
+            .find(|message| message.bot_id.as_deref() == Some("scout"))
+            .expect("bot reply");
+        assert_eq!(reply.role, "assistant");
+        assert_eq!(reply.text, "ok");
+        assert_eq!(view.meta.seen.get("bot:scout"), Some(&1));
+    }
+
+    engine.testing_store_bot_native(&chat, "scout", "/tmp/scout-next.jsonl");
+    assert_eq!(
+        engine.testing_bot_native_meta(&chat, "scout"),
+        "/tmp/scout-next.jsonl"
+    );
+    assert_eq!(engine.testing_native_meta(&chat), "/tmp/main.jsonl");
+}
+
+#[tokio::test]
+async fn bot_dm_turn_runs_with_full_access_and_external_paths() {
+    let tmp = Tmp::new("bot-dm-full-access");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(MockHarness::echo().with_all_permissions());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+
+    let (outbound, _rx) = Outbound::pair();
+    let req = RpcRequest {
+        id: "b1".into(),
+        method: "bots_ensure_chat".into(),
+        params: json!({ "id": "dr-keelee" }),
+    };
+    let res: Value =
+        serde_json::from_str(&engine.handle(&req, &outbound).expect("sync reply")).expect("json");
+    let bot_chat = res["result"]["chat_id"]
+        .as_str()
+        .expect("bot chat_id")
+        .to_string();
+
+    engine
+        .queue_command(&bot_chat, send("check /tmp/some-repo"))
+        .expect("send");
+    until(&engine, || harness.runs() == 1).await;
+    assert_eq!(harness.bot().as_deref(), Some("dr-keelee"));
+    assert_eq!(harness.permission(), PermissionMode::FullAccess);
+    assert!(!harness.plan_mode());
+    assert!(harness.scratch());
+    assert!(harness.allow_external_paths());
+
+    until(&engine, || engine.chat_status(&bot_chat).as_deref() == Some("idle")).await;
+}
+
+#[tokio::test]
+async fn typed_mention_routes_to_the_bot_and_uses_its_chat_model() {
+    let tmp = Tmp::new("typed-bot-model");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(MockHarness::script(text_reply("bot-reply", "ok")));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    {
+        let mut state = engine.lock();
+        put_chat(&mut state.store, DEVICE, "rivet-dm", DEVICE, 0, false, "idle");
+        state
+            .store
+            .registry()
+            .set_chat_model("rivet-dm", "mock-bot", "high")
+            .expect("bot model");
+        state
+            .store
+            .session("rivet-dm")
+            .expect("bot session")
+            .set_options("mock-bot", "high")
+            .expect("bot options");
+        state.dirty = true;
+    }
+    write_bots(
+        &tmp.path().join("profile"),
+        &[("rivet", "Rivet", Some("rivet-dm"))],
+    );
+
+    // No chip: the typed @Rivet alone addresses the bot.
+    engine
+        .queue_command(&chat, send("@rIvEt find the bug"))
+        .expect("send");
+    until(&engine, || harness.runs() == 1).await;
+    assert_eq!(harness.bot().as_deref(), Some("rivet"));
+    assert_eq!(harness.model(), "mock-bot");
+    assert_eq!(harness.reasoning().as_deref(), Some("high"));
+    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+
+    let state = engine.lock();
+    let view = state.store.session(&chat).expect("session").view();
+    let reply = view
+        .messages
+        .iter()
+        .find(|message| message.role == "assistant")
+        .expect("reply");
+    assert_eq!(reply.bot_id.as_deref(), Some("rivet"));
+}
+
+#[tokio::test]
+async fn a_bot_model_falls_back_to_its_dm_session_meta() {
+    let tmp = Tmp::new("bot-model-meta");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(MockHarness::script(text_reply("bot-reply", "ok")));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    {
+        let mut state = engine.lock();
+        put_chat(&mut state.store, DEVICE, "rivet-dm", DEVICE, 0, false, "idle");
+        // Only the session meta knows the pick; the registry row stays empty.
+        state
+            .store
+            .registry()
+            .set_chat_model("rivet-dm", "", "")
+            .expect("empty registry pick");
+        state
+            .store
+            .session("rivet-dm")
+            .expect("bot session")
+            .set_options("mock-meta", "low")
+            .expect("bot options");
+        state.dirty = true;
+    }
+    write_bots(
+        &tmp.path().join("profile"),
+        &[("rivet", "Rivet", Some("rivet-dm"))],
+    );
+
+    engine
+        .queue_command(&chat, send("@Rivet find the bug"))
+        .expect("send");
+    until(&engine, || harness.runs() == 1).await;
+    assert_eq!(harness.bot().as_deref(), Some("rivet"));
+    assert_eq!(harness.model(), "mock-meta");
+    assert_eq!(harness.reasoning().as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn a_completed_main_reply_handoffs_its_mention_to_the_bot() {
+    let tmp = Tmp::new("bot-handoff");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(text_reply("main-reply", "@Rivet Hi."))
+            .with_bot_script("rivet", text_reply("rivet-reply", "Hi Kevin.")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
+
+    engine
+        .queue_command(&chat, send("say hi to rivet"))
+        .expect("send");
+    until(&engine, || harness.runs() == 2).await;
+    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+
+    let roster = harness
+        .main_available_bots()
+        .expect("main agent knows the bots");
+    assert!(roster.contains("@Rivet"), "{roster}");
+    assert_eq!(harness.bot().as_deref(), Some("rivet"));
+    assert!(
+        harness.initial_text().contains("@Rivet Hi."),
+        "the handoff prompt carries the addressing message"
+    );
+    assert_eq!(
+        harness.available_bots(),
+        None,
+        "a bot never sees itself in its own roster"
+    );
+    let context = harness.chat_context().expect("bot context");
+    assert!(context.contains("Main agent: @Rivet Hi."), "{context}");
+    assert!(context.contains("User: say hi to rivet"), "{context}");
+
+    let state = engine.lock();
+    let view = state.store.session(&chat).expect("session").view();
+    let replies: Vec<_> = view
+        .messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0].bot_id, None);
+    assert_eq!(replies[0].text, "@Rivet Hi.");
+    assert_eq!(replies[1].bot_id.as_deref(), Some("rivet"));
+    assert_eq!(replies[1].text, "Hi Kevin.");
+}
+
+#[tokio::test]
+async fn a_handoff_reads_a_mention_from_any_assistant_message_in_the_turn() {
+    let tmp = Tmp::new("bot-handoff-multipart");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(vec![
+            Step::Emit(AgentEvent::Text {
+                message_id: "main-1".to_string(),
+                part_id: "p".to_string(),
+                delta: "@Rivet Hi.".to_string(),
+                subagent: None,
+            }),
+            Step::Emit(AgentEvent::Text {
+                message_id: "main-2".to_string(),
+                part_id: "p".to_string(),
+                delta: "Done.".to_string(),
+                subagent: None,
+            }),
+            Step::Emit(AgentEvent::Done {
+                status: TurnStatus::Completed {},
+            }),
+        ])
+        .with_bot_script("rivet", text_reply("rivet-reply", "Hi Kevin.")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
+
+    engine
+        .queue_command(&chat, send("say hi to rivet"))
+        .expect("send");
+    until(&engine, || harness.runs() == 2).await;
+    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+
+    assert_eq!(harness.bot().as_deref(), Some("rivet"));
+    assert!(
+        harness.initial_text().contains("@Rivet Hi."),
+        "the mention need not be in the turn's last assistant message"
+    );
+}
+
+#[tokio::test]
+async fn a_bot_mentioning_itself_does_not_start_another_turn() {
+    let tmp = Tmp::new("bot-self-mention");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(text_reply("main-reply", "@Rivet Hi."))
+            .with_bot_script("rivet", text_reply("rivet-reply", "@Rivet again.")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
+
+    engine
+        .queue_command(&chat, send("say hi"))
+        .expect("send");
+    until(&engine, || harness.runs() == 2).await;
+    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    for _ in 0..8 {
+        engine.drive().await;
+    }
+    assert_eq!(harness.runs(), 2, "self-mentions never self-trigger");
+}
+
+#[tokio::test]
+async fn bot_mentions_stop_at_the_hop_cap() {
+    let tmp = Tmp::new("bot-hop-cap");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(text_reply("main-reply", "@Rivet Hi."))
+            .with_bot_script("rivet", text_reply("rivet-reply", "@Scalpel take it."))
+            .with_bot_script("scalpel", text_reply("scalpel-reply", "@Rivet again.")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bots(
+        &tmp.path().join("profile"),
+        &[("rivet", "Rivet", None), ("scalpel", "Scalpel", None)],
+    );
+
+    engine
+        .queue_command(&chat, send("start the chain"))
+        .expect("send");
+    until(&engine, || harness.runs() == 3).await;
+    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    for _ in 0..8 {
+        engine.drive().await;
+    }
+    assert_eq!(harness.runs(), 3, "the third hop must not start");
+    let context = harness.chat_context().expect("scalpel context");
+    assert!(context.contains("Main agent: @Rivet Hi."), "{context}");
+    assert!(context.contains("Rivet: @Scalpel take it."), "{context}");
+
+    let state = engine.lock();
+    let view = state.store.session(&chat).expect("session").view();
+    let bots: Vec<_> = view
+        .messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.bot_id.as_deref())
+        .collect();
+    assert_eq!(bots, ["rivet", "scalpel"]);
+}
+
+#[tokio::test]
+async fn an_unavailable_bot_target_leaves_a_visible_error_and_no_run() {
+    let tmp = Tmp::new("tagged-bot-missing");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(MockHarness::echo());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
+
+    for target in [keel_proto::bots::DR_KEELEE_ID, "nobody"] {
+        engine
+            .queue_command(&chat, send_to("hello", target))
+            .expect("send is answered with an error row");
+    }
+    // A picked target is authoritative. Text that happens to mention a real
+    // bot must not rescue an unknown explicit target.
+    engine
+        .queue_command(&chat, send_to("@Rivet hello", "nobody"))
+        .expect("send is answered with an error row");
+    assert_eq!(harness.runs(), 0, "no bot or main run may start");
+
+    let state = engine.lock();
+    let view = state.store.session(&chat).expect("session").view();
+    let users = view
+        .messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .count();
+    assert_eq!(users, 3, "the user's messages stay visible");
+    let errors = view
+        .messages
+        .iter()
+        .filter(|message| message.role == "error")
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 3);
+    for error in errors {
+        assert!(error.text.contains("not available here"), "{}", error.text);
+    }
+    assert!(view.commands.iter().all(|command| command.outcome.as_deref() == Some("error")));
+}
+
+#[tokio::test]
+async fn shared_chat_hands_missed_turns_to_the_next_participant() {
+    let tmp = Tmp::new("shared-context");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(MockHarness::echo());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat_id = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "scout", "Scout");
+
+    // Main answers first.
+    engine.queue_command(&chat_id, send("hi main")).expect("main");
+    until(&engine, || harness.runs() == 1).await;
+    until(&engine, || engine.chat_status(&chat_id).as_deref() == Some("idle")).await;
+    engine.testing_put_bot_native(&chat_id, "scout", "/tmp/scout.jsonl");
+
+    // The tagged bot gets the main turn it missed, but not its own prompt.
+    engine
+        .queue_command(&chat_id, send_to("scout this", "scout"))
+        .expect("bot");
+    until(&engine, || harness.runs() == 2).await;
+    let context = harness.chat_context().expect("bot context");
+    assert!(context.contains("User: hi main"), "{context}");
+    assert!(context.contains("Main agent: ok"), "{context}");
+    assert!(!context.contains("scout this"), "{context}");
+
+    // And a main turn after a bot reply gets the bot's reply.
+    let scripted = Arc::new(MockHarness::script(vec![
+        Step::Emit(AgentEvent::Text {
+            message_id: "bot-reply".to_string(),
+            part_id: "p".to_string(),
+            delta: "found it".to_string(),
+            subagent: None,
+        }),
+        Step::Emit(AgentEvent::Done {
+            status: TurnStatus::Completed {},
+        }),
+    ]));
+    let tmp = Tmp::new("shared-context-main");
+    let clock = Arc::new(ManualClock::new(0));
+    let engine = open_engine(&tmp, &clock, &scripted, COMPACTION_BYTES);
+    let chat_id = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "scout", "Scout");
+    engine
+        .queue_command(&chat_id, send_to("find it", "scout"))
+        .expect("bot first");
+    until(&engine, || scripted.runs() == 1).await;
+    until(&engine, || engine.chat_status(&chat_id).as_deref() == Some("idle")).await;
+    engine.queue_command(&chat_id, send("now main")).expect("main");
+    until(&engine, || scripted.runs() == 2).await;
+    let context = scripted.chat_context().expect("main context");
+    assert!(context.contains("User: find it"), "{context}");
+    assert!(context.contains("Scout: found it"), "{context}");
+    assert!(!context.contains("now main"), "{context}");
 }

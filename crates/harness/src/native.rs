@@ -76,13 +76,7 @@ const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_SNAPSHOT_BYTES: u64 = 256 * 1024;
 
 /// Providers shown in Settings -> Accounts, ordered for display.
-const SETTINGS_PROVIDERS: [(&str, &str, &str, &str); 5] = [
-    (
-        "anthropic",
-        "Claude",
-        "Anthropic API key (ANTHROPIC_API_KEY)",
-        "anthropic",
-    ),
+const SETTINGS_PROVIDERS: [(&str, &str, &str, &str); 4] = [
     (
         "openai",
         "OpenAI",
@@ -202,12 +196,10 @@ impl Harness for PiHarness {
         let store = credential_store();
         let resolver = secret_resolver();
         let (_, spec) = resolve_model(&catalog, resolver.as_ref(), store.as_ref(), &model.0)?;
-        if !spec.compat().supports_reasoning {
-            return Ok(Vec::new());
-        }
-        Ok(["minimal", "low", "medium", "high"]
+        Ok(spec
+            .effective_reasoning_levels()
             .into_iter()
-            .map(|level| ReasoningLevel(level.to_string()))
+            .map(|level| ReasoningLevel(level.as_str().to_string()))
             .collect())
     }
 
@@ -373,7 +365,11 @@ impl Harness for PiHarness {
             resolve_model(&catalog, resolver.as_ref(), store.as_ref(), &spec.model.0)?;
         let route = build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
         let client = Client::with_resolver(resolver).map_err(failed)?;
-        let workspace = Workspace::open(&spec.cwd).map_err(failed)?;
+        let workspace = if spec.allow_external_paths {
+            Workspace::open_unscoped(&spec.cwd).map_err(failed)?
+        } else {
+            Workspace::open(&spec.cwd).map_err(failed)?
+        };
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let max_turns = self.max_turns;
@@ -563,6 +559,9 @@ async fn run_session(
         }
     }
 
+    push_available_bots(&mut session, spec.available_bots.as_deref());
+    push_chat_context(&mut session, spec.chat_context.as_deref());
+
     let (inline_imgs, unread_imgs) = crate::inline_images(&spec.attachments);
     if !inline_imgs.is_empty() {
         let mut msg = Message::new(Role::User);
@@ -659,6 +658,7 @@ async fn run_session(
             full_model_id.clone(),
             context_window,
             cwd_for_diffs.clone(),
+            spec.allow_external_paths,
         );
         let outcome = harness
             .run(&prompt, |event| translator.on_event(event))
@@ -745,9 +745,11 @@ async fn run_bot_session(
             prompt_text.push_str("\n\n");
             prompt_text.push_str(crate::UI_CARDS_PROMPT);
         }
-        if spec.scratch {
+        if let Some(extra_prompt) =
+            bot_workspace_prompt(spec.scratch, spec.allow_external_paths)
+        {
             prompt_text.push_str("\n\n");
-            prompt_text.push_str(crate::SCRATCH_PROMPT);
+            prompt_text.push_str(extra_prompt);
         }
         if let Some(project) = spec.project.as_ref().filter(|p| !p.roots.is_empty()) {
             let mut roots = project.roots.clone();
@@ -814,7 +816,7 @@ async fn run_bot_session(
     cfg.max_turns = max_turns;
     cfg.cancel = cancel.clone();
     cfg.hooks = hooks;
-    cfg.sandbox = env_flag("KEEL_SANDBOX");
+    cfg.sandbox = !spec.allow_external_paths && env_flag("KEEL_SANDBOX");
     cfg.skills = skills;
     cfg.subagents = Some(subagent_config);
 
@@ -862,6 +864,9 @@ async fn run_bot_session(
         )));
     }
 
+    push_available_bots(bot_harness.session_mut(), spec.available_bots.as_deref());
+    push_chat_context(bot_harness.session_mut(), spec.chat_context.as_deref());
+
     let (inline_imgs, unread_imgs) = crate::inline_images(&spec.attachments);
     if !inline_imgs.is_empty() {
         let mut msg = Message::new(Role::User);
@@ -891,6 +896,7 @@ async fn run_bot_session(
             full_model_id.clone(),
             context_window,
             cwd_for_diffs.clone(),
+            spec.allow_external_paths,
         );
         let outcome = bot_harness
             .run(&prompt, |ev| match ev {
@@ -1193,6 +1199,7 @@ struct EventTranslator {
     model_id: String,
     context_window: u32,
     cwd: PathBuf,
+    allow_external_paths: bool,
     turn_seq: u64,
     turn_usage: Option<keel_llm_types::Usage>,
     labels: LabelStream,
@@ -1208,12 +1215,14 @@ impl EventTranslator {
         model_id: String,
         context_window: u32,
         cwd: PathBuf,
+        allow_external_paths: bool,
     ) -> Self {
         Self {
             tx,
             model_id,
             context_window,
             cwd,
+            allow_external_paths,
             turn_seq: 0,
             turn_usage: None,
             labels: LabelStream::default(),
@@ -1602,7 +1611,12 @@ impl EventTranslator {
                 let Some(path) = args.get("path").and_then(Value::as_str) else {
                     return;
                 };
-                let full_path = self.cwd.join(path);
+                let resolved = if self.allow_external_paths {
+                    keel_tools::workspace::expand_tilde(path)
+                } else {
+                    std::borrow::Cow::Borrowed(path)
+                };
+                let full_path = self.cwd.join(resolved.as_ref());
                 let old_text = read_bounded_text(&full_path);
                 let new_text = args
                     .get("content")
@@ -2552,6 +2566,17 @@ fn configure_fresh_system_prompt(
     }
 }
 
+fn bot_workspace_prompt(scratch: bool, allow_external_paths: bool) -> Option<&'static str> {
+    if !scratch {
+        return None;
+    }
+    Some(if allow_external_paths {
+        crate::BOT_DM_PROMPT
+    } else {
+        crate::SCRATCH_PROMPT
+    })
+}
+
 fn keel_plan_mode_prompt(has_ui_tools: bool, bash_sandboxed: bool) -> Option<String> {
     if !has_ui_tools {
         return None;
@@ -2670,6 +2695,28 @@ fn try_resume_session(
             None
         }
     }
+}
+
+/// Bots this participant can hand a turn to by writing `@Name` in its reply.
+fn push_available_bots(session: &mut Session, roster: Option<&str>) {
+    let Some(roster) = roster.map(str::trim).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    session.push_message(Message::user(format!(
+        "<available_bots>\n{roster}\n</available_bots>"
+    )));
+}
+
+/// Turns from other participants in a shared chat, as one user turn the
+/// model reads before the prompt. It stays in the harness's own history so a
+/// resumed session keeps it, and never enters the visible transcript.
+fn push_chat_context(session: &mut Session, context: Option<&str>) {
+    let Some(context) = context.map(str::trim).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    session.push_message(Message::user(format!(
+        "<chat_context>\nTurns in this chat that happened outside your own session:\n{context}\n</chat_context>"
+    )));
 }
 
 fn parse_tool_mode(value: &str) -> Result<ToolMode, HarnessError> {
@@ -3523,13 +3570,7 @@ fn apply_openai_oauth_env(config: &mut OAuthProviderConfig) -> Result<(), Harnes
 }
 
 fn parse_reasoning(raw: &str) -> Option<ReasoningEffort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "minimal" => Some(ReasoningEffort::Minimal),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" | "xhigh" | "max" => Some(ReasoningEffort::High),
-        _ => None,
-    }
+    ReasoningEffort::parse(raw)
 }
 
 fn cache_policy_from_env() -> CachePolicy {
@@ -3572,11 +3613,14 @@ name = "Claude Opus 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-5"
@@ -3584,11 +3628,14 @@ name = "Claude Opus 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-8"
@@ -3596,11 +3643,14 @@ name = "Claude Opus 4.8"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-7"
@@ -3608,11 +3658,14 @@ name = "Claude Opus 4.7"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-6"
@@ -3620,11 +3673,14 @@ name = "Claude Opus 4.6"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-5"
@@ -3632,6 +3688,7 @@ name = "Claude Opus 4.5"
 protocol = "anthropic-messages"
 context_window = 200000
 max_output_tokens = 64000
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3644,6 +3701,7 @@ name = "Claude Opus 4.5 (2025-11-01)"
 protocol = "anthropic-messages"
 context_window = 200000
 max_output_tokens = 64000
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3656,11 +3714,14 @@ name = "Claude Sonnet 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-5"
@@ -3668,11 +3729,14 @@ name = "Claude Sonnet 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-4-6"
@@ -3680,15 +3744,19 @@ name = "Claude Sonnet 4.6"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-4-5"
 name = "Claude Sonnet 4.5"
+reasoning_levels = ["off", "low", "medium", "high"]
 
 [[providers.models]]
 id = "claude-sonnet-4-5-20250929"
@@ -3696,6 +3764,7 @@ name = "Claude Sonnet 4.5 (2025-09-29)"
 protocol = "anthropic-messages"
 context_window = 200000
 max_output_tokens = 64000
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3708,11 +3777,14 @@ name = "Claude Fable 5.2"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-fable-5-1"
@@ -3720,11 +3792,14 @@ name = "Claude Fable 5.1"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-fable-5"
@@ -3732,11 +3807,14 @@ name = "Claude Fable 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-haiku-5-5"
@@ -3744,15 +3822,19 @@ name = "Claude Haiku 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-haiku-4-5"
 name = "Claude Haiku 4.5"
+reasoning_levels = ["off", "low", "medium", "high"]
 
 [[providers.models]]
 id = "claude-haiku-4-5-20251001"
@@ -3779,6 +3861,7 @@ name = "GPT-6.2 Astra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3791,6 +3874,7 @@ name = "GPT-6.2 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3803,6 +3887,7 @@ name = "GPT-6.1 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3815,6 +3900,7 @@ name = "GPT-6.1 Terra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3827,6 +3913,7 @@ name = "GPT-6 Astra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3839,6 +3926,7 @@ name = "GPT-6 Luna"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3851,6 +3939,7 @@ name = "GPT-6 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3863,6 +3952,7 @@ name = "GPT-5.6"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3875,6 +3965,7 @@ name = "GPT-5.6 Luna"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3887,6 +3978,7 @@ name = "GPT-5.6 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3899,6 +3991,7 @@ name = "GPT-5.6 Terra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3911,6 +4004,7 @@ name = "GPT-5.5 Pro"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3923,6 +4017,7 @@ name = "GPT-5.4 Pro"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3935,6 +4030,7 @@ name = "GPT-5.4"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3947,6 +4043,7 @@ name = "GPT-5.4 mini"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3959,6 +4056,7 @@ name = "GPT-5.4 nano"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3971,6 +4069,7 @@ name = "GPT-5.2 Pro"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3983,6 +4082,7 @@ name = "GPT-5.2"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -3995,6 +4095,7 @@ name = "GPT-5.1"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4007,6 +4108,7 @@ name = "GPT-5 Pro"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 272000
+reasoning_levels = ["high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4019,6 +4121,7 @@ name = "GPT-5"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["minimal", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4031,6 +4134,7 @@ name = "GPT-5 Mini"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["minimal", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4043,6 +4147,7 @@ name = "GPT-5 Nano"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["minimal", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4055,6 +4160,7 @@ name = "GPT-5.3 Codex"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4067,6 +4173,7 @@ name = "GPT-5.3 Codex Spark"
 protocol = "openai-responses"
 context_window = 128000
 max_output_tokens = 32000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4079,6 +4186,7 @@ name = "o3-pro"
 protocol = "openai-responses"
 context_window = 200000
 max_output_tokens = 100000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4091,6 +4199,7 @@ name = "o3"
 protocol = "openai-responses"
 context_window = 200000
 max_output_tokens = 100000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4103,6 +4212,7 @@ name = "o4-mini"
 protocol = "openai-responses"
 context_window = 200000
 max_output_tokens = 100000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4115,6 +4225,7 @@ name = "o3-mini"
 protocol = "openai-responses"
 context_window = 200000
 max_output_tokens = 100000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4158,6 +4269,7 @@ name = "Grok 4.7"
 protocol = "openai-responses"
 context_window = 500000
 max_output_tokens = 500000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4170,6 +4282,7 @@ name = "Grok 4.6"
 protocol = "openai-responses"
 context_window = 500000
 max_output_tokens = 500000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4182,6 +4295,7 @@ name = "Grok 4.5"
 protocol = "openai-responses"
 context_window = 500000
 max_output_tokens = 500000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4194,6 +4308,7 @@ name = "Grok 4.3"
 protocol = "openai-responses"
 context_window = 1000000
 max_output_tokens = 30000
+reasoning_levels = ["none", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4213,11 +4328,14 @@ name = "Claude Opus 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-5"
@@ -4225,11 +4343,14 @@ name = "Claude Opus 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-8"
@@ -4237,11 +4358,14 @@ name = "Claude Opus 4.8"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-7"
@@ -4249,11 +4373,14 @@ name = "Claude Opus 4.7"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-6"
@@ -4261,11 +4388,14 @@ name = "Claude Opus 4.6"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-5"
@@ -4273,6 +4403,7 @@ name = "Claude Opus 4.5"
 protocol = "anthropic-messages"
 context_window = 200000
 max_output_tokens = 64000
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4285,11 +4416,14 @@ name = "Claude Sonnet 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-5"
@@ -4297,11 +4431,14 @@ name = "Claude Sonnet 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-4-6"
@@ -4309,15 +4446,19 @@ name = "Claude Sonnet 4.6"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 64000
+reasoning_levels = ["off", "low", "medium", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-4-5"
 name = "Claude Sonnet 4.5"
+reasoning_levels = ["off", "low", "medium", "high"]
 
 [[providers.models]]
 id = "claude-fable-5-2"
@@ -4325,11 +4466,14 @@ name = "Claude Fable 5.2"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-fable-5-1"
@@ -4337,11 +4481,14 @@ name = "Claude Fable 5.1"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-fable-5"
@@ -4349,11 +4496,14 @@ name = "Claude Fable 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-haiku-5-5"
@@ -4361,11 +4511,14 @@ name = "Claude Haiku 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-haiku-4-5"
@@ -4373,6 +4526,7 @@ name = "Claude Haiku 4.5"
 protocol = "anthropic-messages"
 context_window = 200000
 max_output_tokens = 64000
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4385,6 +4539,7 @@ name = "GPT-6.2 Astra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4397,6 +4552,7 @@ name = "GPT-6.2 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4409,6 +4565,7 @@ name = "GPT-6.1 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4421,6 +4578,7 @@ name = "GPT-6 Astra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4433,6 +4591,7 @@ name = "GPT-6 Luna"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4445,6 +4604,7 @@ name = "GPT-6 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4457,6 +4617,7 @@ name = "GPT-5.6 Luna"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4469,6 +4630,7 @@ name = "GPT-5.6 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4481,6 +4643,7 @@ name = "GPT-5.6 Terra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4493,6 +4656,7 @@ name = "GPT-5.5 Pro"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4505,6 +4669,7 @@ name = "GPT-5.5"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4517,6 +4682,7 @@ name = "GPT-5.4 Pro"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4529,6 +4695,7 @@ name = "GPT-5.4"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4541,6 +4708,7 @@ name = "GPT-5.4 Mini"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4553,6 +4721,7 @@ name = "GPT-5.4 Nano"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4565,6 +4734,7 @@ name = "GPT-5.3 Codex"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4577,6 +4747,7 @@ name = "GPT-5.2 Codex"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4589,6 +4760,7 @@ name = "GPT-5.2"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4601,6 +4773,7 @@ name = "GPT-5.1 Codex"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["minimal", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4613,6 +4786,7 @@ name = "GPT-5.1"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4625,6 +4799,7 @@ name = "GPT-5"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["minimal", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4637,6 +4812,7 @@ name = "GPT-5 Codex"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["minimal", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4653,6 +4829,7 @@ name = "Grok 4.7"
 protocol = "openai-responses"
 context_window = 500000
 max_output_tokens = 500000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4665,6 +4842,7 @@ name = "Grok 4.6"
 protocol = "openai-responses"
 context_window = 500000
 max_output_tokens = 500000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4677,6 +4855,7 @@ name = "Grok 4.5"
 protocol = "openai-responses"
 context_window = 500000
 max_output_tokens = 500000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4689,6 +4868,7 @@ name = "Grok Build 0.1"
 protocol = "openai-responses"
 context_window = 256000
 max_output_tokens = 256000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4701,6 +4881,7 @@ name = "Muse Spark 1.3"
 protocol = "openai-responses"
 context_window = 1048576
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4713,6 +4894,7 @@ name = "Muse Spark 1.2"
 protocol = "openai-responses"
 context_window = 1048576
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4725,6 +4907,7 @@ name = "Muse Wonder"
 protocol = "openai-responses"
 context_window = 1048576
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4737,6 +4920,7 @@ name = "Muse Ember 1.0"
 protocol = "openai-responses"
 context_window = 1048576
 max_output_tokens = 270000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4749,6 +4933,7 @@ name = "GLM-5.3"
 protocol = "openai-chat"
 context_window = 1000000
 max_output_tokens = 131072
+reasoning_levels = ["low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4761,6 +4946,7 @@ name = "GLM-5.3 Flash"
 protocol = "openai-chat"
 context_window = 1000000
 max_output_tokens = 131072
+reasoning_levels = ["low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4773,6 +4959,7 @@ name = "GLM-5.2"
 protocol = "openai-chat"
 context_window = 1000000
 max_output_tokens = 131072
+reasoning_levels = ["off", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4785,6 +4972,7 @@ name = "GLM-5.1"
 protocol = "openai-chat"
 context_window = 204800
 max_output_tokens = 131072
+reasoning_levels = ["off", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4797,6 +4985,7 @@ name = "GLM-5"
 protocol = "openai-chat"
 context_window = 204800
 max_output_tokens = 131072
+reasoning_levels = ["off", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4809,6 +4998,7 @@ name = "DeepSeek V4 Pro"
 protocol = "openai-chat"
 context_window = 1000000
 max_output_tokens = 384000
+reasoning_levels = ["off", "low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4821,6 +5011,7 @@ name = "DeepSeek V4.1 Flash"
 protocol = "openai-chat"
 context_window = 1000000
 max_output_tokens = 384000
+reasoning_levels = ["off", "low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4833,6 +5024,7 @@ name = "DeepSeek V4.1 Flash Free"
 protocol = "openai-chat"
 context_window = 200000
 max_output_tokens = 32000
+reasoning_levels = ["off", "low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4845,6 +5037,7 @@ name = "Kimi K3"
 protocol = "openai-chat"
 context_window = 1048576
 max_output_tokens = 131072
+reasoning_levels = ["off", "low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4857,6 +5050,7 @@ name = "Kimi K2.7 Code"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 262144
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4869,6 +5063,7 @@ name = "Kimi K2.6"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 65536
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4881,6 +5076,7 @@ name = "Kimi K2.5"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 65536
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4893,6 +5089,7 @@ name = "Qwen 3.8 Max"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4905,6 +5102,7 @@ name = "Qwen 3.8 Flash"
 protocol = "openai-chat"
 context_window = 1000000
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4917,6 +5115,7 @@ name = "Qwen 3.6 Plus"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 65536
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4929,6 +5128,7 @@ name = "Qwen 3.5 Plus"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 65536
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4941,6 +5141,7 @@ name = "MiniMax M3"
 protocol = "openai-chat"
 context_window = 512000
 max_output_tokens = 128000
+reasoning_levels = ["high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4953,6 +5154,7 @@ name = "MiniMax M2.7"
 protocol = "openai-chat"
 context_window = 204800
 max_output_tokens = 131072
+reasoning_levels = ["high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4965,6 +5167,7 @@ name = "MiniMax M2.5"
 protocol = "openai-chat"
 context_window = 204800
 max_output_tokens = 131072
+reasoning_levels = ["high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -4977,6 +5180,7 @@ name = "Mistral Large 4"
 protocol = "openai-chat"
 context_window = 524288
 max_output_tokens = 262144
+reasoning_levels = ["off", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -4989,6 +5193,7 @@ name = "MiMo V2.6 Flash Free"
 protocol = "openai-chat"
 context_window = 200000
 max_output_tokens = 32000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5001,6 +5206,7 @@ name = "Nemotron 3.5 Super VL Free"
 protocol = "openai-chat"
 context_window = 1048576
 max_output_tokens = 131072
+reasoning_levels = ["off", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5013,6 +5219,7 @@ name = "Nemotron 3.5 Lightning Free"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 262144
+reasoning_levels = ["off", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5025,6 +5232,7 @@ name = "Beam Free"
 protocol = "openai-chat"
 context_window = 1048576
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5037,6 +5245,7 @@ name = "Big Pickle"
 protocol = "openai-chat"
 context_window = 200000
 max_output_tokens = 32000
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5049,6 +5258,7 @@ name = "Flint 40B Free"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 65536
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5061,6 +5271,7 @@ name = "Hy4 Flash Free"
 protocol = "openai-chat"
 context_window = 1048576
 max_output_tokens = 65536
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5073,6 +5284,7 @@ name = "Iceman Free"
 protocol = "openai-chat"
 context_window = 262144
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5085,6 +5297,7 @@ name = "Tidepool Alpha Free"
 protocol = "openai-chat"
 context_window = 1048576
 max_output_tokens = 131072
+reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5104,11 +5317,14 @@ name = "Claude Opus 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-5"
@@ -5116,11 +5332,14 @@ name = "Claude Opus 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-8"
@@ -5128,11 +5347,14 @@ name = "Claude Opus 4.8"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-7"
@@ -5140,11 +5362,14 @@ name = "Claude Opus 4.7"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-opus-4-6"
@@ -5152,11 +5377,14 @@ name = "Claude Opus 4.6"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-5-5"
@@ -5164,11 +5392,14 @@ name = "Claude Sonnet 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-5"
@@ -5176,11 +5407,14 @@ name = "Claude Sonnet 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-sonnet-4-6"
@@ -5188,11 +5422,14 @@ name = "Claude Sonnet 4.6"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 64000
+reasoning_levels = ["off", "low", "medium", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-fable-5-2"
@@ -5200,11 +5437,14 @@ name = "Claude Fable 5.2"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-fable-5-1"
@@ -5212,11 +5452,14 @@ name = "Claude Fable 5.1"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-fable-5"
@@ -5224,11 +5467,14 @@ name = "Claude Fable 5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-haiku-5-5"
@@ -5236,11 +5482,14 @@ name = "Claude Haiku 5.5"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 128000
+reasoning_levels = ["off", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "claude-haiku-4-5-20251001"
@@ -5260,6 +5509,7 @@ name = "GPT-6.2 Astra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5272,6 +5522,7 @@ name = "GPT-6.2 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5284,6 +5535,7 @@ name = "GPT-6.1 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5296,6 +5548,7 @@ name = "GPT-6.1 Terra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5308,6 +5561,7 @@ name = "GPT-6 Astra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5320,6 +5574,7 @@ name = "GPT-6 Luna"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5332,6 +5587,7 @@ name = "GPT-6 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5344,6 +5600,7 @@ name = "GPT-5.6 Luna"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5356,6 +5613,7 @@ name = "GPT-5.6 Sol"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5368,6 +5626,7 @@ name = "GPT-5.6 Terra"
 protocol = "openai-responses"
 context_window = 1050000
 max_output_tokens = 128000
+reasoning_levels = ["none", "low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5380,6 +5639,7 @@ name = "GPT-5.5"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5392,6 +5652,7 @@ name = "GPT-5.4"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5404,6 +5665,7 @@ name = "GPT-5.4 mini"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5416,6 +5678,7 @@ name = "GPT-5.3 Codex"
 protocol = "openai-responses"
 context_window = 400000
 max_output_tokens = 128000
+reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5442,11 +5705,14 @@ name = "MiniMax M3.1 Flash"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 524288
+reasoning_levels = ["low", "medium", "high", "xhigh", "max"]
 [providers.models.capabilities]
 tools = true
 images = false
 reasoning = true
 cache = true
+[providers.models.compat]
+supports_adaptive_thinking = true
 
 [[providers.models]]
 id = "MiniMax-M3"
@@ -5454,6 +5720,7 @@ name = "MiniMax M3"
 protocol = "anthropic-messages"
 context_window = 1000000
 max_output_tokens = 524288
+reasoning_levels = ["high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5466,6 +5733,7 @@ name = "MiniMax M2.7 Highspeed"
 protocol = "anthropic-messages"
 context_window = 204800
 max_output_tokens = 131072
+reasoning_levels = ["high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5478,6 +5746,7 @@ name = "MiniMax M2.7"
 protocol = "anthropic-messages"
 context_window = 204800
 max_output_tokens = 131072
+reasoning_levels = ["high"]
 [providers.models.capabilities]
 tools = true
 images = false
@@ -5497,6 +5766,7 @@ name = "NeuralWatt Large"
 protocol = "openai-chat"
 context_window = 1048560
 max_output_tokens = 1048560
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5509,6 +5779,7 @@ name = "NeuralWatt Flash"
 protocol = "openai-chat"
 context_window = 1048560
 max_output_tokens = 393216
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5518,6 +5789,7 @@ cache = false
 [[providers.models]]
 id = "nw-small"
 name = "NeuralWatt Small"
+reasoning_levels = ["off", "low", "medium", "high"]
 
 [[providers.models]]
 id = "glm-5.3"
@@ -5525,6 +5797,7 @@ name = "GLM 5.3"
 protocol = "openai-chat"
 context_window = 1048560
 max_output_tokens = 1048560
+reasoning_levels = ["low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5537,6 +5810,7 @@ name = "GLM-5.3 Flash"
 protocol = "openai-chat"
 context_window = 1048560
 max_output_tokens = 1048560
+reasoning_levels = ["low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5549,6 +5823,7 @@ name = "Kimi K3.1 Pro"
 protocol = "openai-chat"
 context_window = 1048560
 max_output_tokens = 1048560
+reasoning_levels = ["low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5561,6 +5836,7 @@ name = "DeepSeek V4.1 Flash (Speed)"
 protocol = "openai-chat"
 context_window = 1048560
 max_output_tokens = 393216
+reasoning_levels = ["off", "low", "high", "max"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5573,6 +5849,7 @@ name = "MiMo-V2.6-Pro"
 protocol = "openai-chat"
 context_window = 1048560
 max_output_tokens = 393216
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5585,6 +5862,7 @@ name = "Qwen 3.6 35B"
 protocol = "openai-chat"
 context_window = 262128
 max_output_tokens = 131056
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5609,6 +5887,7 @@ name = "Gemma 4 31B"
 protocol = "openai-chat"
 context_window = 262128
 max_output_tokens = 16384
+reasoning_levels = ["off", "low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
@@ -5740,29 +6019,45 @@ mod tests {
         assert!(!models.iter().any(|m| m.id.0.starts_with("commandcode/")));
         assert!(!models.iter().any(|m| m.id.0.starts_with("minimax/")));
 
-        let claude_levels = harness
-            .reasoning_levels(&ModelId("anthropic/claude-opus-5-5".into()))
-            .await
-            .expect("levels");
-        assert!(!claude_levels.is_empty());
+        async fn levels_of(harness: &PiHarness, model: &str) -> Vec<String> {
+            harness
+                .reasoning_levels(&ModelId(model.into()))
+                .await
+                .expect("levels")
+                .into_iter()
+                .map(|l| l.0)
+                .collect()
+        }
 
-        let gpt41_levels = harness
-            .reasoning_levels(&ModelId("openai/gpt-4.1".into()))
-            .await
-            .expect("levels");
-        assert!(gpt41_levels.is_empty());
+        assert_eq!(
+            levels_of(&harness, "anthropic/claude-opus-5-5").await,
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(
+            levels_of(&harness, "commandcode/claude-haiku-4-5-20251001")
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            levels_of(&harness, "openai/gpt-5.2").await,
+            ["none", "low", "medium", "high", "xhigh"]
+        );
+        assert!(levels_of(&harness, "openai/gpt-4.1").await.is_empty());
 
-        // Aliased xai/grok-4.7 and xai/grok-4 resolve through grok.
-        let xai_levels = harness
-            .reasoning_levels(&ModelId("xai/grok-4.7".into()))
-            .await
-            .expect("xai levels");
-        assert!(!xai_levels.is_empty());
-        let legacy_xai = harness
-            .reasoning_levels(&ModelId("xai/grok-4".into()))
-            .await
-            .expect("legacy xai levels");
-        assert!(!legacy_xai.is_empty());
+        // Aliased xai/grok-4.7, 4.5, 4.3 and legacy grok-4 resolve through grok.
+        assert_eq!(
+            levels_of(&harness, "xai/grok-4.7").await,
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            levels_of(&harness, "xai/grok-4.5").await,
+            ["low", "medium", "high"]
+        );
+        assert_eq!(
+            levels_of(&harness, "xai/grok-4.3").await,
+            ["none", "low", "medium", "high"]
+        );
+        assert!(!levels_of(&harness, "xai/grok-4").await.is_empty());
     }
 
     #[test]
@@ -5953,13 +6248,14 @@ mod tests {
     fn auth_status_reads_credential_store_and_reports_providers() {
         let dir = TmpDir::new("auth");
         let store = CredentialStore::at(dir.path().join("credentials.json"));
-        store.set("anthropic", "sk-ant-test").unwrap();
+        store.set("commandcode", "cc-test").unwrap();
         let catalog = Catalog::builtin();
         let rows = build_auth_rows(catalog, Some(&store));
-        let anthropic = rows.iter().find(|r| r.id == "anthropic").unwrap();
-        assert!(anthropic.signed_in);
-        assert_eq!(anthropic.detail, "api_key");
-        assert!(!anthropic.supports_oauth);
+        assert!(!rows.iter().any(|r| r.id == "anthropic"));
+        let commandcode = rows.iter().find(|r| r.id == "commandcode").unwrap();
+        assert!(commandcode.signed_in);
+        assert_eq!(commandcode.detail, "api_key");
+        assert!(!commandcode.supports_oauth);
         let xai = rows.iter().find(|r| r.id == "xai").unwrap();
         assert!(xai.supports_oauth);
         let openai = rows.iter().find(|r| r.id == "openai").unwrap();
@@ -6136,6 +6432,14 @@ mod tests {
     }
 
     #[test]
+    fn bot_workspace_prompt_distinguishes_bot_dm_from_regular_scratch() {
+        assert_eq!(bot_workspace_prompt(false, false), None);
+        assert_eq!(bot_workspace_prompt(false, true), None);
+        assert_eq!(bot_workspace_prompt(true, false), Some(crate::SCRATCH_PROMPT));
+        assert_eq!(bot_workspace_prompt(true, true), Some(crate::BOT_DM_PROMPT));
+    }
+
+    #[test]
     fn resume_restores_pinned_system_prompt_and_tracks_memory_updates() {
         let dir = TmpDir::new("resume-sys");
         let catalog = load_catalog().catalog;
@@ -6223,6 +6527,7 @@ mod tests {
             "grok/grok-4.20".into(),
             200_000,
             PathBuf::from("/tmp"),
+            false,
         );
         tr.on_event(RunEvent::ToolStarted {
             call_id: "call-1",
@@ -6438,6 +6743,7 @@ mod tests {
             "openai/gpt-4.1".into(),
             128_000,
             dir.path().to_path_buf(),
+            false,
         );
 
         tr.on_event(RunEvent::ToolStarted {
@@ -6697,6 +7003,7 @@ mod tests {
             "openai/gpt-4.1".into(),
             128_000,
             dir.path().to_path_buf(),
+            false,
         );
         let outcome = harness
             .run("Plan this change", |ev| translator.on_event(ev))

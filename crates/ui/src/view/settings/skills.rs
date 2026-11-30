@@ -93,6 +93,8 @@ impl KeelWindow {
         self.skills.modal_catalog = None;
         self.skills.modal_catalog_leaving = None;
         self.skills.detail_nav_at = None;
+        self.skills.detail_instructions_open = None;
+        self.skills.detail_instructions_at = None;
         self.skills
             .installed_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
@@ -246,6 +248,8 @@ impl KeelWindow {
         self.skills.detail_nav_gen = self.skills.detail_nav_gen.wrapping_add(1);
         self.skills.detail_nav_forward = true;
         self.skills.detail_nav_at = Some(std::time::Instant::now());
+        self.skills.detail_instructions_open = None;
+        self.skills.detail_instructions_at = None;
         self.skills
             .modal_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
@@ -292,6 +296,8 @@ impl KeelWindow {
             self.skills.detail_nav_gen = self.skills.detail_nav_gen.wrapping_add(1);
             self.skills.detail_nav_forward = false;
             self.skills.detail_nav_at = Some(std::time::Instant::now());
+            self.skills.detail_instructions_open = None;
+            self.skills.detail_instructions_at = None;
             cx.notify();
         }
     }
@@ -358,6 +364,8 @@ impl KeelWindow {
         self.skills.detail_nav_gen = self.skills.detail_nav_gen.wrapping_add(1);
         self.skills.detail_nav_forward = true;
         self.skills.detail_nav_at = Some(std::time::Instant::now());
+        self.skills.detail_instructions_open = None;
+        self.skills.detail_instructions_at = None;
         self.skills
             .modal_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
@@ -378,6 +386,8 @@ impl KeelWindow {
             self.skills.detail_nav_gen = self.skills.detail_nav_gen.wrapping_add(1);
             self.skills.detail_nav_forward = false;
             self.skills.detail_nav_at = Some(std::time::Instant::now());
+            self.skills.detail_instructions_open = None;
+            self.skills.detail_instructions_at = None;
             cx.notify();
         }
     }
@@ -404,6 +414,40 @@ impl KeelWindow {
                 .skills
                 .filter_at
                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(180))
+    }
+
+    fn recent_skill_instructions_toggle(&self) -> bool {
+        !self.reduced()
+            && self
+                .skills
+                .detail_instructions_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200))
+    }
+
+    fn catalog_summary_for_installed(&self, skill: &SkillRow) -> Option<(String, Vec<String>)> {
+        let Some(Ok(rows)) = self.skills.catalog_rows.as_ref() else {
+            return None;
+        };
+        let found = rows.iter().find(|c| {
+            c.installed_path.as_deref() == Some(skill.path.as_str())
+                || c.name.eq_ignore_ascii_case(&skill.name)
+                || (!skill.source_url.is_empty() && c.source_url == skill.source_url)
+        })?;
+        if found.tldr.trim().is_empty() && found.when_to_use.is_empty() {
+            None
+        } else {
+            Some((found.tldr.trim().to_string(), found.when_to_use.clone()))
+        }
+    }
+
+    fn catalog_tldr_map(&self) -> std::collections::HashMap<String, String> {
+        let Some(Ok(rows)) = self.skills.catalog_rows.as_ref() else {
+            return std::collections::HashMap::new();
+        };
+        rows.iter()
+            .filter(|c| !c.tldr.trim().is_empty())
+            .map(|c| (c.name.to_ascii_lowercase(), c.tldr.trim().to_string()))
+            .collect()
     }
 
     /// Full-pane Skills workspace, opened from the main sidebar.
@@ -742,6 +786,7 @@ impl KeelWindow {
         let weak = cx.entity().downgrade();
         let row_errors = self.skills.row_errors.clone();
         let avatars = self.skills.catalog_avatars.clone();
+        let tldr_map = self.catalog_tldr_map();
 
         // Always group installed skills by Usage category (matching Discover).
         let mut group_map: std::collections::BTreeMap<String, Vec<SkillRow>> =
@@ -772,7 +817,10 @@ impl KeelWindow {
                 for skill in pair {
                     let path = skill.path.clone();
                     let name = skill.name.clone();
-                    let description = skill.description.clone();
+                    let description = tldr_map
+                        .get(&name.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_else(|| clean_skill_summary(&skill.description));
                     let scope = skill.scope.clone();
                     let enabled = skill.enabled;
                     let packaged = scope == "package";
@@ -804,7 +852,6 @@ impl KeelWindow {
                         .cursor_pointer()
                         .flex()
                         .flex_col()
-                        .justify_between()
                         .gap(zpx(10.))
                         .on_click(move |_, _, cx| {
                             let skill = skill_for_click.clone();
@@ -904,6 +951,7 @@ impl KeelWindow {
                         .child(
                             div()
                                 .t_small()
+                                .line_clamp(3)
                                 .text_color(c(if enabled {
                                     t.text_muted
                                 } else {
@@ -1485,7 +1533,11 @@ impl KeelWindow {
                     (true, false) => lead.category.clone(),
                     (true, true) => String::new(),
                 };
-                let lead_desc = lead.description.clone();
+                let lead_desc = if !lead.tldr.is_empty() {
+                    lead.tldr.clone()
+                } else {
+                    clean_skill_summary(&lead.description)
+                };
                 let weak_lead = weak.clone();
                 let lead_for_modal = lead.clone();
 
@@ -1859,7 +1911,11 @@ impl KeelWindow {
                 for skill in pair {
                     let id = skill.id.clone();
                     let name = skill.name.clone();
-                    let description = skill.description.clone();
+                    let description = if !skill.tldr.is_empty() {
+                        skill.tldr.clone()
+                    } else {
+                        clean_skill_summary(&skill.description)
+                    };
                     let error = install_errors.get(&id).cloned();
                     let author = skill.author.clone();
                     let repo = skill.repo.clone();
@@ -1882,7 +1938,6 @@ impl KeelWindow {
                         .cursor_pointer()
                         .flex()
                         .flex_col()
-                        .justify_between()
                         .gap(zpx(10.))
                         .on_click(move |_, _, cx| {
                             let s = skill_for_modal.clone();
@@ -1966,6 +2021,7 @@ impl KeelWindow {
                         .child(
                             div()
                                 .t_small()
+                                .line_clamp(3)
                                 .text_color(c(t.text_muted))
                                 .child(description),
                         );
@@ -2469,14 +2525,15 @@ impl KeelWindow {
         let repo = skill.repo.clone();
         let source_url = skill.source_url.clone();
         let description = skill.description.clone();
+        let tldr = skill.tldr.trim().to_string();
+        let when_to_use = skill.when_to_use.clone();
+        let has_overview = !tldr.is_empty() || !when_to_use.is_empty();
         let installed = skill.installed;
         let update_available = skill.update_available;
         let is_installing = self.skills.installing.contains(&id);
         let install_error = self.skills.install_errors.get(&id).cloned();
         let avatars = self.skills.catalog_avatars.clone();
         let cat_color = category_color(&category, t);
-        let cat_bg = gpui::hsla(cat_color.h, cat_color.s, cat_color.l, 0.12);
-        let cat_border = gpui::hsla(cat_color.h, cat_color.s, cat_color.l, 0.30);
         let creator_avatar = render_creator_avatar(&author, &repo, &avatars, 18.0);
         let slash_cmd = format!("/{name}");
 
@@ -2593,165 +2650,47 @@ impl KeelWindow {
                     .child(primary_action),
             );
 
-        // Hero card: matches Discover's clean flat surface, tinted category pill,
-        // real creator logo, and inset /command bar.
-        let hero = div()
-            .p(zpx(20.))
-            .rounded(r_lg())
-            .bg(c(t.input))
-            .border_1()
-            .border_color(c(t.border))
-            .flex()
-            .flex_col()
-            .gap(zpx(14.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(zpx(12.))
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(8.))
-                            .when(!category.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .h(zpx(24.))
-                                        .px(zpx(10.))
-                                        .rounded_full()
-                                        .bg(cat_bg)
-                                        .border_1()
-                                        .border_color(cat_border)
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(zpx(5.))
-                                        .child(
-                                            category_icon(&category)
-                                                .el(zpx(11.))
-                                                .text_color(cat_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .t_caption()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(cat_color)
-                                                .child(category),
-                                        ),
-                                )
-                            })
-                            .when(!author.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(zpx(6.))
-                                        .children(creator_avatar)
-                                        .child(
-                                            div()
-                                                .t_small()
-                                                .text_color(c(t.text_muted))
-                                                .child(author),
-                                        ),
-                                )
-                            }),
-                    )
-                    .when(!repo.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .font_family(MONO)
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .child(repo),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(6.))
-                    .child(
-                        div()
-                            .text_size(zpx(24.))
-                            .line_height(zpx(28.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .t_body()
-                            .text_color(c(t.text_muted))
-                            .child(description),
-                    ),
-            )
-            .child(
-                div()
-                    .px(zpx(12.))
-                    .py(zpx(9.))
-                    .rounded(r_md())
-                    .bg(c(t.window))
-                    .border_1()
-                    .border_color(c(t.border))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(zpx(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(8.))
-                            .child(
-                                div()
-                                    .px(zpx(8.))
-                                    .py(zpx(2.))
-                                    .rounded(r_sm())
-                                    .bg(cat_bg)
-                                    .border_1()
-                                    .border_color(cat_border)
-                                    .font_family(MONO)
-                                    .t_caption()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(cat_color)
-                                    .child(slash_cmd),
-                            )
-                            .child(
-                                div()
-                                    .t_caption()
-                                    .text_color(c(t.text_faint))
-                                    .child("Invoke directly in any chat"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .t_caption()
-                            .text_color(c(if installed { t.accent } else { t.text_faint }))
-                            .child(if installed {
-                                "Installed"
-                            } else {
-                                "Not installed"
-                            }),
-                    ),
-            )
-            .when_some(install_error, |d, err| {
-                d.child(div().t_small().text_color(c(t.danger)).child(err))
-            });
+        let hero_subtitle = if has_overview {
+            None
+        } else {
+            let cleaned = clean_skill_summary(&description);
+            (!cleaned.is_empty()).then_some(cleaned)
+        };
+        let status_label = if installed {
+            "Installed"
+        } else {
+            "Not installed"
+        };
+        let hero = render_skill_detail_hero(
+            &name,
+            hero_subtitle.as_deref(),
+            &category,
+            cat_color,
+            &author,
+            creator_avatar,
+            &repo,
+            &slash_cmd,
+            status_label,
+            installed,
+            false,
+            install_error.as_deref(),
+            t,
+        );
 
-        let readme_el: AnyElement = match readme_state {
-            Some(Ok(text)) => render_skill_instructions(&text, t).into_any_element(),
+        let instructions_open = self.skills.detail_instructions_open.unwrap_or(!has_overview);
+        let instructions_anim = self.recent_skill_instructions_toggle();
+        let instructions_gen = self.skills.detail_instructions_gen;
+        let reduced = self.reduced();
+
+        let (line_hint, readme_el): (Option<usize>, AnyElement) = match readme_state {
+            Some(Ok(text)) => {
+                let count = skill_markdown_body(&text).lines().count();
+                let hint = (count > 0).then_some(count);
+                (hint, render_skill_instructions(&text, t).into_any_element())
+            }
             Some(Err(err)) => {
                 let skill_retry = skill.clone();
-                div()
+                let el = div()
                     .py(zpx(8.))
                     .flex()
                     .flex_col()
@@ -2776,32 +2715,34 @@ impl KeelWindow {
                             this.fetch_catalog_readme(&skill_retry, cx);
                         })),
                     )
-                    .into_any_element()
+                    .into_any_element();
+                (None, el)
             }
-            None if readme_loading => div()
-                .py(zpx(12.))
-                .t_small()
-                .text_color(c(t.text_faint))
-                .child("Loading SKILL.md…")
-                .into_any_element(),
-            None => div().into_any_element(),
+            None if readme_loading => (
+                None,
+                div()
+                    .py(zpx(12.))
+                    .t_small()
+                    .text_color(c(t.text_faint))
+                    .child("Loading SKILL.md…")
+                    .into_any_element(),
+            ),
+            None => (None, div().into_any_element()),
         };
 
-        let doc_section = div()
-            .flex()
-            .flex_col()
-            .gap(zpx(12.))
-            .child(render_detail_doc_header(cat_color, t))
-            .child(
-                div()
-                    .p(zpx(22.))
-                    .rounded(r_lg())
-                    .border_1()
-                    .border_color(c(t.border))
-                    .child(readme_el),
-            );
+        let doc_section = self.render_detail_instructions_section(
+            cat_color,
+            line_hint,
+            instructions_open,
+            instructions_anim,
+            instructions_gen,
+            reduced,
+            readme_el,
+            t,
+            cx,
+        );
 
-        let scroll_body = div()
+        let mut scroll_body = div()
             .id("catalog-detail-scroll")
             .track_scroll(&self.skills.modal_scroll)
             .flex_1()
@@ -2812,9 +2753,17 @@ impl KeelWindow {
             .pr(zpx(4.))
             .flex()
             .flex_col()
-            .gap(zpx(22.))
-            .child(hero)
-            .child(doc_section);
+            .gap(zpx(16.))
+            .child(hero);
+        if has_overview {
+            scroll_body = scroll_body.child(render_skill_overview_card(
+                &tldr,
+                &when_to_use,
+                cat_color,
+                t,
+            ));
+        }
+        let scroll_body = scroll_body.child(doc_section);
 
         div()
             .size_full()
@@ -3309,10 +3258,9 @@ impl KeelWindow {
         let repo = installed_skill_repo(&skill).unwrap_or_default();
         let usage = infer_skill_usage(&skill);
         let usage_color = category_color(usage, t);
-        let usage_bg = gpui::hsla(usage_color.h, usage_color.s, usage_color.l, 0.12);
-        let usage_border = gpui::hsla(usage_color.h, usage_color.s, usage_color.l, 0.30);
         let avatars = self.skills.catalog_avatars.clone();
         let creator_avatar = render_creator_avatar(&author, &repo, &avatars, 18.0);
+        let catalog_summary = self.catalog_summary_for_installed(&skill);
         let source_url = skill.source_url.clone();
         let slash_cmd = skill
             .insert
@@ -3441,173 +3389,50 @@ impl KeelWindow {
                     }),
             );
 
-        let hero = div()
-            .p(zpx(20.))
-            .rounded(r_lg())
-            .bg(c(t.input))
-            .border_1()
-            .border_color(c(t.border))
-            .flex()
-            .flex_col()
-            .gap(zpx(14.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(zpx(12.))
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(8.))
-                            .child(
-                                div()
-                                    .h(zpx(24.))
-                                    .px(zpx(10.))
-                                    .rounded_full()
-                                    .bg(usage_bg)
-                                    .border_1()
-                                    .border_color(usage_border)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(zpx(5.))
-                                    .child(category_icon(usage).el(zpx(11.)).text_color(usage_color))
-                                    .child(
-                                        div()
-                                            .t_caption()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(usage_color)
-                                            .child(usage),
-                                    ),
-                            )
-                            .when(!author.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(zpx(6.))
-                                        .children(creator_avatar)
-                                        .child(
-                                            div()
-                                                .t_small()
-                                                .text_color(c(t.text_muted))
-                                                .child(author),
-                                        ),
-                                )
-                            }),
-                    )
-                    .when(!repo.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .font_family(MONO)
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .child(repo),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(6.))
-                    .child(
-                        div()
-                            .text_size(zpx(24.))
-                            .line_height(zpx(28.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .t_body()
-                            .text_color(c(t.text_muted))
-                            .child(description),
-                    ),
-            )
-            .child(
-                div()
-                    .px(zpx(12.))
-                    .py(zpx(9.))
-                    .rounded(r_md())
-                    .bg(c(t.window))
-                    .border_1()
-                    .border_color(c(t.border))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(zpx(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(8.))
-                            .child(
-                                div()
-                                    .px(zpx(8.))
-                                    .py(zpx(2.))
-                                    .rounded(r_sm())
-                                    .bg(usage_bg)
-                                    .border_1()
-                                    .border_color(usage_border)
-                                    .font_family(MONO)
-                                    .t_caption()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(usage_color)
-                                    .child(slash_cmd),
-                            )
-                            .child(
-                                div()
-                                    .t_caption()
-                                    .text_color(c(t.text_faint))
-                                    .child("Invoke directly in any chat"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(6.))
-                            .child(
-                                div()
-                                    .size(zpx(6.))
-                                    .rounded_full()
-                                    .bg(c(if enabled { t.accent } else { t.text_faint })),
-                            )
-                            .child(
-                                div()
-                                    .t_caption()
-                                    .text_color(c(if enabled { t.text_muted } else { t.text_faint }))
-                                    .child(if enabled { "Active" } else { "Disabled" }),
-                            ),
-                    ),
-            );
+        let (tldr, when_to_use) = catalog_summary.unwrap_or_default();
+        let has_overview = !tldr.is_empty() || !when_to_use.is_empty();
+        let hero_subtitle = if has_overview {
+            None
+        } else {
+            let cleaned = clean_skill_summary(&description);
+            (!cleaned.is_empty()).then_some(cleaned)
+        };
+        let status_label = if enabled { "Active" } else { "Disabled" };
+        let hero = render_skill_detail_hero(
+            &name,
+            hero_subtitle.as_deref(),
+            usage,
+            usage_color,
+            &author,
+            creator_avatar,
+            &repo,
+            &slash_cmd,
+            status_label,
+            enabled,
+            true,
+            None,
+            t,
+        );
 
-        let doc_section = div()
-            .flex()
-            .flex_col()
-            .gap(zpx(12.))
-            .child(render_detail_doc_header(usage_color, t))
-            .child(
-                div()
-                    .p(zpx(22.))
-                    .rounded(r_lg())
-                    .border_1()
-                    .border_color(c(t.border))
-                    .child(render_skill_instructions(&instructions, t)),
-            );
+        let instructions_open = self.skills.detail_instructions_open.unwrap_or(!has_overview);
+        let instructions_anim = self.recent_skill_instructions_toggle();
+        let instructions_gen = self.skills.detail_instructions_gen;
+        let reduced = self.reduced();
+        let line_count = skill_markdown_body(&instructions).lines().count();
+        let line_hint = (line_count > 0).then_some(line_count);
+        let doc_section = self.render_detail_instructions_section(
+            usage_color,
+            line_hint,
+            instructions_open,
+            instructions_anim,
+            instructions_gen,
+            reduced,
+            render_skill_instructions(&instructions, t).into_any_element(),
+            t,
+            cx,
+        );
 
-        let scroll_body = div()
+        let mut scroll_body = div()
             .id("skill-detail-scroll")
             .track_scroll(&self.skills.modal_scroll)
             .flex_1()
@@ -3618,9 +3443,17 @@ impl KeelWindow {
             .pr(zpx(4.))
             .flex()
             .flex_col()
-            .gap(zpx(22.))
-            .child(hero)
-            .child(doc_section);
+            .gap(zpx(16.))
+            .child(hero);
+        if has_overview {
+            scroll_body = scroll_body.child(render_skill_overview_card(
+                &tldr,
+                &when_to_use,
+                usage_color,
+                t,
+            ));
+        }
+        let scroll_body = scroll_body.child(doc_section);
 
         div()
             .size_full()
@@ -4030,49 +3863,434 @@ fn author_badge_color(author: &str) -> gpui::Hsla {
     gpui::hsla(h, 0.72, 0.68, 1.0)
 }
 
-fn render_detail_doc_header(accent: gpui::Hsla, t: Tokens) -> gpui::Div {
-    let badge_bg = gpui::hsla(accent.h, accent.s, accent.l, 0.12);
-    let badge_border = gpui::hsla(accent.h, accent.s, accent.l, 0.26);
-    div()
-        .w_full()
+impl KeelWindow {
+    #[allow(clippy::too_many_arguments)]
+    fn render_detail_instructions_section(
+        &self,
+        accent: gpui::Hsla,
+        line_count: Option<usize>,
+        open: bool,
+        animating: bool,
+        anim_gen: u64,
+        reduced: bool,
+        body: AnyElement,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let badge_bg = gpui::hsla(accent.h, accent.s, accent.l, 0.12);
+        let badge_border = gpui::hsla(accent.h, accent.s, accent.l, 0.26);
+        let meta = match line_count {
+            Some(n) => format!("SKILL.md · {n} lines"),
+            None => "SKILL.md".to_string(),
+        };
+
+        let resting_angle = if open {
+            0.0
+        } else {
+            -std::f32::consts::FRAC_PI_2
+        };
+        let chevron: AnyElement = if reduced || !animating {
+            Icon::ChevronDown
+                .el(zpx(12.))
+                .text_color(c(t.text_faint))
+                .with_transformation(gpui::Transformation::rotate(gpui::radians(resting_angle)))
+                .into_any_element()
+        } else {
+            Icon::ChevronDown
+                .el(zpx(12.))
+                .text_color(c(t.text_faint))
+                .with_animation(
+                    ElementId::Name(format!("skill-doc-chevron-{anim_gen}").into()),
+                    gpui::Animation::new(crate::motion::BASE)
+                        .with_easing(crate::motion::ease_out_strong),
+                    move |el, delta| {
+                        let closed_fraction = if open { 1.0 - delta } else { delta };
+                        el.with_transformation(gpui::Transformation::rotate(gpui::radians(
+                            -std::f32::consts::FRAC_PI_2 * closed_fraction,
+                        )))
+                    },
+                )
+                .into_any_element()
+        };
+
+        let toggle_row = div()
+            .id("skill-detail-instructions-toggle")
+            .w_full()
+            .px(zpx(16.))
+            .py(zpx(12.))
+            .rounded(r_lg())
+            .bg(c(t.input))
+            .border_1()
+            .border_color(c(t.border))
+            .cursor_pointer()
+            .hover_fade(c(t.hover), None)
+            .active(|s| s.opacity(0.84))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(zpx(12.))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.skills.detail_instructions_open = Some(!open);
+                this.skills.detail_instructions_gen =
+                    this.skills.detail_instructions_gen.wrapping_add(1);
+                this.skills.detail_instructions_at = Some(std::time::Instant::now());
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(10.))
+                    .child(
+                        div()
+                            .size(zpx(24.))
+                            .rounded(r_sm())
+                            .bg(badge_bg)
+                            .border_1()
+                            .border_color(badge_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::ScrollText.el(zpx(13.)).text_color(accent)),
+                    )
+                    .child(
+                        div()
+                            .t_small()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(t.text))
+                            .child("Full instructions"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(8.))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .t_caption()
+                            .text_color(c(t.text_faint))
+                            .child(meta),
+                    )
+                    .child(chevron),
+            );
+
+        let mut section = div().flex().flex_col().gap(zpx(10.)).child(toggle_row);
+        if open {
+            let panel = div()
+                .p(zpx(22.))
+                .rounded(r_lg())
+                .border_1()
+                .border_color(c(t.border))
+                .child(body);
+            let panel_el: AnyElement = if animating {
+                crate::motion::appear(
+                    panel,
+                    ("skill-doc-panel", anim_gen as usize),
+                    crate::motion::BASE,
+                    6.,
+                    reduced,
+                )
+                .into_any_element()
+            } else {
+                panel.into_any_element()
+            };
+            section = section.child(panel_el);
+        }
+        section
+    }
+}
+
+/// Trim LLM routing keyword tails (`Triggers on — ...`) from raw skill descriptions.
+fn clean_skill_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for marker in ["Triggers on —", "Triggers on -", "Triggers on:"] {
+        if let Some(idx) = trimmed.find(marker) {
+            let head = trimmed[..idx].trim();
+            if !head.is_empty() {
+                return head.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_skill_detail_hero(
+    name: &str,
+    subtitle: Option<&str>,
+    category: &str,
+    accent: gpui::Hsla,
+    author: &str,
+    creator_avatar: Option<AnyElement>,
+    repo: &str,
+    slash_cmd: &str,
+    status_label: &str,
+    status_active: bool,
+    status_dot: bool,
+    error: Option<&str>,
+    t: Tokens,
+) -> gpui::Div {
+    let cat_bg = gpui::hsla(accent.h, accent.s, accent.l, 0.12);
+    let cat_border = gpui::hsla(accent.h, accent.s, accent.l, 0.30);
+
+    let mut title_block = div().flex().flex_col().gap(zpx(6.)).child(
+        div()
+            .text_size(zpx(24.))
+            .line_height(zpx(28.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(c(t.text))
+            .child(name.to_string()),
+    );
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        title_block = title_block.child(
+            div()
+                .t_body()
+                .text_color(c(t.text_muted))
+                .child(sub.to_string()),
+        );
+    }
+
+    let status_el = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(zpx(10.))
+        .gap(zpx(6.))
+        .when(status_dot, |d| {
+            d.child(
+                div()
+                    .size(zpx(6.))
+                    .rounded_full()
+                    .bg(c(if status_active {
+                        t.accent
+                    } else {
+                        t.text_faint
+                    })),
+            )
+        })
+        .child(
+            div()
+                .t_caption()
+                .text_color(c(if status_active {
+                    if status_dot { t.text_muted } else { t.accent }
+                } else {
+                    t.text_faint
+                }))
+                .child(status_label.to_string()),
+        );
+
+    div()
+        .p(zpx(20.))
+        .rounded(r_lg())
+        .bg(c(t.input))
+        .border_1()
+        .border_color(c(t.border))
+        .flex()
+        .flex_col()
+        .gap(zpx(14.))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(zpx(8.))
+                .justify_between()
+                .gap(zpx(12.))
+                .flex_wrap()
                 .child(
                     div()
-                        .size(zpx(24.))
-                        .rounded(r_sm())
-                        .bg(badge_bg)
-                        .border_1()
-                        .border_color(badge_border)
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .child(Icon::ScrollText.el(zpx(13.)).text_color(accent)),
+                        .gap(zpx(8.))
+                        .when(!category.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .h(zpx(24.))
+                                    .px(zpx(10.))
+                                    .rounded_full()
+                                    .bg(cat_bg)
+                                    .border_1()
+                                    .border_color(cat_border)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(zpx(5.))
+                                    .child(category_icon(category).el(zpx(11.)).text_color(accent))
+                                    .child(
+                                        div()
+                                            .t_caption()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(accent)
+                                            .child(category.to_string()),
+                                    ),
+                            )
+                        })
+                        .when(!author.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(zpx(6.))
+                                    .children(creator_avatar)
+                                    .child(
+                                        div()
+                                            .t_small()
+                                            .text_color(c(t.text_muted))
+                                            .child(author.to_string()),
+                                    ),
+                            )
+                        }),
+                )
+                .when(!repo.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .font_family(MONO)
+                            .t_caption()
+                            .text_color(c(t.text_faint))
+                            .child(repo.to_string()),
+                    )
+                }),
+        )
+        .child(title_block)
+        .child(
+            div()
+                .px(zpx(12.))
+                .py(zpx(9.))
+                .rounded(r_md())
+                .bg(c(t.window))
+                .border_1()
+                .border_color(c(t.border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(zpx(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(8.))
+                        .child(
+                            div()
+                                .px(zpx(8.))
+                                .py(zpx(2.))
+                                .rounded(r_sm())
+                                .bg(cat_bg)
+                                .border_1()
+                                .border_color(cat_border)
+                                .font_family(MONO)
+                                .t_caption()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(accent)
+                                .child(slash_cmd.to_string()),
+                        )
+                        .child(
+                            div()
+                                .t_caption()
+                                .text_color(c(t.text_faint))
+                                .child("Invoke directly in any chat"),
+                        ),
+                )
+                .child(status_el),
+        )
+        .when_some(error.map(str::to_string), |d, err| {
+            d.child(div().t_small().text_color(c(t.danger)).child(err))
+        })
+}
+
+/// Curated TL;DR and concrete "When to use" guidance above the raw prompt.
+fn render_skill_overview_card(
+    tldr: &str,
+    when_to_use: &[String],
+    accent: gpui::Hsla,
+    t: Tokens,
+) -> gpui::Div {
+    let mut card = div()
+        .p(zpx(20.))
+        .rounded(r_lg())
+        .border_1()
+        .border_color(c(t.border))
+        .flex()
+        .flex_col()
+        .gap(zpx(16.));
+
+    if !tldr.is_empty() {
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(zpx(6.))
+                .child(
+                    div()
+                        .t_small()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child("What it does"),
                 )
                 .child(
                     div()
                         .t_body()
+                        .text_color(c(t.text_muted))
+                        .child(tldr.to_string()),
+                ),
+        );
+    }
+
+    if !tldr.is_empty() && !when_to_use.is_empty() {
+        card = card.child(div().w_full().h(zpx(1.)).bg(c(t.border)).opacity(0.65));
+    }
+
+    if !when_to_use.is_empty() {
+        let mut bullets = div().flex().flex_col().gap(zpx(8.));
+        for item in when_to_use {
+            bullets = bullets.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(zpx(10.))
+                    .child(
+                        div()
+                            .mt(zpx(7.))
+                            .size(zpx(5.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(accent)
+                            .opacity(0.85),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .t_small()
+                            .text_color(c(t.text_muted))
+                            .child(item.clone()),
+                    ),
+            );
+        }
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(zpx(8.))
+                .child(
+                    div()
+                        .t_small()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
-                        .child("Instructions"),
-                ),
-        )
-        .child(div().flex_1().h(zpx(1.)).bg(c(t.border)).opacity(0.65))
-        .child(
-            div()
-                .font_family(MONO)
-                .t_caption()
-                .text_color(c(t.text_faint))
-                .child("SKILL.md"),
-        )
+                        .child("When to use"),
+                )
+                .child(bullets),
+        );
+    }
+
+    card
 }
 
 /// Editorial section header: tinted icon emblem, semibold title, hairline rule, and mono count.
@@ -4489,4 +4707,19 @@ fn render_skill_instructions(text: &str, t: Tokens) -> gpui::Div {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_skill_summary;
+
+    #[test]
+    fn clean_skill_summary_strips_trigger_keyword_tails() {
+        let raw = "Build web animations cleanly. Triggers on — animate, easing, spring, bounce.";
+        assert_eq!(clean_skill_summary(raw), "Build web animations cleanly.");
+        assert_eq!(
+            clean_skill_summary("Plain summary without triggers."),
+            "Plain summary without triggers."
+        );
+    }
 }

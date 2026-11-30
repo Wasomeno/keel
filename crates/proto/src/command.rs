@@ -42,6 +42,12 @@ pub enum UserCommand {
         /// transcript does not draw it as a user message. Absent means shown.
         #[serde(default = "shown_by_default")]
         shown: bool,
+        /// The bot this turn is addressed to, when the composer picked one.
+        /// The visible `@Name` stays in `text`; this id is what routing uses,
+        /// so names with spaces stay unambiguous. Absent means the chat's
+        /// main agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_bot: Option<String>,
     },
     Steer {
         command_id: Uuid,

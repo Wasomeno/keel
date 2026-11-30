@@ -130,6 +130,7 @@ icons! {
     LogoGrok => "logo-grok",
     LogoKeel => "logo-keel",
     LogoCommandCode => "logo-command-code",
+    LogoOpenCode => "logo-opencode",
     LogoCopilot => "logo-copilot",
 }
 
@@ -149,6 +150,7 @@ impl Icon {
             "openai" | "openai-codex" => Icon::LogoOpenAi,
             "github-copilot" => Icon::LogoCopilot,
             "commandcode" => Icon::LogoCommandCode,
+            "opencode" | "opencode-go" => Icon::LogoOpenCode,
             "xai" => Icon::LogoGrok,
             "antigravity" => Icon::LogoAntigravity,
             _ => Icon::Agent,

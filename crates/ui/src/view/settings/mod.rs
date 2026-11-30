@@ -275,6 +275,8 @@ pub(super) struct CatalogSkillRow {
     pub path: String,
     pub source_url: String,
     pub commit: String,
+    pub tldr: String,
+    pub when_to_use: Vec<String>,
     pub installed: bool,
     pub installed_path: Option<String>,
     pub update_available: bool,
@@ -284,6 +286,17 @@ pub(super) struct CatalogSkillRow {
 impl CatalogSkillRow {
     pub(crate) fn parse(v: &serde_json::Value) -> Self {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        let when_to_use = v["when_to_use"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::trim))
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             id: s("id"),
             name: s("name"),
@@ -296,6 +309,8 @@ impl CatalogSkillRow {
             path: s("path"),
             source_url: s("source_url"),
             commit: s("commit"),
+            tldr: s("tldr"),
+            when_to_use,
             installed: v["installed"].as_bool().unwrap_or(false),
             installed_path: v["installed_path"].as_str().map(str::to_string),
             update_available: v["update_available"].as_bool().unwrap_or(false),
@@ -401,6 +416,11 @@ pub(super) struct SkillsPage {
     pub detail_nav_gen: u64,
     pub detail_nav_forward: bool,
     pub detail_nav_at: Option<std::time::Instant>,
+    /// Override for whether the raw `SKILL.md` block is expanded on the open detail page.
+    /// `None` auto-collapses when curated `tldr` / `when_to_use` is present and auto-expands otherwise.
+    pub detail_instructions_open: Option<bool>,
+    pub detail_instructions_gen: u64,
+    pub detail_instructions_at: Option<std::time::Instant>,
     /// Tab switch & filter settle transitions (Emil directional crossfade + subtle rise).
     pub tab_nav_gen: u64,
     pub tab_nav_forward: bool,
@@ -464,6 +484,9 @@ impl Default for SkillsPage {
             detail_nav_gen: 0,
             detail_nav_forward: true,
             detail_nav_at: None,
+            detail_instructions_open: None,
+            detail_instructions_gen: 0,
+            detail_instructions_at: None,
             tab_nav_gen: 0,
             tab_nav_forward: true,
             tab_nav_at: None,

@@ -29,6 +29,7 @@ use gpui::{
     Pixels, Render, SharedString, Styled, TextAlign, TextRun, Window, div, prelude::*, px,
     relative,
 };
+use keel_proto::bots::Bot;
 use keel_theme::{SyntaxPaintMap, Tokens};
 
 use crate::files::{FileKind, FileRef};
@@ -1169,6 +1170,14 @@ pub struct RowContext {
     pub subagent_info: std::rc::Rc<HashMap<String, SubagentInlineInfo>>,
     /// When set, this transcript is a bot 1:1 DM rendered in messaging-app style.
     pub bot_theme: Option<BotChatTheme>,
+    /// Bots that wrote assistant messages in a shared chat, by message id.
+    /// Unlike [`Self::bot_theme`], this styles only those rows.
+    pub bot_messages: std::rc::Rc<std::collections::HashMap<String, BotChatTheme>>,
+    /// The profile's bots, for drawing `@Name` in prose as the same creature
+    /// chip the composer uses. Empty in panels that never render a transcript.
+    pub mention_bots: std::rc::Rc<Vec<Bot>>,
+    /// Resolved custom avatar file paths keyed by bot id.
+    pub bot_avatars: std::rc::Rc<HashMap<String, std::path::PathBuf>>,
 }
 
 /// Visual identity passed into [`RowContext`] when rendering a bot's messaging-app DM.
@@ -1177,6 +1186,7 @@ pub struct BotChatTheme {
     pub id: String,
     pub name: String,
     pub appearance: keel_proto::bots::BotAppearance,
+    pub avatar_path: Option<std::path::PathBuf>,
     pub is_creator: bool,
 }
 
@@ -6411,6 +6421,17 @@ pub fn row_gap(prev: Option<&TranscriptRowItem>, cur: &TranscriptRowItem) -> f32
     }
 }
 
+/// A bot's name header belongs to the first row of its message only. Trace,
+/// reasoning, and answer rows share the message id, so they share one header.
+fn bot_head_for(
+    prev_message: Option<&str>,
+    prev_role: Option<&str>,
+    message: &str,
+    role: &str,
+) -> bool {
+    prev_message != Some(message) || prev_role != Some(role)
+}
+
 pub fn render_row(
     ix: usize,
     item: &TranscriptRowItem,
@@ -6428,24 +6449,22 @@ pub fn render_row(
         current_citations,
         ..rc.clone()
     };
-    let is_hidden_bot_trace = rc.bot_theme.is_some() && is_bot_hidden_trace_block(&item.block);
-    if is_hidden_bot_trace {
+    if is_hidden_bot_trace_row(item, rc) {
         return div()
             .id(ElementId::Name(format!("row-{}", item.row_id()).into()))
             .h(px(0.))
             .into_any_element();
     }
     let gap = row_gap(prev, item);
-    let bot_head = prev.is_none_or(|p| {
-        p.message_id != item.message_id
-            || p.role != item.role
-            || matches!(
-                p.block,
-                TranscriptBlock::ToolGroup { .. }
-                    | TranscriptBlock::TurnSummary { .. }
-                    | TranscriptBlock::Reasoning { .. }
-            )
-    });
+    // One bot name header per message, even when a trace or reasoning row
+    // precedes the answer bubble. Repeating it after every trace looked like
+    // two different bots answered the same turn.
+    let bot_head = bot_head_for(
+        prev.map(|p| p.message_id.as_str()),
+        prev.map(|p| p.role.as_str()),
+        &item.message_id,
+        &item.role,
+    );
     let row = render_row_body_with_head(item, rc, bot_head).pt(zpx(gap));
     // The live header continues the waiting loader's line. Its words already
     // animate via StepSwap; a second row entrance would dim and shift both.
@@ -6577,18 +6596,18 @@ pub fn render_transcript_blocks(
         .into_iter()
         .map(|block| TranscriptRowItem::new(message_id, "assistant", block))
         .collect();
+    let mut prev_visible: Option<&TranscriptRowItem> = None;
     rows.iter()
         .enumerate()
         .map(|(ix, item)| {
-            let prev = ix.checked_sub(1).and_then(|p| rows.get(p));
-            let is_hidden_bot_trace = rc.bot_theme.is_some() && is_bot_hidden_trace_block(&item.block);
-    if is_hidden_bot_trace {
-        return div()
-            .id(ElementId::Name(format!("row-{}", item.row_id()).into()))
-            .h(px(0.))
-            .into_any_element();
-    }
-    let gap = row_gap(prev, item);
+            if is_hidden_bot_trace_row(item, rc) {
+                return div()
+                    .id(ElementId::Name(format!("row-{}", item.row_id()).into()))
+                    .h(px(0.))
+                    .into_any_element();
+            }
+            let gap = row_gap(prev_visible, item);
+            prev_visible = Some(item);
             let item_rc = RowContext {
                 order: rc.order.saturating_add((ix as u64) << 12),
                 ..rc.clone()
@@ -6891,7 +6910,10 @@ fn render_row_body_inner(
         TranscriptBlock::Paragraph { content, spans, .. } => {
             let id = format!("p-{}", item.row_id());
             let mut paragraph = prose(div());
-            if inside_bubble && content.contains('\n') && needs_inline_chips_with(content, spans, &[])
+            let mentions = bot_mention_ranges(content, spans, &rc.mention_bots);
+            if inside_bubble
+                && content.contains('\n')
+                && needs_inline_chips_with(content, spans, &[], &mentions)
             {
                 // The chip renderer wraps words in a flex row, which otherwise
                 // treats a soft newline like any other whitespace.
@@ -7103,9 +7125,55 @@ fn render_row_body_inner(
         return row.min_w_0().child(content_elem);
     }
 
-    // Messaging-app layout when inside a Bot 1:1 DM.
-    if let Some(bot) = &rc.bot_theme {
+    // Messaging-app layout inside a Bot 1:1 DM, and for a bot's own rows in
+    // a shared chat (`@Bot`). Other participants' rows keep the usual layout.
+    let message_bot = (!role_is_user)
+        .then(|| rc.bot_messages.get(&item.message_id))
+        .flatten();
+    let bot = message_bot.or(rc.bot_theme.as_ref());
+    if let Some(bot) = bot {
         let accent = c(bot.appearance.color.accent_rgba());
+        // Only a bot's own message in a shared chat gets a name header; a
+        // DM's single bot is already named by the chat.
+        let mut bot_head_elem: Option<AnyElement> =
+            (message_bot.is_some() && bot_head).then(|| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(crate::creature::render_bot_avatar(
+                        &bot.id,
+                        bot.appearance,
+                        bot.avatar_path.as_deref(),
+                        bot.is_creator,
+                        crate::creature::BotMood::Still,
+                        16.,
+                        rc.clock_epoch,
+                        t,
+                        rc.reduced,
+                    ))
+                    .child(
+                        div()
+                            .t_small()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(accent)
+                            .child(bot.name.clone()),
+                    )
+                    .into_any_element()
+            });
+        let mut with_bot_head = move |content: AnyElement| -> AnyElement {
+            match bot_head_elem.take() {
+                Some(head) => div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(head)
+                    .child(content)
+                    .into_any_element(),
+                None => content,
+            }
+        };
         if role_is_user {
             return row
                 .w_full()
@@ -7127,7 +7195,7 @@ fn render_row_body_inner(
                         .bg(accent)
                         .text_color(gpui::white())
                         .shadow_sm()
-                        .child(content_elem),
+                        .child(with_bot_head(content_elem.into_any_element())),
                 );
         }
         let is_trace_row = matches!(
@@ -7160,7 +7228,7 @@ fn render_row_body_inner(
                         .bg(c(t.surface))
                         .border_1()
                         .border_color(accent.opacity(0.22))
-                        .child(content_elem),
+                        .child(with_bot_head(content_elem.into_any_element())),
                 );
         }
         if !role_is_error && is_trace_row {
@@ -7172,7 +7240,11 @@ fn render_row_body_inner(
                 .flex()
                 .flex_col()
                 .items_start()
-                .child(div().w_full().child(content_elem));
+                .child(
+                    div()
+                        .w_full()
+                        .child(with_bot_head(content_elem.into_any_element())),
+                );
         }
     }
 
@@ -7209,8 +7281,9 @@ fn render_row_body_inner(
         )
 }
 
-/// In Bot DMs, hide coding-agent thinking/tool/trace rows so the chat stays clean like
-/// a messaging app (still keeping completed `create_bot` Hatched cards visible!).
+/// In Bot DMs and for `@Bot` replies in shared chats, hide coding-agent thinking/tool/trace
+/// rows so the chat stays clean like a messaging app (still keeping completed `create_bot`
+/// Hatched cards visible!).
 pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
     match block {
         TranscriptBlock::TurnSummary { .. }
@@ -7222,8 +7295,28 @@ pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
                 t.name == "create_bot" && t.state == "done" && !t.output_tail.trim().is_empty()
             })
         }
+        TranscriptBlock::Interim(inner) => is_bot_hidden_trace_block(inner),
         _ => false,
     }
+}
+
+/// Whether `item` is a hidden bot trace row in either a Bot DM or a shared chat (`@Bot`).
+pub(crate) fn is_hidden_bot_trace_row(item: &TranscriptRowItem, rc: &RowContext) -> bool {
+    is_hidden_bot_trace_parts(
+        &item.role,
+        &item.block,
+        rc.bot_theme.is_some(),
+        rc.bot_messages.contains_key(&item.message_id),
+    )
+}
+
+fn is_hidden_bot_trace_parts(
+    role: &str,
+    block: &TranscriptBlock,
+    has_bot_theme: bool,
+    is_bot_msg: bool,
+) -> bool {
+    role != "user" && (has_bot_theme || is_bot_msg) && is_bot_hidden_trace_block(block)
 }
 
 /// Interactive "Bot Hatched" card rendered in Dr. Keelee's chat whenever `create_bot` completes.
@@ -7254,8 +7347,12 @@ fn render_hatched_bot_card(
         .unwrap_or_default();
 
     let t = rc.tokens;
-    let naked = keel_proto::bots::BotAppearance::naked_default();
-    let accent = c(naked.color.accent_rgba());
+    let bot_entry = rc.mention_bots.iter().find(|b| b.id == bot_id);
+    let appearance = bot_entry
+        .map(|b| b.appearance)
+        .unwrap_or_else(keel_proto::bots::BotAppearance::naked_default);
+    let avatar_path = rc.bot_avatars.get(&bot_id).map(std::path::PathBuf::as_path);
+    let accent = c(appearance.color.accent_rgba());
     let (on_cust, on_open) = (rc.on_action.clone(), rc.on_action.clone());
     let (id_cust, id_open) = (bot_id.clone(), bot_id.clone());
 
@@ -7285,9 +7382,10 @@ fn render_hatched_bot_card(
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(crate::creature::render_creature_avatar(
+                            .child(crate::creature::render_bot_avatar(
                                 &bot_id,
-                                naked,
+                                appearance,
+                                avatar_path,
                                 false,
                                 crate::creature::BotMood::Idle,
                                 64.,
@@ -8959,15 +9057,54 @@ fn file_inline_chip(
         })
 }
 
-/// Whether a paragraph needs the chip layout (links, file paths, or inline citations).
-/// Path-like tokens inside a multi-word code span do not count: inline code
-/// stays one text run unless the whole span is a file path.
-#[cfg(test)]
-fn needs_inline_chips(text: &str, spans: &[InlineSpan]) -> bool {
-    needs_inline_chips_with(text, spans, &[])
+/// Bot mentions to draw as chips in `text`: `@Name` outside code spans and
+/// link labels, and never inside a URL. Ranges include the `@`.
+fn bot_mention_ranges<'a>(
+    text: &str,
+    spans: &[InlineSpan],
+    bots: &'a [Bot],
+) -> Vec<(Range<usize>, &'a Bot)> {
+    if bots.is_empty() || !text.contains('@') {
+        return Vec::new();
+    }
+    keel_proto::bots::mentioned_bots(text, bots)
+        .into_iter()
+        .filter(|(range, _)| {
+            !spans.iter().any(|span| {
+                (span.style.code || span.link.is_some())
+                    && span.range.start < range.end
+                    && range.start < span.range.end
+            }) && !mention_inside_url(text, range.start)
+        })
+        .collect()
 }
 
-fn needs_inline_chips_with(text: &str, spans: &[InlineSpan], cite_ids: &[usize]) -> bool {
+/// `@Name` after `https://x/` is a path segment, not an address.
+fn mention_inside_url(text: &str, at: usize) -> bool {
+    let token_start = text[..at]
+        .rfind(char::is_whitespace)
+        .map_or(0, |ix| ix + 1);
+    text[token_start..at].contains("://")
+}
+
+/// Whether a paragraph needs the chip layout (links, file paths, inline
+/// citations, or bot mentions). Path-like tokens inside a multi-word code span
+/// do not count: inline code stays one text run unless the whole span is a
+/// file path.
+#[cfg(test)]
+fn needs_inline_chips(text: &str, spans: &[InlineSpan]) -> bool {
+    needs_inline_chips_with(text, spans, &[], &[])
+}
+
+fn needs_inline_chips_with(
+    text: &str,
+    spans: &[InlineSpan],
+    cite_ids: &[usize],
+    mentions: &[(Range<usize>, &Bot)],
+) -> bool {
+    if !mentions.is_empty() {
+        return true;
+    }
     if spans.iter().any(|s| s.link.is_some()) {
         return true;
     }
@@ -9007,6 +9144,59 @@ fn needs_inline_chips_with(text: &str, spans: &[InlineSpan], cite_ids: &[usize])
         }
     }
     false
+}
+
+/// A typed `@Name` as an inline pill: the bot's mini creature and its name in
+/// the bot's accent. The name is a flow run, so Cmd-C keeps the mention in the
+/// sentence; the avatar is decoration and is not copied.
+fn bot_mention_chip(
+    id: &str,
+    bot: &Bot,
+    t: Tokens,
+    max_w: gpui::Pixels,
+    rc: &RowContext,
+    runs: &FlowRuns,
+) -> AnyElement {
+    let accent = c(bot.appearance.color.accent_rgba());
+    let name = flow_text(format!("@{}", bot.name.trim()), true, runs);
+    div()
+        .id(ElementId::Name(format!("bot-mention-{id}").into()))
+        .flex_none()
+        .h(zpx(20.))
+        .max_w(max_w)
+        .pl(zpx(2.))
+        .pr(zpx(6.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(zpx(3.))
+        .rounded(RADIUS_SM)
+        .bg(accent.opacity(0.10))
+        .border_1()
+        .border_color(accent.opacity(0.28))
+        .child(crate::creature::render_bot_avatar(
+            &bot.id,
+            bot.appearance,
+            rc.bot_avatars.get(&bot.id).map(std::path::PathBuf::as_path),
+            bot.is_creator(),
+            crate::creature::BotMood::Still,
+            15.,
+            rc.clock_epoch,
+            t,
+            rc.reduced,
+        ))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(zpx(13.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .child(name),
+        )
+        .into_any_element()
 }
 
 /// Pixel cap for an inline file chip. `bubble_max_w` is already window
@@ -9099,8 +9289,9 @@ fn inline_text(
     let chip_max = inline_chip_max_w(rc);
     let cite_ctx = rc.current_citations.as_ref();
     let cite_ids: Vec<usize> = cite_ctx.map(|(_, c)| c.ids()).unwrap_or_default();
+    let mentions = bot_mention_ranges(text, spans, &rc.mention_bots);
 
-    if !needs_inline_chips_with(text, spans, &cite_ids) {
+    if !needs_inline_chips_with(text, spans, &cite_ids, &mentions) {
         let key = format!("sel-{id}");
         if spans.is_empty() {
             return selectable(
@@ -9143,12 +9334,45 @@ fn inline_text(
         ));
     }
 
+    // Split the styled slices again at bot mentions, so each `@Name` paints
+    // as one chip and the words around it keep their markdown styling.
+    let mut pieces: Vec<(Range<usize>, crate::markdown::InlineStyle, Option<String>, Option<&Bot>)> =
+        Vec::new();
+    for (range, style, link) in slices {
+        if range.start >= range.end {
+            continue;
+        }
+        let mut cursor = range.start;
+        for (mention, bot) in mentions.iter().filter(|(mention, _)| {
+            mention.start >= range.start && mention.end <= range.end
+        }) {
+            if mention.start > cursor {
+                pieces.push((cursor..mention.start, style, link.clone(), None));
+            }
+            pieces.push((mention.clone(), style, None, Some(*bot)));
+            cursor = mention.end;
+        }
+        if cursor < range.end {
+            pieces.push((cursor..range.end, style, link, None));
+        }
+    }
+
     let runs: FlowRuns = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let mut elements: Vec<AnyElement> = Vec::new();
     let mut item_ix = 0;
     let mut hug_next = false;
     let mut prev_is_marker = false;
-    for (range, style, link) in slices {
+    for (range, style, link, bot) in pieces {
+        if let Some(bot) = bot {
+            elements.push(
+                bot_mention_chip(&format!("{id}-{item_ix}"), bot, t, chip_max, rc, &runs)
+                    .into_any_element(),
+            );
+            item_ix += 1;
+            hug_next = true;
+            prev_is_marker = false;
+            continue;
+        }
         if let Some(url) = link {
             let label = &text[range];
             if url.starts_with("file://") || looks_like_file_path(&url, true).is_some() {
@@ -10439,6 +10663,91 @@ mod tests {
         let mut transcript = TranscriptState::new(false);
         transcript.opened_at = std::time::Instant::now() - std::time::Duration::from_secs(5);
         transcript
+    }
+
+    fn mention_bot(id: &str, name: &str) -> Bot {
+        Bot {
+            id: id.to_string(),
+            builtin: false,
+            name: name.to_string(),
+            tagline: String::new(),
+            system_prompt: String::new(),
+            anti_jobs: Vec::new(),
+            chat_id: None,
+            appearance: keel_proto::bots::BotAppearance::naked_default(),
+            avatar: None,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn bot_mentions_become_chips_only_in_prose() {
+        let scalpel = mention_bot("scalpel", "Scalpel");
+        let bots = [scalpel];
+        let text = "`@Scalpel` then @Scalpel";
+        let spans = vec![InlineSpan {
+            range: 0..10,
+            style: crate::markdown::InlineStyle {
+                code: true,
+                ..Default::default()
+            },
+            link: None,
+        }];
+        let mentions = bot_mention_ranges(text, &spans, &bots);
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0].0, 16..24);
+        assert_eq!(&text[mentions[0].0.clone()], "@Scalpel");
+        assert!(needs_inline_chips_with(text, &spans, &[], &mentions));
+
+        assert!(bot_mention_ranges("`@Scalpel`", &spans[..1], &bots).is_empty());
+        assert!(bot_mention_ranges("see https://x.com/@Scalpel", &[], &bots).is_empty());
+        let linked = [InlineSpan {
+            range: 0..8,
+            style: Default::default(),
+            link: Some("https://example.com".into()),
+        }];
+        assert!(bot_mention_ranges("@Scalpel", &linked, &bots).is_empty());
+    }
+
+    #[test]
+    fn a_bot_message_draws_one_header_across_trace_and_answer_rows() {
+        assert!(bot_head_for(None, None, "m1", "assistant"));
+        assert!(!bot_head_for(Some("m1"), Some("assistant"), "m1", "assistant"));
+        assert!(bot_head_for(Some("m0"), Some("assistant"), "m1", "assistant"));
+        assert!(bot_head_for(Some("m1"), Some("user"), "m1", "assistant"));
+    }
+
+    #[test]
+    fn shared_chat_bot_hides_trace_and_interim_rows_while_keeping_main_agent_traces() {
+        let summary = TranscriptBlock::TurnSummary {
+            id: "m1#worked".into(),
+            label: "1 step completed · View trace".into(),
+            failed: false,
+            expanded: false,
+            live: false,
+        };
+        let reasoning = TranscriptBlock::Reasoning {
+            id: "m1#reasoning".into(),
+            content: "The user is greeting or pinging @Scalpel.".into(),
+            expanded: false,
+        };
+        let interim_reasoning = TranscriptBlock::Interim(Box::new(reasoning.clone()));
+        let reply = TranscriptBlock::UserMessage {
+            id: "m1#bot-bubble-0".into(),
+            text: String::new(),
+            blocks: vec![para("m1#0", "Yo. What do you want cut?")],
+        };
+
+        // Shared chat (`has_bot_theme = false`) with a tagged bot message (`is_bot_msg = true`):
+        assert!(is_hidden_bot_trace_parts("assistant", &summary, false, true));
+        assert!(is_hidden_bot_trace_parts("assistant", &reasoning, false, true));
+        assert!(is_hidden_bot_trace_parts("assistant", &interim_reasoning, false, true));
+        assert!(!is_hidden_bot_trace_parts("assistant", &reply, false, true));
+        assert!(!is_hidden_bot_trace_parts("user", &summary, false, true));
+
+        // Main agent turn in the same shared chat (`is_bot_msg = false`) keeps its traces visible:
+        assert!(!is_hidden_bot_trace_parts("assistant", &summary, false, false));
+        assert!(!is_hidden_bot_trace_parts("assistant", &reasoning, false, false));
     }
 
     #[test]

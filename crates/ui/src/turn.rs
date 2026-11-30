@@ -223,7 +223,7 @@ pub fn apply_message_frame(
     if Some(parts.len() as u64) != frame.get("parts_len").and_then(Value::as_u64) {
         return None;
     }
-    for key in ["id", "role", "created_at", "attachments"] {
+    for key in ["id", "role", "bot_id", "created_at", "attachments"] {
         if let Some(value) = frame.get(key) {
             view[key] = value.clone();
         }

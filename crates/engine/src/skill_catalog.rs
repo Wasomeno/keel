@@ -24,7 +24,9 @@ pub const BUNDLED_INDEX_JSON: &str = include_str!("../../../assets/skills.json")
 const CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 const INDEX_TIMEOUT: Duration = Duration::from_secs(8);
 const README_TIMEOUT: Duration = Duration::from_secs(8);
-const TARBALL_TIMEOUT: Duration = Duration::from_secs(25);
+const TARBALL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TARBALL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const TARBALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_README_BYTES: usize = 512 * 1024;
 const MAX_TARBALL_BYTES: u64 = 30 * 1024 * 1024;
@@ -67,6 +69,10 @@ pub struct CatalogEntry {
     pub source_url: String,
     #[serde(default)]
     pub commit: String,
+    #[serde(default)]
+    pub tldr: String,
+    #[serde(default)]
+    pub when_to_use: Vec<String>,
 }
 
 impl CatalogEntry {
@@ -94,6 +100,8 @@ pub struct CatalogSkillView {
     pub path: String,
     pub source_url: String,
     pub commit: String,
+    pub tldr: String,
+    pub when_to_use: Vec<String>,
     pub installed: bool,
     pub installed_path: Option<String>,
     pub update_available: bool,
@@ -329,6 +337,8 @@ fn build_views(
                 path: entry.path,
                 source_url,
                 commit: entry.commit,
+                tldr: entry.tldr,
+                when_to_use: entry.when_to_use,
                 installed,
                 installed_path,
                 update_available,
@@ -569,26 +579,7 @@ fn install_in_workdir(
 ) -> Result<(), String> {
     let tarball_url = format!("https://codeload.github.com/{}/tar.gz/{}", entry.repo, git_ref);
     let archive_path = work_dir.join("repo.tar.gz");
-
-    let resp = ureq::get(&tarball_url)
-        .set("User-Agent", "Keel")
-        .timeout(TARBALL_TIMEOUT)
-        .call()
-        .map_err(|err| match err {
-            ureq::Error::Status(404, _) => {
-                format!("Repository or branch not found ({}@{git_ref}).", entry.repo)
-            }
-            ureq::Error::Status(code, _) => format!("GitHub returned HTTP {code}."),
-            ureq::Error::Transport(e) => format!("Couldn't download skill archive: {e}"),
-        })?;
-
-    let mut file = fs::File::create(&archive_path).map_err(|err| err.to_string())?;
-    let written = std::io::copy(&mut resp.into_reader().take(MAX_TARBALL_BYTES + 1), &mut file)
-        .map_err(|err| format!("Download failed: {err}"))?;
-    drop(file);
-    if written > MAX_TARBALL_BYTES {
-        return Err("Skill repository archive exceeds the 30 MB safety limit.".into());
-    }
+    download_tarball(&tarball_url, &entry.repo, git_ref, &archive_path)?;
 
     // List and validate archive entries before extracting.
     let list_out = Command::new("tar")
@@ -657,6 +648,66 @@ fn install_in_workdir(
     Ok(())
 }
 
+fn format_tarball_transport_error(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "Timed out downloading skill from GitHub. Check your connection and try again.".into()
+    } else {
+        "Couldn't download skill archive from GitHub. Check your connection and try again.".into()
+    }
+}
+
+fn download_tarball(
+    tarball_url: &str,
+    repo: &str,
+    git_ref: &str,
+    archive_path: &Path,
+) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(TARBALL_CONNECT_TIMEOUT)
+        .timeout_read(TARBALL_READ_TIMEOUT)
+        .timeout(TARBALL_TIMEOUT)
+        .build();
+
+    let mut last_transport_err: Option<String> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            let _ = fs::remove_file(archive_path);
+        }
+        let resp = match agent.get(tarball_url).set("User-Agent", "Keel").call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(404, _)) => {
+                return Err(format!("Repository or branch not found ({repo}@{git_ref})."));
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("GitHub returned HTTP {code}."));
+            }
+            Err(ureq::Error::Transport(err)) => {
+                last_transport_err = Some(err.to_string());
+                continue;
+            }
+        };
+
+        let mut file = fs::File::create(archive_path).map_err(|err| err.to_string())?;
+        match std::io::copy(&mut resp.into_reader().take(MAX_TARBALL_BYTES + 1), &mut file) {
+            Ok(written) => {
+                drop(file);
+                if written > MAX_TARBALL_BYTES {
+                    return Err("Skill repository archive exceeds the 30 MB safety limit.".into());
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                last_transport_err = Some(err.to_string());
+            }
+        }
+    }
+
+    Err(format_tarball_transport_error(
+        last_transport_err.as_deref().unwrap_or_default(),
+    ))
+}
+
 fn write_agent_skill_lock(
     agent: &Path,
     skill_name: &str,
@@ -701,10 +752,39 @@ mod tests {
             assert!(!skill.id.is_empty());
             assert!(!skill.name.is_empty());
             assert!(!skill.description.is_empty());
+            assert!(!skill.tldr.trim().is_empty(), "missing tldr for {}", skill.id);
+            assert!(
+                !skill.tldr.contains('`'),
+                "tldr for {} should not contain literal markdown backticks",
+                skill.id
+            );
+            assert!(
+                !skill.when_to_use.is_empty(),
+                "missing when_to_use for {}",
+                skill.id
+            );
+            for item in &skill.when_to_use {
+                assert!(
+                    !item.contains('`'),
+                    "when_to_use for {} should not contain literal markdown backticks",
+                    skill.id
+                );
+            }
             validate_repo(&skill.repo).expect("valid repo");
             validate_git_ref(skill.git_ref()).expect("valid ref");
             validate_subpath(&skill.path).expect("valid path");
         }
+    }
+
+    #[test]
+    fn tarball_transport_errors_are_friendly() {
+        assert!(
+            format_tarball_transport_error("https://codeload.github.com/...: Network Error: timed out reading response")
+                .contains("Timed out downloading skill from GitHub")
+        );
+        assert!(
+            !format_tarball_transport_error("dns failed").contains("codeload.github.com")
+        );
     }
 
     #[test]

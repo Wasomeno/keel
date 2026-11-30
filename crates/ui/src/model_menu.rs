@@ -39,6 +39,8 @@ const FAMILIES: &[(&str, &[&str])] = &[
     ("Qwen", &["qwen", "qwq"]),
     ("Kimi", &["kimi", "moonshot"]),
     ("GLM", &["glm"]),
+    ("MiniMax", &["minimax"]),
+    ("Nemotron", &["nemotron"]),
 ];
 
 pub const OTHER: &str = "Other";
@@ -360,6 +362,8 @@ const MAKERS: &[(&str, &str)] = &[
     ("Qwen", "Alibaba"),
     ("Kimi", "Moonshot"),
     ("GLM", "Z.ai"),
+    ("MiniMax", "MiniMax"),
+    ("Nemotron", "NVIDIA"),
 ];
 
 /// The provider a model is listed under: the segment before its base ID
@@ -386,6 +390,16 @@ pub fn provider(id: &str, name: &str) -> String {
         .find(|(f, _)| *f == fam)
         .map_or(OTHER, |(_, p)| p)
         .to_string()
+}
+
+/// The account provider label for `id`/`name`, or `None` when unknown (`Other`)
+/// or when no model is selected.
+pub fn display_provider(id: &str, name: &str) -> Option<String> {
+    if id.is_empty() {
+        return None;
+    }
+    let prov = provider(id, name);
+    (prov != OTHER).then_some(prov)
 }
 
 /// A dated snapshot: the ID ends in a date (`-20250514`, `@20250514`,
@@ -739,6 +753,8 @@ mod tests {
         assert_eq!(family("xai/grok-4", "Grok 4"), "Grok");
         assert_eq!(family("fable-1", "Fable"), "Fable");
         assert_eq!(family("x/claude-3-7-something", "Claude 3.7"), "Claude");
+        assert_eq!(family("minimax/minimax-m3.1-flash", "MiniMax M3.1 Flash"), "MiniMax");
+        assert_eq!(family("nvidia/nemotron-3.5-super", "Nemotron 3.5 Super"), "Nemotron");
         assert_eq!(family("acme/frobnicator-2", "Frobnicator"), OTHER);
     }
 
@@ -885,6 +901,16 @@ mod tests {
         assert_eq!(provider("gemini-2.5-flash", ""), "Google");
         assert_eq!(provider("grok-code-fast-1", ""), "xAI");
         assert_eq!(provider("frobnicator", "Frobnicator"), OTHER);
+        assert_eq!(
+            display_provider("neuralwatt/deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017"),
+            Some("NeuralWatt".to_string())
+        );
+        assert_eq!(
+            display_provider("xai/grok-4.7", "Grok 4.7"),
+            Some("xAI".to_string())
+        );
+        assert_eq!(display_provider("frobnicator", "Frobnicator"), None);
+        assert_eq!(display_provider("", "default"), None);
     }
 
     #[test]

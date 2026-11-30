@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::Stream;
 use futures::stream;
-use keel_proto::{AgentEvent, HarnessId};
+use keel_proto::{AgentEvent, HarnessId, PermissionMode};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
@@ -46,6 +46,7 @@ pub struct MockProcessInfo {
 pub struct MockHarness {
     mode: Mode,
     steps: Mutex<Vec<Step>>,
+    bot_steps: Arc<Mutex<HashMap<String, Vec<Step>>>>,
     observed: Arc<Mutex<Vec<ControlMsg>>>,
     runs: Arc<AtomicUsize>,
     initial: Arc<Mutex<String>>,
@@ -53,6 +54,16 @@ pub struct MockHarness {
     resume: Arc<Mutex<Option<String>>>,
     plan_mode: Arc<std::sync::atomic::AtomicBool>,
     scratch: Arc<std::sync::atomic::AtomicBool>,
+    allow_external_paths: Arc<std::sync::atomic::AtomicBool>,
+    permission: Arc<Mutex<PermissionMode>>,
+    permission_modes: &'static [PermissionMode],
+    cwd: Arc<Mutex<PathBuf>>,
+    chat_context: Arc<Mutex<Option<String>>>,
+    available_bots: Arc<Mutex<Option<String>>>,
+    main_available_bots: Arc<Mutex<Option<String>>>,
+    model: Arc<Mutex<String>>,
+    reasoning: Arc<Mutex<Option<String>>>,
+    bot: Arc<Mutex<Option<String>>>,
     processes: Arc<Mutex<HashMap<String, MockProcessInfo>>>,
     next_process_id: Arc<AtomicUsize>,
     process_spawns: Arc<AtomicUsize>,
@@ -106,6 +117,62 @@ impl MockHarness {
         self.scratch.load(Ordering::Relaxed)
     }
 
+    /// Whether the latest `run` allowed explicit external paths (Bot DM mode).
+    pub fn allow_external_paths(&self) -> bool {
+        self.allow_external_paths.load(Ordering::Relaxed)
+    }
+
+    pub fn permission(&self) -> PermissionMode {
+        *self.permission.lock().expect("permission")
+    }
+
+    pub fn cwd(&self) -> PathBuf {
+        self.cwd.lock().expect("cwd").clone()
+    }
+
+    pub fn chat_context(&self) -> Option<String> {
+        self.chat_context.lock().expect("context").clone()
+    }
+
+    pub fn bot(&self) -> Option<String> {
+        self.bot.lock().expect("bot").clone()
+    }
+
+    pub fn model(&self) -> String {
+        self.model.lock().expect("model").clone()
+    }
+
+    pub fn reasoning(&self) -> Option<String> {
+        self.reasoning.lock().expect("reasoning").clone()
+    }
+
+    pub fn available_bots(&self) -> Option<String> {
+        self.available_bots.lock().expect("available bots").clone()
+    }
+
+    /// The roster from the latest main-agent turn (not a tagged bot turn).
+    pub fn main_available_bots(&self) -> Option<String> {
+        self.main_available_bots
+            .lock()
+            .expect("main available bots")
+            .clone()
+    }
+
+    /// Give a bot its own script. The default `steps` answer everything else.
+    pub fn with_bot_script(self, bot_id: &str, steps: Vec<Step>) -> Self {
+        self.bot_steps
+            .lock()
+            .expect("bot steps")
+            .insert(bot_id.to_string(), steps);
+        self
+    }
+
+    /// Advertise every permission mode, for tests of the engine's routing.
+    pub fn with_all_permissions(mut self) -> Self {
+        self.permission_modes = &PermissionMode::ALL;
+        self
+    }
+
     pub fn process_spawns(&self) -> usize {
         self.process_spawns.load(Ordering::Relaxed)
     }
@@ -129,6 +196,7 @@ impl MockHarness {
         Self {
             mode,
             steps: Mutex::new(steps),
+            bot_steps: Arc::new(Mutex::new(HashMap::new())),
             observed: Arc::new(Mutex::new(Vec::new())),
             runs: Arc::new(AtomicUsize::new(0)),
             initial: Arc::new(Mutex::new(String::new())),
@@ -136,6 +204,16 @@ impl MockHarness {
             resume: Arc::new(Mutex::new(None)),
             plan_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scratch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            allow_external_paths: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            permission: Arc::new(Mutex::new(PermissionMode::Ask)),
+            permission_modes: &[PermissionMode::Ask],
+            cwd: Arc::new(Mutex::new(PathBuf::new())),
+            chat_context: Arc::new(Mutex::new(None)),
+            available_bots: Arc::new(Mutex::new(None)),
+            main_available_bots: Arc::new(Mutex::new(None)),
+            model: Arc::new(Mutex::new(String::new())),
+            reasoning: Arc::new(Mutex::new(None)),
+            bot: Arc::new(Mutex::new(None)),
             processes: Arc::new(Mutex::new(HashMap::new())),
             next_process_id: Arc::new(AtomicUsize::new(1)),
             process_spawns: Arc::new(AtomicUsize::new(0)),
@@ -167,6 +245,10 @@ impl Harness for MockHarness {
 
     fn deterministic_turn_end(&self) -> bool {
         true
+    }
+
+    fn permission_modes(&self) -> &'static [PermissionMode] {
+        self.permission_modes
     }
 
     fn evict_chat(&self, chat_id: &str) {
@@ -241,6 +323,22 @@ impl Harness for MockHarness {
         *self.initial.lock().expect("initial") = spec.initial_text;
         self.plan_mode.store(spec.plan_mode, Ordering::Relaxed);
         self.scratch.store(spec.scratch, Ordering::Relaxed);
+        self.allow_external_paths
+            .store(spec.allow_external_paths, Ordering::Relaxed);
+        *self.permission.lock().expect("permission") = spec.permission;
+        *self.cwd.lock().expect("cwd") = spec.cwd.clone();
+        *self.chat_context.lock().expect("context") = spec.chat_context.clone();
+        *self.available_bots.lock().expect("available bots") = spec.available_bots.clone();
+        if spec.bot.is_none() {
+            *self
+                .main_available_bots
+                .lock()
+                .expect("main available bots") = spec.available_bots.clone();
+        }
+        *self.model.lock().expect("model") = spec.model.0.clone();
+        *self.reasoning.lock().expect("reasoning") =
+            spec.reasoning.as_ref().map(|level| level.0.clone());
+        *self.bot.lock().expect("bot") = spec.bot.as_ref().map(|bot| bot.id.clone());
         self.runs.fetch_add(1, Ordering::Relaxed);
         let observed = Arc::clone(&self.observed);
         let plan_mode = spec.plan_mode;
@@ -249,7 +347,13 @@ impl Harness for MockHarness {
                 Mode::Echo => Box::pin(echo_stream(controls.inbound, observed)),
                 Mode::Silent => Box::pin(silent_stream(controls.inbound, observed)),
                 Mode::Script => {
-                    let steps = self.steps.lock().expect("steps").clone();
+                    let bot_steps = spec
+                        .bot
+                        .as_ref()
+                        .and_then(|bot| self.bot_steps.lock().expect("bot steps").get(&bot.id).cloned());
+                    let steps = bot_steps.unwrap_or_else(|| {
+                        self.steps.lock().expect("steps").clone()
+                    });
                     Box::pin(script_stream(steps, controls.inbound, observed, plan_mode))
                 }
             };
@@ -376,6 +480,8 @@ mod tests {
             reasoning: None,
             resume: None,
             initial_text: "hi".to_string(),
+            chat_context: None,
+            available_bots: None,
             attachments: Vec::new(),
             report_session: None,
             data_dir: None,
@@ -390,6 +496,7 @@ mod tests {
             keep_cache_warm: true,
             idle_eviction_timeout_secs: None,
             scratch: false,
+            allow_external_paths: false,
             bot: None,
             bot_creator: false,
         }

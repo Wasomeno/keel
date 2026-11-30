@@ -322,6 +322,9 @@ pub struct Bot {
     pub chat_id: Option<String>,
     #[serde(default)]
     pub appearance: BotAppearance,
+    /// Optional custom avatar filename under `{data_dir}/bots/{id}/avatar/` (PNG/JPEG/WebP/GIF).
+    #[serde(default)]
+    pub avatar: Option<String>,
     #[serde(default)]
     pub created_at: u64,
 }
@@ -346,6 +349,7 @@ impl Bot {
             ],
             chat_id: None,
             appearance: BotAppearance::dr_keelee_default(),
+            avatar: None,
             created_at: 0,
         }
     }
@@ -442,6 +446,152 @@ impl BotsStore {
     }
 }
 
+/// The first bot explicitly addressed by `@Name` in `text`.
+///
+/// Matching is case-insensitive, requires an `@` boundary before the name and
+/// a word boundary after it, and prefers the longest name at that position
+/// (`@Code Scout` beats a bot called `Code`). Mentions inside Markdown code
+/// spans or fenced blocks are ignored, so backticked examples do not route a
+/// turn.
+pub fn mentioned_bot<'a, I>(text: &str, bots: I) -> Option<&'a Bot>
+where
+    I: IntoIterator<Item = &'a Bot>,
+{
+    mentioned_bots(text, bots)
+        .into_iter()
+        .next()
+        .map(|(_, bot)| bot)
+}
+
+/// Every bot explicitly addressed by `@Name` in `text`, in text order.
+///
+/// Each entry carries the byte range of the mention (including its `@`) so a
+/// transcript can draw a chip over exactly that slice. Matching follows
+/// [`mentioned_bot`]: case-insensitive, boundary-checked, longest name first,
+/// and blind to Markdown code.
+pub fn mentioned_bots<'a, I>(text: &str, bots: I) -> Vec<(std::ops::Range<usize>, &'a Bot)>
+where
+    I: IntoIterator<Item = &'a Bot>,
+{
+    let bots: Vec<&Bot> = bots
+        .into_iter()
+        .filter(|bot| !bot.name.trim().is_empty())
+        .collect();
+    if bots.is_empty() || !text.contains('@') {
+        return Vec::new();
+    }
+    let code = code_ranges(text);
+    let mut found = Vec::new();
+    let mut covered_until = 0;
+    for (at, _) in text.char_indices().filter(|(_, ch)| *ch == '@') {
+        if at < covered_until || code.iter().any(|range| range.contains(&at)) {
+            continue;
+        }
+        if let Some(prev) = text[..at].chars().next_back()
+            && (prev.is_alphanumeric() || prev == '_' || prev == '@')
+        {
+            continue;
+        }
+        let after = at + 1;
+        let mut best: Option<(&Bot, usize)> = None;
+        for bot in &bots {
+            let name = bot.name.trim();
+            let Some(candidate) = text.get(after..after + name.len()) else {
+                continue;
+            };
+            if !candidate.to_lowercase().eq(&name.to_lowercase()) {
+                continue;
+            }
+            let end = after + name.len();
+            let boundary = text[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_');
+            if boundary && best.is_none_or(|(b, _)| b.name.trim().len() < name.len()) {
+                best = Some((bot, end));
+            }
+        }
+        if let Some((bot, end)) = best {
+            found.push((at..end, bot));
+            covered_until = end;
+        }
+    }
+    found
+}
+
+/// Byte ranges covered by fenced code blocks and inline code spans.
+fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    let mut line_start = true;
+    while i < text.len() {
+        if line_start {
+            let line_end = text[i..]
+                .find('\n')
+                .map(|n| i + n)
+                .unwrap_or(text.len());
+            let trimmed = text[i..line_end].trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let marker = &trimmed[..3];
+                let mut j = line_end;
+                if j < text.len() {
+                    j += 1;
+                }
+                let mut end = text.len();
+                while j < text.len() {
+                    let next = text[j..]
+                        .find('\n')
+                        .map(|n| j + n)
+                        .unwrap_or(text.len());
+                    if text[j..next].trim_start().starts_with(marker) {
+                        end = next;
+                        break;
+                    }
+                    j = next;
+                    if j < text.len() {
+                        j += 1;
+                    }
+                }
+                ranges.push(i..end);
+                i = end;
+                if i < text.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                line_start = true;
+                continue;
+            }
+            line_start = false;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if ch == '`' {
+            let run = text[i..].chars().take_while(|ch| *ch == '`').count();
+            let marker_end = i + run;
+            let marker = &text[i..marker_end];
+            let mut j = marker_end;
+            let mut end = text.len();
+            while j < text.len() {
+                if text[j..].starts_with(marker) {
+                    end = j + marker.len();
+                    break;
+                }
+                j += text[j..].chars().next().map_or(1, char::len_utf8);
+            }
+            ranges.push(i..end);
+            i = end;
+            line_start = i > 0 && bytes[i - 1] == b'\n';
+            continue;
+        }
+        if ch == '\n' {
+            line_start = true;
+        }
+        i += ch.len_utf8();
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +627,80 @@ mod tests {
         assert_eq!(store.bots[0].id, DR_KEELEE_ID);
         assert_eq!(store.bots[1].id, "scout");
         assert_eq!(store.bots[1].appearance, BotAppearance::naked_default());
+    }
+
+    fn named(id: &str, name: &str) -> Bot {
+        Bot {
+            id: id.to_string(),
+            builtin: false,
+            name: name.to_string(),
+            tagline: String::new(),
+            system_prompt: String::new(),
+            anti_jobs: Vec::new(),
+            chat_id: None,
+            appearance: BotAppearance::naked_default(),
+            avatar: None,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn mentions_match_case_and_the_longest_name() {
+        let code = named("code", "Code");
+        let scout = named("scout", "Code Scout");
+        let rivet = named("rivet", "Rivet");
+        let bots = [&code, &scout, &rivet];
+
+        assert_eq!(
+            mentioned_bot("yo @rivet hi", bots).map(|bot| bot.id.as_str()),
+            Some("rivet")
+        );
+        assert_eq!(
+            mentioned_bot("@Code Scout!", bots).map(|bot| bot.id.as_str()),
+            Some("scout")
+        );
+        assert_eq!(
+            mentioned_bot("please ping @RIVET.", bots).map(|bot| bot.id.as_str()),
+            Some("rivet")
+        );
+        assert_eq!(mentioned_bot("email foo@Rivet", bots), None);
+        assert_eq!(mentioned_bot("@Rivetx", bots), None);
+        assert_eq!(mentioned_bot("@Scout", bots), None);
+    }
+
+    #[test]
+    fn mentions_list_every_name_with_its_range() {
+        let rivet = named("rivet", "Rivet");
+        let scout = named("scout", "Code Scout");
+        let bots = [&rivet, &scout];
+
+        let text = "ask @rivet, then @Code Scout and @Rivet again";
+        let found = mentioned_bots(text, bots);
+        let ids: Vec<_> = found.iter().map(|(_, bot)| bot.id.as_str()).collect();
+        assert_eq!(ids, ["rivet", "scout", "rivet"]);
+        assert_eq!(&text[found[0].0.clone()], "@rivet");
+        assert_eq!(&text[found[1].0.clone()], "@Code Scout");
+        assert_eq!(&text[found[2].0.clone()], "@Rivet");
+
+        assert!(mentioned_bots("`@Rivet` and @Rivet", bots).len() == 1);
+        assert!(mentioned_bots("email foo@Rivet", bots).is_empty());
+    }
+
+    #[test]
+    fn mentions_inside_code_are_ignored() {
+        let rivet = named("rivet", "Rivet");
+        let scout = named("scout", "Code Scout");
+        let bots = [&rivet, &scout];
+
+        assert_eq!(mentioned_bot("`@Rivet` is an example", bots), None);
+        assert_eq!(
+            mentioned_bot("```text\n@Rivet\n```\nnow @Rivet", bots).map(|b| b.id.as_str()),
+            Some("rivet")
+        );
+        assert_eq!(
+            mentioned_bot("`@Rivet` then @Code Scout", bots).map(|b| b.id.as_str()),
+            Some("scout")
+        );
+        assert_eq!(mentioned_bot("`unclosed @Rivet", bots), None);
     }
 }

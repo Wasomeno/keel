@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     AnimationExt as _, AnyElement, ClickEvent, Context, ElementId, Entity, IntoElement,
-    ScrollHandle, Window, div, prelude::*, px, relative,
+    ScrollHandle, SpringAnimation, SpringConfig, Window, div, prelude::*, px, relative,
 };
 use gpui_base::input::InputState;
-use keel_proto::DisplayStatus;
+use keel_proto::{ChatStatus, DisplayStatus};
 use keel_proto::bots::{
     self, Bot, BotAppearance, BotAttire, BotColor, BotEyes, BotHair, BotMustache, BotSize,
     BotsStore, DR_KEELEE_ID,
@@ -18,12 +18,14 @@ use keel_theme::Tokens;
 
 use super::sidebar::{filled_button, text_button};
 use super::{KeelWindow, drag_region, icon_button, menu_action, menu_separator, sidebar_menu_at};
-use crate::creature::{BotMood, random_appearance, render_creature_avatar, render_creature_stage};
+use crate::creature::{
+    BotMood, TraitPreview, random_appearance, render_bot_avatar, render_bot_stage,
+    render_trait_preview,
+};
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
 use crate::style::{
-    COLUMN_PAD, HEADER_HEIGHT, INPUT_H, KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM,
-    RADIUS_XL, TRANSCRIPT_MAX_WIDTH, c, r_md, zpx,
+    KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, c, r_md, zpx,
 };
 
 /// Filter tabs on the Bots directory page.
@@ -35,6 +37,173 @@ pub(super) enum BotStatusFilter {
     Ready,
 }
 
+/// Which visual model a bot uses in the Customizer modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum BotModelMode {
+    #[default]
+    Creature,
+    CustomMedia,
+}
+
+const MODE_SWAP_DURATION: std::time::Duration = std::time::Duration::from_millis(200);
+/// Subtle horizontal glide inside `left_stage` (strictly < 8px clearance around 188px squircle).
+const STAGE_SWAP_TRAVEL: f32 = 6.;
+const BODY_SWAP_TRAVEL: f32 = 10.;
+/// Critically damped spring (ζ = 1) matching `PILL_SPRING` and `MODE_SWAP_DURATION` (~200ms settle,
+/// zero bounce) so container resize, segmented pill, and crossfade move as one system.
+const BODY_HEIGHT_SPRING: SpringConfig = SpringConfig::new(1400., 74.8, 1.);
+
+impl BotModelMode {
+    fn mix_value(self) -> f32 {
+        match self {
+            Self::Creature => 0.0,
+            Self::CustomMedia => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SwapFrame {
+    in_opacity: f32,
+    in_stage_x: f32,
+    in_body_x: f32,
+    out_opacity: f32,
+    out_stage_x: f32,
+    out_body_x: f32,
+    /// Smooth `0.0..=1.0` Creature presence (drives footer collapse & badge crossfade).
+    creature_presence: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BotModeSwap {
+    prev: Option<BotModelMode>,
+    at: Option<std::time::Instant>,
+    from_mix: f32,
+    to_mix: f32,
+    duration: std::time::Duration,
+}
+
+impl Default for BotModeSwap {
+    fn default() -> Self {
+        Self {
+            prev: None,
+            at: None,
+            from_mix: 0.,
+            to_mix: 0.,
+            duration: MODE_SWAP_DURATION,
+        }
+    }
+}
+
+impl BotModeSwap {
+    fn current_mix(&self, active_mode: BotModelMode, now: std::time::Instant, reduced: bool) -> f32 {
+        let rest = active_mode.mix_value();
+        if reduced {
+            return rest;
+        }
+        let Some(at) = self.at else {
+            return rest;
+        };
+        let dur = self.duration.as_secs_f32();
+        if dur <= 0. {
+            return self.to_mix;
+        }
+        let raw = (now.saturating_duration_since(at).as_secs_f32() / dur).clamp(0., 1.);
+        if raw >= 1. {
+            return self.to_mix;
+        }
+        let e = crate::motion::ease_out_strong(raw);
+        self.from_mix + (self.to_mix - self.from_mix) * e
+    }
+
+    fn start(
+        &mut self,
+        from_mode: BotModelMode,
+        to_mode: BotModelMode,
+        now: std::time::Instant,
+        reduced: bool,
+    ) {
+        if from_mode == to_mode {
+            return;
+        }
+        let target = to_mode.mix_value();
+        if reduced {
+            self.prev = None;
+            self.at = None;
+            self.from_mix = target;
+            self.to_mix = target;
+            return;
+        }
+        let cur = self.current_mix(from_mode, now, false);
+        let dist = (target - cur).abs().clamp(0.05, 1.0);
+        self.prev = Some(from_mode);
+        self.from_mix = cur;
+        self.to_mix = target;
+        self.duration = MODE_SWAP_DURATION
+            .mul_f32(dist)
+            .max(std::time::Duration::from_millis(1));
+        self.at = Some(now);
+    }
+
+    fn frame(
+        &self,
+        active_mode: BotModelMode,
+        now: std::time::Instant,
+        reduced: bool,
+    ) -> Option<(BotModelMode, SwapFrame)> {
+        if reduced {
+            return None;
+        }
+        let prev = self.prev?;
+        let at = self.at?;
+        if now.saturating_duration_since(at) >= self.duration {
+            return None;
+        }
+        let mix = self.current_mix(active_mode, now, false);
+        let creature_opacity = (1.0 - mix).clamp(0., 1.);
+        let media_opacity = mix.clamp(0., 1.);
+        let (in_opacity, out_opacity, in_stage_x, out_stage_x, in_body_x, out_body_x) =
+            match active_mode {
+                BotModelMode::CustomMedia => (
+                    media_opacity,
+                    creature_opacity,
+                    STAGE_SWAP_TRAVEL * (1.0 - mix),
+                    -STAGE_SWAP_TRAVEL * mix,
+                    BODY_SWAP_TRAVEL * (1.0 - mix),
+                    -BODY_SWAP_TRAVEL * mix,
+                ),
+                BotModelMode::Creature => (
+                    creature_opacity,
+                    media_opacity,
+                    -STAGE_SWAP_TRAVEL * mix,
+                    STAGE_SWAP_TRAVEL * (1.0 - mix),
+                    -BODY_SWAP_TRAVEL * mix,
+                    BODY_SWAP_TRAVEL * (1.0 - mix),
+                ),
+            };
+        Some((
+            prev,
+            SwapFrame {
+                in_opacity,
+                in_stage_x,
+                in_body_x,
+                out_opacity,
+                out_stage_x,
+                out_body_x,
+                creature_presence: creature_opacity,
+            },
+        ))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct StudioHeightCache {
+    pub(super) creature_h: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    pub(super) media_h: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    pub(super) left_pills_h: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    pub(super) left_name_h: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+}
+
 /// Active state for the Bot Customization modal.
 pub(super) struct CustomizeDraft {
     pub(super) bot_id: String,
@@ -42,15 +211,26 @@ pub(super) struct CustomizeDraft {
     pub(super) tagline: String,
     pub(super) name_input: Entity<InputState>,
     pub(super) appearance: BotAppearance,
+    pub(super) mode: BotModelMode,
+    pub(super) avatar: Option<String>,
+    pub(super) avatar_error: Option<String>,
+    pub(super) importing_avatar: bool,
+    pub(super) mode_swap: BotModeSwap,
+    pub(super) studio_h: StudioHeightCache,
+    pub(super) stage_gen: u64,
     pub(super) pop_at: Option<std::time::Instant>,
     pub(super) rand_seed: u64,
 }
+
+pub(super) const BOTS_LIST_WIDTH: f32 = 304.;
 
 /// Window-local state for Keel Bots.
 pub(super) struct BotsUi {
     data_dir: PathBuf,
     pub(super) store: BotsStore,
     pub(super) page_open: bool,
+    pub(super) selected_bot: Option<String>,
+    pub(super) right_pane_gen: u64,
     pub(super) page_scroll: ScrollHandle,
     pub(super) filter: BotStatusFilter,
     pub(super) filter_gen: u64,
@@ -82,6 +262,8 @@ impl BotsUi {
             data_dir: data_dir.to_path_buf(),
             store,
             page_open: false,
+            selected_bot: None,
+            right_pane_gen: 0,
             page_scroll: ScrollHandle::new(),
             filter: BotStatusFilter::All,
             filter_gen: 0,
@@ -121,6 +303,121 @@ impl BotsUi {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+/// Render a Bot Customizer section whose option tiles show each trait's real 3D model.
+#[allow(clippy::too_many_arguments)]
+fn trait_grid_section<T: Copy + std::fmt::Debug + PartialEq + 'static>(
+    title: &'static str,
+    prefix: &'static str,
+    items: &[T],
+    current: T,
+    appearance: BotAppearance,
+    builtin: bool,
+    tile_w: Option<f32>,
+    preview_w: f32,
+    preview_h: f32,
+    preview_of: fn(T) -> TraitPreview,
+    label_of: fn(T) -> &'static str,
+    apply: fn(&mut BotAppearance, T),
+    t: Tokens,
+    cx: &mut Context<KeelWindow>,
+) -> gpui::Div {
+    let accent = c(appearance.color.accent_rgba());
+    let grid = div()
+        .flex()
+        .flex_row()
+        .when(tile_w.is_some(), |d| d.flex_wrap())
+        .gap_2()
+        .children(items.iter().copied().map(|item| {
+            let selected = current == item;
+            let tile = div()
+                .id(ElementId::Name(format!("{prefix}-{item:?}").into()))
+                .p(zpx(5.))
+                .rounded(RADIUS_MD)
+                .border_1()
+                .border_color(if selected {
+                    accent
+                } else {
+                    c(t.border).opacity(0.85)
+                })
+                .bg(if selected {
+                    accent.opacity(0.14)
+                } else {
+                    c(t.surface)
+                })
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(zpx(4.))
+                .cursor_pointer()
+                .when(!selected, |d| {
+                    d.hover(|s| s.border_color(c(t.text_faint)))
+                        .hover_fade(c(t.hover), None)
+                })
+                .active(|s| s.opacity(0.78))
+                .child(
+                    div()
+                        .w_full()
+                        .h(zpx(preview_h))
+                        .rounded(RADIUS_SM)
+                        .bg(if selected {
+                            accent.opacity(0.10)
+                        } else {
+                            c(t.window).opacity(0.45)
+                        })
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_trait_preview(
+                            preview_of(item),
+                            appearance,
+                            builtin,
+                            preview_w,
+                            preview_h,
+                            t,
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .t_caption()
+                        .text_center()
+                        .truncate()
+                        .font_weight(if selected {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if selected { accent } else { c(t.text_muted) })
+                        .child(label_of(item)),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(d) = &mut this.bots.customize {
+                        apply(&mut d.appearance, item);
+                        d.pop_at = Some(std::time::Instant::now());
+                        cx.notify();
+                    }
+                }));
+            match tile_w {
+                Some(w) => tile.w(zpx(w)),
+                None => tile.flex_1(),
+            }
+        }));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .t_caption()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(c(t.text_muted))
+                .child(title),
+        )
+        .child(grid)
 }
 
 fn input_value(input: &Entity<InputState>, cx: &Context<KeelWindow>) -> String {
@@ -267,6 +564,39 @@ impl KeelWindow {
         self.bots.store.by_chat_id(chat_id)
     }
 
+    /// The bot actively running on the current turn — either the Bot DM owner,
+    /// the latest assistant turn's `bot_id`, or a tagged `@Bot` awaiting its
+    /// first assistant message.
+    pub(super) fn active_run_bot(&self) -> Option<&Bot> {
+        if let Some(bot) = self.active_bot() {
+            return Some(bot);
+        }
+        if self.active_status() != Some(ChatStatus::Running) {
+            return None;
+        }
+        let last_turn_entry = self.msg_order.iter().rev().find_map(|id| {
+            let entry = self.messages.get(id)?;
+            matches!(entry.role.as_str(), "user" | "assistant").then_some(entry)
+        });
+        match last_turn_entry {
+            Some(entry) if entry.role == "assistant" => entry
+                .bot_id
+                .as_deref()
+                .or_else(|| {
+                    self.current_chat
+                        .as_deref()
+                        .and_then(|chat_id| self.pending_target_bot.get(chat_id))
+                        .map(String::as_str)
+                })
+                .and_then(|id| self.bots.store.by_id(id)),
+            _ => self
+                .current_chat
+                .as_deref()
+                .and_then(|chat_id| self.pending_target_bot.get(chat_id))
+                .and_then(|bot_id| self.bots.store.by_id(bot_id)),
+        }
+    }
+
     /// Look up a bot's live display status from its 1:1 DM chat in `self.state`.
     pub(super) fn bot_display_status(&self, bot: &Bot) -> DisplayStatus {
         let Some(cid) = bot.chat_id.as_deref() else {
@@ -358,12 +688,25 @@ impl KeelWindow {
         })
     }
 
-    /// Open the full-pane Bots directory page.
+    /// Available width for the active conversation pane (accounting for the left Bots split list).
+    pub(super) fn chat_pane_width(&self, window: &Window) -> Option<f32> {
+        let pane = self.pane_width(window)?;
+        let list_w = if self.bots.page_open {
+            BOTS_LIST_WIDTH
+        } else {
+            0.
+        };
+        Some((pane - list_w).max(240.))
+    }
+
+    /// Open the WhatsApp-style split Bots workspace (list on left, calm empty state until picked).
     pub(super) fn open_bots_page(&mut self, cx: &mut Context<Self>) {
         self.close_menus(cx);
         self.close_pages();
         self.finish_settings_exit(cx);
         self.bots.page_open = true;
+        self.bots.selected_bot = None;
+        self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;
         self.bots.card_menu_owner = None;
         self.bots
@@ -389,11 +732,18 @@ impl KeelWindow {
         });
     }
 
-    /// Open a bot's continuous 1:1 DM thread (creating its backing scratch chat lazily if needed).
+    /// Select and open a bot's continuous 1:1 DM thread inside the Bots split workspace.
     pub(super) fn open_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let prev_selected = self.bots.selected_bot.clone();
         self.close_menus(cx);
         self.close_pages();
         self.finish_settings_exit(cx);
+        self.bots.page_open = true;
+        if prev_selected.as_deref() != Some(bot_id) {
+            self.bots.right_pane_gen = self.bots.right_pane_gen.wrapping_add(1);
+        }
+        self.bots.selected_bot = Some(bot_id.to_string());
+        self.bots.show_header_menu = false;
 
         if let Some(bot) = self.bots.store.by_id(bot_id).cloned()
             && let Some(cid) = bot.chat_id
@@ -409,6 +759,7 @@ impl KeelWindow {
         }
 
         let Some(client) = self.client.clone() else {
+            cx.notify();
             return;
         };
         let id = bot_id.to_string();
@@ -433,7 +784,10 @@ impl KeelWindow {
                             *slot = bot;
                         }
                     }
-                    if let Some(cid) = val["chat_id"].as_str() {
+                    if this.bots.page_open
+                        && this.bots.selected_bot.as_deref() == Some(id.as_str())
+                        && let Some(cid) = val["chat_id"].as_str()
+                    {
                         this.state.open_or_focus_tab(cid);
                     }
                     cx.notify();
@@ -441,6 +795,7 @@ impl KeelWindow {
             });
         })
         .detach();
+        cx.notify();
     }
 
     /// Clear/reset a bot's 1:1 DM thread to a fresh conversation.
@@ -471,7 +826,10 @@ impl KeelWindow {
                             *slot = bot;
                         }
                     }
-                    if let Some(cid) = val["chat_id"].as_str() {
+                    if (!this.bots.page_open
+                        || this.bots.selected_bot.as_deref() == Some(id.as_str()))
+                        && let Some(cid) = val["chat_id"].as_str()
+                    {
                         this.state.open_or_focus_tab(cid);
                     }
                     cx.notify();
@@ -479,6 +837,22 @@ impl KeelWindow {
             });
         })
         .detach();
+    }
+
+    /// Resolved path on disk for a bot's custom image/GIF avatar, if present.
+    pub(super) fn bot_avatar_path(&self, bot: &Bot) -> Option<PathBuf> {
+        crate::background::bot_avatar_path(&self.state.data_dir, &bot.id, bot.avatar.as_deref())
+    }
+
+    /// Transcript theme payload for a bot (DM header, shared chat, and inline loader).
+    pub(super) fn bot_chat_theme(&self, bot: &Bot) -> crate::transcript::BotChatTheme {
+        crate::transcript::BotChatTheme {
+            id: bot.id.clone(),
+            name: bot.name.clone(),
+            appearance: bot.appearance,
+            avatar_path: self.bot_avatar_path(bot),
+            is_creator: bot.is_creator(),
+        }
     }
 
     /// Open the Bot Customizer modal for `bot_id` (disabled for built-in Dr. Keelee).
@@ -505,12 +879,25 @@ impl KeelWindow {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(42);
+        let has_avatar = self.bot_avatar_path(&bot).is_some();
+        let mode = if has_avatar {
+            BotModelMode::CustomMedia
+        } else {
+            BotModelMode::Creature
+        };
         self.bots.customize = Some(CustomizeDraft {
             bot_id: bot.id,
             builtin: bot.builtin,
             tagline: bot.tagline,
             name_input,
             appearance: bot.appearance,
+            mode,
+            avatar: if has_avatar { bot.avatar } else { None },
+            avatar_error: None,
+            importing_avatar: false,
+            mode_swap: BotModeSwap::default(),
+            studio_h: StudioHeightCache::default(),
+            stage_gen: 0,
             pop_at: Some(std::time::Instant::now()),
             rand_seed: seed,
         });
@@ -520,9 +907,91 @@ impl KeelWindow {
         cx.notify();
     }
 
+    /// Open a native file picker to upload a custom PNG/JPG/WebP/GIF/HEIC avatar for the draft bot.
+    fn choose_bot_avatar(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose bot image or GIF".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.import_bot_avatar_from_path(path, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Validate and copy `path` into `{data_dir}/bots/{bot_id}/avatar/` for live preview.
+    fn import_bot_avatar_from_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.bots.customize else {
+            return;
+        };
+        let bot_id = draft.bot_id.clone();
+        draft.importing_avatar = true;
+        draft.avatar_error = None;
+        let data_dir = self.state.data_dir.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    crate::background::import_bot_avatar(&data_dir, &bot_id, &path)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let reduced = this.reduced();
+                if let Some(d) = &mut this.bots.customize {
+                    d.importing_avatar = false;
+                    match result {
+                        Ok(filename) => {
+                            if d.mode != BotModelMode::CustomMedia {
+                                d.mode_swap.start(
+                                    d.mode,
+                                    BotModelMode::CustomMedia,
+                                    std::time::Instant::now(),
+                                    reduced,
+                                );
+                                d.mode = BotModelMode::CustomMedia;
+                            }
+                            d.avatar = Some(filename);
+                            d.avatar_error = None;
+                            d.pop_at = Some(std::time::Instant::now());
+                            d.stage_gen = d.stage_gen.wrapping_add(1);
+                        }
+                        Err(err) => {
+                            d.avatar_error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Close the Bot Customizer modal with snappy exit motion.
     pub(super) fn dismiss_bot_customizer(&mut self, cx: &mut Context<Self>) {
         if self.bots.customize_open {
+            if let Some(draft) = &self.bots.customize {
+                let saved_avatar = self
+                    .bots
+                    .store
+                    .by_id(&draft.bot_id)
+                    .and_then(|b| b.avatar.as_deref());
+                crate::background::prune_bot_avatars(
+                    &self.state.data_dir,
+                    &draft.bot_id,
+                    saved_avatar,
+                );
+            }
             self.bots.customize_open = false;
             let m_gen = self.bots.customize_gen;
             self.bots.customize_leaving = Some(m_gen);
@@ -554,13 +1023,22 @@ impl KeelWindow {
         if name.is_empty() {
             return;
         }
+        if draft.mode == BotModelMode::CustomMedia && draft.avatar.is_none() {
+            return;
+        }
         let appearance = draft.appearance;
+        let avatar = match draft.mode {
+            BotModelMode::Creature => None,
+            BotModelMode::CustomMedia => draft.avatar.clone(),
+        };
 
         // Optimistic update so the sidebar, header, and chat bubbles reflect changes immediately.
         if let Some(bot) = self.bots.store.by_id_mut(&bot_id) {
             bot.name = name.clone();
             bot.appearance = appearance;
+            bot.avatar = avatar.clone();
         }
+        crate::background::prune_bot_avatars(&self.state.data_dir, &bot_id, avatar.as_deref());
         self.bots.save_local_fallback();
 
         if let Some(client) = self.client.clone() {
@@ -568,6 +1046,7 @@ impl KeelWindow {
                 "id": bot_id,
                 "name": name,
                 "appearance": appearance,
+                "avatar": avatar,
             });
             cx.spawn(async move |this, cx| {
                 let res = client.call("bots_update", params).await;
@@ -633,6 +1112,10 @@ impl KeelWindow {
             .by_id(&bot_id)
             .and_then(|b| b.chat_id.clone());
         self.bots.store.bots.retain(|b| b.id != bot_id);
+        if self.bots.selected_bot.as_deref() == Some(bot_id.as_str()) {
+            self.bots.selected_bot = None;
+            self.bots.right_pane_gen = self.bots.right_pane_gen.wrapping_add(1);
+        }
         if let Some(cid) = &removed_chat
             && self.current_chat.as_deref() == Some(cid.as_str())
         {
@@ -652,8 +1135,14 @@ impl KeelWindow {
 
     /// Send a starter message directly into the currently active bot DM.
     pub(super) fn send_bot_starter(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.bots.page_open
+            && let Some(selected) = self.bots.selected_bot.as_deref()
+            && self.active_bot().map(|b| b.id.as_str()) != Some(selected)
+        {
+            return;
+        }
         if let Some(chat_id) = self.current_chat.clone() {
-            self.send_text(&chat_id, text, false, true, cx);
+            self.send_text(&chat_id, text, false, true, None, cx);
             cx.notify();
         }
     }
@@ -666,6 +1155,7 @@ impl KeelWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let in_split = self.bots.page_open;
         let open = if self.sidebar_toggling() {
             self.sidebar_open_now()
         } else if self.state.ui_settings.sidebar_collapsed {
@@ -675,19 +1165,27 @@ impl KeelWindow {
         };
         let collapsed_pl = f32::from(self.traffic_lights_inset() + zpx(38.));
         let expanded_pl = f32::from(zpx(14.));
-        let left_pad = (1.0 - open) * collapsed_pl + open * expanded_pl;
+        let left_pad = if in_split {
+            f32::from(zpx(16.))
+        } else {
+            (1.0 - open) * collapsed_pl + open * expanded_pl
+        };
 
         // Right sidebar and its toggle trigger are hidden on Bot DMs.
         let right_pad = f32::from(zpx(14.));
 
         // Align the left edge of the bot creature avatar with `col_left` and the right edge
         // of the `...` button with `col_right` (symmetrically matching the centered composer
-        // and user/bot chat bubbles), while leaving room on the left for the "← Bots" back pill.
-        let pane_w = self.pane_width(window).unwrap_or(1100.);
+        // and user/bot chat bubbles).
+        let pane_w = self.chat_pane_width(window).unwrap_or(1100.);
         let col_w = f32::from(self.column_max()).min(pane_w);
         let col_inset = (pane_w - col_w) * 0.5 + f32::from(zpx(16.));
         let gap_px = f32::from(zpx(10.)); // `gap_2p5` between spacer and adjacent child
-        let back_reserve = f32::from(zpx(28.)) + gap_px;
+        let back_reserve = if in_split {
+            0.
+        } else {
+            f32::from(zpx(28.)) + gap_px
+        };
         let bar_spacer = (col_inset - left_pad - back_reserve - gap_px).max(0.);
         let bar_right_spacer = (col_inset - right_pad - gap_px).max(0.);
 
@@ -713,6 +1211,8 @@ impl KeelWindow {
         let bot_id_del = bot.id.clone();
         let is_creator = bot.is_creator();
         let menu_open = self.bots.show_header_menu;
+
+        let avatar_path = self.bot_avatar_path(&bot);
 
         let more_menu = self
             .menu_phase("bot-header-menu", menu_open, cx)
@@ -807,17 +1307,19 @@ impl KeelWindow {
             .bg(c(t.floating))
             .border_b_1()
             .border_color(c(t.border).opacity(0.72))
-            .child(
-                icon_button("bot-header-back-btn", Icon::Back, t)
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| crate::view::dotify_ui::Tip::new("Back to Bots", t))
-                            .into()
-                    })
-                    .tooltip_show_delay(crate::view::tooltip::delay())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_bots_page(cx);
-                    })),
-            )
+            .when(!in_split, |d| {
+                d.child(
+                    icon_button("bot-header-back-btn", Icon::Back, t)
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| crate::view::dotify_ui::Tip::new("Back to Bots", t))
+                                .into()
+                        })
+                        .tooltip_show_delay(crate::view::tooltip::delay())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_bots_page(cx);
+                        })),
+                )
+            })
             .when(bar_spacer > 1., |d| {
                 d.child(
                     drag_region("bot-header-drag-left")
@@ -842,9 +1344,10 @@ impl KeelWindow {
                                 }
                             }))
                     })
-                    .child(render_creature_avatar(
+                    .child(render_bot_avatar(
                         &bot.id,
                         bot.appearance,
+                        avatar_path.as_deref(),
                         is_creator,
                         if working {
                             BotMood::Working
@@ -927,7 +1430,8 @@ impl KeelWindow {
         let accent = c(bot.appearance.color.accent_rgba());
         let reduced = self.reduced();
         let is_creator = bot.is_creator();
-        let is_naked = bot.appearance == BotAppearance::naked_default();
+        let avatar_path = self.bot_avatar_path(&bot);
+        let is_naked = bot.appearance == BotAppearance::naked_default() && avatar_path.is_none();
         let bot_id = bot.id.clone();
 
         let starters: Vec<(&'static str, &'static str)> = if is_creator {
@@ -978,9 +1482,10 @@ impl KeelWindow {
                                         }
                                     }))
                             })
-                            .child(render_creature_stage(
+                            .child(render_bot_stage(
                                 &bot.id,
                                 bot.appearance,
+                                avatar_path.as_deref(),
                                 is_creator,
                                 BotMood::Idle,
                                 144.,
@@ -1143,7 +1648,8 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    /// Split-studio Bot Customizer modal: live creature stage on the left, trait pickers on the right.
+    /// Split-studio Bot Customizer modal: live creature or custom image/GIF stage
+    /// on the left, model & trait pickers on the right.
     pub(super) fn render_bot_customize_modal(
         &mut self,
         t: Tokens,
@@ -1161,6 +1667,13 @@ impl KeelWindow {
         let appearance = draft.appearance;
         let builtin = draft.builtin;
         let tagline = draft.tagline.clone();
+        let mode = draft.mode;
+        let draft_avatar = draft.avatar.clone();
+        let avatar_error = draft.avatar_error.clone();
+        let importing_avatar = draft.importing_avatar;
+        let mode_swap = draft.mode_swap;
+        let studio_h = draft.studio_h.clone();
+        let stage_gen = draft.stage_gen;
         let pop_at = draft.pop_at;
 
         name_input.update(cx, |s, _cx| {
@@ -1168,47 +1681,30 @@ impl KeelWindow {
         });
 
         let reduced = self.reduced();
+        let now = std::time::Instant::now();
+        let swap_frame = mode_swap.frame(mode, now, reduced);
+        let stage_pop_at = if swap_frame.is_some() { None } else { pop_at };
         let live_name = input_value(&name_input, cx);
         let display_name = if live_name.trim().is_empty() {
             "Unnamed Bot".to_string()
         } else {
             live_name.trim().to_string()
         };
-        let can_save = !live_name.trim().is_empty();
+        let saved_avatar_path = crate::background::bot_avatar_path(
+            &self.state.data_dir,
+            &bot_id_stage,
+            draft_avatar.as_deref(),
+        );
+        let draft_avatar_path = (mode == BotModelMode::CustomMedia)
+            .then(|| saved_avatar_path.clone())
+            .flatten();
+        let has_media = draft_avatar_path.is_some();
+        let is_gif = draft_avatar
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gif"));
+        let can_save =
+            !live_name.trim().is_empty() && (mode == BotModelMode::Creature || has_media);
         let accent = c(appearance.color.accent_rgba());
-
-        // Helper for tactile option chips.
-        let chip = |id: String, label: &'static str, selected: bool| {
-            div()
-                .id(ElementId::Name(id.into()))
-                .h(zpx(28.))
-                .px_2p5()
-                .rounded(RADIUS_MD)
-                .border_1()
-                .border_color(if selected { accent } else { c(t.border) })
-                .bg(if selected {
-                    accent.opacity(0.16)
-                } else {
-                    c(t.surface)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .t_small()
-                .font_weight(if selected {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if selected { accent } else { c(t.text) })
-                .when(!selected, |d| {
-                    d.hover(|s| s.border_color(c(t.text_faint)))
-                        .hover_fade(c(t.hover), None)
-                })
-                .active(|s| s.opacity(0.78))
-                .child(label)
-        };
 
         let section_label = |label: &'static str| {
             div()
@@ -1218,15 +1714,421 @@ impl KeelWindow {
                 .child(label)
         };
 
-        // Left: Live Creature Studio Stage.
+        let badge_for = |which: BotModelMode| -> Option<&'static str> {
+            match which {
+                BotModelMode::CustomMedia => {
+                    if !has_media {
+                        None
+                    } else if is_gif {
+                        Some("Animated GIF")
+                    } else {
+                        Some("Custom Image")
+                    }
+                }
+                BotModelMode::Creature => Some(appearance.size.label()),
+            }
+        };
+        let render_left_badge = |badge: &'static str| {
+            div()
+                .px_2()
+                .py(zpx(2.))
+                .rounded_full()
+                .bg(c(t.floating).opacity(0.85))
+                .border_1()
+                .border_color(c(t.border).opacity(0.6))
+                .t_caption()
+                .text_color(c(t.text_muted))
+                .whitespace_nowrap()
+                .child(badge)
+        };
+
+        let build_stage_for = |which: BotModelMode, interactive: bool, cx: &mut Context<Self>| {
+            if which == BotModelMode::CustomMedia {
+                if let Some(path) = saved_avatar_path.as_deref() {
+                    let stage_el = render_bot_stage(
+                        &bot_id_stage,
+                        appearance,
+                        Some(path),
+                        builtin,
+                        BotMood::Idle,
+                        188.,
+                        self.clock_epoch,
+                        if interactive { stage_pop_at } else { None },
+                        t,
+                        reduced,
+                    );
+                    let wrap = div()
+                        .id((
+                            if interactive {
+                                "bot-cust-media-stage"
+                            } else {
+                                "bot-cust-media-stage-out"
+                            },
+                            stage_gen as usize,
+                        ))
+                        .group("bot-cust-stage-hover")
+                        .relative()
+                        .size(zpx(188.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(stage_el);
+                    if interactive {
+                        wrap.cursor_pointer()
+                            .active(|s| s.opacity(0.84))
+                            .child(
+                                div()
+                                    .id("bot-cust-media-remove")
+                                    .absolute()
+                                    .top(zpx(6.))
+                                    .right(zpx(6.))
+                                    .size(zpx(24.))
+                                    .rounded_full()
+                                    .bg(c(t.floating).opacity(0.92))
+                                    .border_1()
+                                    .border_color(c(t.border).opacity(0.8))
+                                    .shadow_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(c(t.text_muted))
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(c(t.text)))
+                                    .hover_fade(c(t.hover), Some(c(t.selected)))
+                                    .active(|s| s.opacity(0.76))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(d) = &mut this.bots.customize {
+                                            d.avatar = None;
+                                            d.avatar_error = None;
+                                            d.stage_gen = d.stage_gen.wrapping_add(1);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(Icon::Close.el(zpx(11.))),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(zpx(10.))
+                                    .px_2p5()
+                                    .py(zpx(4.))
+                                    .rounded_full()
+                                    .bg(c(t.floating).opacity(0.92))
+                                    .border_1()
+                                    .border_color(c(t.border).opacity(0.75))
+                                    .shadow_sm()
+                                    .t_caption()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .opacity(0.)
+                                    .group_hover("bot-cust-stage-hover", |s| s.opacity(1.))
+                                    .child("Replace…"),
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.choose_bot_avatar(cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        wrap.into_any_element()
+                    }
+                } else {
+                    let dropzone = div()
+                        .id(if interactive {
+                            "bot-cust-stage-empty-drop"
+                        } else {
+                            "bot-cust-stage-empty-out"
+                        })
+                        .size(zpx(188.))
+                        .rounded(zpx(34.))
+                        .bg(c(t.floating).opacity(0.75))
+                        .border_1()
+                        .border_color(accent.opacity(0.36))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .child(
+                            div()
+                                .size(zpx(40.))
+                                .rounded_full()
+                                .bg(accent.opacity(0.14))
+                                .text_color(accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::Image.el(zpx(18.))),
+                        )
+                        .child(
+                            div()
+                                .t_small()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text))
+                                .text_center()
+                                .child(if importing_avatar {
+                                    "Importing…"
+                                } else {
+                                    "Drop image or GIF"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .t_caption()
+                                .text_color(c(t.text_muted))
+                                .text_center()
+                                .child("or click to choose"),
+                        );
+                    if interactive {
+                        dropzone
+                            .cursor_pointer()
+                            .hover_fade(c(t.hover), None)
+                            .active(|s| s.opacity(0.82))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.choose_bot_avatar(cx);
+                            }))
+                            .into_any_element()
+                    } else {
+                        dropzone.into_any_element()
+                    }
+                }
+            } else {
+                render_bot_stage(
+                    &bot_id_stage,
+                    appearance,
+                    None,
+                    builtin,
+                    BotMood::Idle,
+                    196.,
+                    self.clock_epoch,
+                    if interactive { stage_pop_at } else { None },
+                    t,
+                    reduced,
+                )
+            }
+        };
+
+        let active_stage = build_stage_for(mode, true, cx);
+        let stage_visual: AnyElement = match swap_frame {
+            Some((prev_mode, frame)) => {
+                let outgoing_stage = build_stage_for(prev_mode, false, cx);
+                div()
+                    .relative()
+                    .w_full()
+                    .h(zpx(208.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .w_full()
+                            .h_full()
+                            .left(zpx(frame.out_stage_x))
+                            .opacity(frame.out_opacity)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(outgoing_stage),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h_full()
+                            .left(zpx(frame.in_stage_x))
+                            .opacity(frame.in_opacity)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(active_stage),
+                    )
+                    .into_any_element()
+            }
+            None => div()
+                .w_full()
+                .h(zpx(208.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(active_stage)
+                .into_any_element(),
+        };
+
+        let footer_t = match swap_frame {
+            Some((_, frame)) => frame.creature_presence,
+            None => {
+                if mode == BotModelMode::Creature {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        };
+        let footer_interactive = mode == BotModelMode::Creature;
+        let stage_footer: Option<AnyElement> = (footer_t > 0.005).then(|| {
+            let rand_btn = div()
+                .id("bot-cust-randomize")
+                .flex_1()
+                .h(zpx(28.))
+                .rounded(RADIUS_MD)
+                .bg(c(t.floating))
+                .border_1()
+                .border_color(c(t.border))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .t_caption()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(c(t.text))
+                .when(footer_interactive, |d| {
+                    d.cursor_pointer()
+                        .hover_fade(c(t.hover), Some(c(t.selected)))
+                        .active(|s| s.opacity(0.78))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(d) = &mut this.bots.customize {
+                                d.rand_seed = d.rand_seed.wrapping_add(1);
+                                d.appearance = random_appearance(d.rand_seed);
+                                d.pop_at = Some(std::time::Instant::now());
+                                cx.notify();
+                            }
+                        }))
+                })
+                .child(Icon::Shuffle.el(zpx(12.)))
+                .child("Randomize");
+
+            let reset_btn = div()
+                .id("bot-cust-reset")
+                .flex_1()
+                .h(zpx(28.))
+                .rounded(RADIUS_MD)
+                .bg(c(t.floating))
+                .border_1()
+                .border_color(c(t.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .t_caption()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(c(t.text_muted))
+                .when(footer_interactive, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(c(t.text)))
+                        .hover_fade(c(t.hover), Some(c(t.selected)))
+                        .active(|s| s.opacity(0.78))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(d) = &mut this.bots.customize {
+                                d.appearance = if d.builtin {
+                                    BotAppearance::dr_keelee_default()
+                                } else {
+                                    BotAppearance::naked_default()
+                                };
+                                d.pop_at = Some(std::time::Instant::now());
+                                cx.notify();
+                            }
+                        }))
+                })
+                .child(if builtin { "Lab default" } else { "Naked" });
+
+            div()
+                .w_full()
+                .flex_none()
+                .h(zpx(40. * footer_t))
+                .overflow_hidden()
+                .opacity(footer_t)
+                .child(
+                    div()
+                        .w_full()
+                        .pt(zpx(12.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .child(rand_btn)
+                        .child(reset_btn),
+                )
+                .into_any_element()
+        });
+
+        let pills_measure_cell = studio_h.left_pills_h.clone();
+        let pills_measure_canvas = gpui::canvas(
+            move |bounds, window, _| {
+                let h = f32::from(bounds.size.height);
+                if h > 1. && pills_measure_cell.get().is_none_or(|p| (h - p).abs() > 0.5) {
+                    pills_measure_cell.set(Some(h));
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let left_badge_slot = match swap_frame {
+            Some((prev_mode, frame)) => div()
+                .relative()
+                .min_h(zpx(20.))
+                .flex()
+                .items_center()
+                .when_some(badge_for(prev_mode), |d, b| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .opacity(frame.out_opacity)
+                            .child(render_left_badge(b)),
+                    )
+                })
+                .when_some(badge_for(mode), |d, b| {
+                    d.child(div().opacity(frame.in_opacity).child(render_left_badge(b)))
+                }),
+            None => div().min_h(zpx(20.)).when_some(badge_for(mode), |d, b| {
+                d.child(render_left_badge(b))
+            }),
+        };
+
+        let name_measure_cell = studio_h.left_name_h.clone();
+        let name_measure_canvas = gpui::canvas(
+            move |bounds, window, _| {
+                let h = f32::from(bounds.size.height);
+                if h > 1. && name_measure_cell.get().is_none_or(|p| (h - p).abs() > 0.5) {
+                    name_measure_cell.set(Some(h));
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        // Left: Live Studio Stage (supports drag-and-drop for images & GIFs).
         let left_stage = div()
+            .id("bot-cust-left-stage")
             .w(zpx(236.))
+            .h_full()
             .flex_none()
             .p_4()
             .rounded(RADIUS_LG)
             .bg(accent.opacity(0.08))
             .border_1()
             .border_color(accent.opacity(0.24))
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                style.border_color(accent).bg(accent.opacity(0.14))
+            })
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                if let Some(path) = paths.paths().first().cloned() {
+                    this.import_bot_avatar_from_path(path, cx);
+                }
+            }))
             .flex()
             .flex_col()
             .items_center()
@@ -1234,23 +2136,14 @@ impl KeelWindow {
             .gap_3()
             .child(
                 div()
+                    .relative()
                     .w_full()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .px_2()
-                            .py(zpx(2.))
-                            .rounded_full()
-                            .bg(c(t.floating).opacity(0.85))
-                            .border_1()
-                            .border_color(c(t.border).opacity(0.6))
-                            .t_caption()
-                            .text_color(c(t.text_muted))
-                            .child(appearance.size.label()),
-                    )
+                    .child(left_badge_slot)
                     .child(
                         div()
                             .px_2()
@@ -1261,129 +2154,61 @@ impl KeelWindow {
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(accent)
                             .child(appearance.color.label()),
-                    ),
-            )
-            .child(
-                div()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_creature_stage(
-                        &bot_id_stage,
-                        appearance,
-                        builtin,
-                        BotMood::Idle,
-                        196.,
-                        self.clock_epoch,
-                        pop_at,
-                        t,
-                        reduced,
-                    )),
+                    )
+                    .child(pills_measure_canvas),
             )
             .child(
                 div()
                     .w_full()
+                    .flex_1()
+                    .min_h(zpx(208.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(stage_visual),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_0p5()
                     .child(
                         div()
-                            .text_size(zpx(15.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .text_center()
-                            .child(display_name),
-                    )
-                    .when(!tagline.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .t_caption()
-                                .text_color(c(t.text_muted))
-                                .text_center()
-                                .child(tagline),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .pt_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .id("bot-cust-randomize")
-                            .flex_1()
-                            .h(zpx(28.))
-                            .rounded(RADIUS_MD)
-                            .bg(c(t.floating))
-                            .border_1()
-                            .border_color(c(t.border))
+                            .relative()
+                            .w_full()
                             .flex()
-                            .flex_row()
+                            .flex_col()
                             .items_center()
-                            .justify_center()
-                            .gap_1p5()
-                            .cursor_pointer()
-                            .t_caption()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(t.text))
-                            .hover_fade(c(t.hover), Some(c(t.selected)))
-                            .active(|s| s.opacity(0.78))
-                            .child(Icon::Shuffle.el(zpx(12.)))
-                            .child("Randomize")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if let Some(d) = &mut this.bots.customize {
-                                    d.rand_seed = d.rand_seed.wrapping_add(1);
-                                    d.appearance = random_appearance(d.rand_seed);
-                                    d.pop_at = Some(std::time::Instant::now());
-                                    cx.notify();
-                                }
-                            })),
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(zpx(15.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .text_center()
+                                    .child(display_name),
+                            )
+                            .when(!tagline.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .t_caption()
+                                        .text_color(c(t.text_muted))
+                                        .text_center()
+                                        .child(tagline),
+                                )
+                            })
+                            .child(name_measure_canvas),
                     )
-                    .child(
-                        div()
-                            .id("bot-cust-reset")
-                            .flex_1()
-                            .h(zpx(28.))
-                            .rounded(RADIUS_MD)
-                            .bg(c(t.floating))
-                            .border_1()
-                            .border_color(c(t.border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .t_caption()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(t.text_muted))
-                            .hover(|s| s.text_color(c(t.text)))
-                            .hover_fade(c(t.hover), Some(c(t.selected)))
-                            .active(|s| s.opacity(0.78))
-                            .child(if builtin { "Lab default" } else { "Naked" })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if let Some(d) = &mut this.bots.customize {
-                                    d.appearance = if d.builtin {
-                                        BotAppearance::dr_keelee_default()
-                                    } else {
-                                        BotAppearance::naked_default()
-                                    };
-                                    d.pop_at = Some(std::time::Instant::now());
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                    .children(stage_footer),
             );
 
-        // Right: Name + Swatches + Size + Attire + Eyes + Hair + Mustache.
+        // Right: Name + Model Mode + Accent Color + Mode-specific body.
         let name_focused =
             gpui::Focusable::focus_handle(name_input.read(cx), cx).is_focused(window);
         let name_section = div()
+            .flex_none()
             .flex()
             .flex_col()
             .gap_1()
@@ -1401,11 +2226,84 @@ impl KeelWindow {
                     .child(div().w_full().child(name_input.clone())),
             );
 
+        let model_options = [
+            ("Creature", BotModelMode::Creature),
+            ("Image / GIF", BotModelMode::CustomMedia),
+        ];
+        let model_subtext = |which: BotModelMode| match which {
+            BotModelMode::Creature => "3D animated creature",
+            BotModelMode::CustomMedia => "PNG, JPEG, WebP, GIF, or HEIC",
+        };
+        let model_caption = match swap_frame {
+            Some((prev_mode, frame)) => div()
+                .relative()
+                .w_full()
+                .h(zpx(16.))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .t_caption()
+                        .text_color(c(t.text_faint))
+                        .opacity(frame.out_opacity)
+                        .child(model_subtext(prev_mode)),
+                )
+                .child(
+                    div()
+                        .t_caption()
+                        .text_color(c(t.text_faint))
+                        .opacity(frame.in_opacity)
+                        .child(model_subtext(mode)),
+                ),
+            None => div()
+                .h(zpx(16.))
+                .t_caption()
+                .text_color(c(t.text_faint))
+                .child(model_subtext(mode)),
+        };
+        let model_mode_section = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .min_w(zpx(195.))
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(2.))
+                    .child(section_label("MODEL"))
+                    .child(model_caption),
+            )
+            .child(self.render_segmented_control(
+                "bot-model-mode",
+                &model_options,
+                mode,
+                104.0,
+                t,
+                cx,
+                |this, next, _| {
+                    let reduced = this.reduced();
+                    if let Some(d) = &mut this.bots.customize
+                        && d.mode != next
+                    {
+                        d.mode_swap
+                            .start(d.mode, next, std::time::Instant::now(), reduced);
+                        d.mode = next;
+                        d.avatar_error = None;
+                    }
+                },
+            ));
+
         let color_section = div()
+            .flex_none()
             .flex()
             .flex_col()
             .gap_1p5()
-            .child(section_label("COLOR"))
+            .child(section_label("ACCENT COLOR"))
             .child(
                 div()
                     .flex()
@@ -1454,146 +2352,256 @@ impl KeelWindow {
                     })),
             );
 
-        let size_section = div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(section_label("SIZE"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_1p5()
-                    .children(BotSize::ALL.iter().copied().map(|sz| {
-                        chip(format!("bot-sz-{:?}", sz), sz.label(), appearance.size == sz)
-                            .flex_1()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if let Some(d) = &mut this.bots.customize {
-                                    d.appearance.size = sz;
-                                    d.pop_at = Some(std::time::Instant::now());
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            );
-
-        let attire_section = div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(section_label("ATTIRE"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(BotAttire::ALL.iter().copied().map(|att| {
-                        chip(
-                            format!("bot-att-{:?}", att),
-                            att.label(),
-                            appearance.attire == att,
+        let build_body_for = |which: BotModelMode, interactive: bool, cx: &mut Context<Self>| {
+            if which == BotModelMode::CustomMedia {
+                match avatar_error.as_deref() {
+                    Some(err) => div()
+                        .flex_none()
+                        .w_full()
+                        .pt_3p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(RADIUS_SM)
+                                .bg(c(t.danger).opacity(0.12))
+                                .border_1()
+                                .border_color(c(t.danger).opacity(0.32))
+                                .t_caption()
+                                .text_color(c(t.danger))
+                                .child(err.to_string()),
                         )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(d) = &mut this.bots.customize {
-                                d.appearance.attire = att;
-                                d.pop_at = Some(std::time::Instant::now());
-                                cx.notify();
-                            }
-                        }))
-                    })),
-            );
+                        .into_any_element(),
+                    None => div().flex_none().w_full().h(zpx(0.)).into_any_element(),
+                }
+            } else {
+                let pfx = if interactive { "" } else { "out-" };
+                let size_section = trait_grid_section(
+                    "SIZE",
+                    if interactive { "bot-sz" } else { "bot-out-sz" },
+                    BotSize::ALL,
+                    appearance.size,
+                    appearance,
+                    builtin,
+                    None,
+                    56.,
+                    48.,
+                    TraitPreview::Size,
+                    BotSize::label,
+                    |a, v| a.size = v,
+                    t,
+                    cx,
+                );
+                let attire_section = trait_grid_section(
+                    "ATTIRE",
+                    if interactive { "bot-att" } else { "bot-out-att" },
+                    BotAttire::ALL,
+                    appearance.attire,
+                    appearance,
+                    builtin,
+                    Some(106.),
+                    88.,
+                    46.,
+                    TraitPreview::Attire,
+                    BotAttire::label,
+                    |a, v| a.attire = v,
+                    t,
+                    cx,
+                );
+                let eyes_section = trait_grid_section(
+                    "EYES",
+                    if interactive { "bot-eye" } else { "bot-out-eye" },
+                    BotEyes::ALL,
+                    appearance.eyes,
+                    appearance,
+                    builtin,
+                    Some(106.),
+                    88.,
+                    46.,
+                    TraitPreview::Eyes,
+                    BotEyes::label,
+                    |a, v| a.eyes = v,
+                    t,
+                    cx,
+                );
+                let hair_section = trait_grid_section(
+                    "HAIR",
+                    if interactive { "bot-hair" } else { "bot-out-hair" },
+                    BotHair::ALL,
+                    appearance.hair,
+                    appearance,
+                    builtin,
+                    Some(106.),
+                    88.,
+                    46.,
+                    TraitPreview::Hair,
+                    BotHair::label,
+                    |a, v| a.hair = v,
+                    t,
+                    cx,
+                );
+                let mustache_section = trait_grid_section(
+                    "MUSTACHE",
+                    if interactive { "bot-stache" } else { "bot-out-stache" },
+                    BotMustache::ALL,
+                    appearance.mustache,
+                    appearance,
+                    builtin,
+                    Some(106.),
+                    88.,
+                    46.,
+                    TraitPreview::Mustache,
+                    BotMustache::label,
+                    |a, v| a.mustache = v,
+                    t,
+                    cx,
+                );
 
-        let eyes_section = div()
+                let traits_col = div()
+                    .id(ElementId::Name(format!("bot-cust-{pfx}traits-scroll").into()))
+                    .flex_none()
+                    .w_full()
+                    .pt_3p5()
+                    .max_h(zpx(314.))
+                    .when(interactive, |d| d.overflow_y_scroll())
+                    .when(!interactive, |d| d.overflow_hidden())
+                    .pr_1p5()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(size_section)
+                    .child(attire_section)
+                    .child(eyes_section)
+                    .child(hair_section)
+                    .child(mustache_section);
+                traits_col.into_any_element()
+            }
+        };
+
+        let (in_body_x, in_body_opacity) = match swap_frame {
+            Some((_, frame)) => (frame.in_body_x, frame.in_opacity),
+            None => (0., 1.),
+        };
+
+        let entering_body = div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .left(zpx(in_body_x))
+            .opacity(in_body_opacity)
+            .child(build_body_for(mode, true, cx));
+
+        let mut body_box = div().relative().w_full().flex_none();
+        if let Some((prev_mode, frame)) = swap_frame {
+            body_box = body_box.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .w_full()
+                    .left(zpx(frame.out_body_x))
+                    .opacity(frame.out_opacity)
+                    .child(build_body_for(prev_mode, false, cx)),
+            );
+        }
+        body_box = body_box.child(entering_body);
+
+        let pills_h_ref = studio_h.left_pills_h.clone();
+        let name_h_ref = studio_h.left_name_h.clone();
+        let target_h_ref = match mode {
+            BotModelMode::Creature => studio_h.creature_h.clone(),
+            BotModelMode::CustomMedia => studio_h.media_h.clone(),
+        };
+        let right_measure_canvas = gpui::canvas(
+            move |bounds, window, _| {
+                let right_h = f32::from(bounds.size.height);
+                if right_h <= 1. {
+                    return;
+                }
+                let pills_h = pills_h_ref.get().unwrap_or(20.0);
+                let name_h = name_h_ref.get().unwrap_or(36.0);
+                let footer_natural = if mode == BotModelMode::Creature {
+                    40.0
+                } else {
+                    0.0
+                };
+                let left_natural = 32.0 + 24.0 + 208.0 + pills_h + name_h + footer_natural;
+                let desired = left_natural.max(right_h);
+                if target_h_ref.get().is_none_or(|prev| (desired - prev).abs() > 0.5) {
+                    target_h_ref.set(Some(desired));
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let right_inner = div()
+            .relative()
+            .w_full()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .child(section_label("EYES"))
             .child(
                 div()
+                    .w_full()
+                    .flex_none()
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(BotEyes::ALL.iter().copied().map(|ey| {
-                        chip(format!("bot-eye-{:?}", ey), ey.label(), appearance.eyes == ey)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if let Some(d) = &mut this.bots.customize {
-                                    d.appearance.eyes = ey;
-                                    d.pop_at = Some(std::time::Instant::now());
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            );
-
-        let hair_section = div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(section_label("HAIR"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(BotHair::ALL.iter().copied().map(|hr| {
-                        chip(format!("bot-hair-{:?}", hr), hr.label(), appearance.hair == hr)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if let Some(d) = &mut this.bots.customize {
-                                    d.appearance.hair = hr;
-                                    d.pop_at = Some(std::time::Instant::now());
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            );
-
-        let mustache_section = div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(section_label("MUSTACHE"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(BotMustache::ALL.iter().copied().map(|ms| {
-                        chip(
-                            format!("bot-stache-{:?}", ms),
-                            ms.label(),
-                            appearance.mustache == ms,
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if let Some(d) = &mut this.bots.customize {
-                                d.appearance.mustache = ms;
-                                d.pop_at = Some(std::time::Instant::now());
-                                cx.notify();
-                            }
-                        }))
-                    })),
-            );
+                    .flex_col()
+                    .gap_3p5()
+                    .child(name_section)
+                    .child(model_mode_section)
+                    .child(color_section),
+            )
+            .child(body_box)
+            .child(right_measure_canvas);
 
         let right_controls = div()
-            .id("bot-cust-scroll")
             .flex_1()
             .min_w_0()
-            .max_h(zpx(420.))
-            .overflow_y_scroll()
-            .pr_1()
+            .h_full()
             .flex()
             .flex_col()
-            .gap_3p5()
-            .child(name_section)
-            .child(color_section)
-            .child(size_section)
-            .child(attire_section)
-            .child(eyes_section)
-            .child(hair_section)
-            .child(mustache_section);
+            .items_start()
+            .child(right_inner)
+            .when(swap_frame.is_some(), |d| {
+                d.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        |_, _, window, _| window.request_animation_frame(),
+                    )
+                    .size_0(),
+                )
+            });
+
+        let studio_base = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap_4()
+            .child(left_stage)
+            .child(right_controls);
+        let active_studio_target = match mode {
+            BotModelMode::Creature => studio_h.creature_h.get().or_else(|| studio_h.media_h.get()),
+            BotModelMode::CustomMedia => studio_h.media_h.get().or_else(|| studio_h.creature_h.get()),
+        };
+        let studio_row: AnyElement = match active_studio_target {
+            Some(target_h) if !reduced => div()
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                .with_spring(
+                    ElementId::Name(format!("bot-studio-h-{modal_gen}").into()),
+                    SpringAnimation::new(BODY_HEIGHT_SPRING).to(px(target_h)),
+                    |el, h| el.h(h),
+                )
+                .child(studio_base.h_full())
+                .into_any_element(),
+            _ => div().relative().w_full().child(studio_base).into_any_element(),
+        };
 
         let header = div()
             .flex()
@@ -1611,13 +2619,13 @@ impl KeelWindow {
                             .text_size(zpx(15.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
-                            .child("Customize Creature"),
+                            .child("Customize Bot"),
                     )
                     .child(
                         div()
                             .t_small()
                             .text_color(c(t.text_muted))
-                            .child("Tune name, colors, attire, eyes, hair, mustache, and size."),
+                            .child("Tune name, accent color, 3D creature traits, or a custom image / GIF."),
                     ),
             )
             .child(
@@ -1676,9 +2684,15 @@ impl KeelWindow {
             save_base.bg(c(t.hover)).text_color(c(t.text_faint))
         };
 
+        let footer_hint = if mode == BotModelMode::CustomMedia && !has_media {
+            "Choose an image or GIF to save"
+        } else {
+            "Esc to cancel"
+        };
+
         let card = div()
             .id(("bot-cust-modal-card", modal_gen as usize))
-            .w(zpx(690.))
+            .w(zpx(760.))
             .max_w(relative(0.94))
             .p_5()
             .rounded(RADIUS_XL)
@@ -1693,14 +2707,7 @@ impl KeelWindow {
             .cursor_default()
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             .child(header)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_4()
-                    .child(left_stage)
-                    .child(right_controls),
-            )
+            .child(studio_row)
             .child(
                 div()
                     .pt_2()
@@ -1714,7 +2721,7 @@ impl KeelWindow {
                         div()
                             .t_caption()
                             .text_color(c(t.text_faint))
-                            .child("Esc to cancel"),
+                            .child(footer_hint),
                     )
                     .child(
                         div()
@@ -1938,11 +2945,15 @@ impl KeelWindow {
         cx.notify();
     }
 
-    /// Full-pane Bots directory page, opened from the top sidebar menu.
-    pub(super) fn render_bots_page(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let (coworkers, running, awaiting) = self.bots_fleet_counts();
-        let active_total = running + awaiting;
-        let ready_count = coworkers.saturating_sub(active_total);
+    /// WhatsApp-style split Bots workspace: conversation list on the left,
+    /// active 1:1 bot chat session (or calm empty stage) on the right.
+    pub(super) fn render_bots_page(
+        &mut self,
+        t: Tokens,
+        show_question: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let creator = self
             .bots
             .store
@@ -1959,32 +2970,77 @@ impl KeelWindow {
             .filter(|b| !b.is_creator())
             .cloned()
             .collect();
+        let selected_bot = self
+            .bots
+            .selected_bot
+            .as_deref()
+            .and_then(|id| self.bots.store.by_id(id).cloned());
+
+        let left_pane = self.render_bots_list_pane(creator.clone(), &hatched, t, cx);
+        let right_pane = match selected_bot {
+            Some(bot) => self.render_bots_split_chat(bot, show_question, t, window, cx),
+            None => self.render_bots_split_empty(creator, &hatched, t, cx),
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(c(t.window))
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .overflow_hidden()
+            .child(left_pane)
+            .child(right_pane)
+            .into_any_element()
+    }
+
+    /// Left conversation master list (`BOTS_LIST_WIDTH` px wide).
+    fn render_bots_list_pane(
+        &mut self,
+        creator: Bot,
+        hatched: &[Bot],
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (coworkers, running, awaiting) = self.bots_fleet_counts();
+        let active_total = running + awaiting;
+        let ready_count = coworkers.saturating_sub(active_total);
+
+        let open = if self.sidebar_toggling() {
+            self.sidebar_open_now()
+        } else if self.state.ui_settings.sidebar_collapsed {
+            0.0
+        } else {
+            1.0
+        };
+        let collapsed_pl = f32::from(self.traffic_lights_inset() + zpx(38.));
+        let expanded_pl = f32::from(zpx(14.));
+        let left_pad = (1.0 - open) * collapsed_pl + open * expanded_pl;
 
         let summary_text = if coworkers == 0 {
-            "No coworkers yet".to_string()
+            "No coworkers".to_string()
         } else if active_total > 0 {
             format!("{active_total} active")
         } else {
-            format!(
-                "{coworkers} {}",
-                if coworkers == 1 {
-                    "coworker"
-                } else {
-                    "coworkers"
-                }
-            )
+            format!("{coworkers}")
         };
 
+        let query = self.bots_filter.read(cx).value().to_string();
+        let has_query = !query.trim().is_empty();
         let search = div()
-            .w(zpx(220.))
-            .h(zpx(INPUT_H))
-            .px(zpx(12.))
+            .w_full()
+            .h(zpx(32.))
+            .px(zpx(10.))
             .flex()
             .flex_row()
             .items_center()
-            .gap(zpx(8.))
+            .gap(zpx(7.))
             .rounded_full()
             .bg(c(t.input))
+            .border_1()
+            .border_color(c(t.border).opacity(0.55))
             .t_small()
             .text_color(c(t.text_muted))
             .child(Icon::Search.el(zpx(13.)).text_color(c(t.text_faint)))
@@ -1993,7 +3049,32 @@ impl KeelWindow {
                     .flex_1()
                     .min_w_0()
                     .child(self.bots_filter.clone().into_any_element()),
-            );
+            )
+            .when(has_query, |d| {
+                d.child(
+                    div()
+                        .id("bots-search-clear-btn")
+                        .size(zpx(18.))
+                        .flex_none()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(c(t.text_faint))
+                        .hover(|s| s.text_color(c(t.text)))
+                        .hover_fade(c(t.hover), None)
+                        .active(|s| s.opacity(0.72))
+                        .child(Icon::Close.el(zpx(10.)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.bots_filter
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.bots.filter_gen = this.bots.filter_gen.wrapping_add(1);
+                            this.bots.filter_at = Some(std::time::Instant::now());
+                            cx.notify();
+                        })),
+                )
+            });
 
         let filter = self.bots.filter;
         let show_filters = active_total > 0 || filter != BotStatusFilter::All;
@@ -2002,14 +3083,16 @@ impl KeelWindow {
                 let selected = filter == target;
                 div()
                     .id(id)
+                    .flex_1()
                     .h(zpx(24.))
-                    .px(zpx(10.))
+                    .px(zpx(8.))
                     .rounded_full()
                     .when(selected, |d| d.bg(c(t.surface)))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(zpx(6.))
+                    .justify_center()
+                    .gap(zpx(5.))
                     .cursor_pointer()
                     .t_caption()
                     .font_weight(if selected {
@@ -2033,6 +3116,7 @@ impl KeelWindow {
             };
         let filter_bar = show_filters.then(|| {
             div()
+                .w_full()
                 .p(zpx(2.))
                 .rounded_full()
                 .bg(c(t.input))
@@ -2060,91 +3144,346 @@ impl KeelWindow {
                 ))
         });
 
-        let top_bar = div()
+        let title_bar = div()
             .w_full()
+            .h(crate::style::HEADER_HEIGHT)
+            .flex_none()
+            .pl(px(left_pad))
+            .pr(zpx(10.))
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
             .gap(zpx(8.))
             .child(
                 div()
-                    .w_full()
+                    .flex_none()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(zpx(12.))
+                    .items_baseline()
+                    .gap(zpx(7.))
                     .child(
                         div()
-                            .min_w_0()
-                            .flex()
-                            .flex_row()
-                            .items_baseline()
-                            .gap(zpx(8.))
-                            .child(
-                                div()
-                                    .text_size(zpx(17.))
-                                    .line_height(zpx(22.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(c(t.text))
-                                    .child("Bots"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .t_caption()
-                                    .text_color(c(t.text_faint))
-                                    .child(summary_text),
-                            ),
+                            .text_size(zpx(16.))
+                            .line_height(zpx(20.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child("Bots"),
                     )
-                    .child(search),
+                    .child(
+                        div()
+                            .t_caption()
+                            .text_color(c(t.text_faint))
+                            .child(summary_text),
+                    ),
             )
+            .child(drag_region("bots-list-drag"))
+            .child(
+                icon_button("bots-new-btn", Icon::Plus, t)
+                    .tooltip(move |_, cx| {
+                        cx.new(|_| crate::view::dotify_ui::Tip::new("New bot with Dr. Keelee", t))
+                            .into()
+                    })
+                    .tooltip_show_delay(crate::view::tooltip::delay())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_bot(DR_KEELEE_ID, cx);
+                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                    })),
+            );
+
+        let controls_bar = div()
+            .w_full()
+            .flex_none()
+            .px(zpx(12.))
+            .pb(zpx(10.))
+            .flex()
+            .flex_col()
+            .gap(zpx(8.))
+            .border_b_1()
+            .border_color(c(t.border).opacity(0.6))
+            .child(search)
             .children(filter_bar);
 
         let creator_room = self.render_bot_room(creator, true, t, cx);
-        let directory = self.render_bots_directory(&hatched, t, cx);
-        let hairline = || div().h(px(1.)).ml(zpx(64.)).bg(c(t.border).opacity(0.55));
+        let directory = self.render_bots_directory(hatched, t, cx);
+        let hairline = || {
+            div()
+                .h(px(1.))
+                .ml(zpx(58.))
+                .mr(zpx(8.))
+                .bg(c(t.border).opacity(0.5))
+        };
 
         div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .w(zpx(BOTS_LIST_WIDTH))
+            .flex_none()
+            .h_full()
             .bg(c(t.window))
+            .border_r_1()
+            .border_color(c(t.border).opacity(0.72))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(title_bar)
+            .child(controls_bar)
+            .child(
+                div()
+                    .id("bots-page-scroll")
+                    .track_scroll(&self.bots.page_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px(zpx(8.))
+                    .py(zpx(8.))
+                    .flex()
+                    .flex_col()
+                    .child(creator_room)
+                    .child(div().py(zpx(6.)).child(hairline()))
+                    .child(directory),
+            )
+            .into_any_element()
+    }
+
+    /// Calm WhatsApp-style resting view in the right pane before a bot conversation is chosen.
+    fn render_bots_split_empty(
+        &mut self,
+        creator: Bot,
+        hatched: &[Bot],
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reduced = self.reduced();
+        let mut cluster: Vec<Bot> = Vec::with_capacity(4);
+        cluster.push(creator.clone());
+        for bot in hatched.iter().take(3) {
+            cluster.push(bot.clone());
+        }
+
+        let avatars = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .children(cluster.iter().enumerate().map(|(ix, bot)| {
+                let avatar_path = self.bot_avatar_path(bot);
+                let accent = c(bot.appearance.color.accent_rgba());
+                div()
+                    .size(zpx(48.))
+                    .flex_none()
+                    .when(ix > 0, |d| d.ml(zpx(-10.)))
+                    .rounded_full()
+                    .p(zpx(2.))
+                    .bg(c(t.window))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded_full()
+                            .bg(accent.opacity(0.14))
+                            .border_1()
+                            .border_color(accent.opacity(0.28))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(render_bot_avatar(
+                                &bot.id,
+                                bot.appearance,
+                                avatar_path.as_deref(),
+                                bot.is_creator(),
+                                BotMood::Idle,
+                                if avatar_path.is_some() { 42. } else { 36. },
+                                self.clock_epoch,
+                                t,
+                                reduced,
+                            )),
+                    )
+            }));
+
+        let center = div()
+            .max_w(zpx(380.))
             .flex()
             .flex_col()
             .items_center()
+            .gap(zpx(14.))
+            .child(avatars)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .child(
+                        div()
+                            .text_size(zpx(17.))
+                            .line_height(zpx(22.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .text_center()
+                            .child("Choose a bot to start chatting"),
+                    )
+                    .child(
+                        div()
+                            .t_small()
+                            .text_color(c(t.text_muted))
+                            .text_center()
+                            .child(
+                                "Direct 1:1 threads have full local access. Pick a coworker on the left, or ask Dr. Keelee to build a new one.",
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bots-empty-open-creator")
+                    .mt(zpx(2.))
+                    .h(zpx(32.))
+                    .px(zpx(14.))
+                    .rounded_full()
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(zpx(7.))
+                    .cursor_pointer()
+                    .t_small()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(t.text))
+                    .hover_fade(c(t.hover), Some(c(t.selected)))
+                    .active(|s| s.opacity(0.78))
+                    .child(Icon::Creature.el(zpx(14.)).text_color(c(t.text_muted)))
+                    .child(format!("Open {}", creator.name))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_bot(DR_KEELEE_ID, cx);
+                    })),
+            );
+
+        let pane_gen = self.bots.right_pane_gen as usize;
+        div()
+            .id("bots-split-empty")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(c(t.window))
+            .flex()
+            .flex_col()
             .child(
                 div()
                     .w_full()
-                    .max_w(TRANSCRIPT_MAX_WIDTH)
+                    .h(crate::style::HEADER_HEIGHT)
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .child(drag_region("bots-empty-drag")),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_h_0()
-                    .px(zpx(COLUMN_PAD))
-                    .pt(HEADER_HEIGHT + zpx(2.))
-                    .pb(zpx(8.))
+                    .px(zpx(24.))
+                    .pb(zpx(32.))
                     .flex()
-                    .flex_col()
-                    .child(top_bar)
-                    .child(
-                        div()
-                            .id("bots-page-scroll")
-                            .track_scroll(&self.bots.page_scroll)
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .pt(zpx(12.))
-                            .pb(zpx(24.))
-                            .child(creator_room)
-                            .when(coworkers > 0, |d| {
-                                d.child(div().pt(zpx(16.)).child(hairline()))
-                            })
-                            .child(div().pt(zpx(8.)).child(directory)),
-                    ),
+                    .items_center()
+                    .justify_center()
+                    .child(crate::motion::appear(
+                        center,
+                        ("bots-split-empty-in", pane_gen),
+                        crate::motion::BASE,
+                        6.,
+                        reduced,
+                    )),
             )
             .into_any_element()
+    }
+
+    /// Right pane in the split Bots workspace: full 1:1 DM header, transcript/welcome,
+    /// and composer docked inside the split column.
+    fn render_bots_split_chat(
+        &mut self,
+        bot: Bot,
+        show_question: bool,
+        t: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chat_bound = bot.chat_id.as_deref().is_some()
+            && bot.chat_id.as_deref() == self.current_chat.as_deref();
+        let hydrated = chat_bound
+            && self.chat_stream.is_some()
+            && !self.parse_in_flight
+            && self.dirty.is_empty();
+        let empty_dm = (chat_bound
+            && hydrated
+            && self.messages.is_empty()
+            && self.transcript.items.is_empty()
+            && !self.awaiting_first_output
+            && self.active_status() != Some(ChatStatus::Running))
+            || (!chat_bound && bot.chat_id.is_none());
+
+        let body: AnyElement = if empty_dm {
+            self.render_bot_welcome(bot.clone(), t, cx)
+        } else if chat_bound {
+            self.render_transcript(t, window, cx).into_any_element()
+        } else {
+            // Brief frame while switching to a populated bot chat — hold steady without flashing welcome.
+            div().flex_1().min_h_0().into_any_element()
+        };
+
+        let mut pane = div()
+            .id(("bots-split-chat", self.bots.right_pane_gen as usize))
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(c(t.window))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(body)
+            .when(chat_bound && self.transcript.items.is_empty(), |d| {
+                d.children(self.render_thinking(t))
+            })
+            .child(self.render_bot_header(bot.clone(), t, window, cx));
+
+        if chat_bound || bot.chat_id.is_none() {
+            self.sync_chat_timeline(t, cx);
+            if chat_bound && show_question {
+                self.dock_h.set(0.);
+                pane = pane
+                    .child(self.render_question_panel(t, window, cx).into_any_element())
+                    .child(self.timeline_view.clone());
+            } else {
+                let composer = self.render_bot_composer(&bot, t, window, cx).into_any_element();
+                let dock_h = self.dock_h.clone();
+                pane = pane
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .child(composer)
+                            .children(super::dev::GeoTrace::probe(&self.geo_trace, |g| &g.dock))
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, window, _| {
+                                        let h = f32::from(bounds.size.height);
+                                        if (dock_h.get() - h).abs() > 0.5 {
+                                            dock_h.set(h);
+                                            window.refresh();
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+                    .child(self.timeline_view.clone());
+            }
+        }
+
+        pane.into_any_element()
     }
 
     /// One conversation row. `pinned` is Dr. Keelee, kept at the top of the inbox.
@@ -2162,7 +3501,11 @@ impl KeelWindow {
         let aborted = status == DisplayStatus::Aborted;
         let accent = c(bot.appearance.color.accent_rgba());
         let has_thread = bot.chat_id.is_some();
-        let active = has_thread && bot.chat_id.as_deref() == self.current_chat.as_deref();
+        let active = if self.bots.page_open {
+            self.bots.selected_bot.as_deref() == Some(bot.id.as_str())
+        } else {
+            has_thread && bot.chat_id.as_deref() == self.current_chat.as_deref()
+        };
         let preview = self.bot_room_preview(&bot);
         let time = self.bot_room_time(&bot);
         let unread = self.bot_unread_mark(&bot, t);
@@ -2240,7 +3583,7 @@ impl KeelWindow {
         };
 
         let has_unread = unread.is_some();
-        let avatar_size = 40.;
+        let avatar_size = 38.;
         let group = format!("bot-room-{}", bot.id);
         let room_id = format!("bot-room-row-{}", bot.id);
         let presence_color = if working {
@@ -2261,14 +3604,15 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_center()
-            .gap(zpx(12.))
-            .px(zpx(12.))
-            .py(zpx(10.))
-            .min_h(zpx(64.))
+            .gap(zpx(11.))
+            .px(zpx(10.))
+            .py(zpx(9.))
+            .min_h(zpx(60.))
             .cursor_pointer()
-            .rounded(zpx(8.))
+            .rounded(zpx(10.))
             .when(active, |d| d.bg(c(t.selected)))
-            .hover_fade(c(t.hover), None)
+            .when(!active, |d| d.hover_fade(c(t.hover), None))
+            .active(|s| s.opacity(0.84))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.open_bot(&open_id, cx);
             }))
@@ -2282,22 +3626,31 @@ impl KeelWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(render_creature_avatar(
-                        &bot.id,
-                        bot.appearance,
-                        bot.is_creator(),
-                        if working {
-                            BotMood::Working
-                        } else if awaiting {
-                            BotMood::Awaiting
+                    .child({
+                        let avatar_path = self.bot_avatar_path(&bot);
+                        let avatar_dim = if avatar_path.is_some() {
+                            avatar_size
                         } else {
-                            BotMood::Idle
-                        },
-                        34.,
-                        self.clock_epoch,
-                        t,
-                        reduced,
-                    ))
+                            32.
+                        };
+                        render_bot_avatar(
+                            &bot.id,
+                            bot.appearance,
+                            avatar_path.as_deref(),
+                            bot.is_creator(),
+                            if working {
+                                BotMood::Working
+                            } else if awaiting {
+                                BotMood::Awaiting
+                            } else {
+                                BotMood::Idle
+                            },
+                            avatar_dim,
+                            self.clock_epoch,
+                            t,
+                            reduced,
+                        )
+                    })
                     .when(show_presence, |d| {
                         d.child(
                             div()
@@ -2306,7 +3659,7 @@ impl KeelWindow {
                                 .right(zpx(-1.))
                                 .size(zpx(12.))
                                 .rounded_full()
-                                .bg(c(if active { t.selected } else { t.window }))
+                                .bg(c(if active { t.surface } else { t.window }))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2320,7 +3673,7 @@ impl KeelWindow {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(zpx(4.))
+                    .gap(zpx(3.))
                     .child(
                         div()
                             .flex()
@@ -2332,9 +3685,9 @@ impl KeelWindow {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(zpx(14.5))
-                                    .line_height(zpx(20.))
-                                    .font_weight(if has_unread {
+                                    .text_size(zpx(14.))
+                                    .line_height(zpx(19.))
+                                    .font_weight(if active || has_unread {
                                         gpui::FontWeight::SEMIBOLD
                                     } else {
                                         gpui::FontWeight::MEDIUM
@@ -2776,16 +4129,20 @@ impl KeelWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(render_creature_avatar(
-                                &bot.id,
-                                bot.appearance,
-                                is_creator,
-                                BotMood::Idle,
-                                44.,
-                                self.clock_epoch,
-                                t,
-                                reduced,
-                            )),
+                            .child({
+                                let avatar_path = self.bot_avatar_path(&bot);
+                                render_bot_avatar(
+                                    &bot.id,
+                                    bot.appearance,
+                                    avatar_path.as_deref(),
+                                    is_creator,
+                                    BotMood::Idle,
+                                    44.,
+                                    self.clock_epoch,
+                                    t,
+                                    reduced,
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -3139,5 +4496,48 @@ mod tests {
             bot_room_rank(DisplayStatus::AwaitingInput) < bot_room_rank(DisplayStatus::Running)
         );
         assert!(bot_room_rank(DisplayStatus::Running) < bot_room_rank(DisplayStatus::Idle));
+    }
+
+    #[test]
+    fn mode_swap_is_directional_interruptible_and_respects_reduced_motion() {
+        let t0 = std::time::Instant::now();
+        let mut swap = BotModeSwap::default();
+        assert!(swap.frame(BotModelMode::Creature, t0, false).is_none());
+
+        // Forward: Creature -> CustomMedia enters from +x and exits to -x.
+        swap.start(BotModelMode::Creature, BotModelMode::CustomMedia, t0, false);
+        let (prev, start) = swap
+            .frame(BotModelMode::CustomMedia, t0, false)
+            .expect("swap active at t0");
+        assert_eq!(prev, BotModelMode::Creature);
+        assert_eq!(start.in_opacity, 0.);
+        assert_eq!(start.in_stage_x, STAGE_SWAP_TRAVEL);
+        assert_eq!(start.in_body_x, BODY_SWAP_TRAVEL);
+        assert_eq!(start.out_opacity, 1.);
+        assert_eq!(start.creature_presence, 1.);
+
+        let mid = t0 + std::time::Duration::from_millis(80);
+        let (_, mid_frame) = swap
+            .frame(BotModelMode::CustomMedia, mid, false)
+            .expect("swap active mid-flight");
+        assert!(mid_frame.in_opacity > 0. && mid_frame.in_opacity < 1.);
+        assert!(mid_frame.in_stage_x > 0. && mid_frame.in_stage_x < STAGE_SWAP_TRAVEL);
+        assert!(mid_frame.out_stage_x < 0.);
+
+        // Interrupting mid-flight reverses with zero opacity or position discontinuity.
+        swap.start(BotModelMode::CustomMedia, BotModelMode::Creature, mid, false);
+        let (rev_prev, rev_frame) = swap
+            .frame(BotModelMode::Creature, mid, false)
+            .expect("reversed swap active");
+        assert_eq!(rev_prev, BotModelMode::CustomMedia);
+        assert!((rev_frame.in_opacity - mid_frame.out_opacity).abs() < 1e-5);
+        assert!((rev_frame.out_opacity - mid_frame.in_opacity).abs() < 1e-5);
+        assert!((rev_frame.in_stage_x - mid_frame.out_stage_x).abs() < 1e-4);
+        assert!((rev_frame.out_stage_x - mid_frame.in_stage_x).abs() < 1e-4);
+
+        // Reduced motion cuts immediately.
+        assert!(swap.frame(BotModelMode::Creature, mid, true).is_none());
+        let done = mid + MODE_SWAP_DURATION;
+        assert!(swap.frame(BotModelMode::Creature, done, false).is_none());
     }
 }

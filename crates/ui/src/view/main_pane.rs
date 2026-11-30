@@ -48,7 +48,10 @@ pub(super) struct TranscriptSyncKey {
     loader_seed: (std::time::Instant, usize),
     loader_verbs_ptr: usize,
     loader_look: Option<crate::motion::RowLook>,
+    loader_bot_id: Option<String>,
     bot_theme: Option<crate::transcript::BotChatTheme>,
+    bot_messages_gen: u64,
+    mention_bots: Vec<keel_proto::bots::Bot>,
 }
 
 use super::{KeelWindow, drag_region, editor_style, icon_button};
@@ -379,8 +382,7 @@ impl Render for KeelWindow {
                                     d.child(self.render_skills_page(t, cx))
                                         .child(self.render_header(t, window, true, false, false, cx))
                                 } else if bots_open {
-                                    d.child(self.render_bots_page(t, cx))
-                                        .child(self.render_header(t, window, true, false, false, cx))
+                                    d.child(self.render_bots_page(t, show_question, window, cx))
                                 } else if hero {
                                     let composer = self
                                         .render_composer(t, window, true, cx)
@@ -1636,7 +1638,7 @@ impl KeelWindow {
         }
     }
 
-    fn render_transcript(
+    pub(super) fn render_transcript(
         &mut self,
         t: Tokens,
         window: &mut Window,
@@ -1695,19 +1697,36 @@ impl KeelWindow {
             5. * (1. - reveal_opacity)
         };
         // Inline loader: the last line of the active turn, under the newest row.
-        // In Bot DMs, trace/thinking/tool rows are hidden; show the 3D creature + `•••`
-        // typing bubble while waiting for the bot to speak, and yield cleanly to the
-        // incoming reply bubble the moment visible assistant text arrives.
+        // For Bot turns (both 1:1 Bot DMs and `@Bot` turns in shared chats), trace/thinking/tool
+        // rows are hidden; show the bot's typing bubble while waiting for it to speak, and yield
+        // cleanly to the incoming reply bubble the moment visible assistant text arrives.
         let is_bot_dm = self.active_bot().is_some();
-        let trace_status = !is_bot_dm && self.transcript.has_live_turn_summary();
-        let bot_waiting_for_reply = is_bot_dm
-            && self.transcript.items.last().is_none_or(|last| {
-                last.role == "user"
-                    || crate::transcript::is_bot_hidden_trace_block(&last.block)
-            });
+        let running_bot = running
+            .then(|| self.active_run_bot().cloned())
+            .flatten()
+            .map(|bot| self.bot_chat_theme(&bot));
+        let is_bot_turn = running_bot.is_some();
+        let trace_status = !is_bot_turn && self.transcript.has_live_turn_summary();
+        let bot_waiting_for_reply = running_bot.as_ref().is_some_and(|bot| {
+            self.transcript.items.last().is_none_or(|last| {
+                if last.role == "user" {
+                    return true;
+                }
+                if !is_bot_dm {
+                    let last_bot = self
+                        .messages
+                        .get(&last.message_id)
+                        .and_then(|e| e.bot_id.as_deref());
+                    if last_bot != Some(bot.id.as_str()) {
+                        return true;
+                    }
+                }
+                crate::transcript::is_bot_hidden_trace_block(&last.block)
+            })
+        });
         let loader_row = (running
             && self.current_chat.is_some()
-            && if is_bot_dm {
+            && if is_bot_turn {
                 bot_waiting_for_reply
             } else {
                 !trace_status
@@ -1772,6 +1791,11 @@ impl KeelWindow {
         if exit.is_none() {
             self.loader_exit = None;
         }
+        if loader_row.is_some() {
+            self.loader_bot = running_bot.clone().map(|bot| (bot, !is_bot_dm));
+        } else if exit.is_none() {
+            self.loader_bot = None;
+        }
         let look = match (loader_row, exit) {
             (Some(_), _) => self
                 .loader_at
@@ -1790,6 +1814,10 @@ impl KeelWindow {
         let loader = loader_row.map(|_| {
             let (since, seed) = self.loader_seed;
             let verbs = self.loader_verbs;
+            let (bot, bot_avatar) = match &self.loader_bot {
+                Some((bot, show_avatar)) => (Some(bot.clone()), *show_avatar),
+                None => (None, false),
+            };
             InlineLoader {
                 tokens: t,
                 verbs,
@@ -1797,6 +1825,8 @@ impl KeelWindow {
                 seed,
                 reduced,
                 look,
+                bot,
+                bot_avatar,
             }
         });
         let timer = self.render_timer_corners(t, HEADER_HEIGHT, cx);
@@ -1844,7 +1874,7 @@ impl KeelWindow {
                 // panels narrow the chat pane.
                 let rem = f32::from(crate::style::column_gutter());
                 let col_w = self
-                    .pane_width(window)
+                    .chat_pane_width(window)
                     .map_or(f32::from(self.column_max()), |w| {
                         w.min(f32::from(self.column_max()))
                     })
@@ -1872,12 +1902,31 @@ impl KeelWindow {
                 let column = self.column_max();
                 let open_lines = self.open_lines_rc();
                 let citations = self.transcript.citations_map();
-                let bot_theme = self.active_bot().map(|bot| crate::transcript::BotChatTheme {
-                    id: bot.id.clone(),
-                    name: bot.name.clone(),
-                    appearance: bot.appearance,
-                    is_creator: bot.is_creator(),
-                });
+                let bot_theme = self.active_bot().map(|bot| self.bot_chat_theme(bot));
+                let mention_bots = self.bots.store.bots.clone();
+                let bot_avatars: std::rc::Rc<
+                    std::collections::HashMap<String, std::path::PathBuf>,
+                > = std::rc::Rc::new(
+                    mention_bots
+                        .iter()
+                        .filter_map(|bot| {
+                            self.bot_avatar_path(bot)
+                                .map(|path| (bot.id.clone(), path))
+                        })
+                        .collect(),
+                );
+                // A shared chat may hold replies from more than one bot.
+                let bot_messages: std::rc::Rc<
+                    std::collections::HashMap<String, crate::transcript::BotChatTheme>,
+                > = std::rc::Rc::new(
+                    self.messages
+                        .iter()
+                        .filter_map(|(id, entry)| {
+                            let bot = self.bots.store.by_id(entry.bot_id.as_deref()?)?;
+                            Some((id.clone(), self.bot_chat_theme(bot)))
+                        })
+                        .collect(),
+                );
                 let sync_key = TranscriptSyncKey {
                     items_gen,
                     tokens: t,
@@ -1912,7 +1961,10 @@ impl KeelWindow {
                     loader_seed: self.loader_seed,
                     loader_verbs_ptr: self.loader_verbs.as_ptr() as usize,
                     loader_look: look,
+                    loader_bot_id: loader.as_ref().and_then(|l| l.bot.as_ref().map(|b| b.id.clone())),
                     bot_theme: bot_theme.clone(),
+                    bot_messages_gen: self.bot_messages_gen,
+                    mention_bots: mention_bots.clone(),
                 };
                 let frame_now = std::time::Instant::now();
                 let transcript_animating = look.is_some() || loader_row.is_some();
@@ -2126,6 +2178,9 @@ impl KeelWindow {
                                 .collect(),
                         ),
                         bot_theme,
+                        bot_messages: bot_messages.clone(),
+                        mention_bots: std::rc::Rc::new(mention_bots),
+                        bot_avatars,
                         probe: self.geo_trace.on.get().then(|| {
                             let tr = self.geo_trace.clone();
                             std::rc::Rc::new(move |which: crate::transcript::RowProbe| match which {
@@ -3538,16 +3593,20 @@ impl KeelWindow {
 
     /// The turn's loader, standalone: only used while a running chat has no
     /// rows yet. Otherwise it renders inline as the turn's last line.
-    fn render_thinking(&self, t: Tokens) -> Option<impl IntoElement> {
+    pub(super) fn render_thinking(&self, t: Tokens) -> Option<impl IntoElement> {
         if self.active_status() != Some(ChatStatus::Running) {
             return None;
         }
-        let body = if let Some(bot) = self.active_bot() {
+        let is_bot_dm = self.active_bot().is_some();
+        let body = if let Some(bot) = self.active_run_bot() {
+            let avatar_path = self.bot_avatar_path(bot);
             crate::motion::appear(
                 div().w_full().child(crate::creature::render_bot_typing_loader(
                     &bot.id,
                     bot.appearance,
+                    avatar_path.as_deref(),
                     bot.is_creator(),
+                    !is_bot_dm,
                     self.clock_epoch,
                     t,
                     self.reduced(),
@@ -3568,8 +3627,10 @@ impl KeelWindow {
                 seed,
                 reduced: self.reduced(),
                 look: None,
+                bot: None,
+                bot_avatar: false,
             };
-            loader.render(None, self.clock_epoch)
+            loader.render(self.clock_epoch)
         };
         // Same column as the transcript list; the loader brings the rows' `px_4`.
         // Clear of the floating composer.
@@ -3750,7 +3811,7 @@ impl KeelWindow {
 
 /// The running turn's loader line: a verb for what the agent is doing,
 /// rotating every `VERB_SECS`, and the elapsed time.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct InlineLoader {
     pub(super) tokens: Tokens,
     pub(super) verbs: &'static [&'static str],
@@ -3759,20 +3820,22 @@ pub(super) struct InlineLoader {
     pub(super) reduced: bool,
     /// Mid entrance or exit (timestamp-driven); `None` at rest.
     pub(super) look: Option<crate::motion::RowLook>,
+    /// Active or exiting bot when running a Bot DM or `@Bot` turn.
+    pub(super) bot: Option<crate::transcript::BotChatTheme>,
+    /// Show the bot's working creature alongside the typing bubble (in shared chats).
+    pub(super) bot_avatar: bool,
 }
 
 impl InlineLoader {
-    pub(super) fn render(
-        self,
-        bot: Option<&crate::transcript::BotChatTheme>,
-        clock_epoch: std::time::Instant,
-    ) -> gpui::AnyElement {
+    pub(super) fn render(self, clock_epoch: std::time::Instant) -> gpui::AnyElement {
         let t = self.tokens;
-        if let Some(bot) = bot {
+        if let Some(bot) = self.bot {
             return crate::creature::render_bot_typing_loader(
                 &bot.id,
                 bot.appearance,
+                bot.avatar_path.as_deref(),
                 bot.is_creator,
+                self.bot_avatar,
                 clock_epoch,
                 t,
                 self.reduced,

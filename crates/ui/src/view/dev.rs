@@ -139,7 +139,7 @@ impl KeelWindow {
             }
             "new" => {
                 self.close_pages();
-                self.create_new_session(None, cx);
+                self.create_new_session(None, None, cx);
                 "ok"
             }
             "type" => {

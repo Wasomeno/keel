@@ -14,6 +14,29 @@ pub fn mention_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
     Some((start, query))
 }
 
+/// The `@` bot being typed, allowing spaces so multi-word bot names stay in
+/// the menu (`@Code Sc`). Only returns a token when the text after `@` is a
+/// prefix of a known bot name; otherwise prose after a completed mention does
+/// not keep the menu open. Case-insensitive.
+pub fn bot_mention_query<'a>(text: &'a str, cursor: usize, names: &[&str]) -> Option<(usize, &'a str)> {
+    let before = text.get(..cursor)?;
+    let at = before.rfind('@')?;
+    if let Some(prev) = before[..at].chars().next_back()
+        && (prev.is_alphanumeric() || prev == '_' || prev == '@')
+    {
+        return None;
+    }
+    let query = &before[at + 1..];
+    if query.contains('\n') {
+        return None;
+    }
+    let lower = query.to_lowercase();
+    names
+        .iter()
+        .any(|name| name.trim().to_lowercase().starts_with(&lower))
+        .then_some((at, query))
+}
+
 /// The `/` command being typed: a word starting with `/`, at the start of
 /// the text or after whitespace, up to the caret. Returns the byte offset of
 /// its `/` and what follows it. A second `/` means a path (`/usr/bin`), not a
@@ -43,6 +66,38 @@ pub fn rank_commands(commands: &[(&str, &str)], query: &str, limit: usize) -> Ve
                 1
             } else if description.to_lowercase().contains(&query) {
                 2
+            } else {
+                return None;
+            };
+            Some((score, ix))
+        })
+        .collect();
+    scored.sort();
+    scored.into_iter().take(limit).map(|(_, ix)| ix).collect()
+}
+
+/// Up to `limit` bots `(id, name, tagline)` for `query`, best first: name
+/// starts with it, then id starts with it, then name contains it, then id
+/// contains it, then the tagline contains it. Ties keep their given order.
+/// An empty query lists the first `limit`.
+pub fn rank_bots(bots: &[(&str, &str, &str)], query: &str, limit: usize) -> Vec<usize> {
+    let query = query.to_lowercase();
+    let mut scored: Vec<(u8, usize)> = bots
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, (id, name, tagline))| {
+            let id = id.to_lowercase();
+            let name = name.to_lowercase();
+            let score = if query.is_empty() || name.starts_with(&query) {
+                0
+            } else if id.starts_with(&query) {
+                1
+            } else if name.contains(&query) {
+                2
+            } else if id.contains(&query) {
+                3
+            } else if tagline.to_lowercase().contains(&query) {
+                4
             } else {
                 return None;
             };
@@ -144,6 +199,24 @@ mod tests {
     }
 
     #[test]
+    fn bot_queries_keep_multi_word_names_and_casing() {
+        let names = ["Rivet", "Code Scout"];
+        assert_eq!(bot_mention_query("@", 1, &names), Some((0, "")));
+        assert_eq!(bot_mention_query("@riv", 4, &names), Some((0, "riv")));
+        assert_eq!(
+            bot_mention_query("@Code Sc", 8, &names),
+            Some((0, "Code Sc"))
+        );
+        assert_eq!(
+            bot_mention_query("ping @CODE SCOUT", 16, &names),
+            Some((5, "CODE SCOUT"))
+        );
+        assert!(bot_mention_query("@Rivet hi", 9, &names).is_none());
+        assert!(bot_mention_query("mail me@Rivet", 13, &names).is_none());
+        assert!(bot_mention_query("@nobody", 7, &names).is_none());
+    }
+
+    #[test]
     fn slash_starts_any_word_but_not_a_path() {
         assert_eq!(slash_query("/", 1), Some((0, "")));
         assert_eq!(slash_query("/rev", 4), Some((0, "rev")));
@@ -173,6 +246,25 @@ mod tests {
         assert_eq!(rank_commands(&commands, "", 2), [0, 1]);
         assert_eq!(rank_commands(&commands, "STAG", 5), [0]);
         assert!(rank_commands(&commands, "zzz", 5).is_empty());
+    }
+
+    #[test]
+    fn ranks_bots_by_name_then_id_then_tagline() {
+        let bots = [
+            ("scout", "Scout", "Codebase reconnaissance"),
+            ("patch", "Patch", "Fixes lint and typos"),
+            ("reviewer", "Reviewer", "Reviews a diff"),
+            ("scout-2", "Scout Too", "Backup scout"),
+        ];
+        assert_eq!(rank_bots(&bots, "sco", 5), [0, 3]);
+        assert_eq!(rank_bots(&bots, "patch", 5), [1]);
+        assert_eq!(rank_bots(&bots, "review", 5), [2]);
+        assert_eq!(rank_bots(&bots, "lint", 5), [1]);
+        assert_eq!(rank_bots(&bots, "", 2), [0, 1]);
+        assert!(rank_bots(&bots, "zzz", 5).is_empty());
+        // Name prefix beats id prefix.
+        let same = [("scout", "Helper", ""), ("helper", "Scout", "")];
+        assert_eq!(rank_bots(&same, "scout", 5), [1, 0]);
     }
 
     #[test]

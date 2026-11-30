@@ -2025,6 +2025,9 @@ impl KeelWindow {
             current_citations: None,
             subagent_info: Default::default(),
             bot_theme: None,
+            bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
+            mention_bots: std::rc::Rc::new(Vec::new()),
+            bot_avatars: std::rc::Rc::new(std::collections::HashMap::new()),
         };
 
         let mut meta_items: Vec<String> = Vec::new();

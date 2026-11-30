@@ -36,10 +36,10 @@ const LIST_MAX: f32 = 308.;
 /// The one left text edge every tier shares, and the right inset.
 const PAD_X: f32 = 10.;
 const PAD_R: f32 = 8.;
-/// Air between provider groups, between families, above Recent's divider,
-/// and at the list's top and bottom.
+/// Air between provider groups, centered hairline divider between model
+/// families, air above Recent's divider, and at the list's top and bottom.
 const GROUP_GAP: f32 = 4.;
-const FAMILY_GAP: f32 = 4.;
+const FAMILY_GAP: f32 = 9.;
 const DIVIDER_GAP: f32 = 6.;
 const LIST_PAD: f32 = 4.;
 /// A family's older versions opening or folding.
@@ -113,10 +113,22 @@ fn older_turn(amount: f32) -> gpui::Transformation {
 }
 
 /// The popover's width for these names (a rough measure at the 13 px body).
-fn menu_width(models: &[ModelOption]) -> f32 {
+fn menu_width(models: &[ModelOption], recent_ids: &[String]) -> f32 {
     let longest = models
         .iter()
-        .map(|m| m.name.chars().count())
+        .map(|m| {
+            let extra = if recent_ids
+                .iter()
+                .take(model_menu::RECENT_MAX)
+                .any(|r| r == &m.id)
+            {
+                crate::model_menu::display_provider(&m.id, &m.name)
+                    .map_or(0, |p| p.chars().count() + 3)
+            } else {
+                0
+            };
+            m.name.chars().count() + extra
+        })
         .max()
         .unwrap_or(0) as f32;
     let note = if models.iter().any(|m| m.context_window.is_some()) {
@@ -293,7 +305,14 @@ impl KeelWindow {
             .as_ref()
             .map(|l| l.models.clone())
             .unwrap_or_default();
-        let width = menu_width(&list);
+        let recent_ids: &[String] = self
+            .state
+            .ui_settings
+            .recent_models
+            .get(&harness)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let width = menu_width(&list, recent_ids);
         let query = self.picker_filter.read(cx).value().trim().to_lowercase();
         if query != self.model_menu.query {
             self.model_menu.query = query.clone();
@@ -368,6 +387,16 @@ impl KeelWindow {
                 .into_any_element()
         };
         let gap = |h: f32| div().flex_none().h(zpx(h)).into_any_element();
+        let family_divider = || {
+            div()
+                .flex_none()
+                .h(zpx(FAMILY_GAP))
+                .px(zpx(PAD_X))
+                .flex()
+                .items_center()
+                .child(div().w_full().h(px(1.)).bg(c(t.border).opacity(0.45)))
+                .into_any_element()
+        };
         // Provider name (12 px semibold, secondary) and its count (faint).
         let provider_inner = |name: String, count: usize| {
             div()
@@ -435,6 +464,9 @@ impl KeelWindow {
                 .context_window
                 .map(|w| format!("{} ctx", crate::usage::compact(w)));
             let selected = m.id == current;
+            let prov = (key == "recent")
+                .then(|| crate::model_menu::display_provider(&m.id, &m.name))
+                .flatten();
             div()
                 .id(ElementId::Name(format!("model-{key}-{}", m.id).into()))
                 .flex_none()
@@ -458,7 +490,40 @@ impl KeelWindow {
                         .text_color(c(t.accent))
                         .when(selected, |d| d.child(Icon::Check.el(zpx(13.)))),
                 )
-                .child(div().flex_none().whitespace_nowrap().child(m.name.clone()))
+                .child(
+                    div()
+                        .flex_initial()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden()
+                        .when_some(prov, |d, p| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(c(t.text_muted))
+                                    .child(p),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(zpx(4.))
+                                    .text_color(c(t.text_faint))
+                                    .child("/"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_initial()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(m.name.clone()),
+                        ),
+                )
                 .child(div().flex_1().min_w(zpx(8.)))
                 .when_some(note, |d, n| {
                     d.child(
@@ -638,10 +703,10 @@ impl KeelWindow {
                         }
                     }
                 };
-                // Family order, newest first; a little air where the family changes.
+                // Family order, newest first; sleek hairline divider between families.
                 for (i, family_break) in s.listed() {
                     if family_break {
-                        body.push(gap(FAMILY_GAP));
+                        body.push(family_divider());
                         line(&mut nav, &mut spans, &mut y, None, FAMILY_GAP);
                         full += FAMILY_GAP;
                     }

@@ -663,6 +663,7 @@ mod tests {
                 text: "go".into(),
                 attachments: Vec::new(),
                 shown: true,
+                target_bot: None,
             };
             store
                 .session(chat_id)

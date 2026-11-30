@@ -287,7 +287,7 @@ impl Render for TranscriptListView {
         let column = props.column;
         let dock_h = props.dock_h;
         let loader_row = props.loader_row;
-        let loader = props.loader;
+        let loader = props.loader.clone();
         let hover_cell = self.hovered_row.clone();
         if items.is_empty() {
             self.copy_views.borrow_mut().clear();
@@ -336,7 +336,7 @@ impl Render for TranscriptListView {
                 list(props.list_state.clone(), move |ix, _window, cx| {
                     let (row, row_id_key, row_msg_id) = match items.get(ix) {
                         Some(item) => {
-                            let loader = loader.filter(|_| loader_row == Some(ix));
+                            let loader = loader.as_ref().filter(|_| loader_row == Some(ix)).cloned();
                             let has_copy = crate::transcript::has_message_text(&items, ix);
                             let shown = hover_cell.is_msg_hovered(&item.message_id);
                             let copy_el: Option<AnyElement> = if has_copy {
@@ -387,7 +387,10 @@ impl Render for TranscriptListView {
                             } else {
                                 None
                             };
-                            let prev = ix.checked_sub(1).and_then(|p| items.get(p));
+                            let prev = (0..ix)
+                                .rev()
+                                .filter_map(|p| items.get(p))
+                                .find(|p| !crate::transcript::is_hidden_bot_trace_row(p, &rc));
                             let rendered = crate::hover_fade::in_list_scope(|| {
                                 if loader.is_none() && copy_el.is_none() {
                                     render_row(ix, item, prev, &rc)
@@ -399,9 +402,7 @@ impl Render for TranscriptListView {
                                         .child(render_row(ix, item, prev, &rc))
                                         .children(copy_el)
                                         .children(
-                                            loader.map(|loader| {
-                                                loader.render(rc.bot_theme.as_ref(), rc.clock_epoch)
-                                            }),
+                                            loader.map(|loader| loader.render(rc.clock_epoch)),
                                         )
                                         .into_any()
                                 }
@@ -523,6 +524,9 @@ mod tests {
             current_citations: None,
             subagent_info: std::rc::Rc::new(HashMap::new()),
             bot_theme: None,
+            bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
+            mention_bots: std::rc::Rc::new(Vec::new()),
+            bot_avatars: std::rc::Rc::new(HashMap::new()),
         });
 
         let props = super::TranscriptListProps {

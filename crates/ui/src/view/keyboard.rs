@@ -180,16 +180,31 @@ impl KeelWindow {
                         cx.stop_propagation();
                     }
                 } else if this.bots.page_open
+                    && !this.lightbox_fx.shown()
                     && !this.bots.customize_open
                     && this.bots.info_bot.is_none()
                     && this.bots.confirming_delete.is_none()
                     && this.bots.card_menu_bot.is_none()
+                    && !this.bots.show_header_menu
+                    && !this.show_model_picker
+                    && !this.show_effort_menu
                     && key == "escape"
                     && !m.modified()
                 {
-                    this.close_pages();
-                    cx.notify();
-                    cx.stop_propagation();
+                    let busy = matches!(
+                        this.active_status(),
+                        Some(ChatStatus::Running | ChatStatus::AwaitingInput)
+                    );
+                    if !busy {
+                        if this.bots.selected_bot.is_some() {
+                            this.bots.selected_bot = None;
+                            this.bots.right_pane_gen = this.bots.right_pane_gen.wrapping_add(1);
+                        } else {
+                            this.close_pages();
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
                 } else if this.renaming_chat.is_some() && key == "escape" && !m.modified() {
                     this.cancel_chat_title_rename(window, cx);
                     cx.stop_propagation();

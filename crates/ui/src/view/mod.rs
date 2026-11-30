@@ -117,6 +117,8 @@ fn group_bot_reply_rows(head: &str, rows: Vec<TranscriptBlock>) -> Vec<Transcrip
 /// One message of the active chat: role plus its incremental block parse.
 struct MsgEntry {
     role: String,
+    /// The bot that wrote this assistant message on an `@Bot` turn.
+    bot_id: Option<String>,
     /// The whole text (all text parts). A user or error message renders
     /// from it; for an assistant message it feeds file and MR detection.
     blocks: MessageBlockState,
@@ -190,6 +192,8 @@ pub struct KeelWindow {
     doc_views: HashMap<String, serde_json::Value>,
     /// Bumped when a turn ends, so every turn's chips get a fresh look.
     turn_gen: u64,
+    /// Bumped when a message gains bot attribution, so the transcript resyncs.
+    bot_messages_gen: u64,
     /// Messages whose rows wait for the next batched publish (reasoning
     /// deltas), and the pending publish.
     publish_queue: Vec<String>,
@@ -197,8 +201,9 @@ pub struct KeelWindow {
     /// A tool started since the last live text/thinking delta: the next
     /// delta starts a new step instead of extending the previous one.
     step_break: bool,
-    /// First message typed before any chat existed; sent once the new chat is active.
-    pending_first_message: Option<(String, String)>,
+    /// First message typed before any chat existed; sent once the new chat is
+    /// active, with the bot it addressed.
+    pending_first_message: Option<(String, String, Option<String>)>,
 
     // Composer, questions, rename.
     composer: Entity<TextareaState>,
@@ -301,8 +306,10 @@ pub struct KeelWindow {
     effort_glide: u64,
     /// The level before the latest change, for the name's roll.
     effort_prev: String,
-    /// The model chip's label roll: the label before the latest change, the
-    /// roll's number, and whether it rolls up (later in the list) or down.
+    /// The model chip's label roll: the provider and label before the latest
+    /// change, the roll's number, and whether it rolls up (later in the list)
+    /// or down.
+    model_prev_provider: Option<String>,
     model_prev: String,
     model_roll: u64,
     model_roll_up: bool,
@@ -394,6 +401,13 @@ pub struct KeelWindow {
     /// The next publish animates its rows even if the chat is idle (a fold the user toggled).
     row_motion_once: bool,
     loader_exit: Option<(usize, std::time::Instant)>,
+    /// Bot theme + shared-chat avatar flag captured for the active/exiting inline loader.
+    loader_bot: Option<(crate::transcript::BotChatTheme, bool)>,
+    /// Tagged `@Bot` awaiting its first assistant message per chat (before `note_assistant` lands).
+    pending_target_bot: HashMap<String, String>,
+    /// Turn heads that were last published with `streaming = true`, so a following
+    /// handoff/turn settles any prior turn even if `Running` arrived first.
+    streaming_turns: HashSet<String>,
     /// Rows at the last render: the row that was last keeps its tail room
     /// cached until remeasured.
     tail_len: usize,
@@ -827,7 +841,7 @@ impl KeelWindow {
         let skills_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name"));
         let shortcuts_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts"));
-        let bots_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search coworkers"));
+        let bots_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search bots"));
         let memory_desc =
             cx.new(|cx| InputState::new(window, cx).placeholder("One line shown in the index"));
         let memory_body = cx.new(|cx| {
@@ -1356,6 +1370,7 @@ impl KeelWindow {
             turn_chips: HashMap::new(),
             doc_views: HashMap::new(),
             turn_gen: 0,
+            bot_messages_gen: 0,
             publish_queue: Vec::new(),
             publish_task: None,
             step_break: false,
@@ -1426,6 +1441,7 @@ impl KeelWindow {
             effort_from: 0.,
             effort_glide: 0,
             effort_prev: String::new(),
+            model_prev_provider: None,
             model_prev: String::new(),
             model_roll: 0,
             model_roll_up: true,
@@ -1482,6 +1498,9 @@ impl KeelWindow {
             loader_at: None,
             row_motion_once: false,
             loader_exit: None,
+            loader_bot: None,
+            pending_target_bot: HashMap::new(),
+            streaming_turns: HashSet::new(),
             tail_len: 0,
             sidebar_anim: None,
             frame_now: Default::default(),
@@ -2234,6 +2253,7 @@ impl KeelWindow {
         self.doc_views.clear();
         self.publish_queue.clear();
         self.publish_task = None;
+        self.streaming_turns.clear();
         self.step_break = false;
         self.transcript.clear();
         self.hovered_row.clear();
@@ -2243,6 +2263,10 @@ impl KeelWindow {
         self.mr_hydrated_for = None;
         self.timeline_scroll_until.set(None);
         self.awaiting_first_output = false;
+        self.loader_row = None;
+        self.loader_at = None;
+        self.loader_exit = None;
+        self.loader_bot = None;
         self.invalidate_suggestion();
         self.subagents.clear();
         self.subagent_open = None;
@@ -2279,11 +2303,11 @@ impl KeelWindow {
         self.fetch_subagent_caps(chat_id.clone(), cx);
         self.ensure_git_stats(cx);
 
-        if let Some((pending_chat, text)) = self.pending_first_message.take() {
+        if let Some((pending_chat, text, target_bot)) = self.pending_first_message.take() {
             if pending_chat == chat_id {
-                self.send_text(&chat_id, text, false, true, cx);
+                self.send_text(&chat_id, text, false, true, target_bot, cx);
             } else {
-                self.pending_first_message = Some((pending_chat, text));
+                self.pending_first_message = Some((pending_chat, text, target_bot));
             }
         }
     }
@@ -2571,6 +2595,8 @@ impl KeelWindow {
             SubscribeEvent::MirrorDiff { path, view, .. } => {
                 if path == "bots" {
                     self.bots.update_from_view(view);
+                    // A rename or a new avatar repaints the bot-authored rows.
+                    self.bot_messages_gen = self.bot_messages_gen.wrapping_add(1);
                     cx.notify();
                     return;
                 }
@@ -2746,7 +2772,28 @@ impl KeelWindow {
         };
         let text = text.as_str();
         let images = ImageRef::parse_list(view);
+        let bot_id = view
+            .get("bot_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if bot_id.is_some()
+            && self
+                .messages
+                .get(id)
+                .is_none_or(|entry| entry.bot_id != bot_id)
+        {
+            self.bot_messages_gen += 1;
+        }
+        if role == "assistant"
+            && let Some(chat) = self.current_chat.as_deref()
+        {
+            self.pending_target_bot.remove(chat);
+        }
         let entry = self.message_entry(id, role);
+        if bot_id.is_some() {
+            entry.bot_id = bot_id;
+        }
         entry.blocks.set_text(text);
         // The local echo already shows them; the doc confirms or fills in.
         if !images.is_empty() && entry.images != images {
@@ -2898,6 +2945,7 @@ impl KeelWindow {
                     self.invalidate_git_stats();
                     self.refresh_git_stats(cx);
                     if let Some(chat) = self.current_chat.as_ref() {
+                        self.pending_target_bot.remove(chat);
                         if let Some(item) = self.state.chats.get_mut(chat) {
                             item.status = match status {
                                 TurnStatus::Completed {} | TurnStatus::Interrupted {} => {
@@ -2909,13 +2957,20 @@ impl KeelWindow {
                             };
                         }
                     }
-                    if let Some(last) = self
+                    let queued = std::mem::take(&mut self.publish_queue);
+                    self.publish_task = None;
+                    let last_assistant = self
                         .msg_order
                         .iter()
                         .rev()
                         .find(|m| self.messages.get(*m).is_some_and(|e| e.role == "assistant"))
-                        .cloned()
-                    {
+                        .cloned();
+                    for qid in queued {
+                        if last_assistant.as_deref() != Some(qid.as_str()) {
+                            self.publish_rows(&qid);
+                        }
+                    }
+                    if let Some(last) = last_assistant {
                         self.row_motion_once = true;
                         self.publish_rows(&last);
                         self.row_motion_once = false;
@@ -2987,6 +3042,7 @@ impl KeelWindow {
             .entry(id.to_string())
             .or_insert_with(|| MsgEntry {
                 role: role.to_string(),
+                bot_id: None,
                 blocks: MessageBlockState::new(id.to_string()),
                 steps: Vec::new(),
                 images: Vec::new(),
@@ -3017,12 +3073,19 @@ impl KeelWindow {
             let later = self.later_messages(id);
             self.transcript
                 .upsert_message_before(id, &role, rows, &later);
+            self.settle_prior_streaming_turns(Some(id));
             return;
         }
         let Some(pos) = self.msg_order.iter().position(|m| m == id) else {
             return;
         };
-        let assistant = |m: &String| self.messages.get(m).is_some_and(|e| e.role == "assistant");
+        let entry_bot_id = entry.bot_id.clone();
+        let is_bot_turn = self.active_bot().is_some() || entry_bot_id.is_some();
+        let assistant = |m: &String| {
+            self.messages
+                .get(m)
+                .is_some_and(|e| e.role == "assistant" && e.bot_id == entry_bot_id)
+        };
         let (start, end) = turn_span(&self.msg_order, pos, assistant);
         let turn = &self.msg_order[start..=end];
         // The turn's rows live under its first message's id.
@@ -3119,7 +3182,7 @@ impl KeelWindow {
         // Steps fold into one line. While the turn runs that line names the
         // current step; afterwards it is the "N steps completed" byline.
         let summary_id = format!("{head}#worked");
-        let open = self.expand_steps || self.expanded_tools.contains(&summary_id);
+        let open = !is_bot_turn && (self.expand_steps || self.expanded_tools.contains(&summary_id));
         // Only the last turn owns the live line: republishing an older turn
         // (opening its steps) must not cut a swap in flight.
         let mut summary = worked_summary(&rows, summary_id, open, streaming);
@@ -3161,12 +3224,36 @@ impl KeelWindow {
                 rows.extend(chips);
             }
         }
-        if self.active_bot().is_some() {
+        if is_bot_turn {
             rows = group_bot_reply_rows(&head, rows);
+        }
+        if streaming {
+            self.streaming_turns.insert(head.clone());
+        } else {
+            self.streaming_turns.remove(&head);
         }
         let later = self.later_messages(&head);
         self.transcript
             .upsert_message_before(&head, "assistant", rows, &later);
+        self.settle_prior_streaming_turns(Some(&head));
+    }
+
+    /// Republish any older turn that was still marked streaming when a newer
+    /// message/turn landed (e.g. during a main-agent -> `@Bot` handoff).
+    fn settle_prior_streaming_turns(&mut self, current_head: Option<&str>) {
+        let stale: Vec<String> = self
+            .streaming_turns
+            .iter()
+            .filter(|t| current_head != Some(t.as_str()))
+            .cloned()
+            .collect();
+        for t in stale {
+            self.streaming_turns.remove(&t);
+            let prev_motion = self.row_motion_once;
+            self.row_motion_once = true;
+            self.publish_rows(&t);
+            self.row_motion_once = prev_motion;
+        }
     }
 
     /// The messages after `id` in chat order.
@@ -3799,14 +3886,27 @@ impl KeelWindow {
             let input = self.composer.read(cx);
             (input.value().to_string(), input.cursor())
         };
+        let bot_names: Vec<&str> = self
+            .bots
+            .store
+            .bots
+            .iter()
+            .filter(|bot| !bot.builtin)
+            .map(|bot| bot.name.as_str())
+            .collect();
         let (at, query, slash) = match crate::mention::slash_query(&text, cursor) {
             Some((at, query)) => (at, query, true),
-            None => match crate::mention::mention_query(&text, cursor) {
+            // A bot name may contain spaces; keep the menu open while the
+            // typed text is still a prefix of one.
+            None => match crate::mention::bot_mention_query(&text, cursor, &bot_names) {
                 Some((at, query)) => (at, query, false),
-                None => {
-                    self.mention = None;
-                    return;
-                }
+                None => match crate::mention::mention_query(&text, cursor) {
+                    Some((at, query)) => (at, query, false),
+                    None => {
+                        self.mention = None;
+                        return;
+                    }
+                },
             },
         };
         let query = query.to_string();
@@ -4002,6 +4102,14 @@ impl KeelWindow {
                 self.pending_refs.insert(0, MentionItem::Command(command));
                 String::new()
             }
+            // One bot per send: a second pick takes the first one's place.
+            MentionItem::Bot(bot) => {
+                self.pending_refs.retain(|r| !matches!(r, MentionItem::Bot(_)));
+                self.refs_leaving
+                    .retain(|key, _| !key.starts_with("bot:"));
+                self.pending_refs.insert(0, MentionItem::Bot(bot));
+                String::new()
+            }
             item => {
                 // Picking one that is folding away brings it back instead.
                 if self.refs_leaving.remove(&item.key()).is_none()
@@ -4079,17 +4187,36 @@ impl KeelWindow {
                 .map(|ix| MentionItem::Command(commands[ix].clone()))
                 .collect();
         }
+        // Created bots first: `@` in a regular chat is how you hand the turn
+        // to one. Dr. Keelee and other built-ins stay out.
+        let bots: Vec<keel_proto::bots::Bot> = self
+            .bots
+            .store
+            .bots
+            .iter()
+            .filter(|bot| !bot.builtin)
+            .cloned()
+            .collect();
+        let bot_keys: Vec<(&str, &str, &str)> = bots
+            .iter()
+            .map(|bot| (bot.id.as_str(), bot.name.as_str(), bot.tagline.as_str()))
+            .collect();
+        let mut items: Vec<MentionItem> =
+            crate::mention::rank_bots(&bot_keys, &m.query, MENTION_BOT_ROWS)
+                .into_iter()
+                .map(|ix| MentionItem::Bot(bots[ix].clone()))
+                .collect();
         let issues = self
             .repo_issues
             .as_deref()
             .filter(|_| self.issue_repo.is_some())
             .unwrap_or_default();
         let keys: Vec<(u64, &str)> = issues.iter().map(|i| (i.iid, i.title.as_str())).collect();
-        let mut items: Vec<MentionItem> =
+        items.extend(
             crate::mention::rank_issues(&keys, &m.query, MENTION_ISSUE_ROWS)
                 .into_iter()
-                .map(|ix| MentionItem::Issue(issues[ix].clone()))
-                .collect();
+                .map(|ix| MentionItem::Issue(issues[ix].clone())),
+        );
         let cwd = self.mention_root();
         if let Some(paths) = self.projects.mention_paths(
             self.current_chat.as_deref(),
@@ -4119,8 +4246,15 @@ impl KeelWindow {
     }
 
     pub fn handle_primary_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bots.page_open
+            && let Some(selected) = self.bots.selected_bot.as_deref()
+            && self.active_bot().map(|b| b.id.as_str()) != Some(selected)
+        {
+            return; // bot chat is still resolving; never send into the previous session
+        }
         let live: Vec<MentionItem> = self.live_refs().cloned().collect();
         let text = with_refs(self.composer.read(cx).value().trim(), &live);
+        let target_bot = send_target(&text, &live, &self.bots.store);
         if self.attaching > 0 {
             return; // an image is still being stored; sending now would drop it
         }
@@ -4129,7 +4263,7 @@ impl KeelWindow {
             // No chat yet: create one and send this as its first message.
             if !text.is_empty() || has_images {
                 self.clear_composer(window, cx);
-                self.create_new_session(Some(text), cx);
+                self.create_new_session(Some(text), target_bot, cx);
             }
             return;
         };
@@ -4149,7 +4283,7 @@ impl KeelWindow {
             && chat_harness != self.selected_harness
         {
             self.clear_composer(window, cx);
-            self.create_new_session(Some(text), cx);
+            self.create_new_session(Some(text), target_bot, cx);
             cx.notify();
             return;
         }
@@ -4158,11 +4292,11 @@ impl KeelWindow {
             PrimaryButtonAction::Steer if text.is_empty() => {}
             PrimaryButtonAction::Send => {
                 self.clear_composer(window, cx);
-                self.send_text(&chat_id, text, false, true, cx);
+                self.send_text(&chat_id, text, false, true, target_bot, cx);
             }
             PrimaryButtonAction::Steer => {
                 self.clear_composer(window, cx);
-                self.send_text(&chat_id, text, true, true, cx);
+                self.send_text(&chat_id, text, true, true, None, cx);
             }
             PrimaryButtonAction::Stop => self.handle_interrupt(cx),
         }
@@ -4532,7 +4666,7 @@ impl KeelWindow {
         self.dev_plan_lock = false;
         if let Some(chat_id) = self.current_chat.clone() {
             self.composer.update(cx, |input, cx| input.set_value("", window, cx));
-            self.send_text(&chat_id, text, false, false, cx);
+            self.send_text(&chat_id, text, false, false, None, cx);
         }
         cx.notify();
     }
@@ -4545,6 +4679,7 @@ impl KeelWindow {
         text: String,
         steer: bool,
         shown: bool,
+        target_bot: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if shown && !self.plan_on_value() {
@@ -4580,6 +4715,12 @@ impl KeelWindow {
             self.transcript.on_own_send();
         }
         if !steer {
+            if let Some(bot_id) = target_bot.as_deref().filter(|id| !id.is_empty()) {
+                self.pending_target_bot
+                    .insert(chat_id.to_string(), bot_id.to_string());
+            } else {
+                self.pending_target_bot.remove(chat_id);
+            }
             self.awaiting_first_output = true;
             self.loader_verbs = &["Thinking"];
             self.step_line = Some(next_step_line(None, "Thinking", std::time::Instant::now()));
@@ -4602,6 +4743,7 @@ impl KeelWindow {
                 text,
                 attachments,
                 shown,
+                target_bot,
             }
         };
         let chat_id = chat_id.to_string();
@@ -4627,7 +4769,15 @@ impl KeelWindow {
             return None;
         }
         let last = self.msg_order.len().checked_sub(1)?;
-        let assistant = |m: &String| self.messages.get(m).is_some_and(|e| e.role == "assistant");
+        let last_bot_id = self
+            .messages
+            .get(&self.msg_order[last])
+            .and_then(|e| e.bot_id.clone());
+        let assistant = |m: &String| {
+            self.messages
+                .get(m)
+                .is_some_and(|e| e.role == "assistant" && e.bot_id == last_bot_id)
+        };
         if !assistant(&self.msg_order[last]) {
             return None;
         }
@@ -4647,7 +4797,7 @@ impl KeelWindow {
         ) {
             return;
         }
-        self.send_text(&chat_id, text, false, true, cx);
+        self.send_text(&chat_id, text, false, true, None, cx);
         cx.notify();
     }
 
@@ -4707,7 +4857,7 @@ impl KeelWindow {
         };
         if text.is_empty() { return; }
         self.clear_composer(window, cx);
-        self.send_text(&chat_id, text, false, true, cx);
+        self.send_text(&chat_id, text, false, true, None, cx);
     }
 
     pub(super) fn start_fresh_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4729,11 +4879,11 @@ impl KeelWindow {
             cx.spawn(async move |this, cx| {
                 let _ = client.call("clear_native_session", serde_json::json!({ "chat_id": cid })).await;
                 let _ = this.update(cx, |this, cx| {
-                    this.send_text(&cid, text, false, true, cx);
+                    this.send_text(&cid, text, false, true, None, cx);
                 });
             }).detach();
         } else {
-            self.send_text(&chat_id, text, false, true, cx);
+            self.send_text(&chat_id, text, false, true, None, cx);
         }
     }
 
@@ -5125,19 +5275,26 @@ impl KeelWindow {
                 .and_then(|chat| self.projects.chat_project_id(chat));
             self.create_error = None;
         }
-        self.create_new_session(None, cx);
+        self.create_new_session(None, None, cx);
     }
 
     /// "+" / ⌘N: the new-chat screen. The chat itself is created on the
     /// first send, in the folder picked there (or the filtered / newest
     /// space); with no folder, in an isolated per-chat scratch directory.
-    pub fn create_new_session(&mut self, first_message: Option<String>, cx: &mut Context<Self>) {
+    pub fn create_new_session(
+        &mut self,
+        first_message: Option<String>,
+        target_bot: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.close_menus(cx);
         match (self.state.target_space_for_new_session(), first_message) {
             (Some(space), Some(text)) if !self.state.is_scratch_space(&space) => {
-                self.create_chat_in(space.id, space.path, Some(text), cx);
+                self.create_chat_in(space.id, space.path, Some(text), target_bot, cx);
             }
-            (Some(_), Some(text)) | (None, Some(text)) => self.create_no_project_chat(text, cx),
+            (Some(_), Some(text)) | (None, Some(text)) => {
+                self.create_no_project_chat(text, target_bot, cx)
+            }
             (_, None) => {
                 self.close_pages();
                 self.finish_settings_exit(cx);
@@ -5159,6 +5316,8 @@ impl KeelWindow {
         self.skills.creator_menu_open = false;
         self.skills.category_menu_open = false;
         self.bots.page_open = false;
+        self.bots.selected_bot = None;
+        self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;
     }
 
@@ -5272,8 +5431,13 @@ impl KeelWindow {
 
     /// First send with no folder yet: starts an isolated per-chat scratch
     /// workspace directly on the engine.
-    fn create_no_project_chat(&mut self, first_message: String, cx: &mut Context<Self>) {
-        self.start_create_chat_rpc(None, Some(first_message), cx);
+    fn create_no_project_chat(
+        &mut self,
+        first_message: String,
+        target_bot: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_create_chat_rpc(None, Some(first_message), target_bot, cx);
     }
 
     fn create_chat_in(
@@ -5281,15 +5445,17 @@ impl KeelWindow {
         space_id: String,
         cwd: String,
         first_message: Option<String>,
+        target_bot: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.start_create_chat_rpc(Some((space_id, cwd)), first_message, cx);
+        self.start_create_chat_rpc(Some((space_id, cwd)), first_message, target_bot, cx);
     }
 
     fn start_create_chat_rpc(
         &mut self,
         target: Option<(String, String)>,
         first_message: Option<String>,
+        target_bot: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else {
@@ -5393,7 +5559,8 @@ impl KeelWindow {
                         }
                         this.projects.picked = None;
                         if let Some(text) = first_message {
-                            this.pending_first_message = Some((chat_id.clone(), text));
+                            this.pending_first_message =
+                                Some((chat_id.clone(), text, target_bot));
                         }
                         this.state.open_or_focus_tab(&chat_id);
                     }
@@ -6014,7 +6181,7 @@ impl KeelWindow {
         if self.current_chat.is_some() {
             return;
         }
-        let before = self.model_label();
+        let before = self.model_chip_parts();
         let permission = self.effective_permission();
         self.selected_model = self
             .models
@@ -6035,7 +6202,7 @@ impl KeelWindow {
     }
 
     fn select_model(&mut self, model: String, cx: &mut Context<Self>) {
-        let before = self.model_label();
+        let before = self.model_chip_parts();
         let up = self
             .models
             .get(&self.selected_harness)
@@ -6119,12 +6286,50 @@ impl KeelWindow {
 
     /// Rolls the model chip's label from `before` to the current label, if
     /// it changed: same motion as the effort name's roll.
-    fn start_model_roll(&mut self, before: String, up: bool) {
-        if before != self.model_label() {
-            self.model_prev = before;
+    fn start_model_roll(&mut self, before: (Option<String>, String), up: bool) {
+        if before != self.model_chip_parts() {
+            self.model_prev_provider = before.0;
+            self.model_prev = before.1;
             self.model_roll += 1;
             self.model_roll_up = up;
         }
+    }
+
+    /// `(provider, display_name)` for `harness` and `model`, matching the
+    /// composer model chip (`None` provider when unknown or `model` is empty).
+    fn model_display_parts(&self, harness: &str, model: &str) -> (Option<String>, String) {
+        if model.is_empty() {
+            return (None, "default".into());
+        }
+        let name = self
+            .model_name(harness, model)
+            .unwrap_or_else(|| crate::model_menu::format_name(model));
+        let provider = crate::model_menu::display_provider(model, &name);
+        (provider, name)
+    }
+
+    fn model_chip_parts(&self) -> (Option<String>, String) {
+        self.model_display_parts(&self.selected_harness, &self.selected_model)
+    }
+
+    /// The model a tagged bot will run with: its DM chat's saved pick, else
+    /// the current chat's pick. Shown in the `@` menu so the choice is clear.
+    fn bot_model_label(&self, bot: &keel_proto::bots::Bot) -> Option<String> {
+        let chat = bot
+            .chat_id
+            .as_deref()
+            .and_then(|chat_id| self.state.chats.get(chat_id));
+        let (harness, model) = match chat {
+            Some(chat) if !chat.model.is_empty() => (chat.harness.as_str(), chat.model.as_str()),
+            _ => (self.selected_harness.as_str(), self.selected_model.as_str()),
+        };
+        if model.is_empty() {
+            return None;
+        }
+        Some(
+            self.model_name(harness, model)
+                .unwrap_or_else(|| crate::model_menu::format_name(model)),
+        )
     }
 
     /// A model's display name, when its harness list or the saved pick knows it.
@@ -6660,23 +6865,42 @@ struct TurnChipKey {
 }
 
 /// The message as sent: a picked command first (the CLIs only expand one
-/// that leads the message), then what was typed, then the other references,
-/// one per line: `@path` for files and folders, a markdown link for an issue
-/// (so the agent gets its number, title and address).
+/// that leads the message), then what was typed. A picked bot becomes an
+/// inline `@Name` mention, not a detached line; it is left alone when the
+/// text already names that bot. Other references follow, one per line:
+/// `@path` for files and folders, a markdown link for an issue (so the agent
+/// gets its number, title and address).
 fn with_refs(typed: &str, refs: &[MentionItem]) -> String {
     let command = refs.iter().find_map(|item| match item {
         MentionItem::Command(c) => Some(c.insert.as_str()),
         _ => None,
     });
+    let picked_bot = refs.iter().find_map(|item| match item {
+        MentionItem::Bot(bot) => Some(bot),
+        _ => None,
+    });
+    let typed = match picked_bot {
+        Some(bot)
+            if keel_proto::bots::mentioned_bot(typed, std::iter::once(bot)).is_none() =>
+        {
+            let mention = format!("@{}", bot.name.trim());
+            if typed.is_empty() {
+                mention
+            } else {
+                format!("{typed} {mention}")
+            }
+        }
+        _ => typed.to_string(),
+    };
     let lead = match (command, typed.is_empty()) {
         (Some(command), true) => command.to_string(),
         (Some(command), false) => format!("{command} {typed}"),
-        (None, _) => typed.to_string(),
+        (None, _) => typed,
     };
     let refs: Vec<String> = refs
         .iter()
         .filter_map(|item| match item {
-            MentionItem::Command(_) => None,
+            MentionItem::Command(_) | MentionItem::Bot(_) => None,
             MentionItem::Path(path) => Some(format!("@{path}")),
             MentionItem::Issue(i) => {
                 let title: String = i
@@ -6698,6 +6922,7 @@ fn with_refs(typed: &str, refs: &[MentionItem]) -> String {
 /// Rows the `@` menu shows at most: files, and issues above them.
 const MENTION_ROWS: usize = 8;
 const MENTION_ISSUE_ROWS: usize = 5;
+const MENTION_BOT_ROWS: usize = 5;
 const MENTION_COMMAND_ROWS: usize = 10;
 
 /// One row of the `@` menu.
@@ -6705,19 +6930,40 @@ const MENTION_COMMAND_ROWS: usize = 10;
 enum MentionItem {
     Issue(gitlab::Issue),
     Path(String),
+    /// A created bot addressed by `@Name`. At most one per send.
+    Bot(keel_proto::bots::Bot),
     /// A card like the rest, but it leads the message when sent.
     Command(SlashCommand),
 }
 
 impl MentionItem {
-    /// Stable identity for a card: the issue's address or the path.
+    /// Stable identity for a card: the issue's address, path, bot id, or
+    /// command insertion.
     fn key(&self) -> String {
         match self {
             MentionItem::Issue(i) => i.web_url.clone(),
             MentionItem::Path(p) => p.clone(),
+            MentionItem::Bot(b) => format!("bot:{}", b.id),
             MentionItem::Command(c) => c.insert.clone(),
         }
     }
+}
+
+/// The one bot a send is addressed to, from the picked cards.
+fn bot_target(refs: &[MentionItem]) -> Option<String> {
+    refs.iter().find_map(|item| match item {
+        MentionItem::Bot(bot) => Some(bot.id.clone()),
+        _ => None,
+    })
+}
+
+/// A picked bot wins; otherwise a bot named directly in the text addresses
+/// the turn, even when the user never opened the `@` menu.
+fn send_target(text: &str, refs: &[MentionItem], bots: &keel_proto::bots::BotsStore) -> Option<String> {
+    bot_target(refs).or_else(|| {
+        let created = bots.bots.iter().filter(|bot| !bot.builtin);
+        keel_proto::bots::mentioned_bot(text, created).map(|bot| bot.id.clone())
+    })
 }
 
 /// The run of consecutive messages around `pos` that `same` accepts:
@@ -6883,6 +7129,7 @@ mod turn_tests {
         let prompt = "Inspect this repo:\n\nRead `src/main.rs`.\nRead `src/lib.rs`.";
         let make_entry = || MsgEntry {
             role: "user".into(),
+            bot_id: None,
             blocks: MessageBlockState::new("prompt".into()),
             steps: Vec::new(),
             images: Vec::new(),
@@ -6932,6 +7179,7 @@ mod turn_tests {
         // 1. Read-only turn mentioning existing file alongside words like "changed" / "added"
         let mut ro_entry = MsgEntry {
             role: "assistant".into(),
+            bot_id: None,
             blocks: MessageBlockState::new("a1".into()),
             steps: vec![Step::Tools(vec![ToolEntry {
                 tool_id: "t1".into(),
@@ -6953,6 +7201,7 @@ mod turn_tests {
         // 2. Shell command ran (e.g. curl/glab), prose mentions an untouched tracked file, git is clean
         let mut bash_clean = MsgEntry {
             role: "assistant".into(),
+            bot_id: None,
             blocks: MessageBlockState::new("a2".into()),
             steps: vec![Step::Tools(vec![ToolEntry {
                 tool_id: "t2".into(),
@@ -6976,6 +7225,7 @@ mod turn_tests {
         // 3. Explicit edit tool always surfaces the edited file immediately
         let edit_entry = MsgEntry {
             role: "assistant".into(),
+            bot_id: None,
             blocks: MessageBlockState::new("a3".into()),
             steps: vec![Step::Tools(vec![ToolEntry {
                 tool_id: "t3".into(),
@@ -7845,6 +8095,44 @@ mod refs_tests {
             "/brandkit make a logo\n\n@src/a.json"
         );
         assert_eq!(with_refs("", &[command]), "/brandkit");
+    }
+
+    #[test]
+    fn a_picked_bot_appends_its_name_and_routes_the_send() {
+        let bot = keel_proto::bots::Bot {
+            id: "scout".into(),
+            builtin: false,
+            name: "Scout".into(),
+            tagline: "Finds things".into(),
+            system_prompt: String::new(),
+            anti_jobs: Vec::new(),
+            chat_id: None,
+            appearance: keel_proto::bots::BotAppearance::naked_default(),
+            avatar: None,
+            created_at: 0,
+        };
+        let refs = [MentionItem::Bot(bot.clone())];
+        assert_eq!(with_refs("look here", &refs), "look here @Scout");
+        assert_eq!(with_refs("", &refs), "@Scout");
+        assert_eq!(with_refs("@scout look here", &refs), "@scout look here");
+        assert_eq!(bot_target(&refs).as_deref(), Some("scout"));
+        assert_eq!(refs[0].key(), "bot:scout");
+        assert_eq!(bot_target(&[]), None);
+
+        let mut store = keel_proto::bots::BotsStore::default();
+        store.bots.push(bot);
+        assert_eq!(
+            send_target("ask @Scout to look", &[], &store).as_deref(),
+            Some("scout")
+        );
+        assert_eq!(
+            send_target("`@Scout` is code", &[], &store).as_deref(),
+            None
+        );
+        assert_eq!(
+            send_target("no bot here", &[], &store).as_deref(),
+            None
+        );
     }
 }
 

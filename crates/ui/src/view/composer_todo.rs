@@ -661,6 +661,7 @@ mod tests {
     fn assistant_entry(steps: Vec<Step>) -> MsgEntry {
         MsgEntry {
             role: "assistant".into(),
+            bot_id: None,
             blocks: MessageBlockState::new("m".into()),
             images: Vec::new(),
             steps,
