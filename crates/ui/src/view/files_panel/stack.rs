@@ -1271,128 +1271,129 @@ impl KeelWindow {
                 })),
             );
 
-        let header =
-            div()
-                .h(HEADER_HEIGHT)
-                .flex_none()
-                .pl_2()
-                .pr_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(c(t.border).opacity(0.7))
-                .child(back_btn)
-                .child(
+        let header = div()
+            .h(HEADER_HEIGHT)
+            .flex_none()
+            .pl_2()
+            .pr_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(c(t.border).opacity(0.7))
+            .child(back_btn)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(c(t.text_faint))
+                    .child(Icon::for_path(name).el(zpx(14.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .t_small()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(t.text))
+                            .child(name.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .t_caption()
+                            .text_color(c(t.text_faint))
+                            .child(clean_dir.to_string()),
+                    ),
+            )
+            .child(tab_toggle)
+            .when(tab == ChangeDetailTab::File && just_saved && !dirty, |d| {
+                d.child(appear(
                     div()
                         .flex_none()
-                        .text_color(c(t.text_faint))
-                        .child(Icon::for_path(name).el(zpx(14.))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
                         .flex_row()
-                        .items_baseline()
+                        .items_center()
+                        .gap_1()
+                        .t_caption()
+                        .text_color(c(t.success))
+                        .child(Icon::Check.el(zpx(12.)))
+                        .child("Saved"),
+                    "files-saved",
+                    crate::motion::FAST,
+                    2.,
+                    reduced,
+                ))
+            })
+            .when(tab == ChangeDetailTab::File && dirty && !conflict, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
                         .gap_1p5()
-                        .overflow_hidden()
+                        .t_caption()
+                        .text_color(c(t.text_muted))
+                        .child(div().size(zpx(6.)).rounded_full().bg(c(t.warning)))
+                        .child("Unsaved"),
+                )
+                .child(
+                    text_button("files-discard", "Discard", t).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.files_discard(cx)),
+                    ),
+                )
+                .child({
+                    let save_key = crate::keys::display_for_id(
+                        &self.state.ui_settings.shortcuts,
+                        "files_save",
+                        crate::keys::current_os(),
+                    );
+                    solid_button("files-save", if saving { "Saving…" } else { "Save" }, t)
+                        .when_some(save_key, |d, k| d.child(kbd(k, true, t)))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.files_save(false, cx)),
+                        )
+                })
+            })
+            .when(tab == ChangeDetailTab::File && markdown && loaded, |d| {
+                d.child(
+                    seg_track(t)
                         .child(
-                            div()
-                                .flex_none()
-                                .t_small()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(t.text))
-                                .child(name.to_string()),
+                            seg_item("files-md-preview", "Preview", None, preview, t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.files.viewer.md_source = false;
+                                    cx.notify();
+                                }),
+                            ),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .child(clean_dir.to_string()),
+                            seg_item("files-md-source", "Source", None, !preview, t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.files.viewer.md_source = true;
+                                    cx.notify();
+                                }),
+                            ),
                         ),
                 )
-                .child(tab_toggle)
-                .when(tab == ChangeDetailTab::File && just_saved && !dirty, |d| {
-                    d.child(appear(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .t_caption()
-                            .text_color(c(t.success))
-                            .child(Icon::Check.el(zpx(12.)))
-                            .child("Saved"),
-                        "files-saved",
-                        crate::motion::FAST,
-                        2.,
-                        reduced,
-                    ))
-                })
-                .when(tab == ChangeDetailTab::File && dirty && !conflict, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .t_caption()
-                            .text_color(c(t.text_muted))
-                            .child(div().size(zpx(6.)).rounded_full().bg(c(t.warning)))
-                            .child("Unsaved"),
-                    )
-                    .child(text_button("files-discard", "Discard", t).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.files_discard(cx)),
-                    ))
-                    .child({
-                        let save_key = crate::keys::display_for_id(
-                            &self.state.ui_settings.shortcuts,
-                            "files_save",
-                            crate::keys::current_os(),
-                        );
-                        solid_button("files-save", if saving { "Saving…" } else { "Save" }, t)
-                            .when_some(save_key, |d, k| d.child(kbd(k, true, t)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.files_save(false, cx)
-                            }))
-                    })
-                })
-                .when(tab == ChangeDetailTab::File && markdown && loaded, |d| {
-                    d.child(
-                        seg_track(t)
-                            .child(
-                                seg_item("files-md-preview", "Preview", None, preview, t).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.files.viewer.md_source = false;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                seg_item("files-md-source", "Source", None, !preview, t).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.files.viewer.md_source = true;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                })
-                .child(diffstat(
-                    change.as_ref().and_then(|c| c.added),
-                    change.as_ref().and_then(|c| c.removed),
-                    t,
-                ))
-                .child(status_chip(change.as_ref().map_or('M', |c| c.status), t))
-                .child(self.render_files_refresh_btn(t, cx));
+            })
+            .child(diffstat(
+                change.as_ref().and_then(|c| c.added),
+                change.as_ref().and_then(|c| c.removed),
+                t,
+            ))
+            .child(status_chip(change.as_ref().map_or('M', |c| c.status), t))
+            .child(self.render_files_refresh_btn(t, cx));
 
         let banner =
             (tab == ChangeDetailTab::File && conflict).then(|| {
@@ -2036,13 +2037,7 @@ fn render_changes_empty(empty: AnyElement, refresh: impl IntoElement) -> AnyElem
         .flex()
         .flex_col()
         .child(empty)
-        .child(
-            div()
-                .absolute()
-                .top(zpx(6.))
-                .right(zpx(6.))
-                .child(refresh),
-        )
+        .child(div().absolute().top(zpx(6.)).right(zpx(6.)).child(refresh))
         .into_any_element()
 }
 

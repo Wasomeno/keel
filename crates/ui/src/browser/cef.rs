@@ -1485,7 +1485,10 @@ impl NativePage {
                 self.defer_edit(EditOp::CommitText(text));
                 true
             }
-            TranslatedKeyDown::Keys { raw_down, char_event } => {
+            TranslatedKeyDown::Keys {
+                raw_down,
+                char_event,
+            } => {
                 self.focused.set(true);
                 // Not now: `send_key_event` walks the menu bar, and validating a
                 // menu item borrows the UI again. That abort is the crash.
@@ -2103,10 +2106,7 @@ fn run_edit_op(browser: &Browser, op: EditOp, cdp_id_base: u64) {
     }
 }
 
-fn cef_mouse_modifiers(
-    mods: &gpui::Modifiers,
-    pressed_button: Option<gpui::MouseButton>,
-) -> u32 {
+fn cef_mouse_modifiers(mods: &gpui::Modifiers, pressed_button: Option<gpui::MouseButton>) -> u32 {
     let mut flags = 0u32;
     if mods.shift {
         flags |= EVENTFLAG_SHIFT_DOWN;
@@ -2275,12 +2275,7 @@ fn translate_key_down(ks: &gpui::Keystroke, is_held: bool) -> TranslatedKeyDown 
     }
 
     let spec = key_spec(&ks.key, ks.key_char.as_deref(), &ks.modifiers);
-    let modifiers = cef_key_modifiers(
-        &ks.modifiers,
-        spec.inferred_shift,
-        is_held,
-        spec.is_keypad,
-    );
+    let modifiers = cef_key_modifiers(&ks.modifiers, spec.inferred_shift, is_held, spec.is_keypad);
     let raw_down = KeyEvent {
         size: std::mem::size_of::<sys::_cef_key_event_t>(),
         type_: KeyEventType::RAWKEYDOWN,
@@ -2344,13 +2339,21 @@ fn mac_key_command(ks: &gpui::Keystroke, is_repeat: bool) -> Option<KeyCommandSp
             let cdp_modifiers = 4u32 | shift_bit;
             let (key, code, windows_key_code, native_key_code, command) =
                 match (lower.as_str(), ks.modifiers.shift) {
-                    ("backspace", false) => {
-                        ("Backspace", "Backspace", 0x08, 0x33, "deleteToBeginningOfLine")
-                    }
+                    ("backspace", false) => (
+                        "Backspace",
+                        "Backspace",
+                        0x08,
+                        0x33,
+                        "deleteToBeginningOfLine",
+                    ),
                     ("delete", false) => ("Delete", "Delete", 0x2E, 0x75, "deleteToEndOfLine"),
-                    ("left" | "arrowleft", false) => {
-                        ("ArrowLeft", "ArrowLeft", 0x25, 0x7B, "moveToBeginningOfLine")
-                    }
+                    ("left" | "arrowleft", false) => (
+                        "ArrowLeft",
+                        "ArrowLeft",
+                        0x25,
+                        0x7B,
+                        "moveToBeginningOfLine",
+                    ),
                     ("left" | "arrowleft", true) => (
                         "ArrowLeft",
                         "ArrowLeft",
@@ -2382,13 +2385,9 @@ fn mac_key_command(ks: &gpui::Keystroke, is_repeat: bool) -> Option<KeyCommandSp
                         0x7E,
                         "moveToBeginningOfDocumentAndModifySelection",
                     ),
-                    ("down" | "arrowdown", false) => (
-                        "ArrowDown",
-                        "ArrowDown",
-                        0x28,
-                        0x7D,
-                        "moveToEndOfDocument",
-                    ),
+                    ("down" | "arrowdown", false) => {
+                        ("ArrowDown", "ArrowDown", 0x28, 0x7D, "moveToEndOfDocument")
+                    }
                     ("down" | "arrowdown", true) => (
                         "ArrowDown",
                         "ArrowDown",
@@ -2612,9 +2611,8 @@ fn char_key_spec(key: &str, key_char: Option<&str>, mods: &gpui::Modifiers) -> K
     let key_u16 = single_utf16(key);
     let typed_u16 = key_char.and_then(single_utf16);
     let base_ch = key.chars().next().filter(|_| key.chars().count() == 1);
-    let (vk, native_key_code, shifted_symbol) = base_ch
-        .map(ansi_char_codes)
-        .unwrap_or((0, 0xFF, false));
+    let (vk, native_key_code, shifted_symbol) =
+        base_ch.map(ansi_char_codes).unwrap_or((0, 0xFF, false));
 
     let unmodified_character = match (base_ch, mods.shift) {
         (Some(c), true) if c.is_ascii_lowercase() => c.to_ascii_uppercase() as u16,

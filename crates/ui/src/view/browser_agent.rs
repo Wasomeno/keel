@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Focusable as _, Window};
 
 use super::{HostRequest, KeelWindow, ShotRequest};
-use crate::view::right_panel::RightTabKind;
 use crate::browser::agent::{
     DIALOG_DEFAULT_ACCEPT, DIALOG_TIMEOUT_SECS, DialogInfo, Fifo, Snap, SnapWant, parse_sites,
     site_allowed, snapshot_reply,
 };
 use crate::browser::normalize_address;
+use crate::view::right_panel::RightTabKind;
 
 /// After an action, before looking for a navigation it set off.
 const SETTLE: Duration = Duration::from_millis(350);
@@ -317,9 +317,9 @@ impl KeelWindow {
                 if b.visible_in_strip(b.tab(), chat.as_deref()) {
                     None
                 } else {
-                    b.tabs
-                        .iter()
-                        .position(|t| b.visible_in_strip(t, chat.as_deref()) && self.has_right_browser_tab(t.id))
+                    b.tabs.iter().position(|t| {
+                        b.visible_in_strip(t, chat.as_deref()) && self.has_right_browser_tab(t.id)
+                    })
                 }
             }
         };
@@ -330,13 +330,7 @@ impl KeelWindow {
             self.browser.release_focus();
             self.browser.active = ix;
             let bid = self.browser.tabs[ix].id;
-            self.right_ensure_kind(
-                RightTabKind::Browser(bid),
-                true,
-                false,
-                None,
-                cx,
-            );
+            self.right_ensure_kind(RightTabKind::Browser(bid), true, false, None, cx);
             let url = self.browser.tabs[ix].page.url.clone().unwrap_or_default();
             cx.defer_in(window, move |this, window, cx| {
                 this.browser
@@ -953,7 +947,12 @@ impl KeelWindow {
             native.set_agent(false, &[]);
         }
         for req in cancelled {
-            Self::reply_browser(req.client, req.request_id, Err(TAKEOVER_BLOCKED_MSG.into()), cx);
+            Self::reply_browser(
+                req.client,
+                req.request_id,
+                Err(TAKEOVER_BLOCKED_MSG.into()),
+                cx,
+            );
         }
         if ix == self.browser.active {
             window.focus(&self.browser.focus, cx);
@@ -1293,13 +1292,7 @@ impl KeelWindow {
         let allowed = self.browser_allowed() && here;
         if allowed {
             let bid = self.browser.tabs[ix].id;
-            self.right_ensure_kind(
-                RightTabKind::Browser(bid),
-                true,
-                true,
-                Some(window),
-                cx,
-            );
+            self.right_ensure_kind(RightTabKind::Browser(bid), true, true, Some(window), cx);
             if !self.right_panel.open {
                 self.open_right_panel(window, cx);
             }

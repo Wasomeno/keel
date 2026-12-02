@@ -95,10 +95,16 @@ impl ScopeKind {
 /// `^[a-z0-9][a-z0-9-]{0,63}$`, minus the names the layout uses.
 pub fn validate_slug(slug: &str) -> Result<(), MemoryError> {
     let bytes = slug.as_bytes();
-    let ok_first = bytes.first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    let ok_rest = bytes[1.min(bytes.len())..].iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    let ok_first = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let ok_rest = bytes[1.min(bytes.len())..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
     if !ok_first || !ok_rest || bytes.len() > 64 {
-        return Err(bad(format!("slug must match [a-z0-9][a-z0-9-]{{0,63}}: {slug:?}")));
+        return Err(bad(format!(
+            "slug must match [a-z0-9][a-z0-9-]{{0,63}}: {slug:?}"
+        )));
     }
     if matches!(slug, "memory" | "archive" | "MEMORY") {
         return Err(bad(format!("slug {slug:?} is reserved")));
@@ -107,7 +113,11 @@ pub fn validate_slug(slug: &str) -> Result<(), MemoryError> {
 }
 
 fn validate_type(kind: &str) -> Result<(), MemoryError> {
-    if TYPES.contains(&kind) { Ok(()) } else { Err(bad("type must be user, feedback, project or reference")) }
+    if TYPES.contains(&kind) {
+        Ok(())
+    } else {
+        Err(bad("type must be user, feedback, project or reference"))
+    }
 }
 
 fn validate_description(description: &str) -> Result<(), MemoryError> {
@@ -118,7 +128,9 @@ fn validate_description(description: &str) -> Result<(), MemoryError> {
         return Err(bad("description must be one line"));
     }
     if description.chars().count() > DESCRIPTION_MAX {
-        return Err(bad(format!("description is over {DESCRIPTION_MAX} characters")));
+        return Err(bad(format!(
+            "description is over {DESCRIPTION_MAX} characters"
+        )));
     }
     Ok(())
 }
@@ -134,7 +146,11 @@ pub struct Entry {
 
 impl Entry {
     fn line(&self) -> String {
-        format!("- [{slug}]({slug}.md){SEP}{desc}", slug = self.slug, desc = self.description)
+        format!(
+            "- [{slug}]({slug}.md){SEP}{desc}",
+            slug = self.slug,
+            desc = self.description
+        )
     }
 }
 
@@ -156,7 +172,10 @@ pub fn parse_line(line: &str) -> Option<Entry> {
     if target != format!("{slug}.md") || validate_slug(slug).is_err() {
         return None;
     }
-    Some(Entry { slug: slug.to_string(), description: description.trim_end().to_string() })
+    Some(Entry {
+        slug: slug.to_string(),
+        description: description.trim_end().to_string(),
+    })
 }
 
 pub fn parse_index(text: &str) -> Index {
@@ -234,7 +253,10 @@ pub struct Topic {
 }
 
 pub fn render_topic(topic: &Topic) -> String {
-    let mut out = format!("---\ntype: {}\ndescription: {}\n---\n", topic.kind, topic.description);
+    let mut out = format!(
+        "---\ntype: {}\ndescription: {}\n---\n",
+        topic.kind, topic.description
+    );
     let body = topic.body.trim_end();
     if !body.is_empty() {
         out.push('\n');
@@ -247,8 +269,14 @@ pub fn render_topic(topic: &Topic) -> String {
 /// Frontmatter `type:` and `description:`, then the body. A file with no
 /// frontmatter is all body.
 pub fn parse_topic(text: &str) -> Topic {
-    let mut topic = Topic { kind: String::new(), description: String::new(), body: String::new() };
-    let rest = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n"));
+    let mut topic = Topic {
+        kind: String::new(),
+        description: String::new(),
+        body: String::new(),
+    };
+    let rest = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"));
     let Some(rest) = rest else {
         topic.body = text.trim().to_string();
         return topic;
@@ -256,7 +284,10 @@ pub fn parse_topic(text: &str) -> Topic {
     let (front, body) = match rest.find("\n---") {
         Some(at) => {
             let after = &rest[at + 4..];
-            (&rest[..at], after.split_once('\n').map(|(_, b)| b).unwrap_or(""))
+            (
+                &rest[..at],
+                after.split_once('\n').map(|(_, b)| b).unwrap_or(""),
+            )
         }
         None => (rest, ""),
     };
@@ -287,13 +318,21 @@ pub struct ScopeDir {
 }
 
 pub fn user_scope(home: &Path) -> ScopeDir {
-    ScopeDir { kind: ScopeKind::User, dir: home.join("agent").join("memory"), id: "user".into(), root: String::new() }
+    ScopeDir {
+        kind: ScopeKind::User,
+        dir: home.join("agent").join("memory"),
+        id: "user".into(),
+        root: String::new(),
+    }
 }
 
 /// The checkout a folder belongs to: the canonical git common dir, shared by
 /// every worktree of a repo, else the canonical folder.
 pub fn identity_path(cwd: &Path) -> Result<PathBuf, MemoryError> {
-    let git = crate::repo::run_git_cmd_sync(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let git = crate::repo::run_git_cmd_sync(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
     if let Ok(out) = git {
         let path = PathBuf::from(out.trim());
         if path.is_absolute() {
@@ -302,7 +341,8 @@ pub fn identity_path(cwd: &Path) -> Result<PathBuf, MemoryError> {
             }
         }
     }
-    cwd.canonicalize().map_err(|e| io("cannot resolve the chat folder", e))
+    cwd.canonicalize()
+        .map_err(|e| io("cannot resolve the chat folder", e))
 }
 
 /// First 32 hex characters of SHA-256 over the identity path.
@@ -325,11 +365,18 @@ pub fn project_scope(home: &Path, cwd: &Path) -> Result<ScopeDir, MemoryError> {
     let root = identity.to_string_lossy().into_owned();
     match fs::read_to_string(base.join("root")) {
         Ok(found) if found.trim_end_matches('\n') != root => {
-            return Err(failed("This project's memory folder belongs to another checkout."));
+            return Err(failed(
+                "This project's memory folder belongs to another checkout.",
+            ));
         }
         _ => {}
     }
-    Ok(ScopeDir { kind: ScopeKind::Project, dir: base.join("memory"), id, root })
+    Ok(ScopeDir {
+        kind: ScopeKind::Project,
+        dir: base.join("memory"),
+        id,
+        root,
+    })
 }
 
 /// The scope a request names. `cwd` is required for the project scope.
@@ -351,11 +398,15 @@ fn is_symlink(path: &Path) -> bool {
 /// path. Refuses a symlinked folder.
 fn ensure_scope(scope: &ScopeDir) -> Result<PathBuf, MemoryError> {
     if scope.kind == ScopeKind::Project {
-        let base = scope.dir.parent().ok_or_else(|| failed("bad project folder"))?;
+        let base = scope
+            .dir
+            .parent()
+            .ok_or_else(|| failed("bad project folder"))?;
         fs::create_dir_all(base).map_err(|e| io("cannot create the memory folder", e))?;
         let root = base.join("root");
         if !root.exists() {
-            fs::write(&root, format!("{}\n", scope.root)).map_err(|e| io("cannot write the project root", e))?;
+            fs::write(&root, format!("{}\n", scope.root))
+                .map_err(|e| io("cannot write the project root", e))?;
         }
     }
     fs::create_dir_all(&scope.dir).map_err(|e| io("cannot create the memory folder", e))?;
@@ -364,9 +415,14 @@ fn ensure_scope(scope: &ScopeDir) -> Result<PathBuf, MemoryError> {
 
 fn canonical_scope(scope: &ScopeDir) -> Result<PathBuf, MemoryError> {
     if is_symlink(&scope.dir) {
-        return Err(failed("The memory folder is a symlink. Keel will not use it."));
+        return Err(failed(
+            "The memory folder is a symlink. Keel will not use it.",
+        ));
     }
-    scope.dir.canonicalize().map_err(|e| io("cannot resolve the memory folder", e))
+    scope
+        .dir
+        .canonicalize()
+        .map_err(|e| io("cannot resolve the memory folder", e))
 }
 
 /// A file directly in `dir` (already canonical). Refuses a symlink or a path
@@ -374,10 +430,14 @@ fn canonical_scope(scope: &ScopeDir) -> Result<PathBuf, MemoryError> {
 fn jailed(dir: &Path, name: &str) -> Result<PathBuf, MemoryError> {
     let path = dir.join(name);
     if is_symlink(&path) {
-        return Err(failed(format!("{name} is a symlink. Keel will not follow it.")));
+        return Err(failed(format!(
+            "{name} is a symlink. Keel will not follow it."
+        )));
     }
     if path.exists() {
-        let canon = path.canonicalize().map_err(|e| io("cannot resolve a memory file", e))?;
+        let canon = path
+            .canonicalize()
+            .map_err(|e| io("cannot resolve a memory file", e))?;
         if canon.parent() != Some(dir) {
             return Err(failed(format!("{name} is outside the memory folder.")));
         }
@@ -420,7 +480,11 @@ const STALE_LOCK: Duration = Duration::from_secs(30);
 fn lock(dir: &Path) -> Result<LockGuard, MemoryError> {
     let path = dir.join(LOCK);
     for _ in 0..20 {
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(mut file) => {
                 let _ = writeln!(file, "{}", std::process::id());
                 return Ok(LockGuard(path));
@@ -440,11 +504,16 @@ fn lock(dir: &Path) -> Result<LockGuard, MemoryError> {
             Err(e) => return Err(io("cannot lock memory", e)),
         }
     }
-    Err(failed("Memory is busy. Another chat is saving a note; try again."))
+    Err(failed(
+        "Memory is busy. Another chat is saving a note; try again.",
+    ))
 }
 
 fn write_tmp(path: &Path, text: &str) -> Result<PathBuf, MemoryError> {
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     if is_symlink(&tmp) {
@@ -463,7 +532,11 @@ fn rename(from: &Path, to: &Path) -> Result<(), MemoryError> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteAction {
-    Upsert { kind: String, description: String, body: String },
+    Upsert {
+        kind: String,
+        description: String,
+        body: String,
+    },
     Archive,
 }
 
@@ -475,9 +548,18 @@ pub struct WriteOutcome {
 }
 
 /// Upsert or archive one topic under the scope's lock.
-pub fn write(scope: &ScopeDir, slug: &str, action: WriteAction) -> Result<WriteOutcome, MemoryError> {
+pub fn write(
+    scope: &ScopeDir,
+    slug: &str,
+    action: WriteAction,
+) -> Result<WriteOutcome, MemoryError> {
     validate_slug(slug)?;
-    if let WriteAction::Upsert { kind, description, body } = &action {
+    if let WriteAction::Upsert {
+        kind,
+        description,
+        body,
+    } = &action
+    {
         validate_type(kind)?;
         validate_description(description)?;
         if body.len() > BODY_MAX {
@@ -491,10 +573,21 @@ pub fn write(scope: &ScopeDir, slug: &str, action: WriteAction) -> Result<WriteO
     let topic_path = jailed(&dir, &topic_name)?;
     let mut index = parse_index(&read_optional(&index_path)?);
     let line = match action {
-        WriteAction::Upsert { kind, description, body } => {
+        WriteAction::Upsert {
+            kind,
+            description,
+            body,
+        } => {
             let description = description.trim().to_string();
-            let topic = Topic { kind, description: description.clone(), body };
-            let entry = Entry { slug: slug.to_string(), description };
+            let topic = Topic {
+                kind,
+                description: description.clone(),
+                body,
+            };
+            let entry = Entry {
+                slug: slug.to_string(),
+                description,
+            };
             let line = entry.line();
             index.upsert(entry);
             let topic_tmp = write_tmp(&topic_path, &render_topic(&topic))?;
@@ -523,11 +616,16 @@ pub fn write(scope: &ScopeDir, slug: &str, action: WriteAction) -> Result<WriteO
     let rendered = read_optional(&index_path)?;
     let over = over_cap(&rendered);
     let text = if over {
-        format!("{line}\nThe index is over the cap ({CAP_LINES} lines or {CAP_BYTES} bytes). Merge or archive lines until it fits; the next session drops the tail.")
+        format!(
+            "{line}\nThe index is over the cap ({CAP_LINES} lines or {CAP_BYTES} bytes). Merge or archive lines until it fits; the next session drops the tail."
+        )
     } else {
         line
     };
-    Ok(WriteOutcome { over_cap: over, text })
+    Ok(WriteOutcome {
+        over_cap: over,
+        text,
+    })
 }
 
 /// Removes the index line and the topic file. `archive/` is left alone.
@@ -573,7 +671,12 @@ fn topic_slugs(dir: &Path) -> Vec<String> {
     let mut slugs: Vec<String> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".md")).map(str::to_string))
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".md"))
+                .map(str::to_string)
+        })
         .filter(|slug| validate_slug(slug).is_ok())
         .collect();
     slugs.sort();
@@ -585,9 +688,21 @@ pub fn read(scope: &ScopeDir, slug: Option<&str>) -> Result<Value, MemoryError> 
     match slug {
         None => {
             let text = read_index_text(scope)?;
-            let slugs = if scope.dir.is_dir() { topic_slugs(&canonical_scope(scope)?) } else { Vec::new() };
-            let shown = if parse_index(&text).entries.is_empty() { NONE_YET.to_string() } else { text.trim_end().to_string() };
-            let listing = if slugs.is_empty() { "none".to_string() } else { slugs.join(", ") };
+            let slugs = if scope.dir.is_dir() {
+                topic_slugs(&canonical_scope(scope)?)
+            } else {
+                Vec::new()
+            };
+            let shown = if parse_index(&text).entries.is_empty() {
+                NONE_YET.to_string()
+            } else {
+                text.trim_end().to_string()
+            };
+            let listing = if slugs.is_empty() {
+                "none".to_string()
+            } else {
+                slugs.join(", ")
+            };
             Ok(json!({
                 "index": text,
                 "slugs": slugs,
@@ -606,7 +721,11 @@ pub fn read(scope: &ScopeDir, slug: Option<&str>) -> Result<Value, MemoryError> 
                 "type: {}\ndescription: {}\n\n{}",
                 topic.kind,
                 topic.description,
-                if topic.body.is_empty() { "(no body)" } else { &topic.body }
+                if topic.body.is_empty() {
+                    "(no body)"
+                } else {
+                    &topic.body
+                }
             );
             Ok(json!({
                 "slug": slug,
@@ -624,11 +743,19 @@ pub fn read(scope: &ScopeDir, slug: Option<&str>) -> Result<Value, MemoryError> 
 pub fn list_scope(scope: &ScopeDir) -> Result<Value, MemoryError> {
     let text = read_index_text(scope)?;
     let index = parse_index(&text);
-    let dir = if scope.dir.is_dir() { Some(canonical_scope(scope)?) } else { None };
+    let dir = if scope.dir.is_dir() {
+        Some(canonical_scope(scope)?)
+    } else {
+        None
+    };
     let mut notes = Vec::new();
     for entry in &index.entries {
         let kind = match &dir {
-            Some(dir) => read_topic(dir, &entry.slug).ok().flatten().map(|t| t.kind).unwrap_or_default(),
+            Some(dir) => read_topic(dir, &entry.slug)
+                .ok()
+                .flatten()
+                .map(|t| t.kind)
+                .unwrap_or_default(),
             None => String::new(),
         };
         notes.push(json!({ "slug": entry.slug, "type": kind, "description": entry.description, "archived": false }));
@@ -678,7 +805,9 @@ pub fn prompt(home: &Path, cwd: Option<&Path>) -> String {
     let user = scope_block(&user_scope(home)).unwrap_or_else(|_| UNAVAILABLE.to_string());
     let project = match cwd {
         None => NO_FOLDER.to_string(),
-        Some(cwd) => project_scope(home, cwd).and_then(|s| scope_block(&s)).unwrap_or_else(|_| UNAVAILABLE.to_string()),
+        Some(cwd) => project_scope(home, cwd)
+            .and_then(|s| scope_block(&s))
+            .unwrap_or_else(|_| UNAVAILABLE.to_string()),
     };
     format!("{PREAMBLE}\n\n## User\n{user}\n\n## Project\n{project}")
 }
@@ -691,7 +820,8 @@ mod tests {
 
     impl Tmp {
         fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("keel-memory-{label}-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("keel-memory-{label}-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dir).unwrap();
             Self(dir.canonicalize().unwrap())
         }
@@ -704,7 +834,11 @@ mod tests {
     }
 
     fn upsert(kind: &str, description: &str, body: &str) -> WriteAction {
-        WriteAction::Upsert { kind: kind.into(), description: description.into(), body: body.into() }
+        WriteAction::Upsert {
+            kind: kind.into(),
+            description: description.into(),
+            body: body.into(),
+        }
     }
 
     fn index_of(scope: &ScopeDir) -> String {
@@ -718,13 +852,40 @@ mod tests {
     fn repo(at: &Path) {
         fs::create_dir_all(at).unwrap();
         git(at, &["init", "-q"]);
-        git(at, &["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init"]);
+        git(
+            at,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
     }
 
     #[test]
     fn bad_slugs_are_refused() {
         let long = format!("a{}", "b".repeat(64));
-        for slug in ["../x", "/tmp/x", "Foo", "a/b", "", "archive", "memory", "MEMORY", "a.b", "-a", long.as_str()] {
+        for slug in [
+            "../x",
+            "/tmp/x",
+            "Foo",
+            "a/b",
+            "",
+            "archive",
+            "memory",
+            "MEMORY",
+            "a.b",
+            "-a",
+            long.as_str(),
+        ] {
             assert!(validate_slug(slug).is_err(), "{slug:?} passed");
         }
         let max = format!("a{}", "b".repeat(63));
@@ -737,17 +898,43 @@ mod tests {
     fn upsert_writes_one_line_and_replaces_it() {
         let tmp = Tmp::new("upsert");
         let scope = user_scope(&tmp.0);
-        let out = write(&scope, "pnpm", upsert("project", "This repo uses pnpm.", "Use pnpm.")).unwrap();
+        let out = write(
+            &scope,
+            "pnpm",
+            upsert("project", "This repo uses pnpm.", "Use pnpm."),
+        )
+        .unwrap();
         assert!(!out.over_cap);
-        assert_eq!(out.text, "Saved: - [pnpm](pnpm.md) \u{2014} This repo uses pnpm.");
-        assert_eq!(index_of(&scope), "# Memory\n\n- [pnpm](pnpm.md) \u{2014} This repo uses pnpm.\n");
+        assert_eq!(
+            out.text,
+            "Saved: - [pnpm](pnpm.md) \u{2014} This repo uses pnpm."
+        );
+        assert_eq!(
+            index_of(&scope),
+            "# Memory\n\n- [pnpm](pnpm.md) \u{2014} This repo uses pnpm.\n"
+        );
         let topic = parse_topic(&fs::read_to_string(scope.dir.join("pnpm.md")).unwrap());
-        assert_eq!(topic, Topic { kind: "project".into(), description: "This repo uses pnpm.".into(), body: "Use pnpm.".into() });
+        assert_eq!(
+            topic,
+            Topic {
+                kind: "project".into(),
+                description: "This repo uses pnpm.".into(),
+                body: "Use pnpm.".into()
+            }
+        );
 
         write(&scope, "pnpm", upsert("project", "Use pnpm, not npm.", "")).unwrap();
         let index = parse_index(&index_of(&scope));
-        assert_eq!(index.entries, vec![Entry { slug: "pnpm".into(), description: "Use pnpm, not npm.".into() }]);
-        assert!(!scope.dir.join("pnpm.md.tmp").exists() && !scope.dir.join("MEMORY.md.tmp").exists());
+        assert_eq!(
+            index.entries,
+            vec![Entry {
+                slug: "pnpm".into(),
+                description: "Use pnpm, not npm.".into()
+            }]
+        );
+        assert!(
+            !scope.dir.join("pnpm.md.tmp").exists() && !scope.dir.join("MEMORY.md.tmp").exists()
+        );
         assert!(!scope.dir.join(LOCK).exists(), "lock released");
     }
 
@@ -758,15 +945,31 @@ mod tests {
         let desc = "Tone \u{2014} casual \u{2014} unless formal";
         write(&scope, "tone", upsert("user", desc, "")).unwrap();
         let entry = parse_line(index_of(&scope).lines().last().unwrap()).unwrap();
-        assert_eq!(entry, Entry { slug: "tone".into(), description: desc.into() });
+        assert_eq!(
+            entry,
+            Entry {
+                slug: "tone".into(),
+                description: desc.into()
+            }
+        );
         assert_eq!(read(&scope, Some("tone")).unwrap()["description"], desc);
     }
 
     #[test]
     fn bad_bullets_are_header_lines() {
-        let index = parse_index("# Memory\n\n- [a](b.md) \u{2014} wrong target\n- [ok](ok.md) \u{2014} fine\nfree text\n");
+        let index = parse_index(
+            "# Memory\n\n- [a](b.md) \u{2014} wrong target\n- [ok](ok.md) \u{2014} fine\nfree text\n",
+        );
         assert_eq!(index.entries.len(), 1);
-        assert_eq!(index.header, vec!["# Memory", "", "- [a](b.md) \u{2014} wrong target", "free text"]);
+        assert_eq!(
+            index.header,
+            vec![
+                "# Memory",
+                "",
+                "- [a](b.md) \u{2014} wrong target",
+                "free text"
+            ]
+        );
     }
 
     #[test]
@@ -777,11 +980,21 @@ mod tests {
         write(&scope, "two", upsert("user", "Second.", "body two")).unwrap();
         write(&scope, "one", WriteAction::Archive).unwrap();
         assert!(!index_of(&scope).contains("[one]"));
-        assert!(fs::read_to_string(scope.dir.join("archive/one.md")).unwrap().contains("body one"));
+        assert!(
+            fs::read_to_string(scope.dir.join("archive/one.md"))
+                .unwrap()
+                .contains("body one")
+        );
         assert!(!scope.dir.join("one.md").exists());
         write(&scope, "two", WriteAction::Archive).unwrap();
-        assert!(scope.dir.join("archive/one.md").is_file() && scope.dir.join("archive/two.md").is_file());
-        assert_eq!(write(&scope, "one", WriteAction::Archive).unwrap_err(), bad("No note named one."));
+        assert!(
+            scope.dir.join("archive/one.md").is_file()
+                && scope.dir.join("archive/two.md").is_file()
+        );
+        assert_eq!(
+            write(&scope, "one", WriteAction::Archive).unwrap_err(),
+            bad("No note named one.")
+        );
     }
 
     #[test]
@@ -794,7 +1007,11 @@ mod tests {
         delete(&scope, "old").unwrap();
         assert!(!index_of(&scope).contains("[old]"));
         assert!(!scope.dir.join("old.md").exists());
-        assert!(fs::read_to_string(scope.dir.join("archive/old.md")).unwrap().contains("old body"));
+        assert!(
+            fs::read_to_string(scope.dir.join("archive/old.md"))
+                .unwrap()
+                .contains("old body")
+        );
         assert!(delete(&scope, "old").is_err());
     }
 
@@ -806,7 +1023,9 @@ mod tests {
         assert_eq!(shown.lines().count(), CAP_LINES);
         assert!(shown.ends_with("line 199\n"));
 
-        let wide: String = (0..100).map(|i| format!("{i:03}{}\n", "x".repeat(296))).collect();
+        let wide: String = (0..100)
+            .map(|i| format!("{i:03}{}\n", "x".repeat(296)))
+            .collect();
         let (shown, truncated) = cap(&wide);
         assert!(truncated && shown.len() <= CAP_BYTES && shown.ends_with('\n'));
         assert_eq!(shown.len(), 83 * 300);
@@ -820,9 +1039,19 @@ mod tests {
         let scope = user_scope(&tmp.0);
         let mut last = None;
         for i in 0..200 {
-            last = Some(write(&scope, &format!("n{i}"), upsert("user", &format!("Note {i}."), "")).unwrap());
+            last = Some(
+                write(
+                    &scope,
+                    &format!("n{i}"),
+                    upsert("user", &format!("Note {i}."), ""),
+                )
+                .unwrap(),
+            );
         }
-        assert!(last.unwrap().over_cap, "200 bullets plus the header cross 200 lines");
+        assert!(
+            last.unwrap().over_cap,
+            "200 bullets plus the header cross 200 lines"
+        );
         assert!(index_of(&scope).contains("[n199]"));
         assert!(scope.dir.join("n199.md").is_file());
         assert_eq!(list_scope(&scope).unwrap()["truncated"], true);
@@ -834,15 +1063,30 @@ mod tests {
         let tmp = Tmp::new("prompt");
         let empty = prompt(&tmp.0, None);
         assert!(empty.starts_with(PREAMBLE));
-        assert!(empty.contains("## User\nNone yet.") && empty.ends_with("## Project\nThis chat has no folder."), "{empty}");
+        assert!(
+            empty.contains("## User\nNone yet.")
+                && empty.ends_with("## Project\nThis chat has no folder."),
+            "{empty}"
+        );
 
         let scope = user_scope(&tmp.0);
         write(&scope, "keep", upsert("user", "Kept line.", "")).unwrap();
-        write(&scope, "gone", upsert("user", "Archived line.", "secret archived body")).unwrap();
+        write(
+            &scope,
+            "gone",
+            upsert("user", "Archived line.", "secret archived body"),
+        )
+        .unwrap();
         write(&scope, "gone", WriteAction::Archive).unwrap();
         let text = prompt(&tmp.0, None);
-        assert!(text.contains("## User\n# Memory\n\n- [keep](keep.md) \u{2014} Kept line."), "{text}");
-        assert!(!text.contains("Archived line") && !text.contains("secret archived body"), "{text}");
+        assert!(
+            text.contains("## User\n# Memory\n\n- [keep](keep.md) \u{2014} Kept line."),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Archived line") && !text.contains("secret archived body"),
+            "{text}"
+        );
     }
 
     #[cfg(unix)]
@@ -856,7 +1100,10 @@ mod tests {
         std::os::unix::fs::symlink(&outside, scope.dir.join("evil.md")).unwrap();
         assert!(read(&scope, Some("evil")).is_err());
         assert!(write(&scope, "evil", upsert("user", "Nope.", "")).is_err());
-        assert_eq!(fs::read_to_string(&outside).unwrap(), "---\ntype: user\ndescription: x\n---\n");
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "---\ntype: user\ndescription: x\n---\n"
+        );
 
         let other = Tmp::new("jail-index");
         let scope = user_scope(&other.0);
@@ -874,7 +1121,9 @@ mod tests {
             .into_iter()
             .map(|slug| {
                 let scope = scope.clone();
-                std::thread::spawn(move || write(&scope, slug, upsert("user", &format!("{slug} note."), "")).unwrap())
+                std::thread::spawn(move || {
+                    write(&scope, slug, upsert("user", &format!("{slug} note."), "")).unwrap()
+                })
             })
             .collect();
         for t in threads {
@@ -892,7 +1141,16 @@ mod tests {
         let main = tmp.0.join("main");
         repo(&main);
         let linked = tmp.0.join("linked");
-        git(&main, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap()]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
         let other = tmp.0.join("other");
         repo(&other);
         let plain = tmp.0.join("plain");
@@ -905,16 +1163,28 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert_ne!(a.id, c.id);
         assert_eq!(a.id.len(), 32);
-        assert_eq!(a.root, main.join(".git").canonicalize().unwrap().to_string_lossy());
+        assert_eq!(
+            a.root,
+            main.join(".git").canonicalize().unwrap().to_string_lossy()
+        );
         let p = project_scope(&home, &plain).unwrap();
         assert_eq!(p.root, plain.canonicalize().unwrap().to_string_lossy());
 
         write(&a, "pnpm", upsert("project", "Uses pnpm.", "")).unwrap();
         assert!(prompt(&home, Some(&linked)).contains("Uses pnpm."));
         assert!(!prompt(&home, Some(&other)).contains("Uses pnpm."));
-        assert_eq!(fs::read_to_string(home.join("projects").join(&a.id).join("root")).unwrap().trim(), a.root);
+        assert_eq!(
+            fs::read_to_string(home.join("projects").join(&a.id).join("root"))
+                .unwrap()
+                .trim(),
+            a.root
+        );
 
-        fs::write(home.join("projects").join(&a.id).join("root"), "/somewhere/else\n").unwrap();
+        fs::write(
+            home.join("projects").join(&a.id).join("root"),
+            "/somewhere/else\n",
+        )
+        .unwrap();
         assert!(project_scope(&home, &main).is_err());
         assert!(prompt(&home, Some(&main)).ends_with(UNAVAILABLE));
     }
@@ -937,9 +1207,20 @@ mod tests {
         let tmp = Tmp::new("unindexed");
         let scope = user_scope(&tmp.0);
         write(&scope, "a", upsert("feedback", "A.", "")).unwrap();
-        fs::write(scope.dir.join("stray.md"), render_topic(&Topic { kind: "user".into(), description: "Stray.".into(), body: String::new() })).unwrap();
+        fs::write(
+            scope.dir.join("stray.md"),
+            render_topic(&Topic {
+                kind: "user".into(),
+                description: "Stray.".into(),
+                body: String::new(),
+            }),
+        )
+        .unwrap();
         let notes = list_scope(&scope).unwrap()["notes"].clone();
-        assert_eq!(notes[0], json!({ "slug": "a", "type": "feedback", "description": "A.", "archived": false }));
+        assert_eq!(
+            notes[0],
+            json!({ "slug": "a", "type": "feedback", "description": "A.", "archived": false })
+        );
         assert_eq!(notes[1]["unindexed"], true);
         assert_eq!(notes[1]["slug"], "stray");
         delete(&scope, "stray").unwrap();

@@ -137,6 +137,25 @@ pub fn is_command_key(key: &str) -> bool {
     matches!(key, "command" | "cmd")
 }
 
+/// True when a single-argument call repeats the card's title as its key
+/// (e.g. `command` under "Run command", `url` under "Navigate browser").
+pub fn omit_sole_arg_key(title: &str, key: &str) -> bool {
+    let key = key.to_lowercase();
+    match title {
+        "Run command" => is_command_key(&key),
+        "Navigate browser" | "Fetch URL" => key == "url",
+        "Edit file" | "Read file" | "Delete file" | "Move file" => {
+            matches!(
+                key.as_str(),
+                "file_path" | "path" | "filepath" | "notebook_path"
+            )
+        }
+        "Search the web" => key == "query",
+        "Search files" => matches!(key.as_str(), "pattern" | "query"),
+        _ => false,
+    }
+}
+
 /// Index of the primary argument, if any.
 pub fn primary_index(args: &[(String, String)]) -> Option<usize> {
     PRIMARY
@@ -534,7 +553,7 @@ pub struct Exit {
     pub reduced: bool,
 }
 
-pub const ENTER_MS: f32 = 200.;
+pub const ENTER_MS: f32 = 180.;
 pub const EXIT_MS: f32 = 200.;
 pub const CANCEL_MS: f32 = 150.;
 pub const REDUCED_MS: f32 = 120.;
@@ -608,7 +627,7 @@ pub struct Look {
     pub dy: f32,
 }
 
-/// The whole card entering: 0→1, 8 px rise over 200 ms (a 120 ms fade under
+/// The whole card entering: 0→1, 6 px rise over 180 ms (a 120 ms fade under
 /// reduced motion).
 pub fn card_enter(ms: f32, reduced: bool) -> Look {
     if reduced {
@@ -620,12 +639,12 @@ pub fn card_enter(ms: f32, reduced: bool) -> Look {
     let e = out_quint(span(ms, 0., ENTER_MS));
     Look {
         opacity: e,
-        dy: 8. * (1. - e),
+        dy: 6. * (1. - e),
     }
 }
 
-/// One piece of the card entering after `delay` ms: fade and 4 px rise over
-/// 120 ms. No stagger under reduced motion.
+/// One piece of the card entering after `delay` ms: quick opacity settle
+/// with zero compound vertical shift (`card_enter` owns the rise).
 pub fn part_enter(ms: f32, delay: f32, reduced: bool) -> Look {
     if reduced {
         return Look {
@@ -633,10 +652,9 @@ pub fn part_enter(ms: f32, delay: f32, reduced: bool) -> Look {
             dy: 0.,
         };
     }
-    let e = out_quint(span(ms, delay, 120.));
     Look {
-        opacity: e,
-        dy: 4. * (1. - e),
+        opacity: out_quint(span(ms, delay, 110.)),
+        dy: 0.,
     }
 }
 
@@ -807,6 +825,9 @@ mod tests {
         };
         assert_eq!(short_arg(&tool).as_deref(), Some("example.com"));
         assert_eq!(arg_lines(&[("a".into(), "x".repeat(150))], 70), 3);
+        assert!(omit_sole_arg_key("Run command", "command"));
+        assert!(omit_sole_arg_key("Edit file", "file_path"));
+        assert!(!omit_sole_arg_key("Run command", "workdir"));
     }
 
     #[test]

@@ -30,8 +30,6 @@ const MAX_POINTS: usize = 4;
 const MAX_CALLOUT: usize = 160;
 const MAX_FAILURES: usize = 6;
 const MAX_PLAN_STEPS: usize = 24;
-const MAX_CITATIONS: usize = 12;
-const MAX_CITATION_EXCERPT: usize = 1200;
 
 /// Words that make a command risky whatever the agent says.
 fn risky_words(command: &str) -> bool {
@@ -208,11 +206,11 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": "show_callout",
-            "description": "Show one short card for the sentence this reply should be remembered by. Call it once, for a note, a warning, or the result. Do not call it to restate the reply, and do not put more than one sentence in it.",
+            "description": "Show one short card for the sentence this reply should be remembered by. Call it once, for a note or a warning. Do not call it to restate the reply, and do not put more than one sentence in it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["note", "warning", "result"]},
+                    "kind": {"type": "string", "enum": ["note", "warning"]},
                     "text": {"type": "string", "description": "One sentence, as written in the reply"}
                 },
                 "required": ["kind", "text"]
@@ -306,41 +304,6 @@ pub fn ui_tools() -> Value {
                 },
                 "required": ["title", "summary", "steps", "footer"]
             }
-        },
-        {
-            "name": "show_citations",
-            "description": "Attach verifiable evidence citations ([1], [2], …) for factual claims in this reply, pointing to exact file lines, diffs, command outputs, or URLs you actually read or ran. Reference them inline as [1], [2] in your prose. Never invent excerpts, line numbers, or sources.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": 12,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "integer", "description": "1-based badge number matching [1], [2] in your reply"},
-                                "kind": {"type": "string", "enum": ["file", "diff", "command", "url"]},
-                                "label": {"type": "string", "description": "Short source label, e.g. transcript.rs:3856-3885 or cargo test"},
-                                "excerpt": {"type": "string", "description": "Exact quoted lines or output snippet supporting the claim"},
-                                "path": {"type": "string", "description": "Workspace-relative path for file or diff citations"},
-                                "lines": {
-                                    "type": "array",
-                                    "items": {"type": "integer"},
-                                    "minItems": 2,
-                                    "maxItems": 2,
-                                    "description": "1-based [start, end] line range inside path"
-                                },
-                                "url": {"type": "string", "description": "Source URL for url citations"},
-                                "command": {"type": "string", "description": "Executed command for command citations"}
-                            },
-                            "required": ["kind", "label", "excerpt"]
-                        }
-                    }
-                },
-                "required": ["items"]
-            }
         }
     ])
 }
@@ -368,7 +331,6 @@ pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
         "show_diagram" => diagram_spec(args),
         "show_tests" => tests_spec(args),
         "show_plan" => plan_spec(args),
-        "show_citations" => citations_spec(args),
         _ => return None,
     };
     // The spec stays the last JSON line: the engine reads the card from it.
@@ -403,7 +365,10 @@ fn plan_spec(args: &Value) -> Result<Value, String> {
         .ok_or("a plan needs at least one step")?
         .iter()
         .filter_map(|step| {
-            let title = step["title"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            let title = step["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
             let kind = plan_kind(step["kind"].as_str().unwrap_or("other"));
             let targets: Vec<String> = step["targets"]
                 .as_array()
@@ -474,22 +439,50 @@ fn chart_spec(args: &Value) -> Result<Value, String> {
         "labels": labels,
         "series": series,
     });
-    if let Some(title) = args["title"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(title) = args["title"]
+        .as_str()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         spec["title"] = json!(title);
     }
-    if let Some(unit) = args["unit"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(unit) = args["unit"]
+        .as_str()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         spec["unit"] = json!(unit);
     }
     if let Some(obj) = args["headline"].as_object() {
-        if let Some(val) = obj.get("value").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(val) = obj
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             let mut h = json!({ "value": val });
-            if let Some(label) = obj.get("label").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(label) = obj
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
                 h["label"] = json!(label);
             }
-            if let Some(delta) = obj.get("delta").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(delta) = obj
+                .get("delta")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
                 h["delta"] = json!(delta);
             }
-            if let Some(better) = obj.get("better").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if let Some(better) = obj
+                .get("better")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
                 h["better"] = json!(better);
             }
             spec["headline"] = h;
@@ -746,29 +739,38 @@ fn callout_spec(args: &Value) -> Result<Value, String> {
     }
     let kind = match args["kind"].as_str() {
         Some("warning") => "warning",
-        Some("result") => "result",
         _ => "note",
     };
     Ok(json!({"component": "callout", "kind": kind, "text": text}))
 }
 
 fn compare_spec(args: &Value) -> Result<Value, String> {
-    let columns: Vec<Value> = args["columns"].as_array().unwrap_or(&Vec::new()).iter().filter_map(|col| {
-        let title = col["title"].as_str()?.trim();
-        let points = strings(&col["points"]).filter(|p| !p.is_empty())?;
-        if title.is_empty() || points.is_empty() {
-            return None;
-        }
-        let mut obj = json!({
-            "title": title,
-            "points": points.into_iter().take(MAX_POINTS).collect::<Vec<_>>(),
-            "recommended": col["recommended"] == true,
-        });
-        if let Some(summary) = col["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            obj["summary"] = json!(summary);
-        }
-        Some(obj)
-    }).take(3).collect();
+    let columns: Vec<Value> = args["columns"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .filter_map(|col| {
+            let title = col["title"].as_str()?.trim();
+            let points = strings(&col["points"]).filter(|p| !p.is_empty())?;
+            if title.is_empty() || points.is_empty() {
+                return None;
+            }
+            let mut obj = json!({
+                "title": title,
+                "points": points.into_iter().take(MAX_POINTS).collect::<Vec<_>>(),
+                "recommended": col["recommended"] == true,
+            });
+            if let Some(summary) = col["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj["summary"] = json!(summary);
+            }
+            Some(obj)
+        })
+        .take(3)
+        .collect();
     if columns.len() < 2 {
         return Err("a comparison needs two columns".into());
     }
@@ -828,110 +830,6 @@ fn mr_call_spec(args: &Value) -> Result<Value, String> {
     let url = args["url"].as_str().unwrap_or("").trim();
     let mr = keel_proto::mr::parse_url(url).ok_or("url must be a merge request link, like https://gitlab.com/group/project/-/merge_requests/42")?;
     Ok(mr_card(&mr, &json!({}), args["offer_merge"] == true))
-}
-
-fn citations_spec(args: &Value) -> Result<Value, String> {
-    let Some(raw) = args["items"].as_array() else {
-        return Err("citations need an items array".into());
-    };
-    let mut items = Vec::new();
-    let mut used_ids = std::collections::HashSet::new();
-    let mut next_id = 1usize;
-
-    for entry in raw.iter().take(MAX_CITATIONS) {
-        let kind = match entry["kind"].as_str().unwrap_or("").trim() {
-            "file" => "file",
-            "diff" => "diff",
-            "command" => "command",
-            "url" => "url",
-            _ => continue,
-        };
-        let label = entry["label"].as_str().unwrap_or("").trim().to_string();
-        if label.is_empty() {
-            continue;
-        }
-        let raw_excerpt = entry["excerpt"].as_str().unwrap_or("").trim();
-        let excerpt = if raw_excerpt.chars().count() > MAX_CITATION_EXCERPT {
-            let cut: String = raw_excerpt.chars().take(MAX_CITATION_EXCERPT).collect();
-            format!("{}…", cut.trim_end())
-        } else {
-            raw_excerpt.to_string()
-        };
-        let path = entry["path"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let url = entry["url"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-            .map(str::to_string);
-        let command = entry["command"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        if excerpt.is_empty() && url.is_none() {
-            continue;
-        }
-        if matches!(kind, "file" | "diff") && path.is_none() && excerpt.is_empty() {
-            continue;
-        }
-        if kind == "url" && url.is_none() && excerpt.is_empty() {
-            continue;
-        }
-
-        let lines = entry["lines"].as_array().and_then(|arr| {
-            let start = arr.first()?.as_u64()? as u32;
-            if start == 0 {
-                return None;
-            }
-            let end = arr.get(1).and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or(start);
-            Some([start, end.max(start)])
-        });
-
-        let requested_id = entry["id"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n >= 1 && !used_ids.contains(&n));
-        let id = match requested_id {
-            Some(id) => id,
-            None => {
-                while used_ids.contains(&next_id) {
-                    next_id += 1;
-                }
-                next_id
-            }
-        };
-        used_ids.insert(id);
-
-        let mut obj = json!({
-            "id": id,
-            "kind": kind,
-            "label": label,
-            "excerpt": excerpt,
-        });
-        if let Some(p) = path {
-            obj["path"] = json!(p);
-        }
-        if let Some(l) = lines {
-            obj["lines"] = json!(l);
-        }
-        if let Some(u) = url {
-            obj["url"] = json!(u);
-        }
-        if let Some(c) = command {
-            obj["command"] = json!(c);
-        }
-        items.push(obj);
-    }
-
-    if items.is_empty() {
-        return Err("each citation needs kind, label, and excerpt (or url)".into());
-    }
-    Ok(json!({ "component": "citations", "items": items }))
 }
 
 /// A figure as written (`41s`, `1,024`, `$3.50`, `12%`). Not a version or prose.
@@ -1251,10 +1149,13 @@ mod tests {
         assert_eq!(spec["steps"][0]["kind"], "read");
         assert_eq!(spec["steps"][3]["kind"], "other");
         assert!(
-            ui_call("show_plan", &json!({"summary": "x", "steps": [{"title": "A", "kind": "read"}]}))
-                .unwrap()
-                .unwrap_err()
-                .contains("title")
+            ui_call(
+                "show_plan",
+                &json!({"summary": "x", "steps": [{"title": "A", "kind": "read"}]})
+            )
+            .unwrap()
+            .unwrap_err()
+            .contains("title")
         );
         assert!(
             ui_call("show_plan", &json!({"title": "T", "steps": []}))
@@ -1263,9 +1164,12 @@ mod tests {
                 .contains("step")
         );
         assert!(
-            ui_call("show_plan", &json!({"title": "T", "steps": [{"title": "  ", "kind": "read"}]}))
-                .unwrap()
-                .is_err()
+            ui_call(
+                "show_plan",
+                &json!({"title": "T", "steps": [{"title": "  ", "kind": "read"}]})
+            )
+            .unwrap()
+            .is_err()
         );
         assert!(ui_call("show_chart", &json!({"kind": "bar"})).is_some());
         let chart = ui_call(
@@ -1278,47 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn a_citations_call_normalizes_sources_and_lines() {
-        let spec = card(ui_call(
-            "show_citations",
-            &json!({
-                "items": [
-                    {
-                        "id": 1,
-                        "kind": "file",
-                        "label": "transcript.rs:3856–3865",
-                        "path": "crates/ui/src/transcript.rs",
-                        "lines": [3856, 3865],
-                        "excerpt": "let now_hovered = !menu_open && hb.is_hovered(window);"
-                    },
-                    {
-                        "kind": "command",
-                        "label": "cargo t",
-                        "command": "cargo t",
-                        "excerpt": "398 passed; 0 failed"
-                    },
-                    {
-                        "kind": "unknown",
-                        "label": "bad",
-                        "excerpt": "ignored"
-                    }
-                ]
-            }),
-        ));
-        assert_eq!(spec["component"], "citations");
-        assert_eq!(spec["items"].as_array().unwrap().len(), 2);
-        assert_eq!(spec["items"][0]["id"], 1);
-        assert_eq!(spec["items"][0]["lines"], json!([3856, 3865]));
-        assert_eq!(spec["items"][1]["id"], 2);
-        assert!(keel_proto::is_ui_tool("mcp__keel-ui__show_citations"));
-        assert!(
-            ui_call("show_citations", &json!({"items": [{"kind": "file", "label": " ", "excerpt": "x"}]}))
-                .unwrap()
-                .is_err()
-        );
-    }
-
-    #[test]
     fn an_images_call_normalizes_and_deduplicates_paths() {
         let spec = card(ui_call(
             "show_images",
@@ -1327,7 +1190,15 @@ mod tests {
         assert_eq!(spec["component"], "images");
         assert_eq!(spec["paths"], json!(["docs/a.png", "b.webp"]));
         assert!(keel_proto::is_ui_tool("mcp__keel-ui__show_images"));
-        assert!(ui_call("show_images", &json!({"paths": ["notes.txt"]})).unwrap().is_err());
-        assert!(ui_call("show_images", &json!({"paths": []})).unwrap().is_err());
+        assert!(
+            ui_call("show_images", &json!({"paths": ["notes.txt"]}))
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            ui_call("show_images", &json!({"paths": []}))
+                .unwrap()
+                .is_err()
+        );
     }
 }

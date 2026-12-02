@@ -19,7 +19,9 @@ pub fn run() -> i32 {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if msg.get("id").is_none() {
             continue;
         }

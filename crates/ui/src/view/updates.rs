@@ -502,13 +502,17 @@ impl KeelWindow {
                     true,
                     t,
                 )
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_update_confirm(cx)),
-                    )
-                    .into_any_element()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_update_confirm(cx)))
+                .into_any_element()
             } else if busy {
-                button("updates-check-busy", "Check now", ButtonKind::Ghost, false, t)
-                    .into_any_element()
+                button(
+                    "updates-check-busy",
+                    "Check now",
+                    ButtonKind::Ghost,
+                    false,
+                    t,
+                )
+                .into_any_element()
             } else {
                 button("updates-check", "Check now", ButtonKind::Ghost, true, t)
                     .on_click(
@@ -587,26 +591,20 @@ impl KeelWindow {
             t,
             "Check automatically",
             Some("Daily on launch. Installs when you relaunch."),
-            toggle("updates-auto".into(), auto, t).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
+            toggle("updates-auto".into(), auto, t)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     let on = this.state.ui_settings.auto_update == Some(false);
                     this.state.ui_settings.auto_update = (!on).then_some(false);
                     this.state.save_settings();
                     cx.notify();
-                },
-            ))
-            .into_any_element(),
+                }))
+                .into_any_element(),
         );
 
         div()
             .flex()
             .flex_col()
-            .child(section_header(
-                "Updates",
-                "",
-                None,
-                t,
-            ))
+            .child(section_header("Updates", "", None, t))
             .child(settings_list(vec![version_row, auto_row], t))
     }
 
@@ -662,7 +660,13 @@ impl KeelWindow {
                         ),
                     )
                     .child(
-                        button("confirm-update-btn", "Relaunch", ButtonKind::Primary, true, t)
+                        button(
+                            "confirm-update-btn",
+                            "Relaunch",
+                            ButtonKind::Primary,
+                            true,
+                            t,
+                        )
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.updates_install(cx)),
                         ),
@@ -767,14 +771,19 @@ impl KeelWindow {
                     .child(format!("Keel {version} is ready to install.")),
             )
             .child(
-                button("update-line-open", "Open Settings", ButtonKind::Ghost, true, t).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_settings(cx);
-                        this.dotify
-                            .settings_scroll
-                            .set_offset(gpui::point(px(0.), px(0.)));
-                    }),
-                ),
+                button(
+                    "update-line-open",
+                    "Open Settings",
+                    ButtonKind::Ghost,
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_settings(cx);
+                    this.dotify
+                        .settings_scroll
+                        .set_offset(gpui::point(px(0.), px(0.)));
+                })),
             )
             .child(
                 div()

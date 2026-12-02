@@ -16,7 +16,14 @@ const RETIRED_DEV_BASE: &str = "https://api.dotify-dev.dot.co.id/api/v1";
 /// retired development API resolves to production; anything else (in
 /// tests, a mock server) as stored.
 pub fn resolve_base(stored: &str) -> &str {
-    if stored.trim_end_matches('/').eq_ignore_ascii_case(RETIRED_DEV_BASE) { PROD_BASE } else { stored }
+    if stored
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(RETIRED_DEV_BASE)
+    {
+        PROD_BASE
+    } else {
+        stored
+    }
 }
 
 /// A pasted token, with or without `Bearer `, quotes or whitespace.
@@ -36,7 +43,10 @@ pub fn token_identity(token: &str) -> Option<(String, String)> {
     let bytes = base64url_decode(payload)?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     let email = v["email"].as_str().unwrap_or_default().to_string();
-    let name = v["name"].as_str().map(str::to_string).unwrap_or_else(|| email.clone());
+    let name = v["name"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| email.clone());
     (!name.is_empty() || !email.is_empty()).then_some((name, email))
 }
 
@@ -85,7 +95,11 @@ pub fn envelope_data(body: &Value) -> &Value {
 pub fn envelope_message(body: &Value, fallback: &str) -> String {
     match &body["message"] {
         Value::String(s) if !s.is_empty() => s.clone(),
-        Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; "),
         _ => fallback.to_string(),
     }
 }
@@ -133,14 +147,19 @@ impl DotifyError {
     pub fn from_status(code: u16, body: &Value) -> Self {
         match code {
             401 => DotifyError::Auth(envelope_message(body, "Dotify token expired")),
-            400 | 403 | 404 | 409 | 422 => DotifyError::Rejected(envelope_message(body, &format!("Dotify answered {code}"))),
+            400 | 403 | 404 | 409 | 422 => {
+                DotifyError::Rejected(envelope_message(body, &format!("Dotify answered {code}")))
+            }
             _ => DotifyError::Server(envelope_message(body, &format!("Dotify answered {code}"))),
         }
     }
 
     pub fn text(&self) -> &str {
         match self {
-            DotifyError::Auth(m) | DotifyError::Offline(m) | DotifyError::Rejected(m) | DotifyError::Server(m) => m,
+            DotifyError::Auth(m)
+            | DotifyError::Offline(m)
+            | DotifyError::Rejected(m)
+            | DotifyError::Server(m) => m,
         }
     }
 }
@@ -159,12 +178,22 @@ pub struct Project {
 
 impl Project {
     pub fn new(id: i64, name: impl Into<String>) -> Self {
-        Project { id, name: name.into(), color: None, code: None }
+        Project {
+            id,
+            name: name.into(),
+            color: None,
+            code: None,
+        }
     }
 
     /// From a project object (`id`, `name`, optional `color` / `code`).
     pub fn parse(p: &Value) -> Option<Self> {
-        let text = |k: &str| p[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let text = |k: &str| {
+            p[k].as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         Some(Project {
             id: p["id"].as_i64()?,
             name: p["name"].as_str().unwrap_or_default().to_string(),
@@ -237,7 +266,10 @@ impl Status {
         } else {
             None
         };
-        Status { running, overtime: data["is_over_time"].as_bool().unwrap_or(false) }
+        Status {
+            running,
+            overtime: data["is_over_time"].as_bool().unwrap_or(false),
+        }
     }
 }
 
@@ -264,11 +296,7 @@ impl Summary {
 
 pub fn parse_projects(data: &Value) -> Vec<Project> {
     data.as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter_map(Project::parse)
-                .collect()
-        })
+        .map(|rows| rows.iter().filter_map(Project::parse).collect())
         .unwrap_or_default()
 }
 
@@ -278,7 +306,12 @@ pub fn parse_entries(data: &Value) -> Vec<Entry> {
         .as_array()
         .into_iter()
         .flatten()
-        .flat_map(|week| week["time_entities"].as_array().cloned().unwrap_or_default())
+        .flat_map(|week| {
+            week["time_entities"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
         .filter_map(|e| Entry::parse(&e))
         .collect();
     out.sort_by_key(|e| std::cmp::Reverse(e.start_ms));
@@ -292,7 +325,10 @@ pub fn hours_on(entries: &[Entry], day_start_ms: i64, now: i64) -> f64 {
     let ms: i64 = entries
         .iter()
         .map(|e| {
-            let (s, t) = (e.start_ms.max(day_start_ms), e.end_ms.unwrap_or(now).min(day_end));
+            let (s, t) = (
+                e.start_ms.max(day_start_ms),
+                e.end_ms.unwrap_or(now).min(day_end),
+            );
             (t - s).max(0)
         })
         .sum();
@@ -307,14 +343,21 @@ pub fn parse_utc_ms(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, rest) = s.split_once('T')?;
     let mut d = date.split('-');
-    let (y, mo, da): (i64, i64, i64) = (d.next()?.parse().ok()?, d.next()?.parse().ok()?, d.next()?.parse().ok()?);
+    let (y, mo, da): (i64, i64, i64) = (
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    );
     let (time, offset_min) = if let Some(t) = rest.strip_suffix('Z') {
         (t, 0)
     } else if let Some(at) = rest.rfind(['+', '-']).filter(|&at| at >= 8) {
         let (t, off) = rest.split_at(at);
         let sign = if off.starts_with('-') { -1 } else { 1 };
         let off = off[1..].replace(':', "");
-        let (oh, om): (i64, i64) = (off.get(..2)?.parse().ok()?, off.get(2..4).unwrap_or("00").parse().ok()?);
+        let (oh, om): (i64, i64) = (
+            off.get(..2)?.parse().ok()?,
+            off.get(2..4).unwrap_or("00").parse().ok()?,
+        );
         (t, sign * (oh * 60 + om))
     } else {
         (rest, 0)
@@ -325,7 +368,11 @@ pub fn parse_utc_ms(s: &str) -> Option<i64> {
     let sec_s = parts.next().unwrap_or("0");
     let (sec, frac) = sec_s.split_once('.').unwrap_or((sec_s, ""));
     let sec: i64 = sec.parse().ok()?;
-    let ms: i64 = if frac.is_empty() { 0 } else { format!("{frac:0<3}")[..3].parse().ok()? };
+    let ms: i64 = if frac.is_empty() {
+        0
+    } else {
+        format!("{frac:0<3}")[..3].parse().ok()?
+    };
     if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || sec > 60 {
         return None;
     }
@@ -338,7 +385,12 @@ pub fn format_utc(ms: i64) -> String {
     let (secs, millis) = (ms.div_euclid(1000), ms.rem_euclid(1000));
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{millis:03}Z", sod / 3600, sod / 60 % 60, sod % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        sod / 3600,
+        sod / 60 % 60,
+        sod % 60
+    )
 }
 
 /// Wall-clock `HH:MM` at UTC offset `offset_s` (WIB: 25 200).
@@ -425,16 +477,26 @@ pub enum SyncChange {
 
 /// Fold a fresh `check-status` into the pill's state. While a clock-in or
 /// clock-out is in flight the optimistic state stands (`None`).
-pub fn reconcile(current: &Tracker, pending: Option<&Pending>, fresh: &Status) -> (Tracker, SyncChange) {
+pub fn reconcile(
+    current: &Tracker,
+    pending: Option<&Pending>,
+    fresh: &Status,
+) -> (Tracker, SyncChange) {
     if pending.is_some() {
         return (current.clone(), SyncChange::None);
     }
     match (current, &fresh.running) {
         (Tracker::Running(old), Some(new)) if old.id == new.id => {
-            let change = if old == new { SyncChange::None } else { SyncChange::Updated };
+            let change = if old == new {
+                SyncChange::None
+            } else {
+                SyncChange::Updated
+            };
             (Tracker::Running(new.clone()), change)
         }
-        (Tracker::Running(_), Some(new)) => (Tracker::Running(new.clone()), SyncChange::StartedElsewhere),
+        (Tracker::Running(_), Some(new)) => {
+            (Tracker::Running(new.clone()), SyncChange::StartedElsewhere)
+        }
         (Tracker::Running(_), None) => (Tracker::Idle, SyncChange::StoppedElsewhere),
         (Tracker::Idle, Some(new)) => (Tracker::Running(new.clone()), SyncChange::StartedElsewhere),
         (Tracker::Unknown, Some(new)) => (Tracker::Running(new.clone()), SyncChange::None),
@@ -445,11 +507,19 @@ pub fn reconcile(current: &Tracker, pending: Option<&Pending>, fresh: &Status) -
 /// Whether to nudge "sessions active but not clocked in": a workday
 /// (Mon–Fri), connected and idle, and Keel busy for at least 15 minutes,
 /// at most once per local day.
-pub fn should_nudge(tracker: &Tracker, busy_since_ms: Option<i64>, last_nudge_ms: Option<i64>, now: i64, offset_s: i64) -> bool {
+pub fn should_nudge(
+    tracker: &Tracker,
+    busy_since_ms: Option<i64>,
+    last_nudge_ms: Option<i64>,
+    now: i64,
+    offset_s: i64,
+) -> bool {
     if !matches!(tracker, Tracker::Idle) || local_weekday(now, offset_s) > 5 {
         return false;
     }
-    let Some(since) = busy_since_ms else { return false };
+    let Some(since) = busy_since_ms else {
+        return false;
+    };
     if now - since < 15 * 60_000 {
         return false;
     }
@@ -461,10 +531,19 @@ pub fn should_nudge(tracker: &Tracker, busy_since_ms: Option<i64>, last_nudge_ms
 mod tests {
     #[test]
     fn a_saved_development_connection_resolves_to_production() {
-        assert_eq!(resolve_base("https://api.dotify-dev.dot.co.id/api/v1"), PROD_BASE);
-        assert_eq!(resolve_base("https://api.dotify-dev.dot.co.id/api/v1/"), PROD_BASE);
+        assert_eq!(
+            resolve_base("https://api.dotify-dev.dot.co.id/api/v1"),
+            PROD_BASE
+        );
+        assert_eq!(
+            resolve_base("https://api.dotify-dev.dot.co.id/api/v1/"),
+            PROD_BASE
+        );
         assert_eq!(resolve_base(PROD_BASE), PROD_BASE);
-        assert_eq!(resolve_base("http://127.0.0.1:9/api/v1"), "http://127.0.0.1:9/api/v1");
+        assert_eq!(
+            resolve_base("http://127.0.0.1:9/api/v1"),
+            "http://127.0.0.1:9/api/v1"
+        );
     }
 
     use super::*;
@@ -484,30 +563,49 @@ mod tests {
     #[test]
     fn identity_comes_from_the_jwt_payload() {
         // {"name":"Ada L","email":"ada@example.com","exp":2000000000}
-        let payload = "eyJuYW1lIjoiQWRhIEwiLCJlbWFpbCI6ImFkYUBleGFtcGxlLmNvbSIsImV4cCI6MjAwMDAwMDAwMH0";
+        let payload =
+            "eyJuYW1lIjoiQWRhIEwiLCJlbWFpbCI6ImFkYUBleGFtcGxlLmNvbSIsImV4cCI6MjAwMDAwMDAwMH0";
         let token = format!("x.{payload}.sig");
-        assert_eq!(token_identity(&token), Some(("Ada L".into(), "ada@example.com".into())));
+        assert_eq!(
+            token_identity(&token),
+            Some(("Ada L".into(), "ada@example.com".into()))
+        );
         assert_eq!(token_expiry(&token), Some(2_000_000_000));
         assert_eq!(token_identity("not-a-jwt"), None);
     }
 
     #[test]
     fn envelope_and_errors() {
-        let body = json!({"message": "Check status successfully", "data": {"is_start_timer": false}});
+        let body =
+            json!({"message": "Check status successfully", "data": {"is_start_timer": false}});
         assert_eq!(envelope_data(&body)["is_start_timer"], false);
         let health = json!({"uptime": 1.0, "message": "API OK", "timestamp": 1});
         assert_eq!(envelope_data(&health)["message"], "API OK");
         let locked = json!({"message": "Cannot edit time entity from a confirmed attendance period", "data": null});
         assert_eq!(
             DotifyError::from_status(400, &locked),
-            DotifyError::Rejected("Cannot edit time entity from a confirmed attendance period".into())
+            DotifyError::Rejected(
+                "Cannot edit time entity from a confirmed attendance period".into()
+            )
         );
-        assert!(matches!(DotifyError::from_status(401, &json!({})), DotifyError::Auth(_)));
-        assert!(matches!(DotifyError::from_status(502, &json!({})), DotifyError::Server(_)));
+        assert!(matches!(
+            DotifyError::from_status(401, &json!({})),
+            DotifyError::Auth(_)
+        ));
+        assert!(matches!(
+            DotifyError::from_status(502, &json!({})),
+            DotifyError::Server(_)
+        ));
         let e = DotifyError::Rejected("nope".into());
         assert_eq!(DotifyError::from_wire(&e.to_wire()), e);
-        assert_eq!(DotifyError::from_wire("bad params: auth: expired"), DotifyError::Auth("expired".into()));
-        assert_eq!(envelope_message(&json!({"message": ["a", "b"]}), "x"), "a; b");
+        assert_eq!(
+            DotifyError::from_wire("bad params: auth: expired"),
+            DotifyError::Auth("expired".into())
+        );
+        assert_eq!(
+            envelope_message(&json!({"message": ["a", "b"]}), "x"),
+            "a; b"
+        );
     }
 
     #[test]
@@ -520,10 +618,19 @@ mod tests {
         // 08:00 WIB = 01:00 UTC; 17:00 WIB = 10:00 UTC.
         let eight = parse_utc_ms("2026-10-08T01:00:00.000Z").unwrap();
         assert_eq!(local_hm(eight, WIB), "08:00");
-        assert_eq!(format_utc(local_day_start(eight, WIB)), "2026-10-07T17:00:00.000Z");
+        assert_eq!(
+            format_utc(local_day_start(eight, WIB)),
+            "2026-10-07T17:00:00.000Z"
+        );
         // 2026-10-09 is a Friday; 2026-10-10 a Saturday.
-        assert_eq!(local_weekday(parse_utc_ms("2026-10-09T03:00:00Z").unwrap(), WIB), 5);
-        assert_eq!(local_weekday(parse_utc_ms("2026-10-09T18:00:00Z").unwrap(), WIB), 6);
+        assert_eq!(
+            local_weekday(parse_utc_ms("2026-10-09T03:00:00Z").unwrap(), WIB),
+            5
+        );
+        assert_eq!(
+            local_weekday(parse_utc_ms("2026-10-09T18:00:00Z").unwrap(), WIB),
+            6
+        );
         assert_eq!(parse_utc_ms("garbage"), None);
         assert_eq!(hours_label(4.25), "4h 15m");
         assert_eq!(hours_label(0.75), "45m");
@@ -542,12 +649,25 @@ mod tests {
     fn status_and_summary_parse() {
         let s = running(1, "work");
         let e = s.running.clone().unwrap();
-        assert_eq!((e.id, e.project.clone().unwrap().name.as_str(), e.end_ms), (1, "DLTX", None));
+        assert_eq!(
+            (e.id, e.project.clone().unwrap().name.as_str(), e.end_ms),
+            (1, "DLTX", None)
+        );
         assert_eq!(e.elapsed_ms(e.start_ms + 90_000), 90_000);
-        let idle = Status::parse(&json!({"is_start_timer": false, "is_over_time": true, "time_entity": null}));
-        assert_eq!(idle, Status { running: None, overtime: true });
-        let sum = Summary::parse(&json!({"employee_week_hours": 42.62, "this_week_normal_hours": 40.0,
-            "employee_period_hours": 124.2, "this_period_normal_hours": 176.0}));
+        let idle = Status::parse(
+            &json!({"is_start_timer": false, "is_over_time": true, "time_entity": null}),
+        );
+        assert_eq!(
+            idle,
+            Status {
+                running: None,
+                overtime: true
+            }
+        );
+        let sum = Summary::parse(
+            &json!({"employee_week_hours": 42.62, "this_week_normal_hours": 40.0,
+            "employee_period_hours": 124.2, "this_period_normal_hours": 176.0}),
+        );
         assert_eq!(sum.week_h, 42.62);
         let entries = parse_entries(&json!([{"week": "w", "time_entities": [
             {"id": 1, "start_date": "2026-10-07T01:00:00.000Z", "end_date": "2026-10-07T03:00:00.000Z", "duration": 2.0},
@@ -567,14 +687,20 @@ mod tests {
         let (t2, c) = reconcile(&t, None, &running(1, "b"));
         assert_eq!(c, SyncChange::Updated);
         let (t3, c) = reconcile(&t2, None, &Status::default());
-        assert_eq!((t3.clone(), c), (Tracker::Idle, SyncChange::StoppedElsewhere));
+        assert_eq!(
+            (t3.clone(), c),
+            (Tracker::Idle, SyncChange::StoppedElsewhere)
+        );
         // A clock-out in flight: the stale "running" answer doesn't flip it back.
         let (t4, c) = reconcile(&Tracker::Idle, Some(&Pending::ClockOut), &running(1, "b"));
         assert_eq!((t4, c), (Tracker::Idle, SyncChange::None));
         let (t5, c) = reconcile(&Tracker::Unknown, None, &running(9, "x"));
         assert!(matches!(t5, Tracker::Running(_)));
         assert_eq!(c, SyncChange::None);
-        assert_eq!(reconcile(&Tracker::Unknown, None, &Status::default()).0, Tracker::Idle);
+        assert_eq!(
+            reconcile(&Tracker::Unknown, None, &Status::default()).0,
+            Tracker::Idle
+        );
     }
 
     #[test]
@@ -582,11 +708,29 @@ mod tests {
         let fri_10 = parse_utc_ms("2026-10-09T03:00:00Z").unwrap();
         let busy = Some(fri_10 - 16 * 60_000);
         assert!(should_nudge(&Tracker::Idle, busy, None, fri_10, WIB));
-        assert!(!should_nudge(&Tracker::Idle, Some(fri_10 - 5 * 60_000), None, fri_10, WIB));
+        assert!(!should_nudge(
+            &Tracker::Idle,
+            Some(fri_10 - 5 * 60_000),
+            None,
+            fri_10,
+            WIB
+        ));
         assert!(!should_nudge(&Tracker::Unknown, busy, None, fri_10, WIB));
-        assert!(!should_nudge(&Tracker::Idle, busy, Some(fri_10 - 3_600_000), fri_10, WIB));
+        assert!(!should_nudge(
+            &Tracker::Idle,
+            busy,
+            Some(fri_10 - 3_600_000),
+            fri_10,
+            WIB
+        ));
         let sat = fri_10 + 86_400_000;
-        assert!(!should_nudge(&Tracker::Idle, Some(sat - 3_600_000), None, sat, WIB));
+        assert!(!should_nudge(
+            &Tracker::Idle,
+            Some(sat - 3_600_000),
+            None,
+            sat,
+            WIB
+        ));
     }
 
     #[test]
@@ -594,7 +738,9 @@ mod tests {
         assert_eq!(parse_hex_color("#1E90FF"), Some(0x1E90_FFFF));
         assert_eq!(parse_hex_color("#abc"), Some(0xAABB_CCFF));
         assert_eq!(parse_hex_color("blue"), None);
-        let p = Project::parse(&json!({ "id": 7, "name": "Keel", "color": "#ff0000", "code": "KL" })).unwrap();
+        let p =
+            Project::parse(&json!({ "id": 7, "name": "Keel", "color": "#ff0000", "code": "KL" }))
+                .unwrap();
         assert_eq!(p.color.as_deref(), Some("#ff0000"));
         assert_eq!(p.code.as_deref(), Some("KL"));
         let bare = Project::parse(&json!({ "id": 8, "name": "Bare" })).unwrap();

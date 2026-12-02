@@ -14,7 +14,11 @@ use sha2::Digest;
 
 fn sh(cmd: &mut Command) {
     let out = cmd.output().expect("spawn");
-    assert!(out.status.success(), "{cmd:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn plist(version: &str) -> String {
@@ -41,7 +45,9 @@ fn fake_app(parent: &Path, version: &str) -> PathBuf {
     std::fs::write(app.join("Contents/Info.plist"), plist(version)).unwrap();
     std::fs::write(app.join("Contents/Resources/Versions/A/data.txt"), version).unwrap();
     std::os::unix::fs::symlink("Versions/A", app.join("Contents/Resources/Current")).unwrap();
-    sh(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&app));
+    sh(Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(&app));
     app
 }
 
@@ -62,17 +68,29 @@ fn serve(listener: TcpListener, routes: Vec<(String, Vec<u8>)>, count: usize) {
             }
             match routes.iter().find(|(p, _)| *p == path) {
                 Some((_, body)) => {
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
                     let _ = stream.write_all(body);
                 }
-                None => write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
+                None => write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap(),
             }
         }
     });
 }
 
 fn manifest(port: u16, version: &str, bytes: &[u8], signature: &str) -> Vec<u8> {
-    let sha: String = sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let sha: String = sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     serde_json::json!({
         "version": version,
         "notes_url": format!("https://github.com/Wasomeno/keel/releases/tag/v{version}"),
@@ -95,11 +113,24 @@ fn check_download_verify_stage_install() {
     // The release: 0.9.0, tarred the way publish-mac.sh does.
     fake_app(&root.join("src"), "0.9.0");
     let archive = root.join("Keel-0.9.0-macos-arm64.tar.xz");
-    sh(Command::new("/usr/bin/tar").args(["--no-xattrs", "-cJf"]).arg(&archive).arg("-C").arg(root.join("src")).arg("Keel.app"));
+    sh(Command::new("/usr/bin/tar")
+        .args(["--no-xattrs", "-cJf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(root.join("src"))
+        .arg("Keel.app"));
     let bytes = std::fs::read(&archive).unwrap();
     let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let pk = kp.pk.to_box().unwrap().to_string();
-    let sig = minisign::sign(Some(&kp.pk), &kp.sk, std::io::Cursor::new(&bytes), None, None).unwrap().to_string();
+    let sig = minisign::sign(
+        Some(&kp.pk),
+        &kp.sk,
+        std::io::Cursor::new(&bytes),
+        None,
+        None,
+    )
+    .unwrap()
+    .to_string();
 
     // A bad copy: one flipped byte, same manifest signature.
     let mut flipped = bytes.clone();
@@ -110,13 +141,22 @@ fn check_download_verify_stage_install() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let body = manifest(port, "0.9.0", &bytes, &sig);
-    serve(listener, vec![
-        ("/latest.json".into(), body),
-        ("/Keel-0.9.0-macos-arm64.tar.xz".into(), bytes.clone()),
-    ], 2);
+    serve(
+        listener,
+        vec![
+            ("/latest.json".into(), body),
+            ("/Keel-0.9.0-macos-arm64.tar.xz".into(), bytes.clone()),
+        ],
+        2,
+    );
 
     // SAFETY: this test binary has a single test touching the environment.
-    unsafe { std::env::set_var("KEEL_UPDATE_URL", format!("http://127.0.0.1:{port}/latest.json")) };
+    unsafe {
+        std::env::set_var(
+            "KEEL_UPDATE_URL",
+            format!("http://127.0.0.1:{port}/latest.json"),
+        )
+    };
     let (url, loopback) = keel_update::manifest_url().unwrap();
     assert!(loopback);
     let text = keel_update::fetch_manifest(&url).unwrap();
@@ -130,11 +170,24 @@ fn check_download_verify_stage_install() {
     let work = keel_update::new_work_dir().unwrap();
     let mut fractions = Vec::new();
     let path = keel_update::download(&offer.asset, &work, |f| fractions.push(f)).unwrap();
-    assert!(fractions.last().copied().flatten().is_some_and(|f| f > 0.99), "{fractions:?}");
+    assert!(
+        fractions
+            .last()
+            .copied()
+            .flatten()
+            .is_some_and(|f| f > 0.99),
+        "{fractions:?}"
+    );
     keel_update::verify_signature(&path, &offer.asset.signature, &pk).unwrap();
     let ready = keel_update::stage(&path, &offer.version, offer.notes_url.clone()).unwrap();
-    assert!(ready.app().join("Contents/Resources/Current").is_symlink(), "symlink survived");
-    assert_eq!(keel_update::find_ready(&std::env::temp_dir(), "0.2.3").map(|r| r.version), Some("0.9.0".into()));
+    assert!(
+        ready.app().join("Contents/Resources/Current").is_symlink(),
+        "symlink survived"
+    );
+    assert_eq!(
+        keel_update::find_ready(&std::env::temp_dir(), "0.2.3").map(|r| r.version),
+        Some("0.9.0".into())
+    );
 
     // Install over a throwaway 0.2.3, sibling swap, no daemon.
     let live = fake_app(&root.join("live"), "0.2.3");
@@ -143,7 +196,10 @@ fn check_download_verify_stage_install() {
     let installed = keel_update::install(
         &ready.app(),
         &live,
-        Some(keel_update::Daemon { plist: &plist, label: "sh.keel.engine.test" }),
+        Some(keel_update::Daemon {
+            plist: &plist,
+            label: "sh.keel.engine.test",
+        }),
     )
     .unwrap();
     assert!(!installed.kickstarted);
@@ -159,7 +215,11 @@ fn check_download_verify_stage_install() {
     // matching manifest sha it still fails the signature.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let bad_port = listener.local_addr().unwrap().port();
-    serve(listener, vec![("/Keel-0.9.0-macos-arm64.tar.xz".into(), flipped.clone())], 1);
+    serve(
+        listener,
+        vec![("/Keel-0.9.0-macos-arm64.tar.xz".into(), flipped.clone())],
+        1,
+    );
     let mut asset = offer.asset.clone();
     asset.url = format!("http://127.0.0.1:{bad_port}/Keel-0.9.0-macos-arm64.tar.xz");
     let bad_dir = keel_update::new_work_dir().unwrap();

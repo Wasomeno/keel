@@ -483,9 +483,7 @@ impl KeelWindow {
                             "timer_start_pause",
                             crate::keys::current_os(),
                         ),
-                        |d, key| {
-                            d.child(div().t_caption().text_color(c(t.text_faint)).child(key))
-                        },
+                        |d, key| d.child(div().t_caption().text_color(c(t.text_faint)).child(key)),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.timer_ui.menu = false;

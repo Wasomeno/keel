@@ -44,6 +44,7 @@ impl SpaceItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatItem {
     pub id: String,
+    pub sidechat_source: Option<keel_proto::rpc::SidechatSource>,
     pub space_id: String,
     pub title: String,
     pub status: ChatStatus,
@@ -82,6 +83,7 @@ impl ChatItem {
     ) -> Self {
         Self {
             id: id.to_string(),
+            sidechat_source: None,
             space_id: space_id.to_string(),
             title: title.to_string(),
             status,
@@ -340,7 +342,7 @@ impl AppState {
         let mut attention_list: Vec<AttentionChat> = self
             .chats
             .values()
-            .filter(|chat| !chat.tombstoned && !chat.archived)
+            .filter(|chat| !chat.tombstoned && !chat.archived && chat.sidechat_source.is_none())
             .filter(|chat| match &self.space_filter {
                 Some(space_id) => &chat.space_id == space_id,
                 None => true,
@@ -567,9 +569,7 @@ impl AppState {
         self.spaces
             .values()
             .filter(|s| {
-                !s.tombstoned
-                    && s.device_id == self.local_device_id
-                    && !self.is_scratch_space(s)
+                !s.tombstoned && s.device_id == self.local_device_id && !self.is_scratch_space(s)
             })
             .max_by_key(|s| s.created_at)
             .cloned()
@@ -762,6 +762,9 @@ impl AppState {
             .chats
             .entry(id.to_string())
             .or_insert_with(|| ChatItem::test(id, "", "", ChatStatus::Idle, 0, 0));
+        if let Some(source) = view.get("sidechat_source") {
+            chat.sidechat_source = serde_json::from_value(source.clone()).ok();
+        }
         if let Some(status) = view.get("status").and_then(|v| v.as_str()) {
             chat.status = match status {
                 "running" => ChatStatus::Running,
@@ -1469,7 +1472,11 @@ mod tests {
 
         let sections = app.sidebar_sections_skipping(now, &HashSet::new());
         let loose: Vec<_> = sections.iter().filter(|s| s.loose).collect();
-        assert_eq!(loose.len(), 1, "legacy and scratch loose sections must merge");
+        assert_eq!(
+            loose.len(),
+            1,
+            "legacy and scratch loose sections must merge"
+        );
         assert!(sections.last().unwrap().loose);
         let loose_ids: Vec<_> = loose[0].rows.iter().map(|(c, _)| c.id.as_str()).collect();
         assert_eq!(loose_ids, ["c-new", "c-old"]);

@@ -19,7 +19,10 @@ impl MrRef {
     }
 
     pub fn web_url(&self) -> String {
-        format!("{}/{}/-/merge_requests/{}", self.host, self.project, self.iid)
+        format!(
+            "{}/{}/-/merge_requests/{}",
+            self.host, self.project, self.iid
+        )
     }
 
     pub fn label(&self) -> String {
@@ -34,7 +37,10 @@ pub fn find_mr_urls(text: &str) -> Vec<MrRef> {
     let mut from = 0;
     while let Some(at) = text[from..].find(MARK).map(|i| from + i) {
         from = at + MARK.len();
-        let digits: String = text[from..].chars().take_while(char::is_ascii_digit).collect();
+        let digits: String = text[from..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
         let Ok(iid) = digits.parse::<u64>() else {
             continue;
         };
@@ -60,15 +66,32 @@ pub fn parse_url(url: &str) -> Option<MrRef> {
     }
     let (authority, path) = rest.split_once('/')?;
     let (project, tail) = path.split_once("/-/merge_requests/")?;
-    let iid: u64 = tail.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()?;
+    let iid: u64 = tail
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()?;
     let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
-    if authority.is_empty() || !authority.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':')) {
+    if authority.is_empty()
+        || !authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'))
+    {
         return None;
     }
     if project.is_empty() || !project.chars().all(valid) {
         return None;
     }
-    Some(MrRef { host: format!("{}://{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()), project: project.to_string(), iid })
+    Some(MrRef {
+        host: format!(
+            "{}://{}",
+            scheme.to_ascii_lowercase(),
+            authority.to_ascii_lowercase()
+        ),
+        project: project.to_string(),
+        iid,
+    })
 }
 
 /// A git remote as (host origin, project): `git@gitlab.com:g/p.git`,
@@ -76,20 +99,30 @@ pub fn parse_url(url: &str) -> Option<MrRef> {
 pub fn parse_remote(remote: &str) -> Option<(String, String)> {
     let remote = remote.trim();
     let (host, path) = if let Some((scheme, rest)) = remote.split_once("://") {
-        let rest = rest.split_once('/').map_or(rest.to_string(), |(auth, path)| {
-            let auth = auth.rsplit_once('@').map_or(auth, |(_, a)| a);
-            format!("{auth}/{path}")
-        });
+        let rest = rest
+            .split_once('/')
+            .map_or(rest.to_string(), |(auth, path)| {
+                let auth = auth.rsplit_once('@').map_or(auth, |(_, a)| a);
+                format!("{auth}/{path}")
+            });
         let (authority, path) = rest.split_once('/')?;
-        let host = if scheme.starts_with("http") { authority } else { authority.split(':').next()? };
+        let host = if scheme.starts_with("http") {
+            authority
+        } else {
+            authority.split(':').next()?
+        };
         (host.to_string(), path.to_string())
     } else {
         let rest = remote.rsplit_once('@').map_or(remote, |(_, r)| r);
         let (host, path) = rest.split_once(':')?;
         (host.to_string(), path.to_string())
     };
-    let path = path.trim_end_matches('/').trim_end_matches(".git").to_string();
-    (!host.is_empty() && path.contains('/')).then(|| (format!("https://{}", host.to_ascii_lowercase()), path))
+    let path = path
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_string();
+    (!host.is_empty() && path.contains('/'))
+        .then(|| (format!("https://{}", host.to_ascii_lowercase()), path))
 }
 
 /// `!42`-style MR mentions in `text`, in order: a `!` at a word start, then
@@ -101,7 +134,10 @@ pub fn find_bang_iids(text: &str) -> Vec<u64> {
         if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'/') {
             continue;
         }
-        let digits: String = text[at + 1..].chars().take_while(char::is_ascii_digit).collect();
+        let digits: String = text[at + 1..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
         let next = text[at + 1 + digits.len()..].chars().next();
         if let Ok(iid) = digits.parse::<u64>()
             && !next.is_some_and(char::is_alphanumeric)

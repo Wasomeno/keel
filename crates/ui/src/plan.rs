@@ -3,11 +3,12 @@
 //! later run follows the steps.
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Entity, FontFeatures, IntoElement, SharedString,
-    div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Entity, FontFeatures, IntoElement, SharedString, div,
+    prelude::*, px,
 };
 use gpui_base::input::InputState;
 use keel_theme::Tokens;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hover_fade::HoverFadeExt;
@@ -26,7 +27,8 @@ pub const DONE: &str = "Done";
 pub const ADD: &str = "Add step";
 pub const REJECTED: &str = "Plan not approved";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Read,
     Edit,
@@ -114,7 +116,11 @@ impl Plan {
                             .collect()
                     })
                     .unwrap_or_default();
-                Some(Step { title, kind, targets })
+                Some(Step {
+                    title,
+                    kind,
+                    targets,
+                })
             })
             .collect();
         if steps.is_empty() {
@@ -137,7 +143,7 @@ impl Plan {
 }
 
 /// One step as the user left it, including a note and a retitle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditStep {
     pub title: String,
     pub note: String,
@@ -271,10 +277,7 @@ pub fn strip_target_prefixes(targets: &[String]) -> (Option<String>, Vec<String>
     };
 
     let dir_len = shared_dir.as_ref().map_or(0, |d| d.len());
-    let mut filenames: Vec<String> = targets
-        .iter()
-        .map(|t| t[dir_len..].to_string())
-        .collect();
+    let mut filenames: Vec<String> = targets.iter().map(|t| t[dir_len..].to_string()).collect();
 
     // 2. Shared filename prefix stripping
     let dir_segments: Vec<&str> = shared_dir
@@ -284,7 +287,11 @@ pub fn strip_target_prefixes(targets: &[String]) -> (Option<String>, Vec<String>
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut common_fn_len = if filenames.is_empty() { 0 } else { filenames[0].len() };
+    let mut common_fn_len = if filenames.is_empty() {
+        0
+    } else {
+        filenames[0].len()
+    };
     for f in &filenames[1..] {
         common_fn_len = filenames[0][..common_fn_len]
             .char_indices()
@@ -294,7 +301,11 @@ pub fn strip_target_prefixes(targets: &[String]) -> (Option<String>, Vec<String>
             .map(|((ix, c), _)| ix + c.len_utf8())
             .unwrap_or(0);
     }
-    let common_fn = if common_fn_len > 0 { &filenames[0][..common_fn_len] } else { "" };
+    let common_fn = if common_fn_len > 0 {
+        &filenames[0][..common_fn_len]
+    } else {
+        ""
+    };
     let shared_fn_prefix = if filenames.len() > 1 {
         common_fn.rfind(['_', '-']).map(|pos| &common_fn[..=pos])
     } else {
@@ -398,9 +409,13 @@ pub struct CardState {
 
 impl CardState {
     pub fn from_plan(plan: &Plan, phase: Phase) -> Self {
+        Self::from_steps(plan.steps.iter().map(EditStep::from).collect(), phase)
+    }
+
+    fn from_steps(steps: Vec<EditStep>, phase: Phase) -> Self {
         Self {
             phase,
-            steps: plan.steps.iter().map(EditStep::from).collect(),
+            steps,
             expanded: false,
             drag_from: None,
             titles: Vec::new(),
@@ -419,20 +434,51 @@ impl CardState {
     }
 }
 
-/// `Approved plan:` then `N. title` and any note, then `Execute it.`
-/// What the agent receives when the plan is approved. The transcript does
-/// not draw this as a user message. The card is the record.
-pub fn approval_text(steps: &[EditStep]) -> String {
-    let mut out = String::from("Implement the approved plan.\n");
-    for (ix, step) in steps.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", ix + 1, step.title.trim()));
-        let note = step.note.trim();
-        if !note.is_empty() {
-            out.push_str(note);
-            out.push('\n');
+/// The snapshot used both for execution and for replay of the approved card.
+/// Stored as the existing hidden Send body, so it survives a restart without
+/// a separate write that could get out of step with the execution request.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedPlan {
+    pub row_id: String,
+    pub title: String,
+    pub summary: String,
+    pub steps: Vec<EditStep>,
+    pub footer: String,
+}
+
+impl ApprovedPlan {
+    const PREFIX: &str = "Implement the approved plan below. Execute the steps in order and use the notes and targets as scope.\n\n";
+
+    pub fn new(row_id: &str, plan: &Plan, steps: &[EditStep]) -> Self {
+        Self {
+            row_id: row_id.into(),
+            title: plan.title.clone(),
+            summary: plan.summary.clone(),
+            steps: steps.to_vec(),
+            footer: plan.footer.clone(),
         }
     }
-    out
+
+    pub fn execution_prompt(&self) -> String {
+        format!(
+            "{}{}",
+            Self::PREFIX,
+            serde_json::to_string_pretty(self).expect("plan contains only serializable fields")
+        )
+    }
+
+    pub fn from_control_view(view: &Value) -> Option<Self> {
+        if view["role"] != "control" {
+            return None;
+        }
+        let text = crate::turn::view_text(view)?;
+        let plan: Self = serde_json::from_str(text.strip_prefix(Self::PREFIX)?).ok()?;
+        (!plan.row_id.is_empty() && !plan.steps.is_empty()).then_some(plan)
+    }
+
+    pub fn card_state(self) -> CardState {
+        CardState::from_steps(self.steps, Phase::Approved)
+    }
 }
 
 pub fn approved_line(count: usize) -> String {
@@ -549,7 +595,12 @@ fn tnum<E: Styled>(el: E) -> E {
 }
 
 fn once(ms: u64, reduced: bool, curve: impl Fn(f32) -> f32 + 'static) -> Animation {
-    Animation::new(std::time::Duration::from_millis(if reduced { 1 } else { ms })).with_easing(curve)
+    Animation::new(std::time::Duration::from_millis(if reduced {
+        1
+    } else {
+        ms
+    }))
+    .with_easing(curve)
 }
 
 /// The card. `state` is the user's edits when they have any.
@@ -689,7 +740,14 @@ pub fn render(
                     .into_any_element(),
             );
         }
-        body.push(actions(&row_id, phase, state, reduced, on_action.clone(), t));
+        body.push(actions(
+            &row_id,
+            phase,
+            state,
+            reduced,
+            on_action.clone(),
+            t,
+        ));
     }
 
     let inner = div()
@@ -767,7 +825,16 @@ fn step_row(
             )
             .child(format!("{}", ix + 1)),
         )
-        .child(step_body(row_id, ix, step, phase, state, reduced, on_action.clone(), t))
+        .child(step_body(
+            row_id,
+            ix,
+            step,
+            phase,
+            state,
+            reduced,
+            on_action.clone(),
+            t,
+        ))
         .when(phase == Phase::Editing, |d| {
             let (id, action) = (row_id.to_string(), on_action.clone());
             d.child(
@@ -824,30 +891,34 @@ fn step_body(
         let note = state.and_then(|s| s.notes.get(ix)).cloned();
         let (drag_id, drop_id) = (row_id.to_string(), row_id.to_string());
         let (drag, drop) = (on_action.clone(), on_action);
-        return div().flex_1().min_w_0().flex().flex_col().gap(zpx(4.)).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("plan-grip-{row_id}-{ix}")))
-                        .cursor_pointer()
-                        .text_color(c(t.text_faint))
-                        .child(Icon::Ellipsis.el(zpx(14.)))
-                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                            drag(
-                                RowAction::PlanDrag {
-                                    row_id: drag_id.clone(),
-                                    index: ix,
-                                },
-                                cx,
-                            );
-                        })
-                        .on_mouse_up(
-                            gpui::MouseButton::Left,
-                            move |_, _, cx| {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(zpx(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("plan-grip-{row_id}-{ix}")))
+                            .cursor_pointer()
+                            .text_color(c(t.text_faint))
+                            .child(Icon::Ellipsis.el(zpx(14.)))
+                            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                                drag(
+                                    RowAction::PlanDrag {
+                                        row_id: drag_id.clone(),
+                                        index: ix,
+                                    },
+                                    cx,
+                                );
+                            })
+                            .on_mouse_up(gpui::MouseButton::Left, move |_, _, cx| {
                                 drop(
                                     RowAction::PlanDrop {
                                         row_id: drop_id.clone(),
@@ -855,12 +926,11 @@ fn step_body(
                                     },
                                     cx,
                                 );
-                            },
-                        ),
-                )
-                .child(editor(title, t).flex_1()),
-        )
-        .child(editor(note, t));
+                            }),
+                    )
+                    .child(editor(title, t).flex_1()),
+            )
+            .child(editor(note, t));
     }
 
     let compacted = compact_targets(step.kind, &step.targets);
@@ -877,7 +947,9 @@ fn step_body(
         let full = item.full.clone();
         target_chips.push(
             div()
-                .id(SharedString::from(format!("target-chip-{row_id}-{ix}-{target_ix}")))
+                .id(SharedString::from(format!(
+                    "target-chip-{row_id}-{ix}-{target_ix}"
+                )))
                 .h(zpx(18.))
                 .px_1p5()
                 .flex()
@@ -1062,23 +1134,37 @@ fn actions(
         let (done, add) = (on_action.clone(), on_action);
         return row
             .child(
-                primary_single(format!("plan-done-{row_id}"), DONE, true, t).on_click(move |_, _, cx| {
-                    done(RowAction::PlanDone { row_id: done_id.clone() }, cx);
-                }),
+                primary_single(format!("plan-done-{row_id}"), DONE, true, t).on_click(
+                    move |_, _, cx| {
+                        done(
+                            RowAction::PlanDone {
+                                row_id: done_id.clone(),
+                            },
+                            cx,
+                        );
+                    },
+                ),
             )
             .child(
                 secondary(format!("plan-add-{row_id}"), ADD, true, t).on_click(move |_, _, cx| {
-                    add(RowAction::PlanAdd { row_id: add_id.clone() }, cx);
+                    add(
+                        RowAction::PlanAdd {
+                            row_id: add_id.clone(),
+                        },
+                        cx,
+                    );
                 }),
             )
             .into_any_element();
     }
 
-    let mode = state.map(|s| s.mode).unwrap_or(if state.is_some_and(|s| s.manual) {
-        ApprovalMode::Ask
-    } else {
-        ApprovalMode::AutoEdit
-    });
+    let mode = state
+        .map(|s| s.mode)
+        .unwrap_or(if state.is_some_and(|s| s.manual) {
+            ApprovalMode::Ask
+        } else {
+            ApprovalMode::AutoEdit
+        });
     let manual = mode == ApprovalMode::Ask;
     let show_menu = state.is_some_and(|s| s.show_mode_menu);
     let mode_label = mode.label();
@@ -1088,8 +1174,10 @@ fn actions(
     let (do_approve, do_toggle_menu) = (on_action.clone(), on_action.clone());
 
     let split_dropdown_menu = if show_menu && enabled {
-        let (auto_id, ask_id, bypass_id) = (row_id.to_string(), row_id.to_string(), row_id.to_string());
-        let (set_auto, set_ask, set_bypass) = (on_action.clone(), on_action.clone(), on_action.clone());
+        let (auto_id, ask_id, bypass_id) =
+            (row_id.to_string(), row_id.to_string(), row_id.to_string());
+        let (set_auto, set_ask, set_bypass) =
+            (on_action.clone(), on_action.clone(), on_action.clone());
         Some(
             div()
                 .absolute()
@@ -1103,14 +1191,20 @@ fn actions(
                 .text_color(c(t.text))
                 .shadow(vec![
                     gpui::BoxShadow {
-                        color: gpui::Hsla { a: 0.18, ..c(t.shadow) },
+                        color: gpui::Hsla {
+                            a: 0.18,
+                            ..c(t.shadow)
+                        },
                         offset: gpui::point(zpx(0.), zpx(-4.)),
                         blur_radius: zpx(16.),
                         spread_radius: zpx(0.),
                         inset: false,
                     },
                     gpui::BoxShadow {
-                        color: gpui::Hsla { a: 0.1, ..c(t.shadow) },
+                        color: gpui::Hsla {
+                            a: 0.1,
+                            ..c(t.shadow)
+                        },
                         offset: gpui::point(zpx(0.), zpx(-1.)),
                         blur_radius: zpx(4.),
                         spread_radius: zpx(0.),
@@ -1134,11 +1228,17 @@ fn actions(
                         .justify_between()
                         .text_size(zpx(12.5))
                         .cursor_pointer()
-                        .text_color(if mode == ApprovalMode::AutoEdit { c(t.text) } else { c(t.text_muted) })
+                        .text_color(if mode == ApprovalMode::AutoEdit {
+                            c(t.text)
+                        } else {
+                            c(t.text_muted)
+                        })
                         .when(mode == ApprovalMode::AutoEdit, |d| d.bg(c(t.hover)))
                         .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
                         .child("Auto-accept edits")
-                        .when(mode == ApprovalMode::AutoEdit, |d| d.child(Icon::Check.el(zpx(12.)).text_color(c(t.accent))))
+                        .when(mode == ApprovalMode::AutoEdit, |d| {
+                            d.child(Icon::Check.el(zpx(12.)).text_color(c(t.accent)))
+                        })
                         .on_click(move |_, _, cx| {
                             set_auto(
                                 RowAction::PlanSetMode {
@@ -1161,11 +1261,17 @@ fn actions(
                         .justify_between()
                         .text_size(zpx(12.5))
                         .cursor_pointer()
-                        .text_color(if mode == ApprovalMode::Ask { c(t.text) } else { c(t.text_muted) })
+                        .text_color(if mode == ApprovalMode::Ask {
+                            c(t.text)
+                        } else {
+                            c(t.text_muted)
+                        })
                         .when(mode == ApprovalMode::Ask, |d| d.bg(c(t.hover)))
                         .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
                         .child("Approve each edit")
-                        .when(mode == ApprovalMode::Ask, |d| d.child(Icon::Check.el(zpx(12.)).text_color(c(t.accent))))
+                        .when(mode == ApprovalMode::Ask, |d| {
+                            d.child(Icon::Check.el(zpx(12.)).text_color(c(t.accent)))
+                        })
                         .on_click(move |_, _, cx| {
                             set_ask(
                                 RowAction::PlanSetMode {
@@ -1188,11 +1294,17 @@ fn actions(
                         .justify_between()
                         .text_size(zpx(12.5))
                         .cursor_pointer()
-                        .text_color(if mode == ApprovalMode::Bypass { c(t.text) } else { c(t.text_muted) })
+                        .text_color(if mode == ApprovalMode::Bypass {
+                            c(t.text)
+                        } else {
+                            c(t.text_muted)
+                        })
                         .when(mode == ApprovalMode::Bypass, |d| d.bg(c(t.hover)))
                         .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
                         .child("Bypass permissions")
-                        .when(mode == ApprovalMode::Bypass, |d| d.child(Icon::Check.el(zpx(12.)).text_color(c(t.accent))))
+                        .when(mode == ApprovalMode::Bypass, |d| {
+                            d.child(Icon::Check.el(zpx(12.)).text_color(c(t.accent)))
+                        })
                         .on_click(move |_, _, cx| {
                             set_bypass(
                                 RowAction::PlanSetMode {
@@ -1277,26 +1389,58 @@ fn actions(
             .children(split_dropdown_menu)
         })
         .when(!enabled, |d| {
-            d.child(div().h_full().px_3().flex().items_center().child(APPROVE_RUN))
-                .child(div().w(zpx(1.)).h(zpx(14.)).bg(c(t.text_on_accent)).opacity(0.25))
-                .child(div().h_full().px_2().flex().items_center().child(Icon::ChevronDown.el(zpx(11.))))
+            d.child(
+                div()
+                    .h_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .child(APPROVE_RUN),
+            )
+            .child(
+                div()
+                    .w(zpx(1.))
+                    .h(zpx(14.))
+                    .bg(c(t.text_on_accent))
+                    .opacity(0.25),
+            )
+            .child(
+                div()
+                    .h_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .child(Icon::ChevronDown.el(zpx(11.))),
+            )
         });
 
     let edit_id = row_id.to_string();
     let do_edit = on_action.clone();
-    let edit_btn = secondary(format!("plan-edit-{row_id}"), EDIT_PLAN, enabled, t).when(enabled, |d| {
-        d.on_click(move |_, _, cx| {
-            do_edit(RowAction::PlanEdit { row_id: edit_id.clone() }, cx);
-        })
-    });
+    let edit_btn =
+        secondary(format!("plan-edit-{row_id}"), EDIT_PLAN, enabled, t).when(enabled, |d| {
+            d.on_click(move |_, _, cx| {
+                do_edit(
+                    RowAction::PlanEdit {
+                        row_id: edit_id.clone(),
+                    },
+                    cx,
+                );
+            })
+        });
 
     let keep_id = row_id.to_string();
     let do_keep = on_action;
-    let keep_btn = tertiary(format!("plan-keep-{row_id}"), KEEP_PLANNING, enabled, t).when(enabled, |d| {
-        d.on_click(move |_, _, cx| {
-            do_keep(RowAction::PlanAsk { row_id: keep_id.clone() }, cx);
-        })
-    });
+    let keep_btn =
+        tertiary(format!("plan-keep-{row_id}"), KEEP_PLANNING, enabled, t).when(enabled, |d| {
+            d.on_click(move |_, _, cx| {
+                do_keep(
+                    RowAction::PlanAsk {
+                        row_id: keep_id.clone(),
+                    },
+                    cx,
+                );
+            })
+        });
 
     row.child(split_primary)
         .child(edit_btn)
@@ -1304,7 +1448,12 @@ fn actions(
         .into_any_element()
 }
 
-fn primary_single(id: String, label: &'static str, enabled: bool, t: Tokens) -> gpui::Stateful<gpui::Div> {
+fn primary_single(
+    id: String,
+    label: &'static str,
+    enabled: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .h(zpx(28.))
@@ -1325,7 +1474,12 @@ fn primary_single(id: String, label: &'static str, enabled: bool, t: Tokens) -> 
         .child(label)
 }
 
-fn secondary(id: String, label: &'static str, enabled: bool, t: Tokens) -> gpui::Stateful<gpui::Div> {
+fn secondary(
+    id: String,
+    label: &'static str,
+    enabled: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .h(zpx(28.))
@@ -1349,7 +1503,12 @@ fn secondary(id: String, label: &'static str, enabled: bool, t: Tokens) -> gpui:
         .child(label)
 }
 
-fn tertiary(id: String, label: &'static str, enabled: bool, t: Tokens) -> gpui::Stateful<gpui::Div> {
+fn tertiary(
+    id: String,
+    label: &'static str,
+    enabled: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id))
         .h(zpx(28.))
@@ -1427,9 +1586,8 @@ mod tests {
         assert_eq!(compacted.items[0].full, "crates/ui/src/plan.rs");
 
         // Single file sharing step directory prefix
-        let single_domain = vec![
-            "app/employee_parameter/usecase/employee_parameter_crud_usecase.go".to_string(),
-        ];
+        let single_domain =
+            vec!["app/employee_parameter/usecase/employee_parameter_crud_usecase.go".to_string()];
         let compacted_domain = compact_targets(Kind::Edit, &single_domain);
         assert_eq!(
             compacted_domain.shared_dir.as_deref(),
@@ -1440,10 +1598,7 @@ mod tests {
 
     #[test]
     fn prefix_stripping_no_shared_prefix() {
-        let targets = vec![
-            "crates/ui/src/plan.rs".to_string(),
-            "README.md".to_string(),
-        ];
+        let targets = vec!["crates/ui/src/plan.rs".to_string(), "README.md".to_string()];
         let compacted = compact_targets(Kind::Edit, &targets);
         assert_eq!(compacted.shared_dir, None);
         assert_eq!(compacted.items.len(), 2);
@@ -1477,24 +1632,43 @@ mod tests {
     }
 
     #[test]
-    fn approval_text_keeps_edits_in_order() {
+    fn approval_snapshot_round_trips_the_edited_plan_from_hidden_message_parts() {
+        let plan = sample_plan();
         let steps = vec![
-            step("Add the plan card", "Keep the existing card shell."),
-            step("Run the ui tests", ""),
+            EditStep {
+                title: "Updated step".into(),
+                note: "Keep the existing card shell.\nUse \"quotes\".".into(),
+                kind: Kind::Edit,
+                targets: vec!["ui/view/mod.rs".into(), "ui/view/extra.rs".into()],
+            },
+            step("Run the UI tests", ""),
         ];
-        let text = approval_text(&steps);
-        assert!(text.starts_with("Implement the approved plan.\n"));
-        assert!(text.contains("1. Add the plan card\nKeep the existing card shell.\n"));
-        assert!(text.contains("2. Run the ui tests\n"));
-        assert!(!text.contains("Execute it."));
-        assert!(!text.contains("Read the composer"));
-        let detail = Step {
-            title: "Add the plan card".into(),
-            kind: Kind::Edit,
-            targets: vec!["ui/view/mod.rs".into()],
-        }
-        .detail();
-        assert_eq!(detail, "edit · ui/view/mod.rs");
+        let snapshot = ApprovedPlan::new("message#ui-plan", &plan, &steps);
+        let text = snapshot.execution_prompt();
+        assert_eq!(snapshot.title, plan.title);
+        assert_eq!(snapshot.summary, plan.summary);
+        assert_eq!(snapshot.footer, plan.footer);
+        let (first, second) = text.split_at(ApprovedPlan::PREFIX.len());
+        let view = serde_json::json!({"role": "control", "parts": [
+            {"kind": "text", "body": first}, {"kind": "text", "body": second}
+        ]});
+        let restored = ApprovedPlan::from_control_view(&view).unwrap();
+        assert_eq!(restored, snapshot);
+        let card = restored.card_state();
+        assert_eq!(card.phase, Phase::Approved);
+        assert!(!card.expanded);
+        assert_eq!(card.steps, steps);
+        assert!(!card.phase.buttons_enabled());
+        assert!(
+            ApprovedPlan::from_control_view(&serde_json::json!({"role":"user", "text":text}))
+                .is_none()
+        );
+        assert!(
+            ApprovedPlan::from_control_view(&serde_json::json!({
+                "role":"control", "text":"Implement the approved plan.\n1. Old format\n"
+            }))
+            .is_none()
+        );
     }
 
     #[test]
@@ -1509,10 +1683,12 @@ mod tests {
             }
         }
         // Underlying plan targets and approval text remain full and unaltered
-        let text = approval_text(&edit_steps);
-        assert!(text.starts_with("Implement the approved plan.\n"));
-        assert!(text.contains("1. Analyze parameter domain usecase interfaces\n"));
-        assert!(text.contains("7. Execute parameter test suites\n"));
+        let text = ApprovedPlan::new("message#ui-plan", &plan, &edit_steps).execution_prompt();
+        assert!(text.contains("Analyze parameter domain usecase interfaces"));
+        assert!(text.contains("Execute parameter test suites"));
+        for target in &edit_steps[0].targets {
+            assert!(text.contains(target));
+        }
         assert_eq!(
             edit_steps[0].targets[0],
             "app/employee_parameter/usecase/employee_parameter_crud_usecase.go"
@@ -1534,7 +1710,10 @@ mod tests {
         // Default edit mode is auto-accept edits (manual = false, ApprovalMode::AutoEdit)
         assert!(!card.manual);
         assert_eq!(card.mode, ApprovalMode::AutoEdit);
-        assert_eq!(card.mode.to_permission(), keel_proto::PermissionMode::AutoEdit);
+        assert_eq!(
+            card.mode.to_permission(),
+            keel_proto::PermissionMode::AutoEdit
+        );
 
         // Switch to "Approve each edit"
         card.set_mode(ApprovalMode::Ask);
@@ -1546,12 +1725,18 @@ mod tests {
         card.set_mode(ApprovalMode::Bypass);
         assert!(!card.manual);
         assert_eq!(card.mode, ApprovalMode::Bypass);
-        assert_eq!(card.mode.to_permission(), keel_proto::PermissionMode::FullAccess);
+        assert_eq!(
+            card.mode.to_permission(),
+            keel_proto::PermissionMode::FullAccess
+        );
 
         // When approved, mode choice persists
         card.phase = Phase::Approved;
         assert_eq!(card.mode, ApprovalMode::Bypass);
-        assert_eq!(card.mode.to_permission(), keel_proto::PermissionMode::FullAccess);
+        assert_eq!(
+            card.mode.to_permission(),
+            keel_proto::PermissionMode::FullAccess
+        );
 
         // Verify per-session persistence mapping
         let mut session_modes = std::collections::HashMap::new();

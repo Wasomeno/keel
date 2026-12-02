@@ -20,14 +20,14 @@ use crate::motion::reveal_on_hover_curved;
 use crate::style::zpx;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::time::Instant;
 #[cfg(test)]
 use std::time::Duration;
+use std::time::Instant;
 
 use gpui::{
-    AnimationExt as _, AnyElement, Context, ElementId, FollowMode, Hsla, IntoElement, ListAlignment, ListState,
-    Pixels, Render, SharedString, Styled, TextAlign, TextRun, Window, div, prelude::*, px,
-    relative,
+    AnimationExt as _, AnyElement, Context, ElementId, FollowMode, Hsla, IntoElement,
+    ListAlignment, ListState, Pixels, Render, SharedString, Styled, TextAlign, TextRun, Window,
+    div, prelude::*, px, relative,
 };
 use keel_proto::bots::Bot;
 use keel_theme::{SyntaxPaintMap, Tokens};
@@ -189,10 +189,6 @@ pub struct TranscriptState {
     user_points_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<(usize, String)>>)>>,
     /// Cached check for a live `TurnSummary` row keyed by `items_gen`.
     live_turn_summary_cache: std::cell::Cell<Option<(u64, bool)>>,
-    /// Cached per-turn citations map keyed by `items_gen`.
-    citations_cache: std::cell::RefCell<
-        Option<(u64, std::rc::Rc<HashMap<String, std::rc::Rc<crate::citations::Citations>>>)>,
-    >,
     /// Shared mirror of `stick_to_bottom` for off-entity scroll handlers and timeline.
     stick_flag: std::rc::Rc<std::cell::Cell<bool>>,
     /// Shared flag telling scroll handlers whether `glide` is currently active.
@@ -282,39 +278,10 @@ impl TranscriptState {
             items_gen: 0,
             user_points_cache: std::cell::RefCell::new(None),
             live_turn_summary_cache: std::cell::Cell::new(None),
-            citations_cache: std::cell::RefCell::new(None),
             stick_flag: std::rc::Rc::new(std::cell::Cell::new(true)),
             glide_active: std::rc::Rc::new(std::cell::Cell::new(false)),
             has_motion: false,
         }
-    }
-
-    /// Map of assistant turn head `message_id` -> merged `Citations` across the turn.
-    pub fn citations_map(
-        &self,
-    ) -> std::rc::Rc<HashMap<String, std::rc::Rc<crate::citations::Citations>>> {
-        if let Some((cached_gen, cached)) = self.citations_cache.borrow().as_ref()
-            && *cached_gen == self.items_gen
-        {
-            return cached.clone();
-        }
-        let mut merged: HashMap<String, crate::citations::Citations> = HashMap::new();
-        for item in self.items.iter() {
-            if let TranscriptBlock::Citations { citations, .. } = &item.block {
-                merged
-                    .entry(item.message_id.clone())
-                    .and_modify(|existing| existing.extend_unique(citations))
-                    .or_insert_with(|| citations.clone());
-            }
-        }
-        let rc = std::rc::Rc::new(
-            merged
-                .into_iter()
-                .map(|(k, v)| (k, std::rc::Rc::new(v)))
-                .collect::<HashMap<_, _>>(),
-        );
-        *self.citations_cache.borrow_mut() = Some((self.items_gen, rc.clone()));
-        rc
     }
 
     pub fn items_gen(&self) -> u64 {
@@ -536,7 +503,8 @@ impl TranscriptState {
                 crate::markdown::TranscriptBlock::TurnSummary { live: true, .. }
             )
         });
-        self.live_turn_summary_cache.set(Some((self.items_gen, has)));
+        self.live_turn_summary_cache
+            .set(Some((self.items_gen, has)));
         has
     }
 
@@ -930,12 +898,6 @@ impl TranscriptState {
             TranscriptBlock::PlanCard { plan, .. } => {
                 px(36. + 20. + plan.steps.len() as f32 * 40. + 48.)
             }
-            TranscriptBlock::Citations {
-                citations, expanded, ..
-            } => px(crate::citations::source_list_height(
-                &crate::citations::group_citation_rows(&citations.items),
-                *expanded,
-            )),
         };
         self.height_memo.insert(row_id, content_len, width, height);
         height
@@ -1056,24 +1018,57 @@ pub enum RowAction {
         tokens: Tokens,
     },
     /// Approve the plan and leave plan mode. `manual` reviews each edit.
-    PlanApprove { row_id: String, manual: bool },
-    PlanEdit { row_id: String },
-    PlanAsk { row_id: String },
-    PlanDone { row_id: String },
-    PlanAdd { row_id: String },
-    PlanDelete { row_id: String, index: usize },
-    PlanDrag { row_id: String, index: usize },
-    PlanDrop { row_id: String, index: usize },
+    PlanApprove {
+        row_id: String,
+        manual: bool,
+    },
+    PlanEdit {
+        row_id: String,
+    },
+    PlanAsk {
+        row_id: String,
+    },
+    PlanDone {
+        row_id: String,
+    },
+    PlanAdd {
+        row_id: String,
+    },
+    PlanDelete {
+        row_id: String,
+        index: usize,
+    },
+    PlanDrag {
+        row_id: String,
+        index: usize,
+    },
+    PlanDrop {
+        row_id: String,
+        index: usize,
+    },
     /// Expand or fold an approved or rejected plan.
-    PlanToggle { row_id: String },
+    PlanToggle {
+        row_id: String,
+    },
     /// Toggle target list expansion for a specific step.
-    PlanToggleTargets { row_id: String, step_ix: usize },
+    PlanToggleTargets {
+        row_id: String,
+        step_ix: usize,
+    },
     /// Toggle the edit mode split dropdown menu.
-    PlanToggleModeMenu { row_id: String },
+    PlanToggleModeMenu {
+        row_id: String,
+    },
     /// Set the chosen edit mode for approval (manual vs auto-accept).
-    PlanSetManual { row_id: String, manual: bool },
+    PlanSetManual {
+        row_id: String,
+        manual: bool,
+    },
     /// Set the chosen approval mode (AutoEdit, Ask, Bypass).
-    PlanSetMode { row_id: String, mode: crate::plan::ApprovalMode },
+    PlanSetMode {
+        row_id: String,
+        mode: crate::plan::ApprovalMode,
+    },
     /// Retry prompt send after resume failure.
     ResumeRetry,
     /// Clear native session and send prompt fresh.
@@ -1161,10 +1156,6 @@ pub struct RowContext {
     pub plan_running: bool,
     /// Plan cards the user has edited, approved, or that a fixture set.
     pub plan_cards: std::rc::Rc<std::collections::HashMap<String, crate::plan::CardState>>,
-    /// Per-turn citations (`head_message_id` -> `Citations`), used to link `[1]` badges.
-    pub citations: std::rc::Rc<HashMap<String, std::rc::Rc<crate::citations::Citations>>>,
-    /// Resolved citations for the row currently being rendered.
-    pub current_citations: Option<(String, std::rc::Rc<crate::citations::Citations>)>,
     /// Live metadata for active/completed subagents in the current chat, used
     /// by inline subagent trace rows without rewriting the parent message doc.
     pub subagent_info: std::rc::Rc<HashMap<String, SubagentInlineInfo>>,
@@ -1178,6 +1169,8 @@ pub struct RowContext {
     pub mention_bots: std::rc::Rc<Vec<Bot>>,
     /// Resolved custom avatar file paths keyed by bot id.
     pub bot_avatars: std::rc::Rc<HashMap<String, std::path::PathBuf>>,
+    /// Render thinking blocks without bold emphasis (used for OpenAI 6 models).
+    pub plain_thinking: bool,
 }
 
 /// Visual identity passed into [`RowContext`] when rendering a bot's messaging-app DM.
@@ -1221,8 +1214,7 @@ fn diagram_height(
     let swapped = crate::mermaid::maybe_swap_direction(content, col);
     let size = crate::mermaid::size(&swapped).filter(|_| is_mermaid(language, closed))?;
     let (_, h) = crate::mermaid::inline_fit(size, col);
-    let crop_bar = if crate::mermaid::is_cropped(size, col) { 34. } else { 0. };
-    Some(px(36. + h + crate::mermaid::PAD * 2. + crop_bar))
+    Some(px(36. + h + crate::mermaid::PAD * 2.))
 }
 
 /// A finished `mermaid` fence, or a `diagram` fence that is not a box drawing.
@@ -1248,52 +1240,10 @@ fn render_mermaid(
     let source = swapped.into_owned();
     let size = crate::mermaid::size(&source).unwrap_or((1., 1.));
     let s = crate::mermaid::inline_scale(size, col);
-    let cropped = crate::mermaid::is_cropped(size, col);
     let drawn_h = (size.1 * s).min(crate::mermaid::MAX_INLINE_H);
     let title = crate::mermaid::diagram_title(&source);
     let menu_open = rc.diagram_menu.as_deref() == Some(item.row_id());
     let group: gpui::SharedString = format!("diagram-{}", item.row_id()).into();
-
-    let show_full = if cropped {
-        let (open_id, open_src) = (row_id.clone(), source.clone());
-        let open = rc.on_action.clone();
-        Some(
-            div()
-                .id(ElementId::Name(format!("show-full-{}", item.row_id()).into()))
-                .h(zpx(34.))
-                .w_full()
-                .border_t_1()
-                .border_color(c(t.border).opacity(0.65))
-                .bg(c(t.surface).opacity(0.55))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .cursor_pointer()
-                .text_color(c(t.text_muted))
-                .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
-                .active(|s| s.bg(c(t.selected)).opacity(0.75))
-                .on_click(move |_, _, cx| {
-                    open(
-                        RowAction::OpenDiagram {
-                            row_id: open_id.clone(),
-                            source: open_src.clone(),
-                        },
-                        cx,
-                    );
-                })
-                .child(Icon::Expand.el(zpx(12.)))
-                .child(
-                    div()
-                        .t_small()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child("Show full diagram"),
-                ),
-        )
-    } else {
-        None
-    };
 
     div()
         .id(ElementId::Name(format!("diagram-{}", item.row_id()).into()))
@@ -1345,7 +1295,6 @@ fn render_mermaid(
                         .h(px(size.1 * s)),
                 ),
         )
-        .children(show_full)
 }
 
 fn render_diagram(
@@ -1436,9 +1385,8 @@ fn chart_bar(
 ) -> gpui::Div {
     let id = item.row_id();
     let row_id = id.to_string();
-    let is_copied = copied.is_some_and(|c| {
-        c == id || c == format!("{id}#csv") || c == format!("{id}#image")
-    });
+    let is_copied =
+        copied.is_some_and(|c| c == id || c == format!("{id}#csv") || c == format!("{id}#image"));
     let copied_at = if is_copied { copied_at } else { None };
 
     let icon = match chart.kind {
@@ -1539,7 +1487,12 @@ fn chart_copy_dropdown(
         .hover(move |s| s.text_color(c(t.text)))
         .active(|s| s.opacity(0.85))
         .on_click(move |_, _, cx| {
-            action_toggle(RowAction::ToggleDiagramMenu { row_id: t_row.clone() }, cx);
+            action_toggle(
+                RowAction::ToggleDiagramMenu {
+                    row_id: t_row.clone(),
+                },
+                cx,
+            );
         })
         .tooltip(move |_, cx| {
             let tip = if copied { "Copied" } else { "Copy" };
@@ -1578,37 +1531,39 @@ fn chart_copy_dropdown(
             .on_mouse_down_out(move |_, _, cx| {
                 action_close(RowAction::CloseDiagramMenu, cx);
             })
-            .child(
-                dropdown_row(
-                    format!("copy-csv-{id}"),
-                    Icon::FileText,
-                    "Copy as CSV",
-                    selected_csv,
-                    t,
-                    move |_, _, cx| {
-                        action_copy_csv(RowAction::Copy {
+            .child(dropdown_row(
+                format!("copy-csv-{id}"),
+                Icon::FileText,
+                "Copy as CSV",
+                selected_csv,
+                t,
+                move |_, _, cx| {
+                    action_copy_csv(
+                        RowAction::Copy {
                             row_id: format!("{csv_row}#csv"),
                             content: chart_csv.to_csv(),
-                        }, cx);
-                    },
-                ),
-            )
-            .child(
-                dropdown_row(
-                    format!("copy-image-{id}"),
-                    Icon::Image,
-                    "Copy as image",
-                    selected_img,
-                    t,
-                    move |_, _, cx| {
-                        action_copy_img(RowAction::CopyChartImage {
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(dropdown_row(
+                format!("copy-image-{id}"),
+                Icon::Image,
+                "Copy as image",
+                selected_img,
+                t,
+                move |_, _, cx| {
+                    action_copy_img(
+                        RowAction::CopyChartImage {
                             row_id: format!("{img_row}#image"),
                             chart: Box::new(chart_img.clone()),
                             tokens: t,
-                        }, cx);
-                    },
-                ),
-            );
+                        },
+                        cx,
+                    );
+                },
+            ));
 
         Some(if keyboard_opened || reduced {
             menu_el.into_any_element()
@@ -1618,10 +1573,7 @@ fn chart_copy_dropdown(
                     ElementId::Name(format!("copy-menu-in-{id}").into()),
                     gpui::Animation::new(std::time::Duration::from_millis(150))
                         .with_easing(crate::motion::ease_out_strong),
-                    |el, delta| {
-                        el.opacity(delta)
-                            .top(zpx(32. - 3. * (1. - delta)))
-                    },
+                    |el, delta| el.opacity(delta).top(zpx(32. - 3. * (1. - delta))),
                 )
                 .into_any_element()
         })
@@ -1629,11 +1581,7 @@ fn chart_copy_dropdown(
         None
     };
 
-    div()
-        .relative()
-        .flex_none()
-        .child(trigger)
-        .children(menu)
+    div().relative().flex_none().child(trigger).children(menu)
 }
 
 /// A generative UI chart: quiet, sleek, modern, consistent with refined cards.
@@ -1714,7 +1662,12 @@ fn render_chart(
 
     let row_id_str = row_id.clone();
     let active_series: Vec<bool> = (0..chart.series.len())
-        .map(|ix| !rc.open_lines.get(&format!("{row_id_str}~hide-series-{ix}")).copied().unwrap_or(false))
+        .map(|ix| {
+            !rc.open_lines
+                .get(&format!("{row_id_str}~hide-series-{ix}"))
+                .copied()
+                .unwrap_or(false)
+        })
         .collect();
     let active_count = active_series.iter().filter(|&&a| a).count();
 
@@ -1745,7 +1698,12 @@ fn render_chart(
                     .hover(|s| s.text_color(c(t.text)))
                     .active(|s| s.opacity(0.8))
                     .on_click(move |_, _, cx| {
-                        on_toggle(RowAction::Toggle { row_id: toggle_key.clone() }, cx);
+                        on_toggle(
+                            RowAction::Toggle {
+                                row_id: toggle_key.clone(),
+                            },
+                            cx,
+                        );
                     })
             })
             .child(
@@ -1787,32 +1745,28 @@ fn render_chart(
         .children(headline_row)
         .children(legend_row)
         .child(
-            div()
-                .when(needs_top_gap, |d| d.pt(zpx(6.)))
-                .child(
-                    gpui::canvas(
-                        |bounds, window, _| {
-                            window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
-                        },
-                        move |bounds, hitbox, window, cx| {
-                            paint_chart(
-                                &chart_clone,
-                                &row_id_clone,
-                                menu_open,
-                                enter_at,
-                                bounds,
-                                &hitbox,
-                                &active_series,
-                                reduced,
-                                t,
-                                window,
-                                cx,
-                            )
-                        },
-                    )
-                    .w_full()
-                    .h(px(crate::chart::HEIGHT)),
-                ),
+            div().when(needs_top_gap, |d| d.pt(zpx(6.))).child(
+                gpui::canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, cx| {
+                        paint_chart(
+                            &chart_clone,
+                            &row_id_clone,
+                            menu_open,
+                            enter_at,
+                            bounds,
+                            &hitbox,
+                            &active_series,
+                            reduced,
+                            t,
+                            window,
+                            cx,
+                        )
+                    },
+                )
+                .w_full()
+                .h(px(crate::chart::HEIGHT)),
+            ),
         );
 
     let card = div()
@@ -2168,11 +2122,7 @@ fn render_mr_card(
             .border_1()
             .border_color(tint)
     } else {
-        div()
-            .flex_none()
-            .size(px(6.))
-            .rounded_full()
-            .bg(tint)
+        div().flex_none().size(px(6.)).rounded_full().bg(tint)
     };
     let status_pill = div()
         .flex_none()
@@ -2251,7 +2201,8 @@ fn render_mr_card(
         interactive_ctrl(icon_ctrl(format!("mr-open-{row_id}"), false))
             .aria_label("Open merge request")
             .tooltip(move |_, cx| {
-                cx.new(|_| crate::view::Tip::new("Open on GitLab", t)).into()
+                cx.new(|_| crate::view::Tip::new("Open on GitLab", t))
+                    .into()
             })
             .on_click(move |_, _, cx| on_action(RowAction::OpenUrl { url: url.clone() }, cx))
             .child(Icon::External.el(zpx(12.)))
@@ -2431,7 +2382,11 @@ fn render_mr_card(
             .flex()
             .items_center()
             .gap_2()
-            .child(div().text_color(c(t.danger)).child(Icon::Alert.el(zpx(12.))))
+            .child(
+                div()
+                    .text_color(c(t.danger))
+                    .child(Icon::Alert.el(zpx(12.))),
+            )
             .child(
                 div()
                     .flex_1()
@@ -2760,56 +2715,54 @@ impl Render for MrDetailsTip {
             )
             .children(self.rows.iter().map(|row| {
                 let single_text = row.dot.is_none() && row.bar.is_none() && row.value.len() == 1;
-                let value = if single_text {
-                    let (text, color) = &row.value[0];
-                    if row.label == "Project" {
-                        let wrapped: SharedString = text.replace('/', "/\u{200b}").into();
-                        div()
-                            .min_w_0()
-                            .whitespace_normal()
-                            .text_size(zpx(11.5))
-                            .line_height(zpx(15.))
-                            .text_color(c(t.text_muted))
-                            .child(wrapped)
-                            .into_any_element()
+                let value =
+                    if single_text {
+                        let (text, color) = &row.value[0];
+                        if row.label == "Project" {
+                            let wrapped: SharedString = text.replace('/', "/\u{200b}").into();
+                            div()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_size(zpx(11.5))
+                                .line_height(zpx(15.))
+                                .text_color(c(t.text_muted))
+                                .child(wrapped)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(c((*color).unwrap_or(t.text)))
+                                .child(text.clone())
+                                .into_any_element()
+                        }
                     } else {
                         div()
                             .min_w_0()
-                            .truncate()
-                            .text_color(c((*color).unwrap_or(t.text)))
-                            .child(text.clone())
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .children(row.dot.map(|dot| {
+                                div().flex_none().size(px(6.)).rounded_full().bg(c(dot))
+                            }))
+                            .children(row.value.iter().map(|(text, color)| {
+                                div()
+                                    .flex_none()
+                                    .text_color(c((*color).unwrap_or(t.text)))
+                                    .child(text.clone())
+                            }))
+                            .children(row.bar.map(|cells| {
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .children(cells.into_iter().map(|cell| {
+                                        div().size(px(5.)).rounded(px(1.5)).bg(c(cell))
+                                    }))
+                            }))
                             .into_any_element()
-                    }
-                } else {
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .children(
-                            row.dot
-                                .map(|dot| div().flex_none().size(px(6.)).rounded_full().bg(c(dot))),
-                        )
-                        .children(row.value.iter().map(|(text, color)| {
-                            div()
-                                .flex_none()
-                                .text_color(c((*color).unwrap_or(t.text)))
-                                .child(text.clone())
-                        }))
-                        .children(row.bar.map(|cells| {
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.))
-                                .children(
-                                    cells
-                                        .into_iter()
-                                        .map(|cell| div().size(px(5.)).rounded(px(1.5)).bg(c(cell))),
-                                )
-                        }))
-                        .into_any_element()
-                };
+                    };
                 div()
                     .min_w_0()
                     .flex()
@@ -2959,8 +2912,8 @@ fn render_steps(
     )
 }
 
-/// One sentence. It rises a few pixels into place; a warning or result
-/// keeps its color, and reduced motion is a fade only.
+/// One sentence. It rises a few pixels into place; a warning keeps its
+/// color, and reduced motion is a fade only.
 fn render_callout(
     item: &TranscriptRowItem,
     callout: &crate::callout::Callout,
@@ -2969,7 +2922,6 @@ fn render_callout(
     let t = rc.tokens;
     let (icon, tone) = match callout.kind {
         crate::callout::Kind::Warning => (Icon::Alert, t.warning),
-        crate::callout::Kind::Result => (Icon::Check, t.success),
         crate::callout::Kind::Note => (Icon::Dialog, t.text_muted),
     };
     let card = div()
@@ -3002,458 +2954,6 @@ fn render_callout(
     div().w_full().py_1().child(crate::motion::appear(
         card,
         format!("callout-{}", item.row_id()),
-        crate::motion::BASE,
-        4.,
-        rc.reduced,
-    ))
-}
-
-/// Action triggered when clicking an evidence citation pill or inline `[1]` badge.
-fn citation_open_action(cite: &crate::citations::CitationItem) -> Option<RowAction> {
-    use crate::citations::CitationKind;
-    match cite.kind {
-        CitationKind::File => {
-            if let Some(path) = &cite.path {
-                Some(RowAction::OpenFileAt {
-                    path: path.clone(),
-                    line: cite.lines.map(|(s, _)| s),
-                })
-            } else if !cite.excerpt.is_empty() {
-                Some(RowAction::OpenFullOutput {
-                    title: Some(cite.label.clone()),
-                    content: cite.excerpt.clone(),
-                    error: false,
-                })
-            } else {
-                None
-            }
-        }
-        CitationKind::Diff => {
-            if let Some(path) = &cite.path {
-                Some(RowAction::OpenFileDiff { path: path.clone() })
-            } else if !cite.excerpt.is_empty() {
-                Some(RowAction::OpenFullOutput {
-                    title: Some(cite.label.clone()),
-                    content: cite.excerpt.clone(),
-                    error: false,
-                })
-            } else {
-                None
-            }
-        }
-        CitationKind::Url => cite
-            .url
-            .clone()
-            .map(|url| RowAction::OpenUrl { url })
-            .or_else(|| {
-                (!cite.excerpt.is_empty()).then(|| RowAction::OpenFullOutput {
-                    title: Some(cite.label.clone()),
-                    content: cite.excerpt.clone(),
-                    error: false,
-                })
-            }),
-        CitationKind::Command => (!cite.excerpt.is_empty()).then(|| RowAction::OpenFullOutput {
-            title: cite.command.clone().or_else(|| Some(cite.label.clone())),
-            content: cite.excerpt.clone(),
-            error: false,
-        }),
-    }
-}
-
-/// Sources list open/close. [`crate::motion::drawer_curve`] is
-/// `cubic-bezier(0.25, 1, 0.5, 1)`: strong ease-out, gone in 200ms.
-const SOURCES_FOLD: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// 0 closed, 1 open. Reduced motion and a finished fold sit at the end.
-fn sources_fold_shown(expanded: bool, elapsed: std::time::Duration, reduced: bool) -> f32 {
-    if reduced || elapsed >= SOURCES_FOLD {
-        return if expanded { 1. } else { 0. };
-    }
-    let t = (elapsed.as_secs_f32() / SOURCES_FOLD.as_secs_f32()).clamp(0., 1.);
-    let eased = crate::motion::drawer_curve(t);
-    if expanded { eased } else { 1. - eased }
-}
-
-/// Ease of a sources toggle still in flight. `None` at rest and under
-/// reduced motion, so the list cuts instead of moving.
-fn sources_fold_ease(row_id: &str, rc: &RowContext) -> Option<f32> {
-    let (_, at) = rc.toggles.get(row_id)?;
-    if rc.reduced || at.elapsed() >= SOURCES_FOLD {
-        return None;
-    }
-    Some(crate::motion::drawer_curve(
-        (at.elapsed().as_secs_f32() / SOURCES_FOLD.as_secs_f32()).clamp(0., 1.),
-    ))
-}
-
-fn source_file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .unwrap_or(path)
-}
-
-/// A tiny icon only when the label does not already say what it is.
-fn source_kind_icon(kind: crate::citations::CitationKind) -> Option<Icon> {
-    use crate::citations::CitationKind;
-    match kind {
-        CitationKind::File => None,
-        CitationKind::Diff => Some(Icon::GitCompare),
-        CitationKind::Command => Some(Icon::Tool),
-        CitationKind::Url => Some(Icon::Globe),
-    }
-}
-
-fn sources_chevron(open: f32) -> gpui::Div {
-    let icon = Icon::ChevronDown
-        .el(zpx(12.))
-        .with_transformation(gpui::Transformation::rotate(gpui::radians(
-            -std::f32::consts::FRAC_PI_2 * (1. - open),
-        )));
-    div().flex_none().child(icon)
-}
-
-/// Tooltip, and a hover/click only when the citation can open something.
-fn bind_citation(
-    el: gpui::Stateful<gpui::Div>,
-    cite: &crate::citations::CitationItem,
-    t: Tokens,
-    syntax: SyntaxPaintMap,
-    on_action: &OnRowAction,
-) -> gpui::Stateful<gpui::Div> {
-    let tip_item = cite.clone();
-    let action = citation_open_action(cite);
-    let on_action = on_action.clone();
-    el.tooltip_show_delay(crate::view::tooltip::delay().min(std::time::Duration::from_millis(180)))
-        .tooltip(move |_, cx| {
-            let item = tip_item.clone();
-            cx.new(move |_| {
-                CitationTip::new(item, t, syntax, crate::view::tooltip::Entrance::new())
-            })
-            .into()
-        })
-        .when(action.is_some(), |d| {
-            d.cursor_pointer()
-                .hover(|s| s.text_color(c(t.text)))
-                .hover_fade(c(t.hover), Some(c(t.selected)))
-        })
-        .when_some(action, |d, action| {
-            d.on_click(move |_, _, cx| on_action(action.clone(), cx))
-        })
-}
-
-fn source_marker(row_id: &str, cite_id: usize, t: Tokens) -> gpui::Stateful<gpui::Div> {
-    citation_marker(
-        ElementId::Name(format!("cite-mark-{row_id}-{cite_id}").into()),
-        format!("[{cite_id}]"),
-        t,
-    )
-}
-
-fn source_range_text(span: String) -> gpui::Div {
-    div()
-        .flex_none()
-        .font_family(MONO)
-        .text_size(zpx(11.))
-        .line_height(zpx(16.))
-        .whitespace_nowrap()
-        .child(span)
-}
-
-fn source_name(name: String, t: Tokens) -> gpui::Div {
-    div()
-        .min_w_0()
-        .truncate()
-        .text_size(zpx(12.5))
-        .line_height(zpx(16.))
-        .font_weight(gpui::FontWeight::NORMAL)
-        .text_color(c(t.text))
-        .child(name)
-}
-
-/// One file, one target: the whole row is the hit target.
-fn source_file_row(
-    row_id: &str,
-    path: &str,
-    cite: &crate::citations::CitationItem,
-    t: Tokens,
-    syntax: SyntaxPaintMap,
-    on_action: &OnRowAction,
-) -> AnyElement {
-    let span = cite.line_span();
-    let row = div()
-        .id(ElementId::Name(
-            format!("cite-row-{row_id}-{}", cite.id).into(),
-        ))
-        .w_full()
-        .min_h(zpx(crate::citations::SOURCE_ROW_H))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(zpx(8.))
-        .rounded(RADIUS_SM)
-        .text_color(c(t.text_muted));
-    bind_citation(row, cite, t, syntax, on_action)
-        .child(source_name(source_file_name(path).to_string(), t).flex_1())
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(4.))
-                .child(source_marker(row_id, cite.id, t))
-                .children(span.map(source_range_text)),
-        )
-        .into_any_element()
-}
-
-/// One filename, then each line range as its own target.
-fn source_file_group(
-    row_id: &str,
-    path: &str,
-    items: &[crate::citations::CitationItem],
-    t: Tokens,
-    syntax: SyntaxPaintMap,
-    on_action: &OnRowAction,
-) -> AnyElement {
-    let targets = items.iter().map(|cite| {
-        let span = cite.line_span();
-        let hit = div()
-            .id(ElementId::Name(
-                format!("cite-range-{row_id}-{}", cite.id).into(),
-            ))
-            .h(zpx(24.))
-            .px(zpx(4.))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(zpx(4.))
-            .rounded(RADIUS_SM)
-            .text_color(c(t.text_muted))
-            .whitespace_nowrap();
-        bind_citation(hit, cite, t, syntax, on_action)
-            .child(source_marker(row_id, cite.id, t))
-            .children(span.map(source_range_text))
-            .into_any_element()
-    });
-    div()
-        .w_full()
-        .min_h(zpx(crate::citations::SOURCE_ROW_H))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(zpx(8.))
-        .child(
-            source_name(source_file_name(path).to_string(), t)
-                .flex_none()
-                .max_w(zpx(240.)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(zpx(4.))
-                .children(targets),
-        )
-        .into_any_element()
-}
-
-fn source_single_row(
-    row_id: &str,
-    cite: &crate::citations::CitationItem,
-    t: Tokens,
-    syntax: SyntaxPaintMap,
-    on_action: &OnRowAction,
-) -> AnyElement {
-    let label = cite.label.clone();
-    let icon = source_kind_icon(cite.kind);
-    let row = div()
-        .id(ElementId::Name(
-            format!("cite-row-{row_id}-{}", cite.id).into(),
-        ))
-        .w_full()
-        .min_h(zpx(crate::citations::SOURCE_ROW_H))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(zpx(8.))
-        .rounded(RADIUS_SM)
-        .text_color(c(t.text_muted));
-    bind_citation(row, cite, t, syntax, on_action)
-        .child(source_marker(row_id, cite.id, t))
-        .children(icon.map(|icon| {
-            div()
-                .flex_none()
-                .text_color(c(t.text_faint))
-                .child(icon.el(zpx(12.)))
-        }))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(zpx(12.5))
-                .line_height(zpx(16.))
-                .child(label),
-        )
-        .into_any_element()
-}
-
-fn source_rows(
-    row_id: &str,
-    groups: &[crate::citations::CitationGroup],
-    t: Tokens,
-    syntax: SyntaxPaintMap,
-    on_action: &OnRowAction,
-) -> gpui::Div {
-    use crate::citations::CitationGroup;
-    let rows = groups.iter().map(|group| match group {
-        CitationGroup::File { path, items } if items.len() == 1 => {
-            source_file_row(row_id, path, &items[0], t, syntax, on_action)
-        }
-        CitationGroup::File { path, items } => source_file_group(row_id, path, items, t, syntax, on_action),
-        CitationGroup::Single(item) => source_single_row(row_id, item, t, syntax, on_action),
-    });
-    div()
-        .w_full()
-        .pt(zpx(crate::citations::SOURCE_PAD))
-        .flex()
-        .flex_col()
-        .children(rows)
-}
-
-/// The rows under the header. Opening and closing set an explicit height
-/// (plus opacity) for [`SOURCES_FOLD`]. gpui-fast applies that height in
-/// layout, and a visible list row is measured again on each content frame
-/// (`keeps_row` only skips a scroll-layer composite), so the list slot
-/// tracks it. The toggle also flips `expanded` on the block, which changes
-/// [`TranscriptBlock::content_len`] and makes the upsert call
-/// `remeasure_items`. Reduced motion skips this and mounts or drops the
-/// rows in one frame.
-fn sources_fold_body(
-    body: gpui::Div,
-    row_id: &str,
-    expanded: bool,
-    estimate: f32,
-    ease: Option<f32>,
-    rc: &RowContext,
-) -> Option<AnyElement> {
-    let Some(ease) = ease else {
-        return expanded.then(|| body.into_any_element());
-    };
-    let shown = if expanded { ease } else { 1. - ease };
-    let key = format!("cite:{row_id}");
-    let heights = rc.row_heights.clone();
-    let natural = heights
-        .borrow()
-        .get(&key)
-        .copied()
-        .unwrap_or(estimate)
-        .max(1.);
-    let measure_key = key.clone();
-    let heights_paint = heights.clone();
-    let measure = gpui::canvas(
-        move |bounds, _, _| {
-            let h = f32::from(bounds.size.height);
-            if h > 1. {
-                heights_paint.borrow_mut().insert(measure_key.clone(), h);
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full();
-    Some(
-        div()
-            .w_full()
-            .overflow_hidden()
-            .h(px(natural * shown))
-            .opacity(shown)
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .w_full()
-                    .child(body)
-                    .child(measure),
-            )
-            .into_any_element(),
-    )
-}
-
-/// Evidence & sources: a hairline, a `Sources · n` disclosure, then one
-/// quiet row per file (ranges share the name) or per other citation.
-/// The block's left edge is the prose column; the gap above it is the
-/// text-to-block rhythm from [`row_gap`].
-fn render_citations(
-    item: &TranscriptRowItem,
-    citations: &crate::citations::Citations,
-    expanded: bool,
-    rc: &RowContext,
-) -> gpui::Div {
-    let t = rc.tokens;
-    let row_id = item.row_id().to_string();
-    let groups = crate::citations::group_citation_rows(&citations.items);
-    let count = citations.items.len();
-    let ease = sources_fold_ease(&row_id, rc);
-    let open = ease.map_or(if expanded { 1. } else { 0. }, |e| {
-        if expanded { e } else { 1. - e }
-    });
-    let toggle = rc.on_action.clone();
-    let toggle_id = row_id.clone();
-    let open_now = expanded;
-    let header = div()
-        .id(ElementId::Name(format!("sources-head-{row_id}").into()))
-        .w_full()
-        .h(zpx(crate::citations::SOURCE_HEAD_H))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(zpx(4.))
-        .rounded(RADIUS_SM)
-        .cursor_pointer()
-        .text_size(zpx(11.5))
-        .line_height(zpx(16.))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(c(t.text_muted))
-        .hover(|s| s.text_color(c(t.text)))
-        .hover_fade(c(t.hover), Some(c(t.selected)))
-        .on_click(move |_, _, cx| {
-            toggle(
-                RowAction::Toggle {
-                    row_id: format!("{toggle_id}={}", if open_now { 0 } else { 1 }),
-                },
-                cx,
-            );
-        })
-        .child(sources_chevron(open))
-        .child(format!("Sources · {count}"));
-
-    let estimate = f32::from(zpx(crate::citations::source_body_height(&groups)));
-    let body = source_rows(&row_id, &groups, t, rc.syntax, &rc.on_action);
-    let body = sources_fold_body(body, &row_id, expanded, estimate, ease, rc);
-    let block = div()
-        .w_full()
-        .min_w_0()
-        .max_w(zpx(rc.prose_max_w))
-        .pt(zpx(crate::citations::SOURCE_PAD))
-        .border_t_1()
-        .border_color(c(t.border).opacity(0.45))
-        .flex()
-        .flex_col()
-        .child(header)
-        .children(body);
-
-    div().w_full().child(crate::motion::appear(
-        block,
-        format!("citations-{row_id}"),
         crate::motion::BASE,
         4.,
         rc.reduced,
@@ -4224,7 +3724,13 @@ impl ChartState {
         self.axis_start = now;
     }
 
-    fn sync_dimensions(&mut self, active_series: &[bool], n_groups: usize, now: Instant, instant: bool) {
+    fn sync_dimensions(
+        &mut self,
+        active_series: &[bool],
+        n_groups: usize,
+        now: Instant,
+        instant: bool,
+    ) {
         if self.series_vis.len() != active_series.len() {
             self.series_vis = active_series
                 .iter()
@@ -4281,7 +3787,8 @@ pub(crate) fn dev_set_chart_hover(row_id: &str, group: Option<Option<usize>>) {
         let mut map = states.borrow_mut();
         let mut matched = false;
         for (k, state) in map.iter_mut() {
-            if row_id.is_empty() || k == row_id || k.contains(row_id) || row_id.contains(k.as_str()) {
+            if row_id.is_empty() || k == row_id || k.contains(row_id) || row_id.contains(k.as_str())
+            {
                 matched = true;
                 apply_dev_hover(state, group, now);
             }
@@ -4317,15 +3824,25 @@ fn paint_chart_tick(
         underline: None,
         strikethrough: None,
     };
-    let line = window
-        .text_system()
-        .shape_line(SharedString::from(text.to_string()), px(11.), &[run], None);
+    let line = window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(11.),
+        &[run],
+        None,
+    );
     let draw_x = if right_align {
         x - f32::from(line.width)
     } else {
         x
     };
-    let _ = line.paint(shift(origin, draw_x, y), px(14.), TextAlign::Left, None, window, cx);
+    let _ = line.paint(
+        shift(origin, draw_x, y),
+        px(14.),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 /// Compute continuous `(x_offset_from_slot_center, width)` pairs for each series in a bar group.
@@ -4591,7 +4108,9 @@ fn paint_chart(
     } else {
         1.0
     };
-    state.hover_dim.set(target_dim, now, reduced || state.keyboard_focused);
+    state
+        .hover_dim
+        .set(target_dim, now, reduced || state.keyboard_focused);
     let (global_dim, dim_moving) = state.hover_dim.value(now);
     if dim_moving {
         needs_refresh = true;
@@ -4618,7 +4137,9 @@ fn paint_chart(
     } else {
         0.0
     };
-    state.tip_opacity.set(target_opacity, now, reduced || state.keyboard_focused);
+    state
+        .tip_opacity
+        .set(target_opacity, now, reduced || state.keyboard_focused);
     let (tip_alpha, tip_op_moving) = state.tip_opacity.value(now);
     if tip_op_moving {
         needs_refresh = true;
@@ -4663,7 +4184,14 @@ fn paint_chart(
             .shape_line(SharedString::from(msg), px(12.), &[run], None);
         let cx_pos = left + (plot_w - f32::from(line.width)) / 2.;
         let cy_pos = top + (plot_h - 16.) / 2.;
-        let _ = line.paint(shift(origin, cx_pos, cy_pos), px(16.), TextAlign::Left, None, window, cx);
+        let _ = line.paint(
+            shift(origin, cx_pos, cy_pos),
+            px(16.),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
         CHART_STATES.with(|states| {
             states.borrow_mut().insert(row_id.to_string(), state);
         });
@@ -4687,7 +4215,10 @@ fn paint_chart(
             let is_zero = tick.abs() < 1e-5;
             let grid_alpha = if is_zero { 0.18 } else { 0.08 } * edge_fade;
             window.paint_quad(gpui::fill(
-                gpui::Bounds::new(shift(origin, left, y.round()), gpui::size(px(plot_w), px(1.))),
+                gpui::Bounds::new(
+                    shift(origin, left, y.round()),
+                    gpui::size(px(plot_w), px(1.)),
+                ),
                 c(t.text).opacity(grid_alpha),
             ));
             if !tick_str.is_empty() {
@@ -4759,7 +4290,10 @@ fn paint_chart(
                         let wash_x = slot_center - wash_w * 0.5;
                         window.paint_quad(
                             gpui::fill(
-                                gpui::Bounds::new(shift(origin, wash_x, top), gpui::size(px(wash_w), px(plot_h))),
+                                gpui::Bounds::new(
+                                    shift(origin, wash_x, top),
+                                    gpui::size(px(wash_w), px(plot_h)),
+                                ),
                                 c(t.text).opacity(0.035 * focus),
                             )
                             .corner_radii(px(6.)),
@@ -4788,9 +4322,12 @@ fn paint_chart(
                             continue;
                         }
                         let series = &chart.series[si];
-                        let Some(Some(v)) = series.values.get(ix) else { continue };
+                        let Some(Some(v)) = series.values.get(ix) else {
+                            continue;
+                        };
                         let base_color = series_color(t, si, series.highlight);
-                        let color = base_color.opacity(base_color.a * dim * entry_op * series_alpha);
+                        let color =
+                            base_color.opacity(base_color.a * dim * entry_op * series_alpha);
                         let bar_x = slot_center + rel_x;
                         let val_y = y_of(*v);
                         let (raw_top, raw_bot) = (val_y.min(zero_y), val_y.max(zero_y));
@@ -4819,7 +4356,10 @@ fn paint_chart(
                         };
                         window.paint_quad(
                             gpui::fill(
-                                gpui::Bounds::new(shift(origin, bar_x, top_y), gpui::size(px(bar_w), px(h))),
+                                gpui::Bounds::new(
+                                    shift(origin, bar_x, top_y),
+                                    gpui::size(px(bar_w), px(h)),
+                                ),
                                 color,
                             )
                             .corner_radii(corners),
@@ -5128,13 +4668,9 @@ fn paint_chart_tip(
             && c_tip.muted_color == t.text_muted
             && c_tip.head_text == name
             && c_tip.rows.len() == rows.len()
-            && c_tip
-                .rows
-                .iter()
-                .zip(rows)
-                .all(|(a, (si, n, v, hi))| {
-                    a.si == *si && a.raw_name == *n && a.value_text == *v && a.highlight == *hi
-                })
+            && c_tip.rows.iter().zip(rows).all(|(a, (si, n, v, hi))| {
+                a.si == *si && a.raw_name == *n && a.value_text == *v && a.highlight == *hi
+            })
     });
 
     let tip_cache = if tip_cache_valid {
@@ -5315,17 +4851,30 @@ fn paint_chart_tip(
                 cx,
             );
         } else {
-            let _ = shape(&r.fitted_name, 11.5, c(t.text_muted).opacity(tip_alpha), false, window)
-                .paint(
-                    shift(origin, x + PAD_X + SWATCH + 6., ly),
-                    px(ROW),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+            let _ = shape(
+                &r.fitted_name,
+                11.5,
+                c(t.text_muted).opacity(tip_alpha),
+                false,
+                window,
+            )
+            .paint(
+                shift(origin, x + PAD_X + SWATCH + 6., ly),
+                px(ROW),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
             let vx = x + wide - PAD_X - r.value_w;
-            let _ = shape(&r.value_text, 11.5, c(t.text).opacity(tip_alpha), true, window).paint(
+            let _ = shape(
+                &r.value_text,
+                11.5,
+                c(t.text).opacity(tip_alpha),
+                true,
+                window,
+            )
+            .paint(
                 shift(origin, vx, ly),
                 px(ROW),
                 TextAlign::Left,
@@ -5594,6 +5143,7 @@ pub fn message_copy_parts(
 ) -> AnyElement {
     let key = format!("{}#message", item.message_id);
     let copied = copied_row == Some(key.as_str());
+    let can_copy = has_message_text(&items, ix);
     let button = if copied {
         div()
             .id(ElementId::Name(format!("copy-{key}").into()))
@@ -5635,7 +5185,7 @@ pub fn message_copy_parts(
         .flex()
         .when(item.role == "user", |d| d.justify_end())
         .when(!shown && !copied, |d| d.invisible())
-        .child(button)
+        .children(can_copy.then_some(button))
         .into_any_element()
 }
 
@@ -5653,12 +5203,7 @@ pub fn copy_swap_icon(
     t: Tokens,
     reduced: bool,
 ) -> AnyElement {
-    let look = crate::motion::copy_swap_look(
-        copied,
-        copied_at,
-        std::time::Instant::now(),
-        reduced,
-    );
+    let look = crate::motion::copy_swap_look(copied, copied_at, std::time::Instant::now(), reduced);
     let layer = |icon: Icon, opacity: f32, scale: f32| {
         div()
             .absolute()
@@ -5837,7 +5382,12 @@ fn copy_dropdown(
         .hover(move |s| s.text_color(c(t.text)))
         .active(|s| s.opacity(0.85))
         .on_click(move |_, _, cx| {
-            action_toggle(RowAction::ToggleDiagramMenu { row_id: t_row.clone() }, cx);
+            action_toggle(
+                RowAction::ToggleDiagramMenu {
+                    row_id: t_row.clone(),
+                },
+                cx,
+            );
         })
         .tooltip(move |_, cx| {
             let tip = if copied { "Copied" } else { "Copy" };
@@ -5876,37 +5426,39 @@ fn copy_dropdown(
             .on_mouse_down_out(move |_, _, cx| {
                 action_close(RowAction::CloseDiagramMenu, cx);
             })
-            .child(
-                dropdown_row(
-                    format!("copy-code-{id}"),
-                    Icon::Code,
-                    "Copy as code",
-                    selected_code,
-                    t,
-                    move |_, _, cx| {
-                        action_copy_code(RowAction::Copy {
+            .child(dropdown_row(
+                format!("copy-code-{id}"),
+                Icon::Code,
+                "Copy as code",
+                selected_code,
+                t,
+                move |_, _, cx| {
+                    action_copy_code(
+                        RowAction::Copy {
                             row_id: c_row.clone(),
                             content: c_src.clone(),
-                        }, cx);
-                    },
-                ),
-            )
-            .child(
-                dropdown_row(
-                    format!("copy-image-{id}"),
-                    Icon::Image,
-                    "Copy as image",
-                    selected_img,
-                    t,
-                    move |_, _, cx| {
-                        action_copy_img(RowAction::CopyImage {
+                        },
+                        cx,
+                    );
+                },
+            ))
+            .child(dropdown_row(
+                format!("copy-image-{id}"),
+                Icon::Image,
+                "Copy as image",
+                selected_img,
+                t,
+                move |_, _, cx| {
+                    action_copy_img(
+                        RowAction::CopyImage {
                             row_id: i_row.clone(),
                             source: i_src.clone(),
                             tokens: t,
-                        }, cx);
-                    },
-                ),
-            );
+                        },
+                        cx,
+                    );
+                },
+            ));
 
         Some(if keyboard_opened {
             menu_el.into_any_element()
@@ -5916,10 +5468,7 @@ fn copy_dropdown(
                     ElementId::Name(format!("copy-menu-in-{id}").into()),
                     gpui::Animation::new(std::time::Duration::from_millis(150))
                         .with_easing(crate::motion::ease_out),
-                    |el, delta| {
-                        el.opacity(delta)
-                            .top(zpx(32. - 3. * (1. - delta)))
-                    },
+                    |el, delta| el.opacity(delta).top(zpx(32. - 3. * (1. - delta))),
                 )
                 .into_any_element()
         })
@@ -5927,11 +5476,7 @@ fn copy_dropdown(
         None
     };
 
-    div()
-        .relative()
-        .flex_none()
-        .child(trigger)
-        .children(menu)
+    div().relative().flex_none().child(trigger).children(menu)
 }
 
 fn dropdown_row(
@@ -6439,14 +5984,8 @@ pub fn render_row(
     rc: &RowContext,
 ) -> AnyElement {
     let reduced = rc.reduced;
-    let current_citations = rc
-        .citations
-        .get(&item.message_id)
-        .cloned()
-        .map(|c| (item.message_id.clone(), c));
     let rc = &RowContext {
         order: (ix as u64) << 20,
-        current_citations,
         ..rc.clone()
     };
     if is_hidden_bot_trace_row(item, rc) {
@@ -6539,12 +6078,6 @@ pub fn render_row(
                 2 => 44.0,
                 _ => 38.0,
             }),
-            TranscriptBlock::Citations {
-                citations, expanded, ..
-            } => Some(crate::citations::source_list_height(
-                &crate::citations::group_citation_rows(&citations.items),
-                *expanded,
-            )),
             _ => None,
         });
     let measure = gpui::canvas(
@@ -6592,9 +6125,18 @@ pub fn render_transcript_blocks(
     blocks: Vec<TranscriptBlock>,
     rc: &RowContext,
 ) -> Vec<AnyElement> {
+    render_chat_message_blocks(message_id, "assistant", blocks, rc)
+}
+
+pub(crate) fn render_chat_message_blocks(
+    message_id: &str,
+    role: &str,
+    blocks: Vec<TranscriptBlock>,
+    rc: &RowContext,
+) -> Vec<AnyElement> {
     let rows: Vec<TranscriptRowItem> = blocks
         .into_iter()
-        .map(|block| TranscriptRowItem::new(message_id, "assistant", block))
+        .map(|block| TranscriptRowItem::new(message_id, role, block))
         .collect();
     let mut prev_visible: Option<&TranscriptRowItem> = None;
     rows.iter()
@@ -6654,10 +6196,13 @@ fn render_row_body_inner(
     let role_is_user = item.role == "user";
     let role_is_error = item.role == "error";
 
-    let is_resume_error = role_is_error && match &item.block {
-        TranscriptBlock::Paragraph { content, .. } => content.contains("Couldn't resume this session"),
-        _ => false,
-    };
+    let is_resume_error = role_is_error
+        && match &item.block {
+            TranscriptBlock::Paragraph { content, .. } => {
+                content.contains("Couldn't resume this session")
+            }
+            _ => false,
+        };
     if is_resume_error {
         let (on_retry, on_fresh) = (rc.on_action.clone(), rc.on_action.clone());
         return div()
@@ -6896,7 +6441,11 @@ fn render_row_body_inner(
                 .text_size(zpx(size))
                 .line_height(zpx(line))
                 .font_weight(weight)
-                .text_color(c(if *level >= 5 || rc.muted { t.text_muted } else { t.text }))
+                .text_color(c(if *level >= 5 || rc.muted {
+                    t.text_muted
+                } else {
+                    t.text
+                }))
                 .child(inline_text(
                     format!("h-{}", item.row_id()),
                     content,
@@ -6913,30 +6462,32 @@ fn render_row_body_inner(
             let mentions = bot_mention_ranges(content, spans, &rc.mention_bots);
             if inside_bubble
                 && content.contains('\n')
-                && needs_inline_chips_with(content, spans, &[], &mentions)
+                && needs_inline_chips_with(content, spans, &mentions)
             {
                 // The chip renderer wraps words in a flex row, which otherwise
                 // treats a soft newline like any other whitespace.
                 let mut offset = 0;
-                paragraph = paragraph.flex().flex_col().children(
-                    content.split('\n').enumerate().map(|(ix, line)| {
-                        let end = offset + line.len();
-                        let spans = spans
-                            .iter()
-                            .filter_map(|span| {
-                                let start = span.range.start.max(offset);
-                                let stop = span.range.end.min(end);
-                                (start < stop).then(|| InlineSpan {
-                                    range: start - offset..stop - offset,
-                                    style: span.style,
-                                    link: span.link.clone(),
+                paragraph =
+                    paragraph
+                        .flex()
+                        .flex_col()
+                        .children(content.split('\n').enumerate().map(|(ix, line)| {
+                            let end = offset + line.len();
+                            let spans = spans
+                                .iter()
+                                .filter_map(|span| {
+                                    let start = span.range.start.max(offset);
+                                    let stop = span.range.end.min(end);
+                                    (start < stop).then(|| InlineSpan {
+                                        range: start - offset..stop - offset,
+                                        style: span.style,
+                                        link: span.link.clone(),
+                                    })
                                 })
-                            })
-                            .collect::<Vec<_>>();
-                        offset = end + 1;
-                        inline_text(format!("{id}-{ix}"), line, &spans, ix as u64, rc)
-                    }),
-                );
+                                .collect::<Vec<_>>();
+                            offset = end + 1;
+                            inline_text(format!("{id}-{ix}"), line, &spans, ix as u64, rc)
+                        }));
             } else {
                 paragraph = paragraph.child(inline_text(id, content, spans, 0, rc));
             }
@@ -7078,9 +6629,6 @@ fn render_row_body_inner(
             rc.on_action.clone(),
             rc.tokens,
         ),
-        TranscriptBlock::Citations {
-            citations, expanded, ..
-        } => render_citations(item, citations, *expanded, rc),
         TranscriptBlock::Files { items, .. } => div()
             .w_full()
             .py_1()
@@ -7205,7 +6753,6 @@ fn render_row_body_inner(
                 | TranscriptBlock::Reasoning { .. }
                 | TranscriptBlock::Plan { .. }
                 | TranscriptBlock::Subagent { .. }
-                | TranscriptBlock::Citations { .. }
                 | TranscriptBlock::Files { .. }
         );
         if !role_is_error && !is_trace_row {
@@ -7248,8 +6795,7 @@ fn render_row_body_inner(
         }
     }
 
-    row
-        .w_full()
+    row.w_full()
         .px_4()
         .pb(zpx(2.))
         .flex()
@@ -7290,11 +6836,9 @@ pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
         | TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
         | TranscriptBlock::Subagent { .. } => true,
-        TranscriptBlock::ToolGroup { tools, .. } => {
-            !tools.iter().any(|t| {
-                t.name == "create_bot" && t.state == "done" && !t.output_tail.trim().is_empty()
-            })
-        }
+        TranscriptBlock::ToolGroup { tools, .. } => !tools.iter().any(|t| {
+            t.name == "create_bot" && t.state == "done" && !t.output_tail.trim().is_empty()
+        }),
         TranscriptBlock::Interim(inner) => is_bot_hidden_trace_block(inner),
         _ => false,
     }
@@ -7436,25 +6980,20 @@ fn render_hatched_bot_card(
                             ),
                     )
                     .when(!anti_jobs.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(anti_jobs.into_iter().map(|rule| {
-                                    div()
-                                        .px_2()
-                                        .py(zpx(2.))
-                                        .rounded(RADIUS_SM)
-                                        .bg(c(t.surface))
-                                        .border_1()
-                                        .border_color(c(t.border).opacity(0.65))
-                                        .t_caption()
-                                        .text_color(c(t.text_muted))
-                                        .child(format!("no: {rule}"))
-                                })),
-                        )
+                        d.child(div().flex().flex_row().flex_wrap().gap_1().children(
+                            anti_jobs.into_iter().map(|rule| {
+                                div()
+                                    .px_2()
+                                    .py(zpx(2.))
+                                    .rounded(RADIUS_SM)
+                                    .bg(c(t.surface))
+                                    .border_1()
+                                    .border_color(c(t.border).opacity(0.65))
+                                    .t_caption()
+                                    .text_color(c(t.text_muted))
+                                    .child(format!("no: {rule}"))
+                            }),
+                        ))
                     })
                     .child(
                         div()
@@ -7590,8 +7129,8 @@ static FAVICON_READY: std::sync::OnceLock<
     std::sync::RwLock<HashMap<String, Option<std::path::PathBuf>>>,
 > = std::sync::OnceLock::new();
 
-fn favicon_ready_cache()
--> &'static std::sync::RwLock<HashMap<String, Option<std::path::PathBuf>>> {
+fn favicon_ready_cache() -> &'static std::sync::RwLock<HashMap<String, Option<std::path::PathBuf>>>
+{
     FAVICON_READY.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
 }
 
@@ -8393,61 +7932,6 @@ fn leading_punctuation(s: &str) -> Option<(&str, &str)> {
     (n > 0).then_some((&trimmed[..n], &trimmed[n..]))
 }
 
-/// One item in the citation-aware word flow. A badge keeps any immediately
-/// following punctuation in the same item, with no whitespace, so `[4].`
-/// cannot pick up the row's flex gap or a stray space.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CitationLayoutItem {
-    Word(String),
-    Badge { id: usize, punct: String },
-}
-
-/// Layout model for a plain-text slice that may contain `[n]` citations.
-fn citation_layout(text: &str, cite_ids: &[usize]) -> Vec<CitationLayoutItem> {
-    let badges = crate::citations::find_citation_badges(text, cite_ids);
-    let mut chunks: Vec<(usize, usize, Option<usize>)> = Vec::new();
-    let mut pos = 0usize;
-    for (range, id) in badges {
-        if range.start > pos {
-            chunks.push((pos, range.start, None));
-        }
-        chunks.push((range.start, range.end, Some(id)));
-        pos = range.end;
-    }
-    if pos < text.len() {
-        chunks.push((pos, text.len(), None));
-    }
-
-    let mut items = Vec::new();
-    let mut i = 0;
-    while i < chunks.len() {
-        let (start, end, cite) = chunks[i];
-        if let Some(id) = cite {
-            let mut punct = String::new();
-            if let Some((n_start, n_end, n_cite)) = chunks.get(i + 1).copied() {
-                if n_cite.is_none() {
-                    if let Some((mark, rest)) = leading_punctuation(&text[n_start..n_end]) {
-                        punct = mark.to_string();
-                        let consumed = (n_end - n_start) - rest.len();
-                        chunks[i + 1].0 = n_start + consumed;
-                        if chunks[i + 1].0 >= chunks[i + 1].1 {
-                            chunks.remove(i + 1);
-                        }
-                    }
-                }
-            }
-            items.push(CitationLayoutItem::Badge { id, punct });
-            i += 1;
-            continue;
-        }
-        for word in text[start..end].split_whitespace() {
-            items.push(CitationLayoutItem::Word(word.to_string()));
-        }
-        i += 1;
-    }
-    items
-}
-
 /// Hang `punct` on the last flex item. `pull` tucks punctuation closer to a
 /// compact `[n]` marker; full-height chips keep `0.` so punctuation sits
 /// cleanly outside the chip's right border.
@@ -8628,308 +8112,6 @@ fn looks_like_file_path(s: &str, is_code: bool) -> Option<String> {
     None
 }
 
-/// Animated hover popup for inline `[1]` badges & citation pills, showing exact cited lines.
-struct CitationTip {
-    item: crate::citations::CitationItem,
-    tokens: Tokens,
-    syntax: SyntaxPaintMap,
-    spans: crate::syntax::Spans,
-    entrance: crate::view::tooltip::Entrance,
-}
-
-impl CitationTip {
-    fn new(
-        item: crate::citations::CitationItem,
-        tokens: Tokens,
-        syntax: SyntaxPaintMap,
-        entrance: crate::view::tooltip::Entrance,
-    ) -> Self {
-        let lang = matches!(
-            item.kind,
-            crate::citations::CitationKind::File | crate::citations::CitationKind::Diff
-        )
-        .then(|| {
-            item.path
-                .as_deref()
-                .and_then(|p| p.rsplit_once('.').map(|(_, ext)| ext))
-        })
-        .flatten();
-        let spans = crate::syntax::highlight(&item.excerpt, lang);
-        Self {
-            item,
-            tokens,
-            syntax,
-            spans,
-            entrance,
-        }
-    }
-}
-
-impl Render for CitationTip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        use crate::citations::CitationKind;
-        let t = self.tokens;
-        let (opacity, dy, moving) = self.entrance.look(std::time::Instant::now());
-        if moving {
-            window.request_animation_frame();
-        }
-        let icon = match self.item.kind {
-            CitationKind::File => self
-                .item
-                .path
-                .as_deref()
-                .map(|p| crate::files::FileKind::of(std::path::Path::new(p)).icon())
-                .unwrap_or(Icon::File),
-            CitationKind::Diff => Icon::GitCompare,
-            CitationKind::Command => Icon::Tool,
-            CitationKind::Url => Icon::Globe,
-        };
-        const MAX_TIP_LINES: usize = 8;
-        let total_lines = self.item.excerpt.lines().count();
-        let start_line = self.item.lines.map(|(s, _)| s);
-        let has_lang = !self.spans.is_empty();
-        let plain_fg = if has_lang {
-            c(self.syntax.plain << 8 | 0xFF)
-        } else {
-            c(t.text)
-        };
-        let mut base = 0usize;
-        let mut code_rows: Vec<AnyElement> = Vec::new();
-        for (ix, chunk) in self
-            .item
-            .excerpt
-            .split_inclusive('\n')
-            .take(MAX_TIP_LINES)
-            .enumerate()
-        {
-            let raw_line = chunk.trim_end_matches(['\r', '\n']);
-            let is_diff_added = self.item.kind == CitationKind::Diff
-                && raw_line.starts_with('+')
-                && !raw_line.starts_with("+++");
-            let is_diff_removed = self.item.kind == CitationKind::Diff
-                && raw_line.starts_with('-')
-                && !raw_line.starts_with("---");
-            let line_color = if is_diff_added {
-                c(t.success)
-            } else if is_diff_removed {
-                c(t.danger)
-            } else {
-                plain_fg
-            };
-
-            let (display_line, clip_bytes) = match raw_line.char_indices().nth(95) {
-                Some((idx, _)) => (format!("{}…", &raw_line[..idx]), idx),
-                None => (raw_line.to_string(), raw_line.len()),
-            };
-
-            let highlights = if has_lang && !is_diff_added && !is_diff_removed {
-                crate::code_block::line_highlights(
-                    raw_line.len(),
-                    base,
-                    &self.spans,
-                    &self.syntax,
-                    false,
-                    c(t.text_faint),
-                )
-                .into_iter()
-                .filter_map(|(r, style)| {
-                    if r.start >= clip_bytes {
-                        return None;
-                    }
-                    let end = r.end.min(clip_bytes);
-                    (r.start < end).then_some((r.start..end, style))
-                })
-                .collect()
-            } else {
-                Vec::new()
-            };
-
-            let code_el: AnyElement = if highlights.is_empty() {
-                div().child(display_line).into_any_element()
-            } else {
-                gpui::StyledText::new(display_line)
-                    .with_highlights(highlights)
-                    .into_any_element()
-            };
-
-            code_rows.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(zpx(8.))
-                    .when_some(start_line, |d, start| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .min_w(zpx(28.))
-                                .text_right()
-                                .font_family(MONO)
-                                .text_size(zpx(10.5))
-                                .text_color(c(t.text_faint))
-                                .child(format!("{}", start + ix as u32)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .font_family(MONO)
-                            .text_size(zpx(11.5))
-                            .line_height(zpx(16.))
-                            .text_color(line_color)
-                            .child(code_el),
-                    )
-                    .into_any_element(),
-            );
-            base += chunk.len();
-        }
-
-        let hint = match self.item.kind {
-            CitationKind::File => "Click to open in Files panel",
-            CitationKind::Diff => "Click to view diff in Changes",
-            CitationKind::Command => "Click to open full output",
-            CitationKind::Url => "Click to open source URL",
-        };
-
-        div()
-            .relative()
-            .top(zpx(dy))
-            .opacity(opacity)
-            .min_w(zpx(240.))
-            .max_w(zpx(460.))
-            .rounded(RADIUS_LG)
-            .border_1()
-            .border_color(c(t.border))
-            .bg(c(t.floating))
-            .floating_surface(t)
-            .overflow_hidden()
-            .child(
-                div()
-                    .px(zpx(10.))
-                    .py(zpx(7.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(zpx(6.))
-                    .border_b_1()
-                    .border_color(c(t.border).opacity(0.65))
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(zpx(5.))
-                            .py(px(1.))
-                            .rounded(RADIUS_SM)
-                            .border_1()
-                            .border_color(c(t.border).opacity(0.7))
-                            .bg(c(t.surface))
-                            .font_family(MONO)
-                            .text_size(zpx(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child(format!("[{}]", self.item.id)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(c(t.text_muted))
-                            .child(icon.el(zpx(12.))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(MONO)
-                            .text_size(zpx(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(t.text))
-                            .child(self.item.location_text()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(zpx(10.5))
-                            .text_color(c(t.text_faint))
-                            .child(self.item.kind.label()),
-                    ),
-            )
-            .when(!code_rows.is_empty(), |d| {
-                d.child(
-                    div()
-                        .bg(c(t.code))
-                        .px(zpx(10.))
-                        .py(zpx(7.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .children(code_rows)
-                        .when(total_lines > MAX_TIP_LINES, |d| {
-                            d.child(
-                                div()
-                                    .pt(px(3.))
-                                    .text_size(zpx(10.5))
-                                    .text_color(c(t.text_faint))
-                                    .child(format!(
-                                        "+{} more lines — click to open",
-                                        total_lines - MAX_TIP_LINES
-                                    )),
-                            )
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .px(zpx(10.))
-                    .py(zpx(5.))
-                    .border_t_1()
-                    .border_color(c(t.border).opacity(0.55))
-                    .t_caption()
-                    .text_color(c(t.text_faint))
-                    .child(hint),
-            )
-    }
-}
-
-/// Tactile inline `[1]` badge placed in prose; hovering previews exact source lines,
-/// and clicking opens the file/diff/output/URL directly.
-fn citation_badge(
-    id_key: &str,
-    cite: &crate::citations::CitationItem,
-    t: Tokens,
-    syntax: SyntaxPaintMap,
-    on_action: OnRowAction,
-) -> gpui::Stateful<gpui::Div> {
-    let tip_item = cite.clone();
-    let cite_id = cite.id;
-    let click_action = citation_open_action(cite);
-    marker_chip(
-        ElementId::Name(format!("cite-badge-{id_key}").into()),
-        format!("[{cite_id}]"),
-        t,
-    )
-    .when(click_action.is_some(), |d| {
-        d.cursor_pointer()
-            .hover(|s| s.text_color(c(t.text)).border_color(c(t.border)))
-            .hover_fade(c(t.selected), None)
-            .active(|s| s.opacity(0.82))
-    })
-        .tooltip_show_delay(
-            crate::view::tooltip::delay().min(std::time::Duration::from_millis(180)),
-        )
-        .tooltip(move |_, cx| {
-            let item = tip_item.clone();
-            cx.new(move |_| {
-                CitationTip::new(item, t, syntax, crate::view::tooltip::Entrance::new())
-            })
-            .into()
-        })
-        .when_some(click_action, |d, action| {
-            d.on_click(move |_, _, cx| {
-                on_action(action.clone(), cx);
-            })
-        })
-}
-
 struct FileTip {
     path: String,
     tokens: Tokens,
@@ -9081,25 +8263,21 @@ fn bot_mention_ranges<'a>(
 
 /// `@Name` after `https://x/` is a path segment, not an address.
 fn mention_inside_url(text: &str, at: usize) -> bool {
-    let token_start = text[..at]
-        .rfind(char::is_whitespace)
-        .map_or(0, |ix| ix + 1);
+    let token_start = text[..at].rfind(char::is_whitespace).map_or(0, |ix| ix + 1);
     text[token_start..at].contains("://")
 }
 
-/// Whether a paragraph needs the chip layout (links, file paths, inline
-/// citations, or bot mentions). Path-like tokens inside a multi-word code span
-/// do not count: inline code stays one text run unless the whole span is a
-/// file path.
+/// Whether a paragraph needs the chip layout (links, file paths, or bot
+/// mentions). Path-like tokens inside a multi-word code span do not count:
+/// inline code stays one text run unless the whole span is a file path.
 #[cfg(test)]
 fn needs_inline_chips(text: &str, spans: &[InlineSpan]) -> bool {
-    needs_inline_chips_with(text, spans, &[], &[])
+    needs_inline_chips_with(text, spans, &[])
 }
 
 fn needs_inline_chips_with(
     text: &str,
     spans: &[InlineSpan],
-    cite_ids: &[usize],
     mentions: &[(Range<usize>, &Bot)],
 ) -> bool {
     if !mentions.is_empty() {
@@ -9114,19 +8292,13 @@ fn needs_inline_chips_with(
     {
         return true;
     }
-    let has_cites = |s: &str| {
-        !cite_ids.is_empty()
-            && s.contains('[')
-            && !crate::citations::find_citation_badges(s, cite_ids).is_empty()
-    };
     let mut cursor = 0;
     for span in spans {
         if span.range.start > cursor {
             let plain = &text[cursor..span.range.start];
-            if has_cites(plain)
-                || plain
-                    .split_whitespace()
-                    .any(|w| looks_like_file_path(w, false).is_some())
+            if plain
+                .split_whitespace()
+                .any(|w| looks_like_file_path(w, false).is_some())
             {
                 return true;
             }
@@ -9135,10 +8307,9 @@ fn needs_inline_chips_with(
     }
     if cursor < text.len() {
         let plain = &text[cursor..];
-        if has_cites(plain)
-            || plain
-                .split_whitespace()
-                .any(|w| looks_like_file_path(w, false).is_some())
+        if plain
+            .split_whitespace()
+            .any(|w| looks_like_file_path(w, false).is_some())
         {
             return true;
         }
@@ -9210,7 +8381,9 @@ fn inline_chip_max_w(rc: &RowContext) -> gpui::Pixels {
         .bubble_max_w
         .map(|w| (w - CHIP_CHROME).max(120.))
         .unwrap_or(from_prose);
-    px(from_bubble.min(from_prose).min(HARD_CAP * crate::style::zoom()))
+    px(from_bubble
+        .min(from_prose)
+        .min(HARD_CAP * crate::style::zoom()))
 }
 
 /// Inline code matches the sentence: mono, normal weight, no brighter than
@@ -9287,11 +8460,9 @@ fn inline_text(
 ) -> AnyElement {
     let t = rc.tokens;
     let chip_max = inline_chip_max_w(rc);
-    let cite_ctx = rc.current_citations.as_ref();
-    let cite_ids: Vec<usize> = cite_ctx.map(|(_, c)| c.ids()).unwrap_or_default();
     let mentions = bot_mention_ranges(text, spans, &rc.mention_bots);
 
-    if !needs_inline_chips_with(text, spans, &cite_ids, &mentions) {
+    if !needs_inline_chips_with(text, spans, &mentions) {
         let key = format!("sel-{id}");
         if spans.is_empty() {
             return selectable(
@@ -9336,16 +8507,21 @@ fn inline_text(
 
     // Split the styled slices again at bot mentions, so each `@Name` paints
     // as one chip and the words around it keep their markdown styling.
-    let mut pieces: Vec<(Range<usize>, crate::markdown::InlineStyle, Option<String>, Option<&Bot>)> =
-        Vec::new();
+    let mut pieces: Vec<(
+        Range<usize>,
+        crate::markdown::InlineStyle,
+        Option<String>,
+        Option<&Bot>,
+    )> = Vec::new();
     for (range, style, link) in slices {
         if range.start >= range.end {
             continue;
         }
         let mut cursor = range.start;
-        for (mention, bot) in mentions.iter().filter(|(mention, _)| {
-            mention.start >= range.start && mention.end <= range.end
-        }) {
+        for (mention, bot) in mentions
+            .iter()
+            .filter(|(mention, _)| mention.start >= range.start && mention.end <= range.end)
+        {
             if mention.start > cursor {
                 pieces.push((cursor..mention.start, style, link.clone(), None));
             }
@@ -9438,7 +8614,8 @@ fn inline_text(
                 // 14px body. No fill: a background paints a line-tall slab.
                 let mut first_in_code = true;
                 for code_word in slice_str.split_whitespace() {
-                    let pull = first_in_code && hug_next && !slice_str.starts_with(char::is_whitespace);
+                    let pull =
+                        first_in_code && hug_next && !slice_str.starts_with(char::is_whitespace);
                     first_in_code = false;
                     elements.push(
                         div()
@@ -9458,143 +8635,90 @@ fn inline_text(
                 continue;
             }
 
-            let push_plain_word =
-                |word_str: &str,
-                 elements: &mut Vec<AnyElement>,
-                 item_ix: &mut usize,
-                 hug_next: &mut bool,
-                 prev_is_marker: &mut bool| {
-                    let mut word: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(word_str);
-                    if *hug_next {
-                        if let Some((punct, rest)) = leading_punctuation(&word) {
-                            let pull = if *prev_is_marker { MARKER_PUNCT_PULL } else { 0. };
-                            attach_punctuation(elements, punct, pull, t, &runs);
-                            *prev_is_marker = false;
-                            if rest.is_empty() {
-                                *hug_next = false;
-                                return;
-                            }
-                            word = std::borrow::Cow::Owned(rest.to_string());
+            let push_plain_word = |word_str: &str,
+                                   elements: &mut Vec<AnyElement>,
+                                   item_ix: &mut usize,
+                                   hug_next: &mut bool,
+                                   prev_is_marker: &mut bool| {
+                let mut word: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(word_str);
+                if *hug_next {
+                    if let Some((punct, rest)) = leading_punctuation(&word) {
+                        let pull = if *prev_is_marker {
+                            MARKER_PUNCT_PULL
+                        } else {
+                            0.
+                        };
+                        attach_punctuation(elements, punct, pull, t, &runs);
+                        *prev_is_marker = false;
+                        if rest.is_empty() {
+                            *hug_next = false;
+                            return;
                         }
+                        word = std::borrow::Cow::Owned(rest.to_string());
                     }
-                    let is_bullet =
-                        word == "·" || word == "•" || word == "◦" || word == "▪";
-                    let is_punct = word == ","
-                        || word == "."
-                        || word == ":"
-                        || word == ";"
-                        || word == "!"
-                        || word == "?"
-                        || word == ")";
-                    let (trimmed_word, trailing_punct) = split_trailing_punct(&word);
-                    if let Some(file_path) = looks_like_file_path(trimmed_word, false) {
-                        elements.push(
-                            file_inline_chip(
-                                &format!("{id}-{item_ix}"),
-                                &file_path,
-                                t,
-                                chip_max,
-                                rc.on_action.clone(),
-                                &runs,
-                            )
-                            .into_any_element(),
-                        );
-                        *item_ix += 1;
-                        if !trailing_punct.is_empty() {
-                            attach_punctuation(elements, trailing_punct, 0., t, &runs);
-                        }
-                    } else if is_bullet {
-                        elements.push(
-                            div()
-                                .flex_none()
-                                .px(zpx(1.))
-                                .text_color(c(t.text_faint))
-                                .child(flow_text(word.into_owned(), true, &runs))
-                                .into_any_element(),
-                        );
-                        *item_ix += 1;
-                    } else {
-                        let el = div()
-                            .flex_none()
-                            .when(is_punct, |d| d.ml(zpx(-4.)))
-                            .when(style.bold, |d| {
-                                d.font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(c(t.text))
-                            })
-                            .when(!style.bold, |d| d.text_color(c(t.text).opacity(0.88)))
-                            .when(style.italic, |d| d.italic())
-                            .when(style.strike, |d| d.line_through())
-                            .child(flow_text(word.into_owned(), !is_punct, &runs));
-                        elements.push(el.into_any_element());
-                        *item_ix += 1;
-                    }
-                    *hug_next = false;
-                    *prev_is_marker = false;
-                };
-
-            if cite_ids.is_empty() || !slice_str.contains('[') {
-                for word_str in slice_str.split_whitespace() {
-                    push_plain_word(
-                        word_str,
-                        &mut elements,
-                        &mut item_ix,
-                        &mut hug_next,
-                        &mut prev_is_marker,
+                }
+                let is_bullet = word == "·" || word == "•" || word == "◦" || word == "▪";
+                let is_punct = word == ","
+                    || word == "."
+                    || word == ":"
+                    || word == ";"
+                    || word == "!"
+                    || word == "?"
+                    || word == ")";
+                let (trimmed_word, trailing_punct) = split_trailing_punct(&word);
+                if let Some(file_path) = looks_like_file_path(trimmed_word, false) {
+                    elements.push(
+                        file_inline_chip(
+                            &format!("{id}-{item_ix}"),
+                            &file_path,
+                            t,
+                            chip_max,
+                            rc.on_action.clone(),
+                            &runs,
+                        )
+                        .into_any_element(),
                     );
-                }
-            } else {
-                let layout = citation_layout(slice_str, &cite_ids);
-                for piece in layout {
-                    match piece {
-                        CitationLayoutItem::Badge { id: cite_id, punct } => {
-                            if let Some((_, cites)) = cite_ctx
-                                && let Some(cite) = cites.get(cite_id)
-                            {
-                                let badge = citation_badge(
-                                    &format!("{id}-{item_ix}"),
-                                    cite,
-                                    t,
-                                    rc.syntax,
-                                    rc.on_action.clone(),
-                                );
-                                elements.push(badge.into_any_element());
-                                item_ix += 1;
-                                if !punct.is_empty() {
-                                    attach_punctuation(
-                                        &mut elements,
-                                        &punct,
-                                        MARKER_PUNCT_PULL,
-                                        t,
-                                        &runs,
-                                    );
-                                }
-                            } else {
-                                let mut word = format!("[{cite_id}]");
-                                word.push_str(&punct);
-                                elements.push(
-                                    div()
-                                        .flex_none()
-                                        .when(hug_next, |d| d.ml(zpx(-4.)))
-                                        .text_color(c(t.text).opacity(0.88))
-                                        .child(flow_text(word, !hug_next, &runs))
-                                        .into_any_element(),
-                                );
-                                item_ix += 1;
-                            }
-                            hug_next = false;
-                            prev_is_marker = false;
-                        }
-                        CitationLayoutItem::Word(word) => {
-                            push_plain_word(
-                                &word,
-                                &mut elements,
-                                &mut item_ix,
-                                &mut hug_next,
-                                &mut prev_is_marker,
-                            );
-                        }
+                    *item_ix += 1;
+                    if !trailing_punct.is_empty() {
+                        attach_punctuation(elements, trailing_punct, 0., t, &runs);
                     }
+                } else if is_bullet {
+                    elements.push(
+                        div()
+                            .flex_none()
+                            .px(zpx(1.))
+                            .text_color(c(t.text_faint))
+                            .child(flow_text(word.into_owned(), true, &runs))
+                            .into_any_element(),
+                    );
+                    *item_ix += 1;
+                } else {
+                    let el = div()
+                        .flex_none()
+                        .when(is_punct, |d| d.ml(zpx(-4.)))
+                        .when(style.bold, |d| {
+                            d.font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                        })
+                        .when(!style.bold, |d| d.text_color(c(t.text).opacity(0.88)))
+                        .when(style.italic, |d| d.italic())
+                        .when(style.strike, |d| d.line_through())
+                        .child(flow_text(word.into_owned(), !is_punct, &runs));
+                    elements.push(el.into_any_element());
+                    *item_ix += 1;
                 }
+                *hug_next = false;
+                *prev_is_marker = false;
+            };
+
+            for word_str in slice_str.split_whitespace() {
+                push_plain_word(
+                    word_str,
+                    &mut elements,
+                    &mut item_ix,
+                    &mut hug_next,
+                    &mut prev_is_marker,
+                );
             }
             hug_next = !slice_str.is_empty() && !slice_str.ends_with(char::is_whitespace);
         }
@@ -9918,18 +9042,15 @@ impl gpui::Element for SelectableFlow {
         let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
         let (handle, copy_buf) = {
-            let state = window.use_keyed_state(
-                ElementId::Name(self.key.clone()),
-                cx,
-                |window, cx| {
+            let state =
+                window.use_keyed_state(ElementId::Name(self.key.clone()), cx, |window, cx| {
                     let handle = gpui_base::TextSelectionHandle::new("", cx);
                     let copy_buf = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
                     let buf = copy_buf.clone();
                     handle.copy_with(move |_| buf.borrow().clone(), cx);
                     let sub = handle.refresh_window_on_change(window, cx);
                     (handle, copy_buf, sub)
-                },
-            );
+                });
             let st = state.read(cx);
             (st.0.clone(), st.1.clone())
         };
@@ -10697,7 +9818,7 @@ mod tests {
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].0, 16..24);
         assert_eq!(&text[mentions[0].0.clone()], "@Scalpel");
-        assert!(needs_inline_chips_with(text, &spans, &[], &mentions));
+        assert!(needs_inline_chips_with(text, &spans, &mentions));
 
         assert!(bot_mention_ranges("`@Scalpel`", &spans[..1], &bots).is_empty());
         assert!(bot_mention_ranges("see https://x.com/@Scalpel", &[], &bots).is_empty());
@@ -10712,8 +9833,18 @@ mod tests {
     #[test]
     fn a_bot_message_draws_one_header_across_trace_and_answer_rows() {
         assert!(bot_head_for(None, None, "m1", "assistant"));
-        assert!(!bot_head_for(Some("m1"), Some("assistant"), "m1", "assistant"));
-        assert!(bot_head_for(Some("m0"), Some("assistant"), "m1", "assistant"));
+        assert!(!bot_head_for(
+            Some("m1"),
+            Some("assistant"),
+            "m1",
+            "assistant"
+        ));
+        assert!(bot_head_for(
+            Some("m0"),
+            Some("assistant"),
+            "m1",
+            "assistant"
+        ));
         assert!(bot_head_for(Some("m1"), Some("user"), "m1", "assistant"));
     }
 
@@ -10739,26 +9870,61 @@ mod tests {
         };
 
         // Shared chat (`has_bot_theme = false`) with a tagged bot message (`is_bot_msg = true`):
-        assert!(is_hidden_bot_trace_parts("assistant", &summary, false, true));
-        assert!(is_hidden_bot_trace_parts("assistant", &reasoning, false, true));
-        assert!(is_hidden_bot_trace_parts("assistant", &interim_reasoning, false, true));
+        assert!(is_hidden_bot_trace_parts(
+            "assistant",
+            &summary,
+            false,
+            true
+        ));
+        assert!(is_hidden_bot_trace_parts(
+            "assistant",
+            &reasoning,
+            false,
+            true
+        ));
+        assert!(is_hidden_bot_trace_parts(
+            "assistant",
+            &interim_reasoning,
+            false,
+            true
+        ));
         assert!(!is_hidden_bot_trace_parts("assistant", &reply, false, true));
         assert!(!is_hidden_bot_trace_parts("user", &summary, false, true));
 
         // Main agent turn in the same shared chat (`is_bot_msg = false`) keeps its traces visible:
-        assert!(!is_hidden_bot_trace_parts("assistant", &summary, false, false));
-        assert!(!is_hidden_bot_trace_parts("assistant", &reasoning, false, false));
+        assert!(!is_hidden_bot_trace_parts(
+            "assistant",
+            &summary,
+            false,
+            false
+        ));
+        assert!(!is_hidden_bot_trace_parts(
+            "assistant",
+            &reasoning,
+            false,
+            false
+        ));
     }
 
     #[test]
     fn resume_failure_row_identifies_error_with_actions() {
-        let item = TranscriptRowItem::new("err1", "error", para("err1#0", "⚠ Couldn't resume this session"));
+        let item = TranscriptRowItem::new(
+            "err1",
+            "error",
+            para("err1#0", "⚠ Couldn't resume this session"),
+        );
         assert_eq!(item.role, "error");
-        let is_resume_error = item.role == "error" && match &item.block {
-            TranscriptBlock::Paragraph { content, .. } => content.contains("Couldn't resume this session"),
-            _ => false,
-        };
-        assert!(is_resume_error, "resume error must be detected for custom card rendering");
+        let is_resume_error = item.role == "error"
+            && match &item.block {
+                TranscriptBlock::Paragraph { content, .. } => {
+                    content.contains("Couldn't resume this session")
+                }
+                _ => false,
+            };
+        assert!(
+            is_resume_error,
+            "resume error must be detected for custom card rendering"
+        );
     }
 
     #[test]
@@ -11125,67 +10291,21 @@ mod tests {
     }
 
     #[test]
-    fn citation_height_memo_keeps_open_and_closed_apart() {
-        use crate::citations::{CitationItem, CitationKind, Citations};
-        let item = |id: usize, path: &str| CitationItem {
-            id,
-            kind: CitationKind::File,
-            label: path.into(),
-            excerpt: "x".into(),
-            path: Some(path.into()),
-            lines: Some((1, 4)),
-            url: None,
-            command: None,
-        };
-        let citations = Citations {
-            items: vec![item(1, "a.rs"), item(2, "b.rs")],
-        };
-        let collapsed = TranscriptBlock::Citations {
-            id: "m#ui-c".into(),
-            citations: citations.clone(),
-            expanded: false,
-        };
-        let open = TranscriptBlock::Citations {
-            id: "m#ui-c".into(),
-            citations,
-            expanded: true,
-        };
-        assert_ne!(collapsed.content_len(), open.content_len());
-        let mut transcript = TranscriptState::new(false);
+    fn tall_mermaid_preview_has_no_footer_height() {
+        let mut source = String::from("sequenceDiagram\nparticipant A\nparticipant B\n");
+        for step in 0..40 {
+            source.push_str(&format!("A->>B: Step {step}\n"));
+        }
         let width = px(600.);
-        let closed_h = transcript.compute_block_height(&collapsed, width);
-        let open_h = transcript.compute_block_height(&open, width);
-        assert!(open_h > closed_h);
+        let col = f32::from(width) - 2.;
+        let layout = crate::mermaid::maybe_swap_direction(&source, col);
+        let size = crate::mermaid::size(&layout).unwrap();
+        let max_h = crate::mermaid::MAX_INLINE_H;
+        assert!(size.1 * crate::mermaid::inline_scale(size, col) > max_h);
         assert_eq!(
-            transcript
-                .height_memo
-                .get("m#ui-c", collapsed.content_len(), width),
-            Some(closed_h)
+            diagram_height(&Some("mermaid".into()), &source, true, width),
+            Some(px(36. + max_h + crate::mermaid::PAD * 2.))
         );
-        assert_eq!(
-            transcript
-                .height_memo
-                .get("m#ui-c", open.content_len(), width),
-            Some(open_h)
-        );
-        // A second read of the closed key must not pick up the open height.
-        assert_eq!(transcript.compute_block_height(&collapsed, width), closed_h);
-    }
-
-    #[test]
-    fn sources_fold_eases_out_and_cuts_when_reduced() {
-        let ms = |n| std::time::Duration::from_millis(n);
-        assert_eq!(sources_fold_shown(true, ms(0), false), 0.);
-        assert_eq!(sources_fold_shown(false, ms(0), false), 1.);
-        assert_eq!(sources_fold_shown(true, SOURCES_FOLD, false), 1.);
-        assert_eq!(sources_fold_shown(false, SOURCES_FOLD, false), 0.);
-        let mid = sources_fold_shown(true, ms(100), false);
-        assert!(
-            mid > 0.8 && mid < 1.,
-            "drawer curve is most of the way by halfway: {mid}"
-        );
-        assert_eq!(sources_fold_shown(true, ms(0), true), 1.);
-        assert_eq!(sources_fold_shown(false, ms(40), true), 0.);
     }
 
     #[test]
@@ -11255,7 +10375,11 @@ mod tests {
     fn narration_folding_behind_the_step_line_leaves_at_once() {
         let mut transcript = live_transcript();
         transcript.animate_new = true;
-        transcript.upsert_message("a", "assistant", vec![para("a#0", "I'll look up the news.")]);
+        transcript.upsert_message(
+            "a",
+            "assistant",
+            vec![para("a#0", "I'll look up the news.")],
+        );
         let summary = TranscriptBlock::TurnSummary {
             id: "a#worked".into(),
             label: "Searching".into(),
@@ -11272,17 +10396,29 @@ mod tests {
     fn narration_already_exiting_is_removed_when_the_trace_appears() {
         let mut transcript = live_transcript();
         transcript.animate_new = true;
-        transcript.upsert_message("a", "assistant", vec![para("a#0", "I'll look up the news.")]);
+        transcript.upsert_message(
+            "a",
+            "assistant",
+            vec![para("a#0", "I'll look up the news.")],
+        );
         transcript.upsert_message("a", "assistant", vec![]);
         assert!(transcript.items[0].leaving.is_some());
-        transcript.upsert_message("a", "assistant", vec![TranscriptBlock::TurnSummary {
-            id: "a#worked".into(),
-            label: "Searching".into(),
-            failed: false,
-            expanded: false,
-            live: true,
-        }]);
-        assert_eq!(transcript.items.len(), 1, "even an existing exit ghost must not paint");
+        transcript.upsert_message(
+            "a",
+            "assistant",
+            vec![TranscriptBlock::TurnSummary {
+                id: "a#worked".into(),
+                label: "Searching".into(),
+                failed: false,
+                expanded: false,
+                live: true,
+            }],
+        );
+        assert_eq!(
+            transcript.items.len(),
+            1,
+            "even an existing exit ghost must not paint"
+        );
         assert_eq!(transcript.items[0].row_id(), "a#worked");
     }
 
@@ -11580,10 +10716,7 @@ mod tests {
         let text = "See main.go for details.";
         let start = text.find("main.go").unwrap();
         let end = start + "main.go".len();
-        assert!(needs_inline_chips(
-            text,
-            &[code_span(text, start, end)],
-        ));
+        assert!(needs_inline_chips(text, &[code_span(text, start, end)],));
         assert!(needs_inline_chips("Open src/main.go please.", &[]));
         assert!(!needs_inline_chips("No paths here.", &[]));
         let linked = InlineSpan {
@@ -11606,49 +10739,6 @@ mod tests {
     }
 
     #[test]
-    fn citation_layout_keeps_trailing_punct_on_the_badge() {
-        use CitationLayoutItem::{Badge, Word};
-        let items = citation_layout("changes [4]. X", &[4]);
-        assert_eq!(
-            items,
-            vec![
-                Word("changes".into()),
-                Badge {
-                    id: 4,
-                    punct: ".".into()
-                },
-                Word("X".into()),
-            ]
-        );
-        let Badge { punct, .. } = &items[1] else {
-            panic!("expected a badge");
-        };
-        assert!(!punct.contains(char::is_whitespace), "punct must have no whitespace, got {punct:?}");
-
-        // A space in the source still hangs the period on the badge.
-        assert_eq!(
-            citation_layout("changes [4] . X", &[4]),
-            vec![
-                Word("changes".into()),
-                Badge {
-                    id: 4,
-                    punct: ".".into()
-                },
-                Word("X".into()),
-            ]
-        );
-
-        // The source markdown keeps `[4].` as plain text, no injected space or link.
-        let blocks = crate::markdown::parse_markdown_blocks("m", "changes [4]. X");
-        let crate::markdown::TranscriptBlock::Paragraph { content, spans, .. } = &blocks[0]
-        else {
-            panic!("expected a paragraph");
-        };
-        assert_eq!(content, "changes [4]. X");
-        assert!(spans.iter().all(|s| s.link.is_none()));
-    }
-
-    #[test]
     fn leading_punctuation_peels_marks_even_after_a_space() {
         assert_eq!(leading_punctuation("."), Some((".", "")));
         assert_eq!(leading_punctuation(". X labels"), Some((".", " X labels")));
@@ -11661,8 +10751,8 @@ mod tests {
     #[test]
     fn prose_measure_matches_the_composer_at_default_zoom() {
         assert!((crate::style::zoom() - 1.0).abs() < 0.001);
-        let expected = f32::from(crate::style::TRANSCRIPT_MAX_WIDTH)
-            - crate::style::COLUMN_PAD * 2.;
+        let expected =
+            f32::from(crate::style::TRANSCRIPT_MAX_WIDTH) - crate::style::COLUMN_PAD * 2.;
         assert!((prose_max_w() - expected).abs() < 0.01);
         assert!((f32::from(crate::style::column_content_max()) - expected).abs() < 0.01);
     }
@@ -11718,7 +10808,8 @@ mod tests {
         // Reversing mid-flight starts from `mid_hi`, not the previous target (40)
         st.set_axis_target((0., 100., 20.), t1, false);
         assert!((st.prev_bounds.1 - mid_hi).abs() < 1e-4);
-        let (_, settled_hi, _, _, moving_after) = st.axis_at(t1 + Duration::from_millis(200), false);
+        let (_, settled_hi, _, _, moving_after) =
+            st.axis_at(t1 + Duration::from_millis(200), false);
         assert!(!moving_after && (settled_hi - 100.).abs() < 1e-4);
     }
 
@@ -11737,9 +10828,18 @@ mod tests {
             let spans = bar_group_spans(slot, &[a0, 1.0]);
             let c1 = spans[1].0 + spans[1].1 * 0.5;
             let w1 = spans[1].1;
-            assert!(c1 <= prev_center + 1e-5, "series 1 center moved backward at a0={a0}");
-            assert!((prev_center - c1) < 0.25, "unexpected jump in center at a0={a0}");
-            assert!(w1 >= prev_w - 1e-5, "series 1 width shrank unexpectedly at a0={a0}");
+            assert!(
+                c1 <= prev_center + 1e-5,
+                "series 1 center moved backward at a0={a0}"
+            );
+            assert!(
+                (prev_center - c1) < 0.25,
+                "unexpected jump in center at a0={a0}"
+            );
+            assert!(
+                w1 >= prev_w - 1e-5,
+                "series 1 width shrank unexpectedly at a0={a0}"
+            );
             prev_center = c1;
             prev_w = w1;
         }
@@ -11764,7 +10864,10 @@ mod tests {
 
         let p1 = t.user_points_rc();
         let p2 = t.user_points_rc();
-        assert!(std::rc::Rc::ptr_eq(&p1, &p2), "user_points_rc should share the cached Rc");
+        assert!(
+            std::rc::Rc::ptr_eq(&p1, &p2),
+            "user_points_rc should share the cached Rc"
+        );
         assert_eq!(p1.len(), 1);
         assert!(!t.has_live_turn_summary());
 
@@ -11844,4 +10947,3 @@ fn fence_props(
     props.runnable = runnable;
     props
 }
-

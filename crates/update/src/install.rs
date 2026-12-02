@@ -66,7 +66,8 @@ pub fn install(staged: &Path, live: &Path, daemon: Option<Daemon<'_>>) -> Result
             return Err(UpdateError::new(msg::BAD_APP_SIGNATURE, e));
         }
         let _ = std::fs::remove_dir_all(&prev);
-        std::fs::rename(live, &prev).map_err(|e| UpdateError::new(msg::REDOWNLOAD, e.to_string()))?;
+        std::fs::rename(live, &prev)
+            .map_err(|e| UpdateError::new(msg::REDOWNLOAD, e.to_string()))?;
         if let Err(e) = std::fs::rename(&next, live) {
             let _ = std::fs::rename(&prev, live);
             return Err(UpdateError::new(msg::REDOWNLOAD, e.to_string()));
@@ -91,7 +92,11 @@ pub fn install(staged: &Path, live: &Path, daemon: Option<Daemon<'_>>) -> Result
     }
     let exe = live.join("Contents/MacOS/keel");
     let kickstarted = daemon.is_some_and(|d| kickstart_if_ours(d, &exe));
-    Ok(Installed { app: live.to_path_buf(), previous, kickstarted })
+    Ok(Installed {
+        app: live.to_path_buf(),
+        previous,
+        kickstarted,
+    })
 }
 
 /// `launchctl kickstart -k` when the plist runs `exe` and the job is loaded.
@@ -197,9 +202,18 @@ mod tests {
 
     #[test]
     fn program_argument_compare() {
-        assert!(daemon_runs(PLIST, Path::new("/Applications/Keel.app/Contents/MacOS/keel")));
-        assert!(!daemon_runs(PLIST, Path::new("/Users/me/Codes/keel/target/release/keel")));
-        assert!(!daemon_runs("<plist/>", Path::new("/Applications/Keel.app/Contents/MacOS/keel")));
+        assert!(daemon_runs(
+            PLIST,
+            Path::new("/Applications/Keel.app/Contents/MacOS/keel")
+        ));
+        assert!(!daemon_runs(
+            PLIST,
+            Path::new("/Users/me/Codes/keel/target/release/keel")
+        ));
+        assert!(!daemon_runs(
+            "<plist/>",
+            Path::new("/Applications/Keel.app/Contents/MacOS/keel")
+        ));
         let empty = "<key>ProgramArguments</key><array></array><string>/x</string>";
         assert!(!daemon_runs(empty, Path::new("/x")));
     }

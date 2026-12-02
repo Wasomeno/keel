@@ -262,7 +262,10 @@ fn format_handle(handle: &str) -> String {
     }
 }
 
-fn assign_collections(rows: &mut [SkillRow], lock: &std::collections::HashMap<String, SkillLockMeta>) {
+fn assign_collections(
+    rows: &mut [SkillRow],
+    lock: &std::collections::HashMap<String, SkillLockMeta>,
+) {
     for row in rows.iter_mut() {
         let Some(folder) = Path::new(&row.path).file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -1409,7 +1412,10 @@ mod tests {
         let user_only = list_skills_at(None, &agent, &home).unwrap();
         assert_eq!(user_only.len(), 1);
         assert_eq!(
-            (user_only[0].description.as_str(), user_only[0].scope.as_str()),
+            (
+                user_only[0].description.as_str(),
+                user_only[0].scope.as_str()
+            ),
             ("User copy", "user")
         );
         let _ = fs::remove_dir_all(&root);
@@ -1592,13 +1598,7 @@ mod tests {
         assert_eq!(col("principle-a"), "principle");
         assert_eq!(col("solo"), "");
 
-        let author = |name: &str| {
-            got.iter()
-                .find(|s| s.name == name)
-                .unwrap()
-                .author
-                .as_str()
-        };
+        let author = |name: &str| got.iter().find(|s| s.name == name).unwrap().author.as_str();
         assert_eq!(author("animate"), "Emil Kowalski");
         assert_eq!(author("emil-design-eng"), "Emil Kowalski");
         assert_eq!(author("design-taste-frontend"), "Leonxlnx");

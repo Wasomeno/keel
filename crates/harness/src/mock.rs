@@ -178,7 +178,11 @@ impl MockHarness {
     }
 
     pub fn active_process(&self, chat_id: &str) -> Option<MockProcessInfo> {
-        self.processes.lock().expect("processes").get(chat_id).cloned()
+        self.processes
+            .lock()
+            .expect("processes")
+            .get(chat_id)
+            .cloned()
     }
 
     pub fn simulate_crash(&self, chat_id: &str) {
@@ -347,13 +351,15 @@ impl Harness for MockHarness {
                 Mode::Echo => Box::pin(echo_stream(controls.inbound, observed)),
                 Mode::Silent => Box::pin(silent_stream(controls.inbound, observed)),
                 Mode::Script => {
-                    let bot_steps = spec
-                        .bot
-                        .as_ref()
-                        .and_then(|bot| self.bot_steps.lock().expect("bot steps").get(&bot.id).cloned());
-                    let steps = bot_steps.unwrap_or_else(|| {
-                        self.steps.lock().expect("steps").clone()
+                    let bot_steps = spec.bot.as_ref().and_then(|bot| {
+                        self.bot_steps
+                            .lock()
+                            .expect("bot steps")
+                            .get(&bot.id)
+                            .cloned()
                     });
+                    let steps =
+                        bot_steps.unwrap_or_else(|| self.steps.lock().expect("steps").clone());
                     Box::pin(script_stream(steps, controls.inbound, observed, plan_mode))
                 }
             };
@@ -481,6 +487,7 @@ mod tests {
             resume: None,
             initial_text: "hi".to_string(),
             chat_context: None,
+            sidechat_context: None,
             available_bots: None,
             attachments: Vec::new(),
             report_session: None,
@@ -612,7 +619,8 @@ mod tests {
             "web_search",
             "browser_snapshot",
         ];
-        let harness = MockHarness::script(names.iter().map(|n| Step::Tool((*n).to_string())).collect());
+        let harness =
+            MockHarness::script(names.iter().map(|n| Step::Tool((*n).to_string())).collect());
         let mut spec = spec();
         spec.plan_mode = true;
         spec.permission = keel_proto::PermissionMode::FullAccess;
@@ -626,9 +634,7 @@ mod tests {
         while let Some(item) = stream.next().await {
             match item.expect("ok") {
                 AgentEvent::ToolFinished {
-                    summary,
-                    is_error,
-                    ..
+                    summary, is_error, ..
                 } => {
                     if is_error {
                         denied.push(summary);
@@ -670,7 +676,10 @@ mod tests {
         let mut s1 = spec();
         s1.chat_id = Some("chat-test-1".to_string());
         let (_tx1, rx1) = tokio::sync::mpsc::unbounded_channel();
-        let _stream1 = harness.run(s1, RunControls { inbound: rx1 }).await.expect("run 1");
+        let _stream1 = harness
+            .run(s1, RunControls { inbound: rx1 })
+            .await
+            .expect("run 1");
 
         assert_eq!(harness.process_spawns(), 1);
         let proc1 = harness.active_process("chat-test-1").expect("proc 1");
@@ -680,12 +689,18 @@ mod tests {
         let mut s2 = spec();
         s2.chat_id = Some("chat-test-1".to_string());
         let (_tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
-        let _stream2 = harness.run(s2, RunControls { inbound: rx2 }).await.expect("run 2");
+        let _stream2 = harness
+            .run(s2, RunControls { inbound: rx2 })
+            .await
+            .expect("run 2");
 
         assert_eq!(harness.process_spawns(), 1, "should reuse same process");
         let proc2 = harness.active_process("chat-test-1").expect("proc 2");
         assert_eq!(proc2.process_id, 1, "process id should be unchanged");
-        assert_eq!(proc2.session_id, session_id_1, "session id should be unchanged");
+        assert_eq!(
+            proc2.session_id, session_id_1,
+            "session id should be unchanged"
+        );
     }
 
     #[tokio::test]
@@ -694,7 +709,10 @@ mod tests {
         let mut s1 = spec();
         s1.chat_id = Some("chat-test-2".to_string());
         let (_tx1, rx1) = tokio::sync::mpsc::unbounded_channel();
-        let _stream1 = harness.run(s1, RunControls { inbound: rx1 }).await.expect("run 1");
+        let _stream1 = harness
+            .run(s1, RunControls { inbound: rx1 })
+            .await
+            .expect("run 1");
 
         assert_eq!(harness.process_spawns(), 1);
         assert!(harness.active_process("chat-test-2").is_some());
@@ -706,9 +724,16 @@ mod tests {
         let mut s2 = spec();
         s2.chat_id = Some("chat-test-2".to_string());
         let (_tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
-        let _stream2 = harness.run(s2, RunControls { inbound: rx2 }).await.expect("run 2");
+        let _stream2 = harness
+            .run(s2, RunControls { inbound: rx2 })
+            .await
+            .expect("run 2");
 
-        assert_eq!(harness.process_spawns(), 2, "should spawn new process after eviction");
+        assert_eq!(
+            harness.process_spawns(),
+            2,
+            "should spawn new process after eviction"
+        );
         let proc2 = harness.active_process("chat-test-2").expect("proc 2");
         assert_eq!(proc2.process_id, 2);
     }
@@ -719,7 +744,10 @@ mod tests {
         let mut s1 = spec();
         s1.chat_id = Some("chat-test-3".to_string());
         let (_tx1, rx1) = tokio::sync::mpsc::unbounded_channel();
-        let _stream1 = harness.run(s1, RunControls { inbound: rx1 }).await.expect("run 1");
+        let _stream1 = harness
+            .run(s1, RunControls { inbound: rx1 })
+            .await
+            .expect("run 1");
 
         assert_eq!(harness.process_spawns(), 1);
         let proc1 = harness.active_process("chat-test-3").expect("proc 1");
@@ -734,12 +762,18 @@ mod tests {
         s2.chat_id = Some("chat-test-3".to_string());
         s2.resume = Some(crate::NativeSessionId(session_id_1.clone()));
         let (_tx2, rx2) = tokio::sync::mpsc::unbounded_channel();
-        let _stream2 = harness.run(s2, RunControls { inbound: rx2 }).await.expect("run 2");
+        let _stream2 = harness
+            .run(s2, RunControls { inbound: rx2 })
+            .await
+            .expect("run 2");
 
         assert_eq!(harness.process_spawns(), 2, "should respawn after crash");
         let proc2 = harness.active_process("chat-test-3").expect("proc 2");
         assert_eq!(proc2.process_id, 2);
-        assert_eq!(proc2.session_id, session_id_1, "should resume same session id");
+        assert_eq!(
+            proc2.session_id, session_id_1,
+            "should resume same session id"
+        );
         assert!(!proc2.crashed);
     }
 }

@@ -1,6 +1,5 @@
 //! The Keel window.
 
-mod gpui_tokio;
 pub mod approval;
 pub mod background;
 pub mod browser;
@@ -8,7 +7,6 @@ pub mod browser_trace;
 pub mod callout;
 pub mod chart;
 pub mod choices;
-pub mod citations;
 pub mod code_block;
 pub mod compare;
 pub mod composer;
@@ -20,6 +18,7 @@ pub mod file_changes;
 pub mod files;
 pub mod flow;
 pub mod frame_probe;
+mod gpui_tokio;
 pub mod hover_fade;
 pub mod icons;
 pub mod keys;
@@ -29,10 +28,10 @@ pub mod mermaid;
 pub mod mermaid_viewer;
 pub mod model_menu;
 pub mod motion;
-pub mod plan;
 pub mod mr;
 pub mod mr_card;
 pub mod notify;
+pub mod plan;
 pub mod platform_notify;
 pub mod runnable;
 pub mod state;
@@ -53,8 +52,8 @@ pub mod usage;
 pub mod view;
 
 use gpui::{
-    App, AppContext, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, point, px, size,
+    App, AppContext, BorrowAppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use gpui_platform::application;
 use keel_rpc::{RpcClient, ServerGuard};
@@ -64,7 +63,7 @@ pub use state::AppState;
 pub use view::KeelWindow;
 
 /// Launch the Keel window.
-/// `on_quit` runs once before the process exits (the engine flushes there).
+/// `on_quit` runs once before the process exits (the engine shuts down there).
 pub fn run(
     data_dir: PathBuf,
     guard: Option<ServerGuard>,
@@ -94,16 +93,18 @@ pub fn run(
                 "../assets/fonts/hero-title.ttf"
             ))]);
         style::load_mono(cx);
-        if let Some(on_quit) = on_quit.take() {
-            let mut on_quit = Some(on_quit);
-            cx.on_app_quit(move |_| {
-                if let Some(on_quit) = on_quit.take() {
-                    on_quit();
-                }
-                async {}
-            })
-            .detach();
-        }
+        cx.on_app_quit(move |cx| {
+            if let Some(on_quit) = on_quit.take() {
+                on_quit();
+            }
+            if cx.has_global::<GuardHolder>() {
+                cx.update_global::<GuardHolder, _>(|holder, _| {
+                    drop(holder.0.take());
+                });
+            }
+            async {}
+        })
+        .detach();
         // Closing the only window quits, so the quit hook runs.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -173,7 +174,7 @@ pub fn run(
         }
 
         if let Some(g) = guard.take() {
-            cx.set_global(GuardHolder(g));
+            cx.set_global(GuardHolder(Some(g)));
         }
     });
 }
@@ -216,5 +217,5 @@ fn triple_buffer() {
 }
 
 #[allow(dead_code)]
-struct GuardHolder(ServerGuard);
+struct GuardHolder(Option<ServerGuard>);
 impl gpui::Global for GuardHolder {}

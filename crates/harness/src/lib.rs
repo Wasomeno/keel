@@ -179,6 +179,8 @@ pub struct SessionSpec {
     /// participants' messages since its last turn), as one compact block.
     /// Pushed into the harness history out of sight of the transcript.
     pub chat_context: Option<String>,
+    /// Immutable parent transcript excerpt, seeded in each new sidechat history.
+    pub sidechat_context: Option<String>,
     /// Created bots this participant can address with `@Name` in a shared
     /// chat. Rendered as an out-of-band roster; never shown in the transcript.
     pub available_bots: Option<String>,
@@ -433,13 +435,28 @@ pub fn tool_detail_for(name: &str, input: &serde_json::Value) -> String {
         return "script".to_string();
     }
     if name == "script_tools" {
-        return input
+        let mut names = Vec::new();
+        if let Some(single) = input
             .get("name")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| "script tools".to_string());
+        {
+            names.push(single);
+        }
+        if let Some(items) = input.get("names").and_then(|v| v.as_array()) {
+            for item in items.iter().filter_map(|v| v.as_str()) {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() && !names.contains(&trimmed) {
+                    names.push(trimmed);
+                }
+            }
+        }
+        return if names.is_empty() {
+            "script tools".to_string()
+        } else {
+            names.join(", ")
+        };
     }
     if is_browser_tool(name) {
         let detail = browser_detail(input);
@@ -504,17 +521,18 @@ pub fn sanitize_label(raw: &str) -> String {
         }
     }
 
-    // Cap at 60 characters cleanly.
-    if stripped.chars().count() > 60 {
+    // Cap at 80 characters cleanly (60 for unspaced tokens).
+    let max_chars = if stripped.contains(' ') { 80 } else { 60 };
+    if stripped.chars().count() > max_chars {
         if !stripped.contains(' ') {
             let is_all_ascii = stripped.chars().all(|c| c.is_ascii());
             if is_all_ascii {
                 return String::new();
             }
-            let head: String = stripped.chars().take(60).collect();
+            let head: String = stripped.chars().take(max_chars).collect();
             return keel_proto::trim_progress_label(&head).to_string();
         }
-        let head: String = stripped.chars().take(60).collect();
+        let head: String = stripped.chars().take(max_chars).collect();
         let trimmed = head.rfind(' ').map(|ix| &head[..ix]).unwrap_or(&head);
         return keel_proto::trim_progress_label(trimmed).to_string();
     }
@@ -527,11 +545,19 @@ fn looks_like_command(text: &str) -> bool {
     if trimmed.starts_with("--") || trimmed.starts_with('-') {
         return true;
     }
+    if trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(" | ")
+        || trimmed.contains("; ")
+    {
+        return true;
+    }
     let first_word = trimmed.split_whitespace().next().unwrap_or("");
     const COMMAND_BINARIES: &[&str] = &[
-        "rg", "grep", "find", "cat", "ls", "cd", "cargo", "pnpm", "npm", "yarn", "bun",
-        "git", "python", "python3", "node", "curl", "wget", "bash", "sh", "zsh", "rm", "cp", "mv",
-        "mkdir", "touch", "chmod", "chown", "kill", "ps", "sed", "awk", "diff",
+        "rg", "grep", "find", "cat", "ls", "cd", "pwd", "echo", "env", "export", "cargo", "rustc",
+        "pnpm", "npm", "yarn", "bun", "git", "gh", "glab", "python", "python3", "pip", "uv",
+        "pytest", "node", "curl", "wget", "bash", "sh", "zsh", "rm", "cp", "mv", "mkdir", "touch",
+        "chmod", "chown", "kill", "ps", "sed", "awk", "diff", "make", "docker", "kubectl",
     ];
     if COMMAND_BINARIES.contains(&first_word) {
         return true;
@@ -570,10 +596,22 @@ mod label_tests {
             sanitize_label("Checking v1.2 config..."),
             "Checking v1.2 config"
         );
-        assert_eq!(sanitize_label("  Searching payroll code  "), "Searching payroll code");
+        assert_eq!(
+            sanitize_label("  Searching payroll code  "),
+            "Searching payroll code"
+        );
         assert!(sanitize_label("").is_empty());
         assert!(sanitize_label("`rg oncycle`").is_empty());
         assert!(sanitize_label("rg --type rust oncycle").is_empty());
+        assert!(
+            sanitize_label("pwd && git remote get-url origin && glab --version && glab repo view")
+                .is_empty()
+        );
+        assert!(sanitize_label("glab repo view --json pathWithNamespace").is_empty());
+        assert_eq!(
+            sanitize_label("Getting the gitlab issues in this project"),
+            "Getting the gitlab issues in this project"
+        );
         assert!(sanitize_label("/Users/kevin/Codes/keel").is_empty());
         assert!(sanitize_label("~/Codes/keel").is_empty());
         assert!(sanitize_label("./src/lib.rs").is_empty());
@@ -615,7 +653,6 @@ mod label_tests {
         assert!(tool_label(&json!({"command": "ls"})).is_empty());
     }
 }
-
 
 /// What a tool call works on, for its row: the file, command, pattern, query
 /// or URL in its input, on
@@ -930,7 +967,10 @@ pub fn plan_mode_ui_reply(value: &serde_json::Value) -> Option<serde_json::Value
         return None;
     }
     let method = value.get("method").and_then(|m| m.as_str())?;
-    let id = value.get("id").and_then(|id| id.as_str()).unwrap_or("pi-question");
+    let id = value
+        .get("id")
+        .and_then(|id| id.as_str())
+        .unwrap_or("pi-question");
     let title = value.get("title").and_then(|t| t.as_str()).unwrap_or("");
     let message = value.get("message").and_then(|m| m.as_str()).unwrap_or("");
     match method {
@@ -1011,7 +1051,11 @@ fn select_labels(value: &serde_json::Value) -> Vec<String> {
                 .filter_map(|item| {
                     item.as_str()
                         .map(str::to_string)
-                        .or_else(|| item.get("label").and_then(|l| l.as_str()).map(str::to_string))
+                        .or_else(|| {
+                            item.get("label")
+                                .and_then(|l| l.as_str())
+                                .map(str::to_string)
+                        })
                         .filter(|s| !s.is_empty())
                 })
                 .collect()
@@ -1056,8 +1100,18 @@ fn agy_request_is_read(text: &str) -> bool {
     words.iter().any(|w| {
         matches!(
             w.as_str(),
-            "read" | "grep" | "search" | "list" | "glob" | "find" | "fetch" | "snapshot"
-                | "navigate" | "web" | "ls" | "cat"
+            "read"
+                | "grep"
+                | "search"
+                | "list"
+                | "glob"
+                | "find"
+                | "fetch"
+                | "snapshot"
+                | "navigate"
+                | "web"
+                | "ls"
+                | "cat"
         )
     })
 }
@@ -1430,6 +1484,10 @@ mod tool_detail_tests {
             super::tool_detail_for("script_tools", &json!({"name": "read"})),
             "read"
         );
+        assert_eq!(
+            super::tool_detail_for("script_tools", &json!({"names": ["read", "edit", "read"]})),
+            "read, edit"
+        );
     }
 
     #[test]
@@ -1625,12 +1683,15 @@ mod plan_mode_tests {
             "options": ["Allow once", "Reject"],
         }));
         assert_eq!(read.unwrap()["value"], "Allow once");
-        assert!(super::plan_mode_ui_reply(&json!({
-            "type": "extension_ui_request",
-            "method": "input",
-            "id": "q",
-            "title": "What next?",
-        })).is_none());
+        assert!(
+            super::plan_mode_ui_reply(&json!({
+                "type": "extension_ui_request",
+                "method": "input",
+                "id": "q",
+                "title": "What next?",
+            }))
+            .is_none()
+        );
         assert!(super::PLAN_MODE_PROMPT.contains("Research"));
         assert!(super::PLAN_MODE_PROMPT.contains("exactly one plan card"));
         assert!(super::PLAN_MODE_PROMPT.contains("stop"));

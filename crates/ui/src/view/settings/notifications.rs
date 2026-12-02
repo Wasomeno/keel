@@ -426,12 +426,7 @@ impl KeelWindow {
                 });
 
         let sound_rows = vec![
-            setting_row_info(
-                t,
-                "Sound",
-                None,
-                sound_control.into_any_element(),
-            ),
+            setting_row_info(t, "Sound", None, sound_control.into_any_element()),
             setting_row_info(
                 t,
                 "Volume",

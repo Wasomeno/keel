@@ -355,7 +355,9 @@ impl RpcClient {
     }
 
     pub async fn subscribe_browser(&self) -> Result<String, String> {
-        let res = self.call("subscribe_browser", serde_json::json!({})).await?;
+        let res = self
+            .call("subscribe_browser", serde_json::json!({}))
+            .await?;
         let stream = res
             .get("stream")
             .and_then(|s| s.as_str())
@@ -421,6 +423,19 @@ impl RpcClient {
             .call("subagent_caps", serde_json::json!({ "chat_id": chat_id }))
             .await?;
         serde_json::from_value(res).map_err(|err| err.to_string())
+    }
+
+    pub async fn open_sidechat(
+        &self,
+        parent_chat_id: &str,
+    ) -> Result<keel_proto::rpc::CreatedSidechat, String> {
+        let result = self
+            .call(
+                "create_sidechat",
+                serde_json::json!({ "parent_chat_id": parent_chat_id }),
+            )
+            .await?;
+        serde_json::from_value(result).map_err(|error| error.to_string())
     }
 
     pub async fn create_chat(
@@ -495,13 +510,25 @@ impl RpcClient {
 
     async fn branches_info(&self, cwd: &str, head_only: bool) -> Result<BranchInfo, String> {
         let res = self
-            .call("list_branches", serde_json::json!({ "cwd": cwd, "head_only": head_only }))
+            .call(
+                "list_branches",
+                serde_json::json!({ "cwd": cwd, "head_only": head_only }),
+            )
             .await?;
-        let text = |key: &str| res[key].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        let text = |key: &str| {
+            res[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         Ok(BranchInfo {
             branches: res["branches"]
                 .as_array()
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default(),
             current: text("current"),
             detached: text("detached"),
@@ -515,10 +542,16 @@ impl RpcClient {
     }
 
     pub async fn list_paths(&self, cwd: &str) -> Result<Vec<String>, String> {
-        let v = self.call("list_paths", serde_json::json!({ "cwd": cwd })).await?;
+        let v = self
+            .call("list_paths", serde_json::json!({ "cwd": cwd }))
+            .await?;
         Ok(v.get("paths")
             .and_then(|p| p.as_array())
-            .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 

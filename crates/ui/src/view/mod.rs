@@ -21,6 +21,7 @@ mod right_panel;
 mod session_summary;
 mod settings;
 mod sidebar;
+mod sidechat;
 mod terminal_panel;
 mod timer_pill;
 pub(crate) mod tooltip;
@@ -83,18 +84,19 @@ fn group_bot_reply_rows(head: &str, rows: Vec<TranscriptBlock>) -> Vec<Transcrip
     let mut group: Vec<TranscriptBlock> = Vec::new();
     let mut group_ix = 0usize;
 
-    let flush = |group: &mut Vec<TranscriptBlock>, out: &mut Vec<TranscriptBlock>, group_ix: &mut usize| {
-        if group.is_empty() {
-            return;
-        }
-        let blocks = std::mem::take(group);
-        out.push(TranscriptBlock::UserMessage {
-            id: format!("{head}#bot-bubble-{}", *group_ix),
-            text: String::new(),
-            blocks,
-        });
-        *group_ix += 1;
-    };
+    let flush =
+        |group: &mut Vec<TranscriptBlock>, out: &mut Vec<TranscriptBlock>, group_ix: &mut usize| {
+            if group.is_empty() {
+                return;
+            }
+            let blocks = std::mem::take(group);
+            out.push(TranscriptBlock::UserMessage {
+                id: format!("{head}#bot-bubble-{}", *group_ix),
+                text: String::new(),
+                blocks,
+            });
+            *group_ix += 1;
+        };
 
     for row in rows {
         if is_bubble_prose(&row) {
@@ -401,10 +403,14 @@ pub struct KeelWindow {
     /// The next publish animates its rows even if the chat is idle (a fold the user toggled).
     row_motion_once: bool,
     loader_exit: Option<(usize, std::time::Instant)>,
-    /// Bot theme + shared-chat avatar flag captured for the active/exiting inline loader.
-    loader_bot: Option<(crate::transcript::BotChatTheme, bool)>,
+    /// Bot theme and optional DM bubble copy, retained while the inline loader exits.
+    loader_bot: Option<(crate::transcript::BotChatTheme, Option<StepLine>)>,
+    bot_loader_presence: crate::motion::Presence,
+    bot_loader_reply: Option<String>,
     /// Tagged `@Bot` awaiting its first assistant message per chat (before `note_assistant` lands).
     pending_target_bot: HashMap<String, String>,
+    submitted_sends: HashMap<String, Option<String>>,
+    queued_sends: keel_proto::rpc::QueuedSends,
     /// Turn heads that were last published with `streaming = true`, so a following
     /// handoff/turn settles any prior turn even if `Running` arrived first.
     streaming_turns: HashSet<String>,
@@ -669,6 +675,7 @@ pub struct KeelWindow {
     browser: browser_panel::BrowserPanel,
     files: files_panel::FilesPanel,
     right_panel: right_panel::RightPanel,
+    sidechats: sidechat::Sidechats,
     /// The docked composer's slot width last frame.
     composer_slot: std::rc::Rc<std::cell::Cell<f32>>,
     /// The docked panel's width cap, as last laid out: where the hero drop
@@ -1042,9 +1049,7 @@ impl KeelWindow {
                 this.window_active = window.is_window_active();
                 if this.window_active {
                     this.os_reduced_motion = os_reduced_motion();
-                    let reduced = this
-                        .state
-                        .effective_reduced_motion(this.os_reduced_motion);
+                    let reduced = this.state.effective_reduced_motion(this.os_reduced_motion);
                     this.transcript.reduced_motion = reduced;
                     cx.set_reduce_motion(reduced);
                     this.mark_current_read(cx);
@@ -1062,9 +1067,7 @@ impl KeelWindow {
             let Some(this) = weak.upgrade() else { return };
             let ks = &event.keystroke;
             if this.read(cx).is_recording_shortcut() {
-                this.update(cx, |this, cx| {
-                    this.handle_shortcut_record_keystroke(ks, cx)
-                });
+                this.update(cx, |this, cx| this.handle_shortcut_record_keystroke(ks, cx));
                 cx.stop_propagation();
                 return;
             }
@@ -1122,7 +1125,9 @@ impl KeelWindow {
                                 false
                             }
                         });
-                        let Ok(focused_change) = focused_change else { break };
+                        let Ok(focused_change) = focused_change else {
+                            break;
+                        };
                         if focused_change {
                             #[cfg(target_os = "macos")]
                             crate::dev_control::redraw();
@@ -1335,15 +1340,14 @@ impl KeelWindow {
             )
         });
         let timeline_id = timeline_view.entity_id();
-        let on_wheel_sync: std::rc::Rc<dyn Fn(gpui::Pixels, &mut gpui::App)> =
-            std::rc::Rc::new({
-                let entity = cx.entity().downgrade();
-                move |dy, cx| {
-                    let _ = entity.update(cx, |this, _| {
-                        this.transcript.on_wheel(dy);
-                    });
-                }
-            });
+        let on_wheel_sync: std::rc::Rc<dyn Fn(gpui::Pixels, &mut gpui::App)> = std::rc::Rc::new({
+            let entity = cx.entity().downgrade();
+            move |dy, cx| {
+                let _ = entity.update(cx, |this, _| {
+                    this.transcript.on_wheel(dy);
+                });
+            }
+        });
         let transcript_list = cx.new(|_| {
             transcript_list::TranscriptListView::new(
                 hovered_row.clone(),
@@ -1499,7 +1503,14 @@ impl KeelWindow {
             row_motion_once: false,
             loader_exit: None,
             loader_bot: None,
+            bot_loader_presence: crate::motion::Presence::hidden().with_durations(
+                std::time::Duration::from_millis(170),
+                std::time::Duration::from_millis(140),
+            ),
+            bot_loader_reply: None,
             pending_target_bot: HashMap::new(),
+            submitted_sends: HashMap::new(),
+            queued_sends: Default::default(),
             streaming_turns: HashSet::new(),
             tail_len: 0,
             sidebar_anim: None,
@@ -1642,6 +1653,7 @@ impl KeelWindow {
             browser,
             files,
             right_panel: right_panel::RightPanel::new(cx.focus_handle()),
+            sidechats: Default::default(),
             composer_slot: Default::default(),
             composer_max: Default::default(),
             status_message: None,
@@ -1984,7 +1996,6 @@ impl KeelWindow {
                 0.0
             }
         };
-        self.right_panel.animate_launcher = false;
         self.right_panel.mark_tabs_settled();
         self.right_panel_from = from;
         let now = std::time::Instant::now();
@@ -2244,6 +2255,8 @@ impl KeelWindow {
         self.chat_stream = None;
         self.pending_events.clear();
         self.messages.clear();
+        self.submitted_sends.clear();
+        self.queued_sends = Default::default();
         self.todo_state.reset();
         self.step_line = None;
         self.tool_lines.clear();
@@ -2267,6 +2280,8 @@ impl KeelWindow {
         self.loader_at = None;
         self.loader_exit = None;
         self.loader_bot = None;
+        self.bot_loader_presence.cut();
+        self.bot_loader_reply = None;
         self.invalidate_suggestion();
         self.subagents.clear();
         self.subagent_open = None;
@@ -2305,7 +2320,7 @@ impl KeelWindow {
 
         if let Some((pending_chat, text, target_bot)) = self.pending_first_message.take() {
             if pending_chat == chat_id {
-                self.send_text(&chat_id, text, false, true, target_bot, cx);
+                self.send_text(&chat_id, text, true, target_bot, cx);
             } else {
                 self.pending_first_message = Some((pending_chat, text, target_bot));
             }
@@ -2591,6 +2606,9 @@ impl KeelWindow {
     /// events go to the transcript only when they belong to the active chat's
     /// stream (or are buffered while that stream id is still unknown).
     fn on_stream_item(&mut self, item: RpcStreamItem, cx: &mut Context<Self>) {
+        if self.route_sidechat_stream(&item, cx) {
+            return;
+        }
         match &item.event {
             SubscribeEvent::MirrorDiff { path, view, .. } => {
                 if path == "bots" {
@@ -2608,6 +2626,7 @@ impl KeelWindow {
                 if let Some(id) = path.strip_prefix("chats.") {
                     let before = self.state.chats.get(id).map(|chat| chat.status);
                     self.state.update_chat_from_view(id, view);
+                    self.sync_sidechat_status(id, cx);
                     let after = self
                         .state
                         .chats
@@ -2686,8 +2705,10 @@ impl KeelWindow {
     ) {
         use crate::notify::{NotifyEvent, should_alert, should_play_sound};
         let settings = self.state.ui_settings.notifications.clone();
-        let on_screen =
-            self.current_chat.as_deref() == Some(chat_id.as_str()) && !self.settings_open;
+        let on_screen = !self.settings_open
+            && (self.current_chat.as_deref() == Some(chat_id.as_str())
+                || (self.right_panel_open()
+                    && matches!(self.right_panel_active_kind(), Some(right_panel::RightTabKind::Sidechat(id)) if id == &chat_id)));
         if !should_alert(event, &settings, on_screen, self.window_active) {
             return;
         }
@@ -2728,7 +2749,13 @@ impl KeelWindow {
         {
             self.close_pages();
             self.finish_settings_exit(cx);
-            self.state.open_or_focus_tab(&id);
+            if let Some(parent) = self.sidechat_parent(&id).map(str::to_string) {
+                self.state.open_or_focus_tab(&parent);
+                self.sync_active_chat(window, cx);
+                self.open_sidechat(id, window, cx);
+            } else {
+                self.state.open_or_focus_tab(&id);
+            }
         }
         cx.notify();
     }
@@ -2765,12 +2792,30 @@ impl KeelWindow {
             .unwrap_or("assistant");
         // An approved plan starts the work without a user bubble.
         if role == "control" {
+            if let Some(approval) = crate::plan::ApprovedPlan::from_control_view(view) {
+                let row_id = approval.row_id.clone();
+                let steps = &approval.steps;
+                if !self.plan_cards.get(&row_id).is_some_and(|card| {
+                    card.phase == crate::plan::Phase::Approved && &card.steps == steps
+                }) {
+                    self.plan_cards.insert(row_id, approval.card_state());
+                    cx.notify();
+                }
+            }
             return;
         }
         let Some(text) = crate::turn::view_text(view) else {
             return;
         };
         let text = text.as_str();
+        if role == "user"
+            && let Some(chat) = self.current_chat.clone()
+        {
+            self.last_sent_prompt = Some((chat.clone(), text.to_string()));
+            if let Some(target) = self.submitted_sends.remove(id) {
+                self.start_prompt_loader(&chat, target);
+            }
+        }
         let images = ImageRef::parse_list(view);
         let bot_id = view
             .get("bot_id")
@@ -2813,6 +2858,11 @@ impl KeelWindow {
 
     fn apply_chat_event(&mut self, event: SubscribeEvent, cx: &mut Context<Self>) {
         match event {
+            SubscribeEvent::MirrorDiff { path, view, .. } if path == "queued_sends" => {
+                if let Ok(queue) = serde_json::from_value(view) {
+                    self.queued_sends = queue;
+                }
+            }
             SubscribeEvent::MirrorDiff { path, view, .. } if path.starts_with("subagents.") => {
                 if let Some(id) = path.strip_prefix("subagents.") {
                     self.subagents.insert(id.to_string(), view.clone());
@@ -2824,12 +2874,15 @@ impl KeelWindow {
                 let Some(id) = frame.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
                     return;
                 };
-                let Some(view) =
-                    crate::turn::apply_message_frame(self.doc_views.remove(&id), &frame)
-                else {
+                let previous = self.doc_views.remove(&id);
+                let first = previous.is_none();
+                let Some(view) = crate::turn::apply_message_frame(previous, &frame) else {
                     tracing::warn!(message = %id, "message push frame out of step; waiting for a whole one");
                     return;
                 };
+                if first && view["role"] == "control" {
+                    self.todo_state.turn_start = self.msg_order.len();
+                }
                 self.apply_message_view(&id, &view, cx);
                 self.doc_views.insert(id, view);
                 self.kick_motion(cx);
@@ -2902,8 +2955,7 @@ impl KeelWindow {
                     }
                 }
                 // Progress and plans also arrive as the engine's message push.
-                AgentEvent::ToolProgress { .. }
-                | AgentEvent::Plan { .. } => {}
+                AgentEvent::ToolProgress { .. } | AgentEvent::Plan { .. } => {}
                 // The engine also pushes the subagent's record (with its
                 // transcript) right after each of these; the panel and the
                 // indicator row are drawn from that.
@@ -2930,14 +2982,21 @@ impl KeelWindow {
                         if self.question_exit.as_ref().is_some_and(|e| e.chat == chat) {
                             self.question_exit = None;
                         }
-                        self.question_panels
-                            .insert(chat, QuestionPanelState::new(id, questions));
+                        if !self
+                            .question_panels
+                            .get(&chat)
+                            .is_some_and(|panel| panel.question_id == id)
+                        {
+                            self.question_panels
+                                .insert(chat, QuestionPanelState::new(id, questions));
+                        }
                         self.focus_question = true;
                     }
                 }
                 // A subagent's own question is shown in the subagent panel.
                 AgentEvent::Question { .. } => {}
                 AgentEvent::Done { status } => {
+                    self.todo_state.turn_start = self.msg_order.len();
                     self.invalidate_suggestion();
                     self.awaiting_first_output = false;
                     // The turn is over: its file chips and MR links get a fresh look.
@@ -3057,7 +3116,11 @@ impl KeelWindow {
         if self.dev_plan_lock {
             return;
         }
-        if self.messages.get(id).is_some_and(|entry| entry.role == "control") {
+        if self
+            .messages
+            .get(id)
+            .is_some_and(|entry| entry.role == "control")
+        {
             return;
         }
         let Some(entry) = self.messages.get(id) else {
@@ -3095,8 +3158,8 @@ impl KeelWindow {
         let mut finished = 0usize;
         // The live turn is still streaming.
         let last_turn = end + 1 == self.msg_order.len();
-        let streaming = last_turn
-            && (self.active_status() == Some(ChatStatus::Running) || self.dev_live);
+        let streaming =
+            last_turn && (self.active_status() == Some(ChatStatus::Running) || self.dev_live);
         for m in turn {
             let Some(entry) = self.messages.get(m) else {
                 continue;
@@ -3138,9 +3201,8 @@ impl KeelWindow {
                 for tool in tools.iter().filter(|tool| !tool.is_receipt()) {
                     let title = crate::trace::TraceStep::from(tool).title();
                     let previous = self.tool_lines.remove(&tool.tool_id);
-                    self.tool_lines.insert(
-                        tool.tool_id.clone(), next_step_line(previous, &title, now),
-                    );
+                    self.tool_lines
+                        .insert(tool.tool_id.clone(), next_step_line(previous, &title, now));
                 }
             }
         }
@@ -3156,16 +3218,11 @@ impl KeelWindow {
                 chips
             }
         };
-        // Extract any FileChanges and Citations cards so they stay pinned at the bottom after the reply.
+        // Extract any FileChanges cards so they stay pinned at the bottom after the reply.
         let mut file_changes = Vec::new();
-        let mut citations = Vec::new();
         rows.retain(|row| match row {
             TranscriptBlock::FileChanges { .. } => {
                 file_changes.push(row.clone());
-                false
-            }
-            TranscriptBlock::Citations { .. } => {
-                citations.push(row.clone());
                 false
             }
             _ => true,
@@ -3210,19 +3267,13 @@ impl KeelWindow {
             rows.retain(|row| !is_trace_text(row));
         }
         if !streaming {
-            rows.extend(citations);
             if !file_changes.is_empty() {
                 rows.extend(file_changes);
             } else {
                 rows.extend(chips);
             }
-        } else {
-            if rows.iter().any(is_trace_text) {
-                rows.extend(citations);
-            }
-            if file_changes.is_empty() {
-                rows.extend(chips);
-            }
+        } else if file_changes.is_empty() {
+            rows.extend(chips);
         }
         if is_bot_turn {
             rows = group_bot_reply_rows(&head, rows);
@@ -3330,11 +3381,7 @@ impl KeelWindow {
                 let mut turn_heads = Vec::new();
                 let mut in_assistant_turn = false;
                 for id in &this.msg_order {
-                    if this
-                        .messages
-                        .get(id)
-                        .is_some_and(|e| e.role == "assistant")
-                    {
+                    if this.messages.get(id).is_some_and(|e| e.role == "assistant") {
                         if !in_assistant_turn {
                             in_assistant_turn = true;
                             if this
@@ -3369,10 +3416,7 @@ impl KeelWindow {
         } else {
             None
         };
-        let entries: Vec<&MsgEntry> = turn
-            .iter()
-            .filter_map(|m| self.messages.get(m))
-            .collect();
+        let entries: Vec<&MsgEntry> = turn.iter().filter_map(|m| self.messages.get(m)).collect();
         let is_git_repo = !root.is_empty() && std::path::Path::new(&root).join(".git").exists();
         let changes = collect_turn_file_changes(
             &entries,
@@ -3568,8 +3612,7 @@ impl KeelWindow {
         self.motion_ticker = Some(cx.spawn(async move |this, cx| {
             loop {
                 let Ok(frame) = this.update(cx, |this, cx| {
-                    let external_fold_host =
-                        this.right_panel_open() || this.lightbox.is_some();
+                    let external_fold_host = this.right_panel_open() || this.lightbox.is_some();
                     let folding = external_fold_host
                         && !this.reduced()
                         && this
@@ -3595,7 +3638,9 @@ impl KeelWindow {
                     let chrome_animating = folding
                         || (!this.reduced() && picker)
                         || (!this.reduced() && this.model_menu_animating())
-                        || this.todo_state.animating(std::time::Instant::now(), this.reduced());
+                        || this
+                            .todo_state
+                            .animating(std::time::Instant::now(), this.reduced());
                     let reap_pending = this.transcript.has_motion();
                     if !chrome_animating && !running && !reap_pending {
                         this.motion_ticker = None;
@@ -4104,9 +4149,9 @@ impl KeelWindow {
             }
             // One bot per send: a second pick takes the first one's place.
             MentionItem::Bot(bot) => {
-                self.pending_refs.retain(|r| !matches!(r, MentionItem::Bot(_)));
-                self.refs_leaving
-                    .retain(|key, _| !key.starts_with("bot:"));
+                self.pending_refs
+                    .retain(|r| !matches!(r, MentionItem::Bot(_)));
+                self.refs_leaving.retain(|key, _| !key.starts_with("bot:"));
                 self.pending_refs.insert(0, MentionItem::Bot(bot));
                 String::new()
             }
@@ -4287,16 +4332,12 @@ impl KeelWindow {
             cx.notify();
             return;
         }
-        match compute_button_action(is_running, &text) {
-            PrimaryButtonAction::Send if text.is_empty() && !has_images => {}
-            PrimaryButtonAction::Steer if text.is_empty() => {}
-            PrimaryButtonAction::Send => {
+        let has_content = !text.is_empty() || has_images;
+        match compute_button_action(is_running, has_content) {
+            PrimaryButtonAction::Send if !has_content => {}
+            PrimaryButtonAction::Send | PrimaryButtonAction::Queue => {
                 self.clear_composer(window, cx);
-                self.send_text(&chat_id, text, false, true, target_bot, cx);
-            }
-            PrimaryButtonAction::Steer => {
-                self.clear_composer(window, cx);
-                self.send_text(&chat_id, text, true, true, None, cx);
+                self.send_text(&chat_id, text, true, target_bot, cx);
             }
             PrimaryButtonAction::Stop => self.handle_interrupt(cx),
         }
@@ -4353,8 +4394,10 @@ impl KeelWindow {
                 let Some(plan) = self.plan_of(&id) else {
                     continue;
                 };
-                self.plan_cards
-                    .insert(id.clone(), crate::plan::CardState::from_plan(&plan, crate::plan::Phase::Ready));
+                self.plan_cards.insert(
+                    id.clone(),
+                    crate::plan::CardState::from_plan(&plan, crate::plan::Phase::Ready),
+                );
             }
             let Some(entry) = self.plan_cards.get_mut(&id) else {
                 continue;
@@ -4368,10 +4411,15 @@ impl KeelWindow {
     }
 
     fn plan_of(&self, row_id: &str) -> Option<crate::plan::Plan> {
-        self.transcript.items.iter().find_map(|item| match &item.block {
-            crate::markdown::TranscriptBlock::PlanCard { id, plan } if id == row_id => Some(plan.clone()),
-            _ => None,
-        })
+        self.transcript
+            .items
+            .iter()
+            .find_map(|item| match &item.block {
+                crate::markdown::TranscriptBlock::PlanCard { id, plan } if id == row_id => {
+                    Some(plan.clone())
+                }
+                _ => None,
+            })
     }
 
     fn ensure_plan(&mut self, row_id: &str, phase: crate::plan::Phase) -> bool {
@@ -4387,8 +4435,7 @@ impl KeelWindow {
                 card.manual = manual;
             }
         }
-        self.plan_cards
-            .insert(row_id.to_string(), card);
+        self.plan_cards.insert(row_id.to_string(), card);
         true
     }
 
@@ -4459,9 +4506,15 @@ impl KeelWindow {
         use crate::transcript::RowAction::*;
         match action {
             PlanApprove { row_id, manual } => {
-                let mode = self.plan_cards.get(&row_id).map(|c| c.mode).unwrap_or(
-                    if manual { crate::plan::ApprovalMode::Ask } else { crate::plan::ApprovalMode::AutoEdit }
-                );
+                let mode = self
+                    .plan_cards
+                    .get(&row_id)
+                    .map(|c| c.mode)
+                    .unwrap_or(if manual {
+                        crate::plan::ApprovalMode::Ask
+                    } else {
+                        crate::plan::ApprovalMode::AutoEdit
+                    });
                 self.approve_plan(&row_id, mode, window, cx);
             }
             PlanEdit { row_id } => {
@@ -4474,7 +4527,8 @@ impl KeelWindow {
                 }
             }
             PlanAsk { .. } => {
-                self.composer.update(cx, |input, cx| input.focus(window, cx));
+                self.composer
+                    .update(cx, |input, cx| input.focus(window, cx));
             }
             PlanDone { row_id } => {
                 self.read_plan_inputs(&row_id, cx);
@@ -4555,7 +4609,11 @@ impl KeelWindow {
             PlanSetManual { row_id, manual } => {
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
                     card.manual = manual;
-                    card.mode = if manual { crate::plan::ApprovalMode::Ask } else { crate::plan::ApprovalMode::AutoEdit };
+                    card.mode = if manual {
+                        crate::plan::ApprovalMode::Ask
+                    } else {
+                        crate::plan::ApprovalMode::AutoEdit
+                    };
                     card.show_mode_menu = false;
                 }
                 if let Some(chat_id) = self.current_chat.clone() {
@@ -4568,7 +4626,8 @@ impl KeelWindow {
                     card.show_mode_menu = false;
                 }
                 if let Some(chat_id) = self.current_chat.clone() {
-                    self.plan_manual_approval.insert(chat_id, mode == crate::plan::ApprovalMode::Ask);
+                    self.plan_manual_approval
+                        .insert(chat_id, mode == crate::plan::ApprovalMode::Ask);
                 }
             }
             _ => {}
@@ -4578,14 +4637,28 @@ impl KeelWindow {
 
     pub(super) fn is_plan_pending(&self) -> bool {
         for card in self.plan_cards.values() {
-            if matches!(card.phase, crate::plan::Phase::Ready | crate::plan::Phase::Editing | crate::plan::Phase::Streaming) {
+            if matches!(
+                card.phase,
+                crate::plan::Phase::Ready
+                    | crate::plan::Phase::Editing
+                    | crate::plan::Phase::Streaming
+            ) {
                 return true;
             }
         }
         for item in self.transcript.items.iter() {
             if let crate::markdown::TranscriptBlock::PlanCard { id, .. } = &item.block {
-                let phase = self.plan_cards.get(id).map(|c| c.phase).unwrap_or(crate::plan::Phase::Ready);
-                if matches!(phase, crate::plan::Phase::Ready | crate::plan::Phase::Editing | crate::plan::Phase::Streaming) {
+                let phase = self
+                    .plan_cards
+                    .get(id)
+                    .map(|c| c.phase)
+                    .unwrap_or(crate::plan::Phase::Ready);
+                if matches!(
+                    phase,
+                    crate::plan::Phase::Ready
+                        | crate::plan::Phase::Editing
+                        | crate::plan::Phase::Streaming
+                ) {
                     return true;
                 }
             }
@@ -4595,14 +4668,24 @@ impl KeelWindow {
 
     pub(super) fn pending_plan_row_id(&self) -> Option<String> {
         for (id, card) in &self.plan_cards {
-            if matches!(card.phase, crate::plan::Phase::Ready | crate::plan::Phase::Editing) {
+            if matches!(
+                card.phase,
+                crate::plan::Phase::Ready | crate::plan::Phase::Editing
+            ) {
                 return Some(id.clone());
             }
         }
         for item in self.transcript.items.iter() {
             if let crate::markdown::TranscriptBlock::PlanCard { id, .. } = &item.block {
-                let phase = self.plan_cards.get(id).map(|c| c.phase).unwrap_or(crate::plan::Phase::Ready);
-                if matches!(phase, crate::plan::Phase::Ready | crate::plan::Phase::Editing) {
+                let phase = self
+                    .plan_cards
+                    .get(id)
+                    .map(|c| c.phase)
+                    .unwrap_or(crate::plan::Phase::Ready);
+                if matches!(
+                    phase,
+                    crate::plan::Phase::Ready | crate::plan::Phase::Editing
+                ) {
                     return Some(id.clone());
                 }
             }
@@ -4610,7 +4693,11 @@ impl KeelWindow {
         None
     }
 
-    pub(super) fn approve_pending_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn approve_pending_plan(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(row_id) = self.pending_plan_row_id() else {
             return false;
         };
@@ -4619,7 +4706,7 @@ impl KeelWindow {
                 crate::plan::ApprovalMode::Ask
             } else {
                 crate::plan::ApprovalMode::AutoEdit
-            }
+            },
         );
         if let Some(card) = self.plan_cards.get_mut(&row_id) {
             card.fade = 0; // No animation on keyboard actions!
@@ -4635,6 +4722,12 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.current_chat.is_none() || self.client.is_none() {
+            return;
+        }
+        let Some(plan) = self.plan_of(row_id) else {
+            return;
+        };
         self.read_plan_inputs(row_id, cx);
         if !self.ensure_plan(row_id, crate::plan::Phase::Ready) {
             return;
@@ -4642,10 +4735,10 @@ impl KeelWindow {
         let Some(card) = self.plan_cards.get_mut(row_id) else {
             return;
         };
-        if card.steps.is_empty() {
+        if card.steps.is_empty() || !card.phase.buttons_enabled() {
             return;
         }
-        let text = crate::plan::approval_text(&card.steps);
+        let text = crate::plan::ApprovedPlan::new(row_id, &plan, &card.steps).execution_prompt();
         card.phase = crate::plan::Phase::Approved;
         card.expanded = false;
         card.titles.clear();
@@ -4654,7 +4747,8 @@ impl KeelWindow {
         let perm = mode.to_permission();
         self.selected_permission = perm;
         if let Some(id) = self.current_chat.clone() {
-            self.plan_manual_approval.insert(id.clone(), mode == crate::plan::ApprovalMode::Ask);
+            self.plan_manual_approval
+                .insert(id.clone(), mode == crate::plan::ApprovalMode::Ask);
             if let Some(chat) = self.state.chats.get_mut(&id) {
                 chat.plan_mode = false;
                 chat.permission = perm.as_str().to_string();
@@ -4665,19 +4759,19 @@ impl KeelWindow {
         self.push_chat_options(cx);
         self.dev_plan_lock = false;
         if let Some(chat_id) = self.current_chat.clone() {
-            self.composer.update(cx, |input, cx| input.set_value("", window, cx));
-            self.send_text(&chat_id, text, false, false, None, cx);
+            self.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.send_text(&chat_id, text, false, None, cx);
         }
         cx.notify();
     }
 
-    /// Echo the user's message locally (same message id the engine persists),
-    /// re-engage stick-to-bottom, and queue the command.
+    /// The engine publishes the user bubble when this send starts, not when it
+    /// is submitted. Until then it belongs to the queue, not the transcript.
     fn send_text(
         &mut self,
         chat_id: &str,
         text: String,
-        steer: bool,
         shown: bool,
         target_bot: Option<String>,
         cx: &mut Context<Self>,
@@ -4689,73 +4783,62 @@ impl KeelWindow {
             return;
         };
         self.invalidate_suggestion();
-        self.last_sent_prompt = Some((chat_id.to_string(), text.clone()));
         let message_id = uuid::Uuid::new_v4().to_string();
-        // Images go with a Send, never a steer.
-        let images = if steer || !shown {
-            Vec::new()
-        } else {
+        let images = if shown {
             std::mem::take(&mut self.pending_images)
+        } else {
+            Vec::new()
         };
-        self.close_images_row(images.clone(), cx);
         let attachments: Vec<keel_proto::Attachment> =
             images.iter().map(|p| p.attachment.clone()).collect();
+        self.close_images_row(images, cx);
         if shown {
-            let entry = self.message_entry(&message_id, "user");
-            entry.blocks.set_text(&text);
-            entry.images = images
-                .iter()
-                .map(|p| ImageRef {
-                    name: p.attachment.name.clone(),
-                    path: Some(p.path.to_string_lossy().into_owned()),
-                })
-                .collect();
-            self.publish_rows(&message_id);
-            self.mark_dirty(message_id.clone(), cx);
+            self.submitted_sends
+                .insert(message_id.clone(), target_bot.clone());
             self.transcript.on_own_send();
+        } else if self.active_status() != Some(ChatStatus::Running) {
+            self.last_sent_prompt = Some((chat_id.to_string(), text.clone()));
+            self.start_prompt_loader(chat_id, None);
         }
-        if !steer {
-            if let Some(bot_id) = target_bot.as_deref().filter(|id| !id.is_empty()) {
-                self.pending_target_bot
-                    .insert(chat_id.to_string(), bot_id.to_string());
-            } else {
-                self.pending_target_bot.remove(chat_id);
-            }
-            self.awaiting_first_output = true;
-            self.loader_verbs = &["Thinking"];
-            self.step_line = Some(next_step_line(None, "Thinking", std::time::Instant::now()));
-            self.loader_seed = (
-                std::time::Instant::now(),
-                uuid::Uuid::new_v4().as_u128() as usize,
-            );
-        }
-
-        let cmd = if steer {
-            keel_proto::UserCommand::Steer {
-                command_id: new_command_id(),
-                message_id,
-                text,
-            }
-        } else {
-            keel_proto::UserCommand::Send {
-                command_id: new_command_id(),
-                message_id,
-                text,
-                attachments,
-                shown,
-                target_bot,
-            }
+        let cmd = keel_proto::UserCommand::Send {
+            command_id: new_command_id(),
+            message_id: message_id.clone(),
+            text,
+            attachments,
+            shown,
+            target_bot,
         };
         let chat_id = chat_id.to_string();
         cx.spawn(async move |this, cx| {
-            if let Err(err) = client.queue_command(&chat_id, cmd).await {
+            let error = match client.queue_command(&chat_id, cmd).await {
+                Ok(status) if status == "rejected" => {
+                    Some("the engine rejected the message".into())
+                }
+                Ok(_) => None,
+                Err(err) => Some(err),
+            };
+            if let Some(err) = error {
                 let _ = this.update(cx, |this, cx| {
+                    this.submitted_sends.remove(&message_id);
                     this.report("send failed", err);
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    fn start_prompt_loader(&mut self, chat_id: &str, target_bot: Option<String>) {
+        if let Some(bot_id) = target_bot.filter(|id| !id.is_empty()) {
+            self.pending_target_bot.insert(chat_id.to_string(), bot_id);
+        } else {
+            self.pending_target_bot.remove(chat_id);
+        }
+        self.awaiting_first_output = true;
+        self.loader_verbs = &["Thinking"];
+        let now = std::time::Instant::now();
+        self.step_line = Some(next_step_line(None, "Thinking", now));
+        self.loader_seed = (now, uuid::Uuid::new_v4().as_u128() as usize);
     }
 
     /// The row id (turn head) whose choice buttons click: the latest turn,
@@ -4797,7 +4880,7 @@ impl KeelWindow {
         ) {
             return;
         }
-        self.send_text(&chat_id, text, false, true, None, cx);
+        self.send_text(&chat_id, text, true, None, cx);
         cx.notify();
     }
 
@@ -4844,7 +4927,9 @@ impl KeelWindow {
     }
 
     pub(super) fn retry_last_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.current_chat.clone() else { return; };
+        let Some(chat_id) = self.current_chat.clone() else {
+            return;
+        };
         let text = self.state.draft(&chat_id);
         let text = if text.is_empty() {
             self.last_sent_prompt
@@ -4855,13 +4940,17 @@ impl KeelWindow {
         } else {
             text
         };
-        if text.is_empty() { return; }
+        if text.is_empty() {
+            return;
+        }
         self.clear_composer(window, cx);
-        self.send_text(&chat_id, text, false, true, None, cx);
+        self.send_text(&chat_id, text, true, None, cx);
     }
 
     pub(super) fn start_fresh_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.current_chat.clone() else { return; };
+        let Some(chat_id) = self.current_chat.clone() else {
+            return;
+        };
         let text = self.state.draft(&chat_id);
         let text = if text.is_empty() {
             self.last_sent_prompt
@@ -4872,18 +4961,26 @@ impl KeelWindow {
         } else {
             text
         };
-        if text.is_empty() { return; }
+        if text.is_empty() {
+            return;
+        }
         self.clear_composer(window, cx);
         if let Some(client) = self.client.clone() {
             let cid = chat_id.clone();
             cx.spawn(async move |this, cx| {
-                let _ = client.call("clear_native_session", serde_json::json!({ "chat_id": cid })).await;
+                let _ = client
+                    .call(
+                        "clear_native_session",
+                        serde_json::json!({ "chat_id": cid }),
+                    )
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.send_text(&cid, text, false, true, None, cx);
+                    this.send_text(&cid, text, true, None, cx);
                 });
-            }).detach();
+            })
+            .detach();
         } else {
-            self.send_text(&chat_id, text, false, true, None, cx);
+            self.send_text(&chat_id, text, true, None, cx);
         }
     }
 
@@ -4902,7 +4999,8 @@ impl KeelWindow {
         if matches!(self.mr_fetches.get(&row_id), Some(CardFetchUi::Refreshing)) {
             return;
         }
-        self.mr_fetches.insert(row_id.clone(), CardFetchUi::Refreshing);
+        self.mr_fetches
+            .insert(row_id.clone(), CardFetchUi::Refreshing);
         cx.spawn(async move |this, cx| {
             let params = serde_json::json!({
                 "chat_id": chat_id,
@@ -5559,8 +5657,7 @@ impl KeelWindow {
                         }
                         this.projects.picked = None;
                         if let Some(text) = first_message {
-                            this.pending_first_message =
-                                Some((chat_id.clone(), text, target_bot));
+                            this.pending_first_message = Some((chat_id.clone(), text, target_bot));
                         }
                         this.state.open_or_focus_tab(&chat_id);
                     }
@@ -6013,11 +6110,7 @@ impl KeelWindow {
         Some((chat_id.clone(), display, is_placeholder))
     }
 
-    pub(super) fn start_chat_title_rename(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn start_chat_title_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((chat_id, display, is_placeholder)) = self.active_chat_title() else {
             return;
         };
@@ -6880,9 +6973,7 @@ fn with_refs(typed: &str, refs: &[MentionItem]) -> String {
         _ => None,
     });
     let typed = match picked_bot {
-        Some(bot)
-            if keel_proto::bots::mentioned_bot(typed, std::iter::once(bot)).is_none() =>
-        {
+        Some(bot) if keel_proto::bots::mentioned_bot(typed, std::iter::once(bot)).is_none() => {
             let mention = format!("@{}", bot.name.trim());
             if typed.is_empty() {
                 mention
@@ -6959,7 +7050,11 @@ fn bot_target(refs: &[MentionItem]) -> Option<String> {
 
 /// A picked bot wins; otherwise a bot named directly in the text addresses
 /// the turn, even when the user never opened the `@` menu.
-fn send_target(text: &str, refs: &[MentionItem], bots: &keel_proto::bots::BotsStore) -> Option<String> {
+fn send_target(
+    text: &str,
+    refs: &[MentionItem],
+    bots: &keel_proto::bots::BotsStore,
+) -> Option<String> {
     bot_target(refs).or_else(|| {
         let created = bots.bots.iter().filter(|bot| !bot.builtin);
         keel_proto::bots::mentioned_bot(text, created).map(|bot| bot.id.clone())
@@ -7385,7 +7480,7 @@ mod turn_tests {
             panic!()
         };
         assert!(live);
-        assert_eq!(label, "Working");
+        assert_eq!(label, "Running a command");
 
         // Duration formatted when >= 1s
         let timed_tool1 = ToolEntry {
@@ -7521,6 +7616,85 @@ mod turn_tests {
     }
 
     #[test]
+    fn collapsed_loader_never_shows_raw_commands_or_paths() {
+        use crate::markdown::{ToolEntry, TranscriptBlock};
+
+        // 1. Unlabelled failing bash command never leaks raw shell text.
+        let failing_bash = ToolEntry {
+            tool_id: "b1".into(),
+            name: "bash".into(),
+            state: "error".into(),
+            detail: "pwd && git remote get-url origin && glab --version".into(),
+            ..ToolEntry::default()
+        };
+        // Expanded trace keeps its detailed title.
+        assert!(
+            crate::trace::TraceStep::from(&failing_bash)
+                .title()
+                .contains("pwd &&")
+        );
+        let rows = vec![TranscriptBlock::ToolGroup {
+            id: "m#tools".into(),
+            tools: vec![failing_bash],
+            expanded: false,
+            overrides: Vec::new(),
+        }];
+        let (label, failed) = super::current_step_at(&rows, 1_000);
+        assert!(failed);
+        assert_eq!(label, "Command failed");
+
+        // 2. Unlabelled read/search/edit tools use plain-English fallbacks.
+        for (name, detail, expected) in [
+            ("bash", "cargo test --workspace", "Running a command"),
+            ("read", "/Users/kevin/secret/file.rs", "Reading files"),
+            ("search", "fn current_step_at", "Searching the project"),
+            ("edit", "crates/ui/src/view/mod.rs", "Editing files"),
+        ] {
+            let rows = vec![TranscriptBlock::ToolGroup {
+                id: "m#tools".into(),
+                tools: vec![ToolEntry {
+                    tool_id: "t".into(),
+                    name: name.into(),
+                    state: "running".into(),
+                    detail: detail.into(),
+                    ..ToolEntry::default()
+                }],
+                expanded: false,
+                overrides: Vec::new(),
+            }];
+            let (label, failed) = super::current_step_at(&rows, 1_000);
+            assert!(!failed);
+            assert_eq!(label, expected);
+        }
+
+        // 3. Labelled parent `script` keeps its label while an unlabelled `/script/` child runs or fails.
+        let rows = vec![TranscriptBlock::ToolGroup {
+            id: "m#tools".into(),
+            tools: vec![
+                ToolEntry {
+                    tool_id: "call_s1".into(),
+                    name: "script".into(),
+                    state: "running".into(),
+                    label: "Getting the gitlab issues in this project".into(),
+                    ..ToolEntry::default()
+                },
+                ToolEntry {
+                    tool_id: "call_s1/script/1".into(),
+                    name: "bash".into(),
+                    state: "running".into(),
+                    detail: "pwd && git remote get-url origin && glab repo view".into(),
+                    ..ToolEntry::default()
+                },
+            ],
+            expanded: false,
+            overrides: Vec::new(),
+        }];
+        let (label, failed) = super::current_step_at(&rows, 1_000);
+        assert!(!failed);
+        assert_eq!(label, "Getting the gitlab issues in this project");
+    }
+
+    #[test]
     fn multi_tool_reasoning_hysteresis_prevents_flicker() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
 
@@ -7552,8 +7726,14 @@ mod turn_tests {
         assert_eq!(label, "Reading config");
         assert!(!failed);
 
-        let summary = super::worked_summary_at(&rows, "m#worked".into(), false, true, 10_150).unwrap();
-        let TranscriptBlock::TurnSummary { label: sum_label, live, .. } = summary else {
+        let summary =
+            super::worked_summary_at(&rows, "m#worked".into(), false, true, 10_150).unwrap();
+        let TranscriptBlock::TurnSummary {
+            label: sum_label,
+            live,
+            ..
+        } = summary
+        else {
             panic!();
         };
         assert!(live);
@@ -7567,8 +7747,12 @@ mod turn_tests {
         let (label, _) = super::current_step_at(&rows, 10_450);
         assert_eq!(label, "Thinking");
 
-        let summary_expired = super::worked_summary_at(&rows, "m#worked".into(), false, true, 10_450).unwrap();
-        let TranscriptBlock::TurnSummary { label: sum_expired, .. } = summary_expired else {
+        let summary_expired =
+            super::worked_summary_at(&rows, "m#worked".into(), false, true, 10_450).unwrap();
+        let TranscriptBlock::TurnSummary {
+            label: sum_expired, ..
+        } = summary_expired
+        else {
             panic!();
         };
         assert_eq!(sum_expired, "Thinking");
@@ -7611,14 +7795,20 @@ mod turn_tests {
         // A new wording swaps from the old one, fully shown.
         let mut line = next_step_line(Some(line), "Running ls", ms(1000));
         let swap = line.from.clone().unwrap();
-        assert_eq!((swap.from.as_str(), swap.alpha, swap.lift), ("Thinking", 1., 0.));
+        assert_eq!(
+            (swap.from.as_str(), swap.alpha, swap.lift),
+            ("Thinking", 1., 0.)
+        );
         assert_eq!(swap.from_w, Some(60.));
         line.shown_w = Some(80.);
         line.from.as_mut().unwrap().to_w = Some(80.);
         // Replaced before it was readable: same swap, new words, no restart.
         let line = next_step_line(Some(line), "Running ps", ms(1000) + STEP_RETARGET / 2);
         let swap = line.from.clone().unwrap();
-        assert_eq!((line.shown.as_str(), swap.from.as_str()), ("Running ps", "Thinking"));
+        assert_eq!(
+            (line.shown.as_str(), swap.from.as_str()),
+            ("Running ps", "Thinking")
+        );
         assert_eq!(swap.at, ms(1000));
         // Replaced mid-arrival: leaves from where it was, not from full.
         let mid = ms(1000) + swap.delay + STEP_ENTER / 2;
@@ -7636,7 +7826,10 @@ mod turn_tests {
         // Settled: a later change starts a fresh swap.
         let line = next_step_line(Some(line), "Writing", mid + STEP_ENTER * 2);
         let swap = line.from.unwrap();
-        assert_eq!((swap.from.as_str(), swap.alpha, swap.lift), ("Running ps", 1., 0.));
+        assert_eq!(
+            (swap.from.as_str(), swap.alpha, swap.lift),
+            ("Running ps", 1., 0.)
+        );
     }
 
     #[test]
@@ -7658,7 +7851,13 @@ mod turn_tests {
             assert_eq!(swap.arrival_at(ms(1030)).2, Some(width));
             // Glides one way to the new width, never past it, and is done
             // within the swap.
-            let toward = |w: f32| if width >= 150. { w <= width && w >= 150. } else { w >= width && w <= 150. };
+            let toward = |w: f32| {
+                if width >= 150. {
+                    w <= width && w >= 150.
+                } else {
+                    w >= width && w <= 150.
+                }
+            };
             let mut previous = width;
             for elapsed in 1..=200 {
                 let current = swap.arrival_at(ms(1030 + elapsed)).2.unwrap();
@@ -7673,7 +7872,7 @@ mod turn_tests {
 
     #[test]
     fn thinking_and_working_stay_visible_until_full_title_can_crossfade() {
-        use super::{next_step_line, StepLine};
+        use super::{StepLine, next_step_line};
         use crate::trace_view::STEP_DELAY;
         let now = std::time::Instant::now();
         let ms = |n| now + std::time::Duration::from_millis(n);
@@ -7686,14 +7885,29 @@ mod turn_tests {
             assert_eq!(swap.delay, STEP_DELAY);
             // Synchronized bloom: crossfade and width glide begin concurrently (no ghost box)
             let (enter, exit) = swap.progress(ms(1040));
-            assert!(enter > 0.2 && enter < 0.85, "incoming title blooms in with width, enter={enter}");
-            assert!(exit > 0.05 && exit < 0.8, "outgoing title dissolves smoothly, exit={exit}");
+            assert!(
+                enter > 0.2 && enter < 0.85,
+                "incoming title blooms in with width, enter={enter}"
+            );
+            assert!(
+                exit > 0.05 && exit < 0.8,
+                "outgoing title dissolves smoothly, exit={exit}"
+            );
             let mut measured = swap.clone();
             measured.to_w = Some(180.);
             let (alpha, _, width) = measured.arrival_at(ms(1100));
-            assert!(width.unwrap() > 56. && width.unwrap() < 180., "width glides smoothly");
-            assert!(alpha > 0.5 && alpha < 1.0, "placeholder crossfades in real time, alpha={alpha}");
-            assert!(measured.progress(ms(1100)).1 < 1., "outgoing title overlaps arrival");
+            assert!(
+                width.unwrap() > 56. && width.unwrap() < 180.,
+                "width glides smoothly"
+            );
+            assert!(
+                alpha > 0.5 && alpha < 1.0,
+                "placeholder crossfades in real time, alpha={alpha}"
+            );
+            assert!(
+                measured.progress(ms(1100)).1 < 1.,
+                "outgoing title overlaps arrival"
+            );
         }
         // Generative → generative also transitions with unified physical ease
         let settled = StepLine {
@@ -7705,7 +7919,10 @@ mod turn_tests {
         let swap = line.from.as_ref().unwrap();
         assert_eq!(swap.delay, STEP_DELAY);
         let (alpha, _, _) = swap.arrival_at(ms(2040));
-        assert!(alpha > 0.2 && alpha < 0.85, "generative swaps bloom in immediately without disjoint pause, alpha={alpha}");
+        assert!(
+            alpha > 0.2 && alpha < 0.85,
+            "generative swaps bloom in immediately without disjoint pause, alpha={alpha}"
+        );
     }
 
     #[test]
@@ -7713,20 +7930,41 @@ mod turn_tests {
         use super::next_step_line;
         use crate::markdown::ToolEntry;
         let now = std::time::Instant::now();
-        let mut tool = ToolEntry { label: "Reading payroll logic".into(), state: "running".into(), ..Default::default() };
+        let mut tool = ToolEntry {
+            label: "Reading payroll logic".into(),
+            state: "running".into(),
+            ..Default::default()
+        };
         let line = next_step_line(None, &crate::trace::TraceStep::from(&tool).title(), now);
         tool.state = "done".into();
-        let line = next_step_line(Some(line), &crate::trace::TraceStep::from(&tool).title(), now);
+        let line = next_step_line(
+            Some(line),
+            &crate::trace::TraceStep::from(&tool).title(),
+            now,
+        );
         assert!(line.from.is_none());
     }
 
     #[test]
     fn opening_narration_is_held_until_it_is_an_answer() {
         use crate::markdown::TranscriptBlock;
-        let para = |text: &str| TranscriptBlock::Paragraph { id: "m#t0".into(), content: text.into(), spans: Vec::new() };
-        assert!(super::opening_is_provisional(&[para("I'll look up the oncycle docs.")]));
+        let para = |text: &str| TranscriptBlock::Paragraph {
+            id: "m#t0".into(),
+            content: text.into(),
+            spans: Vec::new(),
+        };
+        assert!(super::opening_is_provisional(&[para(
+            "I'll look up the oncycle docs."
+        )]));
         assert!(!super::opening_is_provisional(&[para(&"word ".repeat(80))]));
-        assert!(!super::opening_is_provisional(&[para("Hi."), TranscriptBlock::Paragraph { id: "m#t1".into(), content: "More.".into(), spans: Vec::new() }]));
+        assert!(!super::opening_is_provisional(&[
+            para("Hi."),
+            TranscriptBlock::Paragraph {
+                id: "m#t1".into(),
+                content: "More.".into(),
+                spans: Vec::new()
+            }
+        ]));
     }
 
     #[test]
@@ -7804,6 +8042,70 @@ mod turn_tests {
     }
 
     #[test]
+    fn generated_diagrams_stay_visible_when_later_steps_are_folded() {
+        use crate::markdown::{TranscriptBlock, parse_markdown_blocks};
+        use crate::turn::{Step, push_rows};
+
+        let diagram = |id: &str, mermaid: bool, source: &str| Step::Diagram {
+            id: id.into(),
+            flow: crate::flow::Flow {
+                source: source.into(),
+                mermaid,
+            },
+        };
+        let mut rows = Vec::new();
+        push_rows(
+            "m",
+            &[
+                Step::Reasoning("Finding the flow".into()),
+                diagram("mermaid", true, "flowchart TD\nA --> B"),
+                diagram("legacy", false, "┌───┐\n│ A │\n└───┘"),
+                Step::Reasoning("Preparing the answer".into()),
+            ],
+            &|_| false,
+            &mut rows,
+        );
+        rows.splice(
+            3..3,
+            parse_markdown_blocks("m", "```mermaid\nflowchart TD\nB --> C\n```"),
+        );
+        rows.extend(parse_markdown_blocks("reply", "Here is the flow."));
+
+        for (open, streaming, expected) in [
+            (
+                false,
+                false,
+                &["m#worked", "m#ui-mermaid", "m#ui-legacy", "reply#0"][..],
+            ),
+            (
+                false,
+                true,
+                &["m#worked", "m#ui-mermaid", "m#ui-legacy"][..],
+            ),
+            (
+                true,
+                false,
+                &[
+                    "m#worked",
+                    "m#reasoning0",
+                    "m#ui-mermaid",
+                    "m#ui-legacy",
+                    "m#0",
+                    "m#reasoning1",
+                    "reply#0",
+                ][..],
+            ),
+        ] {
+            let summary = super::worked_summary(&rows, "m#worked".into(), open, streaming).unwrap();
+            let folded = super::fold_turn_rows(rows.clone(), summary, open, streaming);
+            assert_eq!(
+                folded.iter().map(TranscriptBlock::id).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn narration_folds_once_a_step_follows_it() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let tool = |id: &str, state: &str| TranscriptBlock::ToolGroup {
@@ -7842,32 +8144,80 @@ mod turn_tests {
             tool("1", "done"),
             para("m#t2", "Here's the flow"),
         ];
-        let ids = |rows: &[TranscriptBlock]| rows.iter().map(|r| r.id().to_string()).collect::<Vec<_>>();
-        let closed = super::fold_turn_rows(rows.clone(), super::worked_summary(&rows, "m#worked".into(), false, true).unwrap(), false, true);
+        let ids =
+            |rows: &[TranscriptBlock]| rows.iter().map(|r| r.id().to_string()).collect::<Vec<_>>();
+        let closed = super::fold_turn_rows(
+            rows.clone(),
+            super::worked_summary(&rows, "m#worked".into(), false, true).unwrap(),
+            false,
+            true,
+        );
         assert_eq!(ids(&closed), ["m#worked"]);
-        let open = super::fold_turn_rows(rows.clone(), super::worked_summary(&rows, "m#worked".into(), true, true).unwrap(), true, true);
-        assert_eq!(ids(&open), ["m#worked", "m#t0", "m#tools0", "m#t1", "m#code", "m#tools1", "m#t2"]);
+        let open = super::fold_turn_rows(
+            rows.clone(),
+            super::worked_summary(&rows, "m#worked".into(), true, true).unwrap(),
+            true,
+            true,
+        );
+        assert_eq!(
+            ids(&open),
+            [
+                "m#worked", "m#t0", "m#tools0", "m#t1", "m#code", "m#tools1", "m#t2"
+            ]
+        );
         assert!(matches!(&open[1], TranscriptBlock::Interim(_)));
-        assert!(matches!(&open[4], TranscriptBlock::Code { .. }), "code stays a code block");
-        assert!(matches!(&open[6], TranscriptBlock::Interim(_)), "trailing live text is provisional narration");
+        assert!(
+            matches!(&open[4], TranscriptBlock::Code { .. }),
+            "code stays a code block"
+        );
+        assert!(
+            matches!(&open[6], TranscriptBlock::Interim(_)),
+            "trailing live text is provisional narration"
+        );
 
         // No more tools arrive: settling reveals the answer, without losing it.
-        let settled = super::fold_turn_rows(rows.clone(), super::worked_summary(&rows, "m#worked".into(), false, false).unwrap(), false, false);
+        let settled = super::fold_turn_rows(
+            rows.clone(),
+            super::worked_summary(&rows, "m#worked".into(), false, false).unwrap(),
+            false,
+            false,
+        );
         assert_eq!(ids(&settled), ["m#worked", "m#t2"]);
 
         // A new step starts after it: the sentence joins the trace, same row.
         let mut rows = rows;
         rows.push(tool("2", "running"));
-        let closed = super::fold_turn_rows(rows.clone(), super::worked_summary(&rows, "m#worked".into(), false, true).unwrap(), false, true);
+        let closed = super::fold_turn_rows(
+            rows.clone(),
+            super::worked_summary(&rows, "m#worked".into(), false, true).unwrap(),
+            false,
+            true,
+        );
         assert_eq!(ids(&closed), ["m#worked"]);
-        let open = super::fold_turn_rows(rows.clone(), super::worked_summary(&rows, "m#worked".into(), true, true).unwrap(), true, true);
+        let open = super::fold_turn_rows(
+            rows.clone(),
+            super::worked_summary(&rows, "m#worked".into(), true, true).unwrap(),
+            true,
+            true,
+        );
         assert!(matches!(&open[6], TranscriptBlock::Interim(_)));
         assert_eq!(open[6].id(), "m#t2");
 
         // Cards keep their place outside the fold.
         let mut rows = rows;
-        rows.insert(2, TranscriptBlock::Stats { id: "m#ui-stats".into(), items: Vec::new() });
-        let closed = super::fold_turn_rows(rows.clone(), super::worked_summary(&rows, "m#worked".into(), false, true).unwrap(), false, true);
+        rows.insert(
+            2,
+            TranscriptBlock::Stats {
+                id: "m#ui-stats".into(),
+                items: Vec::new(),
+            },
+        );
+        let closed = super::fold_turn_rows(
+            rows.clone(),
+            super::worked_summary(&rows, "m#worked".into(), false, true).unwrap(),
+            false,
+            true,
+        );
         assert_eq!(ids(&closed), ["m#worked", "m#ui-stats"]);
     }
 
@@ -7875,25 +8225,41 @@ mod turn_tests {
     fn live_narration_never_escapes_the_trace_between_steps() {
         use crate::markdown::TranscriptBlock;
         let prose = |id: &str, text: &str| TranscriptBlock::Paragraph {
-            id: id.into(), content: text.into(), spans: Vec::new(),
+            id: id.into(),
+            content: text.into(),
+            spans: Vec::new(),
         };
         let mut rows = vec![prose("m#intro", "I'll look up the logic.")];
         // A text-only response still streams normally before there is a trace.
         assert!(super::worked_summary(&rows, "m#worked".into(), false, true).is_none());
         rows.push(TranscriptBlock::Reasoning {
-            id: "m#thinking".into(), content: "Checking the code".into(), expanded: false,
+            id: "m#thinking".into(),
+            content: "Checking the code".into(),
+            expanded: false,
         });
         let fold = |rows: Vec<TranscriptBlock>, streaming| {
-            let summary = super::worked_summary(&rows, "m#worked".into(), false, streaming).unwrap();
+            let summary =
+                super::worked_summary(&rows, "m#worked".into(), false, streaming).unwrap();
             super::fold_turn_rows(rows, summary, false, streaming)
         };
-        assert_eq!(fold(rows.clone(), true).len(), 1, "first step hides the introduction immediately");
+        assert_eq!(
+            fold(rows.clone(), true).len(),
+            1,
+            "first step hides the introduction immediately"
+        );
         for text in ["I'll", "I'll look up", "I'll look up the next file."] {
             let mut tick = rows.clone();
             tick.push(prose("m#next", text));
             let visible = fold(tick, true);
-            assert_eq!(visible.len(), 1, "each partial text update stays inside the trace");
-            assert!(matches!(&visible[0], TranscriptBlock::TurnSummary { live: true, .. }));
+            assert_eq!(
+                visible.len(),
+                1,
+                "each partial text update stays inside the trace"
+            );
+            assert!(matches!(
+                &visible[0],
+                TranscriptBlock::TurnSummary { live: true, .. }
+            ));
         }
         rows.push(prose("m#answer", "Here is the final answer."));
         let settled = fold(rows, false);
@@ -7961,73 +8327,6 @@ mod turn_tests {
             matches!(&rows[1], TranscriptBlock::Paragraph { content, .. } if content == "Done editing foo.rs.")
         );
         assert!(matches!(&rows[2], TranscriptBlock::FileChanges { expanded, .. } if !expanded));
-    }
-
-    #[test]
-    fn citations_are_pinned_at_the_end_after_the_final_response() {
-        use crate::citations::Citations;
-        use crate::markdown::{ToolEntry, TranscriptBlock};
-        let done_tool = ToolEntry {
-            tool_id: "t1".into(),
-            name: "read".into(),
-            summary: "read foo.rs".into(),
-            state: "done".into(),
-            started_ms: Some(100),
-            ended_ms: Some(200),
-            ..Default::default()
-        };
-        let cite_card = Citations::from_spec(&serde_json::json!({
-            "component": "citations",
-            "items": [{
-                "id": 1,
-                "kind": "file",
-                "label": "foo.rs:1",
-                "path": "src/foo.rs",
-                "lines": [1, 2],
-                "excerpt": "fn foo() {}"
-            }]
-        }))
-        .unwrap();
-
-        let mut rows = vec![
-            TranscriptBlock::ToolGroup {
-                id: "m#tools0".into(),
-                tools: vec![done_tool],
-                expanded: false,
-                overrides: Vec::new(),
-            },
-            TranscriptBlock::Citations {
-                id: "m#ui-cite".into(),
-                citations: cite_card,
-                expanded: true,
-            },
-            TranscriptBlock::Paragraph {
-                id: "m#t1".into(),
-                content: "Explained foo [1].".into(),
-                spans: Vec::new(),
-            },
-        ];
-
-        let mut citations = Vec::new();
-        rows.retain(|row| {
-            if matches!(row, TranscriptBlock::Citations { .. }) {
-                citations.push(row.clone());
-                false
-            } else {
-                true
-            }
-        });
-
-        let summary = super::worked_summary(&rows, "m#worked".into(), false, false).unwrap();
-        rows = super::fold_turn_rows(rows, summary, false, false);
-        rows.extend(citations);
-
-        assert_eq!(rows.len(), 3);
-        assert!(matches!(&rows[0], TranscriptBlock::TurnSummary { .. }));
-        assert!(
-            matches!(&rows[1], TranscriptBlock::Paragraph { content, .. } if content == "Explained foo [1].")
-        );
-        assert!(matches!(&rows[2], TranscriptBlock::Citations { .. }));
     }
 
     #[test]
@@ -8129,10 +8428,7 @@ mod refs_tests {
             send_target("`@Scout` is code", &[], &store).as_deref(),
             None
         );
-        assert_eq!(
-            send_target("no bot here", &[], &store).as_deref(),
-            None
-        );
+        assert_eq!(send_target("no bot here", &[], &store).as_deref(), None);
     }
 }
 
@@ -8268,9 +8564,7 @@ impl KeelWindow {
             if let TranscriptBlock::Shots { id, paths } = &item.block
                 && !id.contains("#tools")
                 && let Some(ix) = paths.iter().position(|p| {
-                    p == resolved_str.as_ref()
-                        || p == raw
-                        || self.resolve_image_path(p) == resolved
+                    p == resolved_str.as_ref() || p == raw || self.resolve_image_path(p) == resolved
                 })
             {
                 let gallery: Vec<std::path::PathBuf> =
@@ -8317,7 +8611,10 @@ impl KeelWindow {
             if extra_turn.is_empty() || extra_turn.contains(id) {
                 for tok in entry.blocks.full_text.split_whitespace() {
                     let tok = tok.trim_matches(|c: char| {
-                        matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+                        matches!(
+                            c,
+                            '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+                        )
                     });
                     let tok = tok.trim_end_matches(['.', ':', '!', '?']);
                     if tok.contains('/') && !tok.contains("://") {
@@ -8358,10 +8655,7 @@ impl KeelWindow {
             }
         }
 
-        let reply_start = rows
-            .iter()
-            .rposition(is_step_row)
-            .map_or(0, |ix| ix + 1);
+        let reply_start = rows.iter().rposition(is_step_row).map_or(0, |ix| ix + 1);
         let mut out: Vec<TranscriptBlock> = Vec::with_capacity(rows.len() + 2);
         for (ix, row) in rows.drain(..).enumerate() {
             let block_id = row.id().to_string();
@@ -8518,17 +8812,18 @@ fn extract_block_image_paths(
     shown: &mut HashSet<String>,
 ) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
-    let collect_inline = |text: &str, spans: &[crate::markdown::InlineSpan], out: &mut Vec<String>| {
-        for span in spans {
-            if let Some(link) = &span.link {
-                out.push(link.clone());
+    let collect_inline =
+        |text: &str, spans: &[crate::markdown::InlineSpan], out: &mut Vec<String>| {
+            for span in spans {
+                if let Some(link) = &span.link {
+                    out.push(link.clone());
+                }
+                if span.style.code {
+                    out.push(text[span.range.clone()].trim().to_string());
+                }
             }
-            if span.style.code {
-                out.push(text[span.range.clone()].trim().to_string());
-            }
-        }
-        out.extend(crate::files::path_tokens(text));
-    };
+            out.extend(crate::files::path_tokens(text));
+        };
     match block {
         TranscriptBlock::Paragraph { content, spans, .. }
         | TranscriptBlock::Quote { content, spans, .. } => {
@@ -8566,7 +8861,7 @@ fn is_step_row(row: &TranscriptBlock) -> bool {
 
 /// The live trace line's wording, and the previous one still fading out.
 /// Widths are measured by the next frame (`shown_w`, `StepSwap` widths).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct StepLine {
     pub(super) shown: String,
     pub(super) shown_w: Option<f32>,
@@ -8664,9 +8959,10 @@ fn worked_summary_at(
 impl KeelWindow {
     fn note_live_step(&mut self, label: &str, now: std::time::Instant) {
         let label = keel_proto::trim_progress_label(label);
-        let previous = self.step_line.take().or_else(|| {
-            Some(next_step_line(None, "Thinking", now))
-        });
+        let previous = self
+            .step_line
+            .take()
+            .or_else(|| Some(next_step_line(None, "Thinking", now)));
         self.step_line = Some(next_step_line(previous, label, now));
     }
 }
@@ -8694,18 +8990,27 @@ fn next_step_line(line: Option<StepLine>, label: &str, now: std::time::Instant) 
             let (alpha, lift, width) = swap.arrival_at(now);
             let (_, exit) = swap.progress(now);
             Some(StepSwap {
-                from: line.shown.clone(), at: now, width_at: now,
-                alpha, lift,
+                from: line.shown.clone(),
+                at: now,
+                width_at: now,
+                alpha,
+                lift,
                 enter_alpha: swap.alpha * (1. - exit),
                 enter_lift: swap.lift + crate::trace_view::STEP_RISE * exit,
-                from_w: width, to_w: None,
+                from_w: width,
+                to_w: None,
                 delay: STEP_DELAY,
             })
         }
         Some(swap) if now.saturating_duration_since(swap.at) < STEP_RETARGET => {
             (swap.from != label).then(|| {
                 let width = swap.arrival_at(now).2;
-                StepSwap { from_w: width, to_w: None, width_at: now, ..swap }
+                StepSwap {
+                    from_w: width,
+                    to_w: None,
+                    width_at: now,
+                    ..swap
+                }
             })
         }
         Some(swap) if swap.running(now) => {
@@ -8774,6 +9079,11 @@ fn current_step_at(rows: &[TranscriptBlock], now_ms: i64) -> (String, bool) {
     for row in rows {
         match row {
             TranscriptBlock::ToolGroup { tools, .. } => {
+                let script_parents: std::collections::HashMap<&str, &str> = tools
+                    .iter()
+                    .filter(|t| !t.is_receipt() && t.name == "script")
+                    .map(|t| (t.tool_id.as_str(), t.label.trim()))
+                    .collect();
                 for tool in tools {
                     if tool.is_receipt() {
                         continue;
@@ -8783,14 +9093,28 @@ fn current_step_at(rows: &[TranscriptBlock], now_ms: i64) -> (String, bool) {
                         step.status,
                         crate::trace::StepStatus::Running | crate::trace::StepStatus::Pending
                     );
-                    if live {
+                    let parent_script_label = tool
+                        .tool_id
+                        .rsplit_once("/script/")
+                        .and_then(|(parent_id, _)| script_parents.get(parent_id).copied());
+                    if live && parent_script_label.is_none() {
                         live_tools += 1;
-                    } else if let Some(end) = step.ended_ms {
-                        last_tool_ended_ms = Some(last_tool_ended_ms.map_or(end, |prev| prev.max(end)));
+                    } else if !live && let Some(end) = step.ended_ms {
+                        last_tool_ended_ms =
+                            Some(last_tool_ended_ms.map_or(end, |prev| prev.max(end)));
                     }
+                    let title = if !step.label.is_empty() {
+                        step.label.clone()
+                    } else if let Some(parent_label) =
+                        parent_script_label.filter(|label| !label.is_empty())
+                    {
+                        parent_label.to_string()
+                    } else {
+                        loader_step_title(&step)
+                    };
                     hold(
                         &mut now,
-                        step.title(),
+                        title,
                         step.status == crate::trace::StepStatus::Error,
                         live,
                     );
@@ -8843,6 +9167,97 @@ fn current_step_at(rows: &[TranscriptBlock], now_ms: i64) -> (String, bool) {
 fn hold(now: &mut Option<(String, bool, bool)>, title: String, failed: bool, live: bool) {
     if live || now.as_ref().is_none_or(|(_, _, held)| !held) {
         *now = Some((title, failed, live));
+    }
+}
+
+/// Plain-English loader bar title for a trace step. Uses the agent-provided
+/// `label` when present, and falls back to a clean description of the step kind
+/// and status without exposing raw commands, flags, or file paths.
+fn loader_step_title(step: &crate::trace::TraceStep) -> String {
+    if !step.label.is_empty() {
+        return step.label.clone();
+    }
+    use crate::trace::{StepKind, StepStatus};
+    match step.kind {
+        StepKind::Plan | StepKind::Memory => step.title(),
+        StepKind::Browser => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Using the browser".to_string(),
+            StepStatus::Done => "Used the browser".to_string(),
+            StepStatus::Error => "Browser action failed".to_string(),
+            StepStatus::Cancelled => "Stopped browser action".to_string(),
+        },
+        StepKind::Read => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Reading files".to_string(),
+            StepStatus::Done => "Read files".to_string(),
+            StepStatus::Error => "Couldn't read files".to_string(),
+            StepStatus::Cancelled => "Stopped reading files".to_string(),
+        },
+        StepKind::Edit => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Editing files".to_string(),
+            StepStatus::Done => "Edited files".to_string(),
+            StepStatus::Error => "Couldn't edit files".to_string(),
+            StepStatus::Cancelled => "Stopped editing files".to_string(),
+        },
+        StepKind::Delete => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Deleting files".to_string(),
+            StepStatus::Done => "Deleted files".to_string(),
+            StepStatus::Error => "Couldn't delete files".to_string(),
+            StepStatus::Cancelled => "Stopped deleting files".to_string(),
+        },
+        StepKind::Move => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Moving files".to_string(),
+            StepStatus::Done => "Moved files".to_string(),
+            StepStatus::Error => "Couldn't move files".to_string(),
+            StepStatus::Cancelled => "Stopped moving files".to_string(),
+        },
+        StepKind::Search => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Searching the project".to_string(),
+            StepStatus::Done => "Searched the project".to_string(),
+            StepStatus::Error => "Couldn't search the project".to_string(),
+            StepStatus::Cancelled => "Stopped searching".to_string(),
+        },
+        StepKind::Execute => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Running a command".to_string(),
+            StepStatus::Done => "Ran a command".to_string(),
+            StepStatus::Error => "Command failed".to_string(),
+            StepStatus::Cancelled => "Stopped running command".to_string(),
+        },
+        StepKind::Fetch => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Fetching web content".to_string(),
+            StepStatus::Done => "Fetched web content".to_string(),
+            StepStatus::Error => "Couldn't fetch web content".to_string(),
+            StepStatus::Cancelled => "Stopped fetching".to_string(),
+        },
+        StepKind::Sources => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Checking sources".to_string(),
+            StepStatus::Done => "Checked sources".to_string(),
+            StepStatus::Error => "Couldn't check sources".to_string(),
+            StepStatus::Cancelled => "Stopped checking sources".to_string(),
+        },
+        StepKind::SwitchMode => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Switching modes".to_string(),
+            StepStatus::Done => "Switched modes".to_string(),
+            StepStatus::Error => "Couldn't switch modes".to_string(),
+            StepStatus::Cancelled => "Stopped switching modes".to_string(),
+        },
+        StepKind::Subagent => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Running an agent".to_string(),
+            StepStatus::Done => "Ran an agent".to_string(),
+            StepStatus::Error => "Agent task failed".to_string(),
+            StepStatus::Cancelled => "Stopped agent".to_string(),
+        },
+        StepKind::Think => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Thinking".to_string(),
+            StepStatus::Done => "Thought".to_string(),
+            StepStatus::Error => "Thinking failed".to_string(),
+            StepStatus::Cancelled => "Stopped thinking".to_string(),
+        },
+        StepKind::Other => match step.status {
+            StepStatus::Running | StepStatus::Pending => "Working".to_string(),
+            StepStatus::Done => "Done".to_string(),
+            StepStatus::Error => "Step failed".to_string(),
+            StepStatus::Cancelled => "Stopped".to_string(),
+        },
     }
 }
 
@@ -8909,7 +9324,9 @@ fn fold_turn_rows(
 fn opening_is_provisional(rows: &[TranscriptBlock]) -> bool {
     let text: Vec<_> = rows.iter().filter(|row| is_trace_text(row)).collect();
     match text.as_slice() {
-        [TranscriptBlock::Paragraph { content, .. }] => content.chars().count() <= OPENING_HOLD_CHARS,
+        [TranscriptBlock::Paragraph { content, .. }] => {
+            content.chars().count() <= OPENING_HOLD_CHARS
+        }
         _ => false,
     }
 }
@@ -8919,6 +9336,19 @@ const OPENING_HOLD_CHARS: usize = 280;
 
 /// Text the agent writes between steps, which folds with them.
 fn is_trace_text(row: &TranscriptBlock) -> bool {
+    // Generated diagrams use the code renderer but are UI cards, not narration.
+    if let TranscriptBlock::Code {
+        id,
+        language: Some(language),
+        ..
+    } = row
+        && matches!(language.as_str(), "mermaid" | "diagram")
+        && id
+            .split_once('#')
+            .is_some_and(|(_, part)| part.starts_with("ui-"))
+    {
+        return false;
+    }
     matches!(
         row,
         TranscriptBlock::Paragraph { .. }
@@ -8958,8 +9388,13 @@ mod image_gallery_tests {
 
         let roots = vec![dir.clone()];
         let hints = vec!["docs/screenshots/944".to_string()];
-        let found1 = resolve_image_candidate("docs/screenshots/944/list-total-nilai.png", &roots, &[], &[])
-            .unwrap();
+        let found1 = resolve_image_candidate(
+            "docs/screenshots/944/list-total-nilai.png",
+            &roots,
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(found1.ends_with("list-total-nilai.png"));
 
         // Basename only, resolved via directory hint mentioned in the reply.

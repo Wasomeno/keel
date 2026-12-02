@@ -66,7 +66,12 @@ mod tests {
 
     #[test]
     fn accepts_the_bundle() {
-        check_names(&["Keel.app/", "Keel.app/Contents/", "Keel.app/Contents/MacOS/keel"]).unwrap();
+        check_names(&[
+            "Keel.app/",
+            "Keel.app/Contents/",
+            "Keel.app/Contents/MacOS/keel",
+        ])
+        .unwrap();
         check_names(&["./Keel.app/Contents/MacOS/keel"]).unwrap();
     }
 
@@ -82,10 +87,22 @@ mod tests {
 
     #[test]
     fn symlink_targets_stay_inside() {
-        let fw = Path::new("Keel.app/Contents/Frameworks/Chromium Embedded Framework.framework/Resources");
+        let fw = Path::new(
+            "Keel.app/Contents/Frameworks/Chromium Embedded Framework.framework/Resources",
+        );
         check_link(fw, Path::new("Versions/Current/Resources")).unwrap();
-        check_link(Path::new("Keel.app/Contents/Frameworks/X.framework/Versions/Current"), Path::new("A")).unwrap();
-        assert!(check_link(Path::new("Keel.app/Contents/evil"), Path::new("../../../etc")).is_err());
+        check_link(
+            Path::new("Keel.app/Contents/Frameworks/X.framework/Versions/Current"),
+            Path::new("A"),
+        )
+        .unwrap();
+        assert!(
+            check_link(
+                Path::new("Keel.app/Contents/evil"),
+                Path::new("../../../etc")
+            )
+            .is_err()
+        );
         assert!(check_link(Path::new("Keel.app/evil"), Path::new("/etc/passwd")).is_err());
         assert!(check_link(Path::new("Keel.app/evil"), Path::new("..")).is_err());
     }

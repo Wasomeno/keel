@@ -43,7 +43,9 @@ pub enum Check {
     /// Equal to or older than the running version.
     UpToDate,
     /// Newer, but no asset for this arch.
-    NoBuild { version: String },
+    NoBuild {
+        version: String,
+    },
     Update(Offer),
 }
 
@@ -90,15 +92,25 @@ pub fn evaluate(
         return Err(bad("asset url must be the versioned release asset".into()));
     }
     let hex_ok = asset.sha256.len() == 64
-        && asset.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        && asset
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     if !hex_ok {
         return Err(bad("asset sha256 is not 64 lowercase hex".into()));
     }
     if asset.signature.trim().is_empty() {
-        return Err(UpdateError::new(msg::BAD_SIGNATURE, "asset has no signature"));
+        return Err(UpdateError::new(
+            msg::BAD_SIGNATURE,
+            "asset has no signature",
+        ));
     }
     let notes_url = manifest.notes_url.filter(|u| allowed_url(u, false));
-    Ok(Check::Update(Offer { version, notes_url, asset: asset.clone() }))
+    Ok(Check::Update(Offer {
+        version,
+        notes_url,
+        asset: asset.clone(),
+    }))
 }
 
 /// https anywhere; plain http only to `127.0.0.1` or `localhost`, and only
@@ -109,9 +121,7 @@ pub fn allowed_url(raw: &str, allow_loopback: bool) -> bool {
     };
     match url.scheme() {
         "https" => url.host_str().is_some(),
-        "http" => {
-            allow_loopback && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost"))
-        }
+        "http" => allow_loopback && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost")),
         _ => false,
     }
 }
@@ -152,21 +162,39 @@ mod tests {
         .to_string()
     }
 
-    const URL: &str = "https://github.com/Wasomeno/keel/releases/download/v0.2.4/Keel-0.2.4-macos-arm64.tar.xz";
+    const URL: &str =
+        "https://github.com/Wasomeno/keel/releases/download/v0.2.4/Keel-0.2.4-macos-arm64.tar.xz";
 
     #[test]
     fn newer_version_for_this_arch_is_an_update() {
-        let got = evaluate(&feed("0.2.4", "darwin-aarch64", URL, 145_000_000), "0.2.3", "darwin-aarch64", false).unwrap();
-        let Check::Update(offer) = got else { panic!("{got:?}") };
+        let got = evaluate(
+            &feed("0.2.4", "darwin-aarch64", URL, 145_000_000),
+            "0.2.3",
+            "darwin-aarch64",
+            false,
+        )
+        .unwrap();
+        let Check::Update(offer) = got else {
+            panic!("{got:?}")
+        };
         assert_eq!(offer.version, "0.2.4");
         assert_eq!(offer.asset.size, 145_000_000);
-        assert_eq!(offer.notes_url.as_deref(), Some("https://github.com/Wasomeno/keel/releases/tag/v0.2.4"));
+        assert_eq!(
+            offer.notes_url.as_deref(),
+            Some("https://github.com/Wasomeno/keel/releases/tag/v0.2.4")
+        );
     }
 
     #[test]
     fn equal_and_older_are_not_updates() {
         for v in ["0.2.3", "0.2.2", "0.1.9", "0.2.3+build5"] {
-            let got = evaluate(&feed(v, "darwin-aarch64", URL, 10), "0.2.3", "darwin-aarch64", false).unwrap();
+            let got = evaluate(
+                &feed(v, "darwin-aarch64", URL, 10),
+                "0.2.3",
+                "darwin-aarch64",
+                false,
+            )
+            .unwrap();
             assert_eq!(got, Check::UpToDate, "{v}");
         }
     }
@@ -174,12 +202,21 @@ mod tests {
     #[test]
     fn prereleases_order_by_semver() {
         let offers = |offered: &str, running: &str| {
-            evaluate(&feed(offered, "darwin-aarch64", URL, 10), running, "darwin-aarch64", false).unwrap()
+            evaluate(
+                &feed(offered, "darwin-aarch64", URL, 10),
+                running,
+                "darwin-aarch64",
+                false,
+            )
+            .unwrap()
         };
         // A newer core version wins even when it is a prerelease.
         assert!(matches!(offers("0.3.0-beta.2", "0.2.6"), Check::Update(_)));
         // Newer prerelease, and stable supersedes its own prereleases.
-        assert!(matches!(offers("0.3.0-beta.2", "0.3.0-beta.1"), Check::Update(_)));
+        assert!(matches!(
+            offers("0.3.0-beta.2", "0.3.0-beta.1"),
+            Check::Update(_)
+        ));
         assert!(matches!(offers("0.3.0", "0.3.0-beta.2"), Check::Update(_)));
         // Older or equal does not.
         assert_eq!(offers("0.3.0-beta.1", "0.3.0-beta.2"), Check::UpToDate);
@@ -188,32 +225,89 @@ mod tests {
 
     #[test]
     fn missing_arch_is_no_build_not_a_failure() {
-        let got = evaluate(&feed("0.2.4", "darwin-aarch64", URL, 10), "0.2.3", "darwin-x86_64", false).unwrap();
-        assert_eq!(got, Check::NoBuild { version: "0.2.4".into() });
+        let got = evaluate(
+            &feed("0.2.4", "darwin-aarch64", URL, 10),
+            "0.2.3",
+            "darwin-x86_64",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            Check::NoBuild {
+                version: "0.2.4".into()
+            }
+        );
     }
 
     #[test]
     fn universal_asset_serves_either_arch() {
         let body = feed("0.2.4", "darwin-universal", URL, 10);
         for arch in ["darwin-aarch64", "darwin-x86_64"] {
-            assert!(matches!(evaluate(&body, "0.2.3", arch, false).unwrap(), Check::Update(_)));
+            assert!(matches!(
+                evaluate(&body, "0.2.3", arch, false).unwrap(),
+                Check::Update(_)
+            ));
         }
     }
 
     #[test]
     fn size_over_the_cap_or_zero_is_refused() {
-        assert!(evaluate(&feed("0.2.4", "darwin-aarch64", URL, MAX_ARCHIVE + 1), "0.2.3", "darwin-aarch64", false).is_err());
-        assert!(evaluate(&feed("0.2.4", "darwin-aarch64", URL, 0), "0.2.3", "darwin-aarch64", false).is_err());
-        assert!(evaluate(&feed("0.2.4", "darwin-aarch64", URL, MAX_ARCHIVE), "0.2.3", "darwin-aarch64", false).is_ok());
+        assert!(
+            evaluate(
+                &feed("0.2.4", "darwin-aarch64", URL, MAX_ARCHIVE + 1),
+                "0.2.3",
+                "darwin-aarch64",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate(
+                &feed("0.2.4", "darwin-aarch64", URL, 0),
+                "0.2.3",
+                "darwin-aarch64",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate(
+                &feed("0.2.4", "darwin-aarch64", URL, MAX_ARCHIVE),
+                "0.2.3",
+                "darwin-aarch64",
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn non_https_asset_url_is_refused() {
-        for url in ["http://github.com/a.tar.xz", "ftp://x/a", "file:///tmp/a.tar.xz", "not a url"] {
-            assert!(evaluate(&feed("0.2.4", "darwin-aarch64", url, 10), "0.2.3", "darwin-aarch64", false).is_err(), "{url}");
+        for url in [
+            "http://github.com/a.tar.xz",
+            "ftp://x/a",
+            "file:///tmp/a.tar.xz",
+            "not a url",
+        ] {
+            assert!(
+                evaluate(
+                    &feed("0.2.4", "darwin-aarch64", url, 10),
+                    "0.2.3",
+                    "darwin-aarch64",
+                    false
+                )
+                .is_err(),
+                "{url}"
+            );
         }
         // Loopback http only when the manifest came from loopback.
-        let local = feed("0.2.4", "darwin-aarch64", "http://127.0.0.1:8123/a.tar.xz", 10);
+        let local = feed(
+            "0.2.4",
+            "darwin-aarch64",
+            "http://127.0.0.1:8123/a.tar.xz",
+            10,
+        );
         assert!(evaluate(&local, "0.2.3", "darwin-aarch64", false).is_err());
         assert!(evaluate(&local, "0.2.3", "darwin-aarch64", true).is_ok());
     }
@@ -221,7 +315,15 @@ mod tests {
     #[test]
     fn floating_latest_asset_url_is_refused() {
         let url = "https://github.com/Wasomeno/keel/releases/latest/download/Keel.tar.xz";
-        assert!(evaluate(&feed("0.2.4", "darwin-aarch64", url, 10), "0.2.3", "darwin-aarch64", false).is_err());
+        assert!(
+            evaluate(
+                &feed("0.2.4", "darwin-aarch64", url, 10),
+                "0.2.3",
+                "darwin-aarch64",
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]

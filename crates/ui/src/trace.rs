@@ -302,7 +302,11 @@ impl From<&ToolEntry> for TraceStep {
             kind,
             status,
             verb: verb_for(kind, &tool.name),
-            subject: if label.is_empty() { subject } else { String::new() },
+            subject: if label.is_empty() {
+                subject
+            } else {
+                String::new()
+            },
             label,
             description: None,
             started_ms: tool.started_ms,
@@ -554,7 +558,11 @@ fn web_step(tool: &ToolEntry) -> Option<TraceStep> {
         body_of(tool, status)
     };
     let label = keel_proto::trim_progress_label(&tool.label).to_string();
-    let subject = if label.is_empty() { subject } else { String::new() };
+    let subject = if label.is_empty() {
+        subject
+    } else {
+        String::new()
+    };
     let mut step = TraceStep {
         id: tool.tool_id.clone(),
         kind,
@@ -1170,7 +1178,10 @@ mod tests {
             step(StepKind::Execute, StepStatus::Cancelled, "pnpm test").title(),
             "Stopped running pnpm test"
         );
-        assert_eq!(read("src/lib.rs", StepStatus::Done).title(), "Read src/lib.rs");
+        assert_eq!(
+            read("src/lib.rs", StepStatus::Done).title(),
+            "Read src/lib.rs"
+        );
         assert_eq!(
             step(StepKind::Edit, StepStatus::Done, "src/lib.rs").title(),
             "Edited src/lib.rs"
@@ -1768,7 +1779,10 @@ mod browser_line_tests {
             "",
             "Indonesia haze today\n\nhttps://a.example/x\nhttps://b.example/y",
         );
-        assert_eq!(done.title(), "Searched \u{201c}Indonesia haze today\u{201d}");
+        assert_eq!(
+            done.title(),
+            "Searched \u{201c}Indonesia haze today\u{201d}"
+        );
         assert!(
             matches!(&done.body, StepBody::Links(links) if links.len() == 2 && links[0].title == "a.example")
         );

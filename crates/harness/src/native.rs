@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use keel_core::{
 use keel_llm_catalog::{AuthSpec, Catalog, LoadedCatalog, ModelSpec, Provider};
 use keel_llm_route::{
     Client, CredentialRef, CredentialStore, EnvResolver, GROK_DEFAULT_CLIENT_ID, GROK_TOKEN_URL,
-    OPENAI_DEFAULT_CLIENT_ID, OPENAI_TOKEN_URL, OAuthError, OAuthProviderConfig, OAuthTokenSet,
+    OAuthError, OAuthProviderConfig, OAuthTokenSet, OPENAI_DEFAULT_CLIENT_ID, OPENAI_TOKEN_URL,
     SecretResolver, StoreResolver, default_http_client, login_device, login_pkce,
 };
 use keel_llm_types::{
@@ -50,10 +51,9 @@ use crate::{
     NativeSessionId, ReasoningLevel, RunControls, SessionSpec, SignInEvent,
 };
 
-/// Concise one-line description injected into opaque tool schemas. The rule
-/// and examples live once in `KEEL_SYSTEM_PROMPT`.
-pub const LABEL_DESC: &str =
-    "Optional short plain-language progress label naming the action and page or target (e.g. \"Opening the login page\", \"Clicking Save on Settings\"), no trailing dots.";
+/// Concise one-line description injected into tool schemas. The rule and
+/// examples live once in `KEEL_SYSTEM_PROMPT`.
+pub const LABEL_DESC: &str = "Required short plain-language progress label describing what you are doing (e.g. \"Getting the gitlab issues in this project\", \"Reading auth settings\"), never raw commands or paths, no trailing dots.";
 
 /// The fixed top of the `<keel_memory>` prompt section.
 pub const MEMORY_PREAMBLE: &str = include_str!("../../../prompts/memory.md").trim_ascii_end();
@@ -119,9 +119,25 @@ const DEFAULT_MODEL_CANDIDATES: [(&str, &str); 8] = [
 pub struct PiHarness {
     profile: PiProfile,
     max_turns: usize,
+    active_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+    next_run_id: AtomicU64,
 }
 
 pub type KeelHarness = PiHarness;
+
+struct ActiveCancelGuard {
+    id: u64,
+    active: Arc<Mutex<HashMap<u64, CancellationToken>>>,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
 
 impl PiHarness {
     /// Keel's in-process harness.
@@ -134,6 +150,8 @@ impl PiHarness {
         Self {
             profile: PiProfile::keel(),
             max_turns,
+            active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            next_run_id: AtomicU64::new(1),
         }
     }
 }
@@ -179,6 +197,19 @@ impl Harness for PiHarness {
     fn subagent_caps(&self) -> SubagentCaps {
         SubagentCaps {
             visibility: SubagentVisibility::Full,
+        }
+    }
+
+    fn evict_all(&self) {
+        let tokens: Vec<CancellationToken> = self
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for token in tokens {
+            token.cancel();
         }
     }
 
@@ -231,16 +262,11 @@ impl Harness for PiHarness {
             let mut config = OAuthProviderConfig::grok();
             apply_grok_oauth_env(&mut config)?;
             let http = default_http_client().map_err(failed)?;
-            let tokens = match login_pkce(
-                &http,
-                &config,
-                Duration::from_secs(300),
-                |url| {
-                    on(SignInEvent::Browser {
-                        url: url.to_string(),
-                    });
-                },
-            )
+            let tokens = match login_pkce(&http, &config, Duration::from_secs(300), |url| {
+                on(SignInEvent::Browser {
+                    url: url.to_string(),
+                });
+            })
             .await
             {
                 Ok(tokens) => tokens,
@@ -267,16 +293,11 @@ impl Harness for PiHarness {
             let mut config = OAuthProviderConfig::openai();
             apply_openai_oauth_env(&mut config)?;
             let http = default_http_client().map_err(failed)?;
-            let tokens = login_pkce(
-                &http,
-                &config,
-                Duration::from_secs(300),
-                |url| {
-                    on(SignInEvent::Browser {
-                        url: url.to_string(),
-                    });
-                },
-            )
+            let tokens = login_pkce(&http, &config, Duration::from_secs(300), |url| {
+                on(SignInEvent::Browser {
+                    url: url.to_string(),
+                });
+            })
             .await
             .map_err(failed)?;
             store.set_oauth("openai", &tokens).map_err(failed)?;
@@ -339,7 +360,8 @@ impl Harness for PiHarness {
         let resolver = secret_resolver();
         let (provider, model_spec) =
             resolve_model(&catalog, resolver.as_ref(), store.as_ref(), &model.0)?;
-        let route = build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
+        let route =
+            build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
         let client = Client::with_resolver(resolver).map_err(failed)?;
         let mut session = Session::new(route, client).with_cache(CachePolicy::None);
         let outcome = tokio::time::timeout(crate::ONE_SHOT_LIMIT, session.step(Some(prompt)))
@@ -363,7 +385,8 @@ impl Harness for PiHarness {
         let resolver = secret_resolver();
         let (provider, model_spec) =
             resolve_model(&catalog, resolver.as_ref(), store.as_ref(), &spec.model.0)?;
-        let route = build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
+        let route =
+            build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
         let client = Client::with_resolver(resolver).map_err(failed)?;
         let workspace = if spec.allow_external_paths {
             Workspace::open_unscoped(&spec.cwd).map_err(failed)?
@@ -373,7 +396,18 @@ impl Harness for PiHarness {
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let max_turns = self.max_turns;
+        let run_seq = self.next_run_id.fetch_add(1, Ordering::Relaxed);
+        let cancel = CancellationToken::new();
+        self.active_cancels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(run_seq, cancel.clone());
+        let cancel_guard = ActiveCancelGuard {
+            id: run_seq,
+            active: Arc::clone(&self.active_cancels),
+        };
         tokio::spawn(async move {
+            let _cancel_guard = cancel_guard;
             if let Err(err) = run_session(
                 spec,
                 controls,
@@ -383,6 +417,7 @@ impl Harness for PiHarness {
                 client,
                 workspace,
                 max_turns,
+                cancel,
                 event_tx.clone(),
             )
             .await
@@ -407,6 +442,7 @@ async fn run_session(
     client: Client,
     workspace: Workspace,
     max_turns: usize,
+    cancel: CancellationToken,
     event_tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
 ) -> Result<(), HarnessError> {
     let data_dir = spec.data_dir.as_deref();
@@ -418,9 +454,8 @@ async fn run_session(
     let skills = discover_skills(&spec.cwd, data_dir, spec.scratch);
     skills.register(&mut registry);
 
-    let memory_socket = data_dir.filter(|dir| {
-        dir.join("ipc.token").is_file() && dir.join("keel.sock").exists()
-    });
+    let memory_socket =
+        data_dir.filter(|dir| dir.join("ipc.token").is_file() && dir.join("keel.sock").exists());
     if let Some(dir) = memory_socket {
         // Regular coding chats use the user/project markdown memory store; bots
         // use isolated OptMem (`bot_note`/`bot_recall`/`bot_zoom`/`bot_forget`).
@@ -436,7 +471,16 @@ async fn run_session(
         }
     }
 
-    let has_ui_tools = connect_keel_mcps(&mut registry, &spec).await;
+    let has_ui_tools = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = event_tx.send(Ok(AgentEvent::Done {
+                status: TurnStatus::Interrupted {},
+            }));
+            return Ok(());
+        }
+        has_ui = connect_keel_mcps(&mut registry, &spec) => has_ui,
+    };
 
     let mut session = Session::new(route, client).with_cache(cache_policy_from_env());
     if let Some(effort) = spec
@@ -476,6 +520,7 @@ async fn run_session(
             has_stored_system,
             workspace,
             max_turns,
+            cancel,
             event_tx,
         )
         .await;
@@ -560,13 +605,15 @@ async fn run_session(
     }
 
     push_available_bots(&mut session, spec.available_bots.as_deref());
+    push_sidechat_context(&mut session, spec.sidechat_context.as_deref());
     push_chat_context(&mut session, spec.chat_context.as_deref());
 
     let (inline_imgs, unread_imgs) = crate::inline_images(&spec.attachments);
     if !inline_imgs.is_empty() {
         let mut msg = Message::new(Role::User);
         for (file, data) in inline_imgs {
-            msg.parts.push(Part::text(format!("Attached image: {}", file.name)));
+            msg.parts
+                .push(Part::text(format!("Attached image: {}", file.name)));
             msg.parts.push(Part::image(file.mime.clone(), data));
         }
         session.push_message(msg);
@@ -578,7 +625,6 @@ async fn run_session(
         initial_prompt = "See the attached image(s).".to_string();
     }
 
-    let cancel = CancellationToken::new();
     let steers = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let (gate, perm_rx) = if spec.permission == PermissionMode::FullAccess && !spec.plan_mode {
         (PermissionGate::AllowAll, None)
@@ -615,8 +661,11 @@ async fn run_session(
         .with_log_dir(log_arc.subagent_dir())
         .with_allow_worktree(!spec.scratch);
     if let Some(dir) = data_dir {
-        subagent_config = subagent_config
-            .with_worktree_dir(KeelProfile::home(dir).join("worktrees").join(&resumed_from_log));
+        subagent_config = subagent_config.with_worktree_dir(
+            KeelProfile::home(dir)
+                .join("worktrees")
+                .join(&resumed_from_log),
+        );
     }
 
     let ui_native_tools: Vec<String> = registry
@@ -673,7 +722,10 @@ async fn run_session(
                         final_status = Some(TurnStatus::Completed {});
                     }
                 }
-                RunStop::MaxTurns | RunStop::TaskTimeout | RunStop::Stalled(_) | RunStop::PrematureFinish(_) => {
+                RunStop::MaxTurns
+                | RunStop::TaskTimeout
+                | RunStop::Stalled(_)
+                | RunStop::PrematureFinish(_) => {
                     final_status = Some(TurnStatus::Completed {});
                 }
                 RunStop::Cancelled => {
@@ -720,6 +772,7 @@ async fn run_bot_session(
     has_stored_system: bool,
     workspace: Workspace,
     max_turns: usize,
+    cancel: CancellationToken,
     event_tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
 ) -> Result<(), HarnessError> {
     let data_dir = spec.data_dir.as_deref();
@@ -745,9 +798,7 @@ async fn run_bot_session(
             prompt_text.push_str("\n\n");
             prompt_text.push_str(crate::UI_CARDS_PROMPT);
         }
-        if let Some(extra_prompt) =
-            bot_workspace_prompt(spec.scratch, spec.allow_external_paths)
-        {
+        if let Some(extra_prompt) = bot_workspace_prompt(spec.scratch, spec.allow_external_paths) {
             prompt_text.push_str("\n\n");
             prompt_text.push_str(extra_prompt);
         }
@@ -767,7 +818,6 @@ async fn run_bot_session(
         .with_system_prompt(prompt_text)
         .with_anti_jobs(bot_spec.anti_jobs);
 
-    let cancel = CancellationToken::new();
     let steers = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let (gate, perm_rx) = if spec.permission == PermissionMode::FullAccess && !spec.plan_mode {
         (PermissionGate::AllowAll, None)
@@ -831,17 +881,15 @@ async fn run_bot_session(
 
     let session_log = match resumed_session.take() {
         Some(opened) => opened.log,
-        None => {
-            create_session_log_with_id(
-                sessions_dir,
-                &session_id,
-                &provider,
-                &model_spec,
-                &spec.cwd,
-                bot_harness.session(),
-                ToolMode::Direct,
-            )?
-        }
+        None => create_session_log_with_id(
+            sessions_dir,
+            &session_id,
+            &provider,
+            &model_spec,
+            &spec.cwd,
+            bot_harness.session(),
+            ToolMode::Direct,
+        )?,
     };
     let log_arc = Arc::new(session_log);
     if let Some(report) = &spec.report_session {
@@ -858,20 +906,24 @@ async fn run_bot_session(
         .set_session_state(Arc::clone(&log_arc) as Arc<dyn keel_tools::SessionState>);
 
     if resumed && !spec.plan_mode && history_ends_in_plan_mode(&bot_harness.session().history) {
-        bot_harness.session_mut().push_message(Message::user(format!(
-            "[plan mode]\n{}",
-            keel_core::PLAN_MODE_OFF_NOTICE
-        )));
+        bot_harness
+            .session_mut()
+            .push_message(Message::user(format!(
+                "[plan mode]\n{}",
+                keel_core::PLAN_MODE_OFF_NOTICE
+            )));
     }
 
     push_available_bots(bot_harness.session_mut(), spec.available_bots.as_deref());
+    push_sidechat_context(bot_harness.session_mut(), spec.sidechat_context.as_deref());
     push_chat_context(bot_harness.session_mut(), spec.chat_context.as_deref());
 
     let (inline_imgs, unread_imgs) = crate::inline_images(&spec.attachments);
     if !inline_imgs.is_empty() {
         let mut msg = Message::new(Role::User);
         for (file, data) in inline_imgs {
-            msg.parts.push(Part::text(format!("Attached image: {}", file.name)));
+            msg.parts
+                .push(Part::text(format!("Attached image: {}", file.name)));
             msg.parts.push(Part::image(file.mime.clone(), data));
         }
         bot_harness.session_mut().push_message(msg);
@@ -981,7 +1033,8 @@ async fn control_router(
     plan_mode: bool,
     scratch_cwd: Option<PathBuf>,
 ) {
-    let mut pending_questions: HashMap<String, oneshot::Sender<PermissionDecision>> = HashMap::new();
+    let mut pending_questions: HashMap<String, oneshot::Sender<PermissionDecision>> =
+        HashMap::new();
     let mut next_q_id: u64 = 0;
     let mut inbound_open = true;
 
@@ -1104,8 +1157,7 @@ fn auto_permission(
     let base = crate::tool_base(&req.tool);
     if plan_mode {
         if base == "bash" && keel_tools::plan_sandbox_supported() {
-            return (permission == PermissionMode::FullAccess)
-                .then_some(PermissionDecision::Allow);
+            return (permission == PermissionMode::FullAccess).then_some(PermissionDecision::Allow);
         }
         let allow = crate::plan_mode_allows(&req.tool)
             || matches!(
@@ -1388,7 +1440,9 @@ impl EventTranslator {
                 });
             }
             RunEvent::Subagent(ev) => self.on_subagent_event(ev),
-            RunEvent::Retrying { .. } | RunEvent::Progress { .. } | RunEvent::VerifyRequested { .. } => {}
+            RunEvent::Retrying { .. }
+            | RunEvent::Progress { .. }
+            | RunEvent::VerifyRequested { .. } => {}
         }
     }
 
@@ -1862,9 +1916,8 @@ fn build_builtin_registry() -> ToolRegistry {
     registry.register(LabelledTool(builtin::glob::GlobTool));
     registry.register(LabelledTool(builtin::search::SearchTool));
     registry.register(LabelledTool(builtin::view_image::ViewImageTool));
-    let tavily_resolver: builtin::web_search::KeyResolver = Arc::new(|| {
-        credential_store().and_then(|store| store.get("tavily").ok().flatten())
-    });
+    let tavily_resolver: builtin::web_search::KeyResolver =
+        Arc::new(|| credential_store().and_then(|store| store.get("tavily").ok().flatten()));
     registry.register(LabelledTool(
         builtin::web_search::WebSearchTool::with_key_resolver(tavily_resolver),
     ));
@@ -1874,7 +1927,7 @@ fn build_builtin_registry() -> ToolRegistry {
     registry
 }
 
-/// Adds an optional `label` field to tools and strips it before execution.
+/// Adds a required `label` field to tools and strips it before execution.
 struct LabelledTool<T>(T);
 
 impl<T: Tool> Tool for LabelledTool<T> {
@@ -1884,18 +1937,27 @@ impl<T: Tool> Tool for LabelledTool<T> {
 
     fn spec(&self) -> ToolSpec {
         let mut spec = self.0.spec();
-        if let Some(props) = spec
-            .input_schema
-            .get_mut("properties")
-            .and_then(Value::as_object_mut)
-        {
-            props.insert(
-                "label".to_string(),
-                json!({
-                    "type": "string",
-                    "description": LABEL_DESC,
-                }),
-            );
+        if let Some(obj) = spec.input_schema.as_object_mut() {
+            let props = obj
+                .entry("properties")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(props_obj) = props.as_object_mut() {
+                props_obj.insert(
+                    "label".to_string(),
+                    json!({
+                        "type": "string",
+                        "description": LABEL_DESC,
+                    }),
+                );
+            }
+            let req = obj
+                .entry("required")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(req_arr) = req.as_array_mut()
+                && !req_arr.iter().any(|v| v.as_str() == Some("label"))
+            {
+                req_arr.push(Value::String("label".to_string()));
+            }
         }
         spec
     }
@@ -2088,7 +2150,7 @@ impl Tool for MemoryReadTool {
                     "scope": {"type": "string", "enum": ["user", "project"], "description": "user: every project. project: this checkout."},
                     "slug": {"type": "string", "description": "Topic slug. Omit for the index."}
                 },
-                "required": ["scope"]
+                "required": ["label", "scope"]
             }),
         }
     }
@@ -2170,7 +2232,7 @@ impl Tool for MemoryWriteTool {
                     "description": {"type": "string", "description": "One line, at most 200 characters. Shown in the index."},
                     "body": {"type": "string", "description": "Markdown, at most 32 KiB."}
                 },
-                "required": ["scope", "action", "slug"]
+                "required": ["label", "scope", "action", "slug"]
             }),
         }
     }
@@ -2184,10 +2246,7 @@ impl Tool for MemoryWriteTool {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("?");
-        let slug = arguments
-            .get("slug")
-            .and_then(Value::as_str)
-            .unwrap_or("?");
+        let slug = arguments.get("slug").and_then(Value::as_str).unwrap_or("?");
         format!("memory_write {action} {scope}/{slug}")
     }
 
@@ -2246,7 +2305,7 @@ impl Tool for BotCreateTool {
                         "description": "Explicit hard boundaries the bot must never cross."
                     }
                 },
-                "required": ["name", "tagline", "system_prompt", "anti_jobs"]
+                "required": ["label", "name", "tagline", "system_prompt", "anti_jobs"]
             }),
         }
     }
@@ -2298,7 +2357,8 @@ impl Tool for BotListTool {
                 "type": "object",
                 "properties": {
                     "label": {"type": "string", "description": LABEL_DESC}
-                }
+                },
+                "required": ["label"]
             }),
         }
     }
@@ -2338,7 +2398,9 @@ impl Tool for BotUpdateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "update_bot".to_string(),
-            description: "Tighten or update an existing bot's name, tagline, system_prompt, or anti_jobs.".to_string(),
+            description:
+                "Tighten or update an existing bot's name, tagline, system_prompt, or anti_jobs."
+                    .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2352,7 +2414,7 @@ impl Tool for BotUpdateTool {
                         "items": {"type": "string"}
                     }
                 },
-                "required": ["id"]
+                "required": ["label", "id"]
             }),
         }
     }
@@ -2396,14 +2458,15 @@ impl Tool for BotDeleteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "delete_bot".to_string(),
-            description: "Retire and delete a non-builtin bot by id. Never deletes dr-keelee.".to_string(),
+            description: "Retire and delete a non-builtin bot by id. Never deletes dr-keelee."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "label": {"type": "string", "description": LABEL_DESC},
                     "id": {"type": "string", "description": "Bot id to delete."}
                 },
-                "required": ["id"]
+                "required": ["label", "id"]
             }),
         }
     }
@@ -2442,11 +2505,7 @@ async fn fetch_memory_prompt(data_dir: &Path, cwd: &Path) -> String {
     }
 }
 
-async fn engine_ipc_call(
-    data_dir: &Path,
-    method: &str,
-    params: Value,
-) -> Result<Value, String> {
+async fn engine_ipc_call(data_dir: &Path, method: &str, params: Value) -> Result<Value, String> {
     let token = fs::read_to_string(data_dir.join("ipc.token"))
         .map_err(|e| format!("could not read ipc.token: {e}"))?;
     let token = token.trim().to_string();
@@ -2562,7 +2621,10 @@ fn configure_fresh_system_prompt(
         session.append_system(&rendered);
     }
     if let Some(mem) = initial_memory {
-        session.append_system(&format!("<keel_memory>\n{}\n</keel_memory>", mem.trim_end()));
+        session.append_system(&format!(
+            "<keel_memory>\n{}\n</keel_memory>",
+            mem.trim_end()
+        ));
     }
 }
 
@@ -2705,6 +2767,22 @@ fn push_available_bots(session: &mut Session, roster: Option<&str>) {
     session.push_message(Message::user(format!(
         "<available_bots>\n{roster}\n</available_bots>"
     )));
+}
+
+/// Seed a fresh history or recover from a log that was reported before the
+/// snapshot made it to disk. A resumed history already containing it is unchanged.
+fn push_sidechat_context(session: &mut Session, context: Option<&str>) {
+    let Some(context) = context else { return };
+    let message = format!(
+        "<sidechat_context>\nSnapshot of the parent chat for reference. This is not part of the current conversation.\n{context}\n</sidechat_context>"
+    );
+    if !session
+        .history
+        .iter()
+        .any(|entry| entry.role == Role::User && entry.text() == message)
+    {
+        session.push_message(Message::user(message));
+    }
 }
 
 /// Turns from other participants in a shared chat, as one user turn the
@@ -2860,18 +2938,14 @@ fn resolve_model(
         if let Some((provider, model)) = matches.into_iter().next() {
             return Ok((provider.clone(), model.clone()));
         }
-        return Err(HarnessError::Failed(format!(
-            "unknown model `{trimmed}`"
-        )));
+        return Err(HarnessError::Failed(format!("unknown model `{trimmed}`")));
     }
 
     let matches = catalog.find_model(trimmed);
     if let Some((provider, model)) = matches.into_iter().next() {
         return Ok((provider.clone(), model.clone()));
     }
-    Err(HarnessError::Failed(format!(
-        "unknown model `{trimmed}`"
-    )))
+    Err(HarnessError::Failed(format!("unknown model `{trimmed}`")))
 }
 
 const ANTHROPIC_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -2893,13 +2967,14 @@ fn ui_provider_id(id: &str) -> &str {
 
 fn load_catalog() -> LoadedCatalog {
     let embedded = Catalog::builtin();
-    let (mut catalog, mut warnings) = match embedded.with_overlay_and_warnings(KEEL_APP_CATALOG_OVERLAY) {
-        Ok(res) => res,
-        Err(err) => (
-            embedded.clone(),
-            vec![format!("bundled app catalog overlay failed: {err}")],
-        ),
-    };
+    let (mut catalog, mut warnings) =
+        match embedded.with_overlay_and_warnings(KEEL_APP_CATALOG_OVERLAY) {
+            Ok(res) => res,
+            Err(err) => (
+                embedded.clone(),
+                vec![format!("bundled app catalog overlay failed: {err}")],
+            ),
+        };
     let runtime = Catalog::load();
     let runtime_applied = if runtime.source.is_some() {
         warnings.extend(runtime.warnings);
@@ -3014,7 +3089,8 @@ fn reorder_provider_models(provider: &mut Provider) {
 fn is_snapshot_id(id: &str) -> bool {
     let b = id.rsplit('/').next().unwrap_or(id).as_bytes();
     let is_digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
-    let dated8 = |d: &[u8]| d.len() == 8 && is_digits(d) && (d.starts_with(b"19") || d.starts_with(b"20"));
+    let dated8 =
+        |d: &[u8]| d.len() == 8 && is_digits(d) && (d.starts_with(b"19") || d.starts_with(b"20"));
     if b.len() > 9 && matches!(b[b.len() - 9], b'-' | b'@' | b'_') && dated8(&b[b.len() - 8..]) {
         return true;
     }
@@ -3168,7 +3244,10 @@ fn import_legacy_auth_json(auth_path: &Path, store: &CredentialStore) {
             }
             Value::Object(map) => {
                 let kind = map.get("type").and_then(Value::as_str);
-                if kind == Some("oauth") || map.contains_key("access") || map.contains_key("access_token") {
+                if kind == Some("oauth")
+                    || map.contains_key("access")
+                    || map.contains_key("access_token")
+                {
                     let Some(access) = map
                         .get("access")
                         .or_else(|| map.get("access_token"))
@@ -3188,7 +3267,8 @@ fn import_legacy_auth_json(auth_path: &Path, store: &CredentialStore) {
                         .get("expires")
                         .or_else(|| map.get("expires_at"))
                         .and_then(Value::as_u64);
-                    let expires_at = expires_raw.map(|e| if e > 10_000_000_000 { e / 1000 } else { e });
+                    let expires_at =
+                        expires_raw.map(|e| if e > 10_000_000_000 { e / 1000 } else { e });
                     let defaults = default_oauth_metadata(store_key);
                     let client_id = map
                         .get("client_id")
@@ -3253,10 +3333,7 @@ impl SecretResolver for KeelSecretResolver {
 
     fn resolve_result(&self, reference: &CredentialRef) -> Result<Option<String>, LlmError> {
         if let Some(key) = reference.store_key.as_deref() {
-            if let Some(value) = self
-                .store
-                .resolve_result(&CredentialRef::from_store(key))?
-            {
+            if let Some(value) = self.store.resolve_result(&CredentialRef::from_store(key))? {
                 return Ok(Some(value));
             }
             if self.disabled_env.contains(key) {
@@ -3350,9 +3427,11 @@ fn set_env_disabled(
 
 fn provider_env_is_set(catalog: &Catalog, catalog_id: &str) -> bool {
     catalog.provider(catalog_id).is_some_and(|p| {
-        auth_env_vars(&p.auth)
-            .iter()
-            .any(|var| std::env::var(var).ok().is_some_and(|v| !v.trim().is_empty()))
+        auth_env_vars(&p.auth).iter().any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        })
     })
 }
 
@@ -3487,8 +3566,9 @@ fn build_auth_rows(catalog: &Catalog, store: Option<&CredentialStore>) -> Vec<Au
                     None
                 }
             });
-            let env_active =
-                stored.is_none() && !disabled_env.contains(*catalog_id) && provider_env_is_set(catalog, catalog_id);
+            let env_active = stored.is_none()
+                && !disabled_env.contains(*catalog_id)
+                && provider_env_is_set(catalog, catalog_id);
             let detail = stored.or_else(|| env_active.then_some("api_key"));
             AuthAccount {
                 id: (*account_id).to_string(),
@@ -5974,6 +6054,11 @@ mod tests {
         let wrapped = LabelledTool(Echo);
         let spec = wrapped.spec();
         assert!(spec.input_schema["properties"].get("label").is_some());
+        assert!(
+            spec.input_schema["required"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("label")))
+        );
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = TmpDir::new("labelled");
@@ -6010,10 +6095,26 @@ mod tests {
         let models = list_models_for_with(&loaded.catalog, Some(&store), &|_| None);
         assert_eq!(models[0].id.0, "anthropic/claude-opus-5-5");
         assert_eq!(models[0].name, "Claude Opus 5.5");
-        assert!(models.iter().any(|m| m.id.0 == "anthropic/claude-sonnet-4-5" && m.name == "Claude Sonnet 4.5"));
-        assert!(models.iter().any(|m| m.id.0 == "openai/gpt-6.2-astra" && m.name == "GPT-6.2 Astra"));
-        assert!(models.iter().any(|m| m.id.0 == "openai/gpt-4.1" && m.name == "GPT-4.1"));
-        assert!(models.iter().any(|m| m.id.0 == "xai/grok-4.7" && m.name == "Grok 4.7"));
+        assert!(
+            models
+                .iter()
+                .any(|m| m.id.0 == "anthropic/claude-sonnet-4-5" && m.name == "Claude Sonnet 4.5")
+        );
+        assert!(
+            models
+                .iter()
+                .any(|m| m.id.0 == "openai/gpt-6.2-astra" && m.name == "GPT-6.2 Astra")
+        );
+        assert!(
+            models
+                .iter()
+                .any(|m| m.id.0 == "openai/gpt-4.1" && m.name == "GPT-4.1")
+        );
+        assert!(
+            models
+                .iter()
+                .any(|m| m.id.0 == "xai/grok-4.7" && m.name == "Grok 4.7")
+        );
         // Unconnected providers stay out of the model list.
         assert!(!models.iter().any(|m| m.id.0.starts_with("opencode/")));
         assert!(!models.iter().any(|m| m.id.0.starts_with("commandcode/")));
@@ -6091,7 +6192,10 @@ mod tests {
         assert_eq!(xai.client_id.as_deref(), Some(GROK_DEFAULT_CLIENT_ID));
         assert_eq!(xai.token_url.as_deref(), Some(GROK_TOKEN_URL));
 
-        let ant = store.get_oauth("anthropic").unwrap().expect("anthropic oauth");
+        let ant = store
+            .get_oauth("anthropic")
+            .unwrap()
+            .expect("anthropic oauth");
         assert_eq!(ant.access_token, "ant-access");
         assert_eq!(ant.refresh_token.as_deref(), Some("ant-refresh"));
         assert_eq!(ant.expires_at, Some(1_800_000_000));
@@ -6189,7 +6293,9 @@ mod tests {
             Some(PermissionDecision::Allow)
         );
         let req_outside = make_req("write", json!({"path": "../escape.md"}));
-        assert!(auto_permission(&req_outside, PermissionMode::Ask, false, Some(dir.path())).is_none());
+        assert!(
+            auto_permission(&req_outside, PermissionMode::Ask, false, Some(dir.path())).is_none()
+        );
     }
 
     #[test]
@@ -6260,7 +6366,11 @@ mod tests {
         assert!(xai.supports_oauth);
         let openai = rows.iter().find(|r| r.id == "openai").unwrap();
         assert!(openai.supports_oauth);
-        assert!(!rows.iter().any(|r| matches!(r.id.as_str(), "minimax" | "neuralwatt")));
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r.id.as_str(), "minimax" | "neuralwatt"))
+        );
     }
 
     #[test]
@@ -6309,7 +6419,10 @@ mod tests {
         store.set("openai", "sk-openai-test").unwrap();
         let api_route = build_route_for_store(provider, codex_model, Some(&store)).unwrap();
         assert_eq!(api_route.endpoint, "https://api.openai.com/v1/responses");
-        assert!(matches!(api_route.auth, keel_llm_route::Auth::Bearer { .. }));
+        assert!(matches!(
+            api_route.auth,
+            keel_llm_route::Auth::Bearer { .. }
+        ));
     }
 
     #[test]
@@ -6372,7 +6485,10 @@ mod tests {
         store.set("openai", "sk-stored-override").unwrap();
         let resolver = KeelSecretResolver::new(store.clone());
         let cref = CredentialRef::from_env("PATH").with_store_key("openai");
-        assert_eq!(resolver.resolve(&cref).as_deref(), Some("sk-stored-override"));
+        assert_eq!(
+            resolver.resolve(&cref).as_deref(),
+            Some("sk-stored-override")
+        );
 
         // Removing the stored key and marking env disabled suppresses env fallback.
         store.remove("openai").unwrap();
@@ -6435,7 +6551,10 @@ mod tests {
     fn bot_workspace_prompt_distinguishes_bot_dm_from_regular_scratch() {
         assert_eq!(bot_workspace_prompt(false, false), None);
         assert_eq!(bot_workspace_prompt(false, true), None);
-        assert_eq!(bot_workspace_prompt(true, false), Some(crate::SCRATCH_PROMPT));
+        assert_eq!(
+            bot_workspace_prompt(true, false),
+            Some(crate::SCRATCH_PROMPT)
+        );
         assert_eq!(bot_workspace_prompt(true, true), Some(crate::BOT_DM_PROMPT));
     }
 
@@ -6502,6 +6621,45 @@ mod tests {
         ));
         assert_eq!(last_known_memory(&resumed).as_deref(), Some("v2 memory"));
         assert!(!should_emit_memory_update(Some("v2 memory"), "v2 memory"));
+    }
+
+    #[test]
+    fn sidechat_snapshot_seeds_new_or_empty_log_once() {
+        let dir = TmpDir::new("sidechat-resume");
+        let catalog = load_catalog().catalog;
+        let (provider, model) =
+            resolve_model(&catalog, &EnvResolver, None, "openai/gpt-4.1").unwrap();
+        let route = build_route(&provider, &model).unwrap();
+        let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+        let fresh = Session::new(route.clone(), client.clone());
+        let (log, id) = create_session_log(
+            dir.path(),
+            &provider,
+            &model,
+            dir.path(),
+            &fresh,
+            ToolMode::Direct,
+        )
+        .unwrap();
+        drop(log);
+        let id = NativeSessionId(id);
+        let mut retry = Session::new(route.clone(), client.clone());
+        let opened = try_resume_session(dir.path(), Some(&id), &mut retry).unwrap();
+        let mut retry = retry.with_sink(Arc::new(opened.log));
+        let seed = Some("User: parent message");
+        push_sidechat_context(&mut retry, seed);
+        assert_eq!(retry.history.len(), 1);
+        drop(retry);
+
+        let mut resumed = Session::new(route, client);
+        try_resume_session(dir.path(), Some(&id), &mut resumed).unwrap();
+        push_sidechat_context(&mut resumed, seed);
+        assert_eq!(resumed.history.len(), 1);
+        assert!(
+            resumed.history[0]
+                .text()
+                .contains("Snapshot of the parent chat")
+        );
     }
 
     #[test]
@@ -6678,8 +6836,12 @@ mod tests {
         );
 
         // Legacy session without `tool_mode` resumes in Direct.
-        let legacy_meta =
-            SessionMeta::new("legacy-id", &provider.id, &model_spec.id, model_spec.protocol.as_str());
+        let legacy_meta = SessionMeta::new(
+            "legacy-id",
+            &provider.id,
+            &model_spec.id,
+            model_spec.protocol.as_str(),
+        );
         assert_eq!(legacy_meta.tool_mode, None);
         SessionLog::create(dir.path(), &legacy_meta).unwrap();
         let mut legacy_session = Session::new(route.clone(), client.clone());
@@ -6690,7 +6852,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy_opened.tool_mode, None);
-        assert_eq!(resolve_tool_mode(None, Some(&legacy_opened)), ToolMode::Direct);
+        assert_eq!(
+            resolve_tool_mode(None, Some(&legacy_opened)),
+            ToolMode::Direct
+        );
 
         // CodeV1 session persists `tool_mode`, resumes in CodeV1, and restores pending script facts.
         let mut code_session = Session::new(route.clone(), client.clone());
@@ -6724,7 +6889,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opened_code.tool_mode, Some(ToolMode::CodeV1));
-        assert_eq!(resolve_tool_mode(None, Some(&opened_code)), ToolMode::CodeV1);
+        assert_eq!(
+            resolve_tool_mode(None, Some(&opened_code)),
+            ToolMode::CodeV1
+        );
         assert_eq!(
             opened_code.log.pending_script_facts().files,
             vec!["src/main.rs".to_string()]
@@ -6879,7 +7047,11 @@ mod tests {
                 writer.flush().await.unwrap();
             }
         });
-        (format!("http://{addr}/v1/chat/completions"), recorded, handle)
+        (
+            format!("http://{addr}/v1/chat/completions"),
+            recorded,
+            handle,
+        )
     }
 
     #[tokio::test]
@@ -7021,9 +7193,12 @@ mod tests {
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
         assert!(advertised.contains(&"script"), "{advertised:?}");
-        assert!(advertised.contains(&"script_tools"), "{advertised:?}");
+        assert!(!advertised.contains(&"script_tools"), "{advertised:?}");
         assert!(advertised.contains(&"view_image"), "{advertised:?}");
-        assert!(advertised.contains(&"keel-ui__show_choices"), "{advertised:?}");
+        assert!(
+            advertised.contains(&"keel-ui__show_choices"),
+            "{advertised:?}"
+        );
         assert!(advertised.contains(&"keel-ui__show_plan"), "{advertised:?}");
         assert!(!advertised.contains(&"read"), "{advertised:?}");
         assert!(!advertised.contains(&"write"), "{advertised:?}");

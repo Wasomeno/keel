@@ -188,6 +188,7 @@ pub(super) struct TranscriptListProps {
     pub(super) dock_h: f32,
     pub(super) loader_row: Option<usize>,
     pub(super) loader: Option<InlineLoader>,
+    pub(super) handoff_row: Option<usize>,
 }
 
 pub(super) struct TranscriptListView {
@@ -216,10 +217,9 @@ impl TranscriptListView {
         {
             return true;
         }
-        if rc
-            .copied_at
-            .is_some_and(|at| !rc.reduced && now.saturating_duration_since(at) < Duration::from_millis(1600))
-        {
+        if rc.copied_at.is_some_and(|at| {
+            !rc.reduced && now.saturating_duration_since(at) < Duration::from_millis(1600)
+        }) {
             return true;
         }
         if rc.step_from.as_ref().is_some_and(|s| s.running(now))
@@ -229,8 +229,7 @@ impl TranscriptListView {
         }
         if !rc.reduced
             && props.items.iter().any(|r| {
-                r.look(now, rc.reduced).is_some()
-                    || crate::trace_view::row_animating_at(r, now_ms)
+                r.look(now, rc.reduced).is_some() || crate::trace_view::row_animating_at(r, now_ms)
             })
         {
             return true;
@@ -270,6 +269,35 @@ impl TranscriptListView {
     }
 }
 
+fn bot_reply_slot_height(natural: Pixels, look: crate::motion::RowLook) -> Pixels {
+    let loader = zpx(crate::creature::BOT_DM_LOADER_HEIGHT);
+    // Let tall replies reveal downward as they fade in. Short replies take
+    // over the old space while it closes, instead of shifting the thread twice.
+    let weight = if natural >= loader {
+        look.opacity
+    } else {
+        look.height
+    };
+    natural + (loader - natural) * weight
+}
+
+#[test]
+fn bot_handoff_slot_moves_from_loader_to_natural_reply_height() {
+    use crate::motion::RowLook;
+    let loader = zpx(crate::creature::BOT_DM_LOADER_HEIGHT);
+    for natural in [loader / 2., loader * 2.] {
+        let look = |opacity, height| RowLook {
+            opacity,
+            height,
+            dy: 0.,
+        };
+        assert_eq!(bot_reply_slot_height(natural, look(1., 1.)), loader);
+        let mid = bot_reply_slot_height(natural, look(0.5, 1.));
+        assert!(mid >= natural.min(loader) && mid <= natural.max(loader));
+        assert_eq!(bot_reply_slot_height(natural, look(0., 0.)), natural);
+    }
+}
+
 impl Render for TranscriptListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(props) = self.props.as_ref() else {
@@ -280,7 +308,12 @@ impl Render for TranscriptListView {
         let items_gen = props.items_gen;
         let now = Instant::now();
         let now_ms = crate::trace_view::now_ms();
-        if Self::is_animating(props, now, now_ms) {
+        if Self::is_animating(props, now, now_ms)
+            || props
+                .loader
+                .as_ref()
+                .is_some_and(InlineLoader::animates_label)
+        {
             window.request_animation_frame();
         }
         let rc = Self::frame_rc(props, now, now_ms);
@@ -288,6 +321,7 @@ impl Render for TranscriptListView {
         let dock_h = props.dock_h;
         let loader_row = props.loader_row;
         let loader = props.loader.clone();
+        let handoff_row = props.handoff_row;
         let hover_cell = self.hovered_row.clone();
         if items.is_empty() {
             self.copy_views.borrow_mut().clear();
@@ -336,7 +370,8 @@ impl Render for TranscriptListView {
                 list(props.list_state.clone(), move |ix, _window, cx| {
                     let (row, row_id_key, row_msg_id) = match items.get(ix) {
                         Some(item) => {
-                            let loader = loader.as_ref().filter(|_| loader_row == Some(ix)).cloned();
+                            let loader =
+                                loader.as_ref().filter(|_| loader_row == Some(ix)).cloned();
                             let has_copy = crate::transcript::has_message_text(&items, ix);
                             let shown = hover_cell.is_msg_hovered(&item.message_id);
                             let copy_el: Option<AnyElement> = if has_copy {
@@ -392,7 +427,61 @@ impl Render for TranscriptListView {
                                 .filter_map(|p| items.get(p))
                                 .find(|p| !crate::transcript::is_hidden_bot_trace_row(p, &rc));
                             let rendered = crate::hover_fade::in_list_scope(|| {
-                                if loader.is_none() && copy_el.is_none() {
+                                if handoff_row == Some(ix) {
+                                    // Share the reply's layout slot. The outgoing layer
+                                    // does not stack with the reply, and the normal row
+                                    // entrance must not add a second fade or collapse.
+                                    let mut item = item.clone();
+                                    item.enter = None;
+                                    let row = render_row(ix, &item, prev, &rc);
+                                    if let Some((loader, look)) =
+                                        loader.and_then(|l| l.look.map(|look| (l, look)))
+                                    {
+                                        let reply_opacity = 1. - look.opacity;
+                                        let heights = rc.row_heights.clone();
+                                        let id = item.row_id().to_string();
+                                        let natural = heights.borrow().get(&id).copied().map(px);
+                                        let measure = gpui::canvas(
+                                            move |bounds, _, _| {
+                                                heights
+                                                    .borrow_mut()
+                                                    .insert(id, f32::from(bounds.size.height));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .size_full();
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(natural.map_or_else(
+                                                || zpx(crate::creature::BOT_DM_LOADER_HEIGHT),
+                                                |h| bot_reply_slot_height(h, look),
+                                            ))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .relative()
+                                                    .top(zpx(3. * look.opacity))
+                                                    .opacity(reply_opacity)
+                                                    .child(row)
+                                                    .child(measure),
+                                            )
+                                            .when(look.opacity > 0., |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .child(loader.render(rc.clock_epoch)),
+                                                )
+                                            })
+                                            .into_any()
+                                    } else {
+                                        div().w_full().child(row).children(copy_el).into_any()
+                                    }
+                                } else if loader.is_none() && copy_el.is_none() {
                                     render_row(ix, item, prev, &rc)
                                 } else {
                                     div()
@@ -520,13 +609,12 @@ mod tests {
             probe: None,
             plan_running: false,
             plan_cards: std::rc::Rc::new(HashMap::new()),
-            citations: std::rc::Rc::new(HashMap::new()),
-            current_citations: None,
             subagent_info: std::rc::Rc::new(HashMap::new()),
             bot_theme: None,
             bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
             mention_bots: std::rc::Rc::new(Vec::new()),
             bot_avatars: std::rc::Rc::new(HashMap::new()),
+            plain_thinking: false,
         });
 
         let props = super::TranscriptListProps {
@@ -538,11 +626,14 @@ mod tests {
             dock_h: 80.,
             loader_row: None,
             loader: None,
+            handoff_row: None,
         };
 
         // Mid-animation: is_animating is true and Fold progresses toward open.
         let t_mid = t0 + std::time::Duration::from_millis(120);
-        assert!(super::TranscriptListView::is_animating(&props, t_mid, 1_120));
+        assert!(super::TranscriptListView::is_animating(
+            &props, t_mid, 1_120
+        ));
         let mid_rc = super::TranscriptListView::frame_rc(&props, t_mid, 1_120);
         let mid_fold = crate::trace_view::Fold::at(
             true,
@@ -557,7 +648,9 @@ mod tests {
         // Once the fold window ends, is_animating stops, and frame_rc must keep `now` current
         // rather than rewinding to `props.rc.now` (which would snap the fold shut to t=0).
         let t_end = t0 + std::time::Duration::from_millis(400);
-        assert!(!super::TranscriptListView::is_animating(&props, t_end, 1_400));
+        assert!(!super::TranscriptListView::is_animating(
+            &props, t_end, 1_400
+        ));
         let end_rc = super::TranscriptListView::frame_rc(&props, t_end, 1_400);
         let end_fold = crate::trace_view::Fold::at(
             true,

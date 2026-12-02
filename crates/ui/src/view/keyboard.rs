@@ -12,18 +12,16 @@ impl KeelWindow {
         root.key_context(keys::CONTEXT)
             // Before a focused input's own Cmd-C, which swallows it even when
             // empty: selected transcript text wins (unless the browser page has focus).
-            .capture_action(cx.listener(
-                |this, _: &gpui_base::input::Copy, window, cx| {
-                    if this.browser_viewport_focused(window) {
-                        return;
-                    }
-                    let text = gpui_base::TextSelection::selected_text(window, cx);
-                    if !text.trim().is_empty() {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                        cx.stop_propagation();
-                    }
-                },
-            ))
+            .capture_action(cx.listener(|this, _: &gpui_base::input::Copy, window, cx| {
+                if this.browser_viewport_focused(window) {
+                    return;
+                }
+                let text = gpui_base::TextSelection::selected_text(window, cx);
+                if !text.trim().is_empty() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewChat, _, cx| {
                 this.start_new_chat(cx);
             }))
@@ -69,14 +67,16 @@ impl KeelWindow {
             .on_action(cx.listener(|this, _: &BrowserEndSession, window, cx| {
                 this.end_browser_session(window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &BrowserNewTab, window, cx| this.right_new_tab(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &BrowserNewTab, window, cx| {
+                this.right_panel.skip_tab_transition();
+                this.right_new_tab(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
             .on_action(cx.listener(|this, _: &FilesSave, _, cx| this.files_save(false, cx)))
             .on_action(cx.listener(|this, _: &BrowserCloseTab, window, cx| {
+                this.right_panel.skip_tab_transition();
                 this.browser_close_active_tab(window, cx)
             }))
             .on_action(cx.listener(|this, _: &TimerStartPause, _, cx| this.timer_start_pause(cx)))
@@ -141,11 +141,13 @@ impl KeelWindow {
             .on_action(cx.listener(|this, _: &JumpTab7, _, cx| this.jump_tab(7, cx)))
             .on_action(cx.listener(|this, _: &JumpTab8, _, cx| this.jump_tab(8, cx)))
             .on_action(cx.listener(|this, _: &JumpTab9, _, cx| this.jump_tab(9, cx)))
-            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
-                if this.is_recording_shortcut() {
-                    this.update_shortcut_held_modifiers(event.modifiers, cx);
-                }
-            }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                    if this.is_recording_shortcut() {
+                        this.update_shortcut_held_modifiers(event.modifiers, cx);
+                    }
+                },
+            ))
             // Text fields bind Escape themselves; an open menu gets it first.
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.is_recording_shortcut() {
@@ -241,7 +243,12 @@ impl KeelWindow {
                         gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
                     );
                     let tokens = this.state.effective_tokens(dark);
-                    if let Some(super::Lightbox::Diagram { row_id: d_row, source, .. }) = &this.lightbox {
+                    if let Some(super::Lightbox::Diagram {
+                        row_id: d_row,
+                        source,
+                        ..
+                    }) = &this.lightbox
+                    {
                         if *d_row == row_id {
                             let (c_row, c_src) = (d_row.clone(), source.clone());
                             if ix == 0 {
@@ -250,14 +257,19 @@ impl KeelWindow {
                                 this.copy_image(c_row, c_src, tokens, cx);
                             }
                         }
-                    } else if let Some(item) = this.transcript.items.iter().find(|i| i.row_id() == row_id) {
-                        if let crate::markdown::TranscriptBlock::Code { content, .. } = &item.block {
+                    } else if let Some(item) =
+                        this.transcript.items.iter().find(|i| i.row_id() == row_id)
+                    {
+                        if let crate::markdown::TranscriptBlock::Code { content, .. } = &item.block
+                        {
                             if ix == 0 {
                                 this.copy_code(row_id.clone(), content.clone(), cx);
                             } else {
                                 this.copy_image(row_id.clone(), content.clone(), tokens, cx);
                             }
-                        } else if let crate::markdown::TranscriptBlock::Chart { chart, .. } = &item.block {
+                        } else if let crate::markdown::TranscriptBlock::Chart { chart, .. } =
+                            &item.block
+                        {
                             if ix == 0 {
                                 let csv = chart.to_csv();
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(csv));

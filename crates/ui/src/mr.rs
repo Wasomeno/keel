@@ -189,7 +189,11 @@ pub fn parse_iso_epoch(iso: &str) -> Option<i64> {
     };
     let tz_offset_secs = if after_frac.is_empty() || after_frac.eq_ignore_ascii_case("z") {
         0
-    } else if let Some(sign) = after_frac.bytes().next().filter(|&b| b == b'+' || b == b'-') {
+    } else if let Some(sign) = after_frac
+        .bytes()
+        .next()
+        .filter(|&b| b == b'+' || b == b'-')
+    {
         let digits: String = after_frac[1..]
             .chars()
             .filter(char::is_ascii_digit)
@@ -405,6 +409,9 @@ mod tests {
         let minus5 = parse_iso_epoch("2026-11-24T05:53:56-05:00").unwrap();
         assert_eq!(utc, plus7);
         assert_eq!(utc, minus5);
-        assert_eq!(ago_iso_at("2026-11-24T17:50:00+07:00", utc + 60), Some("4m ago".into()));
+        assert_eq!(
+            ago_iso_at("2026-11-24T17:50:00+07:00", utc + 60),
+            Some("4m ago".into())
+        );
     }
 }

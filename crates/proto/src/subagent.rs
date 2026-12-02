@@ -53,6 +53,9 @@ mod tests {
         let json = serde_json::to_string(&caps).unwrap();
         assert_eq!(json, r#"{"visibility":"full"}"#);
         assert_eq!(serde_json::from_str::<SubagentCaps>(&json).unwrap(), caps);
-        assert_eq!(serde_json::to_string(&SubagentRef::new("tu_1")).unwrap(), r#"{"id":"tu_1"}"#);
+        assert_eq!(
+            serde_json::to_string(&SubagentRef::new("tu_1")).unwrap(),
+            r#"{"id":"tu_1"}"#
+        );
     }
 }

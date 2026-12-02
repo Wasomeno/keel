@@ -60,14 +60,19 @@ pub fn codesign_ok(app: &Path) -> std::result::Result<(), String> {
 /// Check the listing, extract with the system `tar`, check links, the
 /// code signature, the bundle id and the version. Writes the marker.
 pub fn stage(archive: &Path, version: &str, notes_url: Option<String>) -> Result<Ready> {
-    let dir = archive.parent().ok_or_else(|| bad_archive("archive has no folder"))?.to_path_buf();
+    let dir = archive
+        .parent()
+        .ok_or_else(|| bad_archive("archive has no folder"))?
+        .to_path_buf();
     let listing = Command::new("/usr/bin/tar")
         .arg("-tf")
         .arg(archive)
         .output()
         .map_err(|e| bad_archive(format!("tar -t: {e}")))?;
     if !listing.status.success() {
-        return Err(bad_archive(String::from_utf8_lossy(&listing.stderr).trim().to_string()));
+        return Err(bad_archive(
+            String::from_utf8_lossy(&listing.stderr).trim().to_string(),
+        ));
     }
     let names: Vec<String> = String::from_utf8_lossy(&listing.stdout)
         .lines()
@@ -86,7 +91,9 @@ pub fn stage(archive: &Path, version: &str, notes_url: Option<String>) -> Result
         .output()
         .map_err(|e| bad_archive(format!("tar -x: {e}")))?;
     if !out.status.success() {
-        return Err(bad_archive(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+        return Err(bad_archive(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
     }
     let tops: Vec<_> = std::fs::read_dir(&stage)
         .map_err(|e| bad_archive(e.to_string()))?
@@ -107,10 +114,19 @@ pub fn stage(archive: &Path, version: &str, notes_url: Option<String>) -> Result
     }
     let staged_version = crate::gate::plist_string_after(&plist, "CFBundleShortVersionString");
     if staged_version.as_deref() != Some(version) {
-        return Err(bad_archive(format!("archive is {staged_version:?}, manifest says {version}")));
+        return Err(bad_archive(format!(
+            "archive is {staged_version:?}, manifest says {version}"
+        )));
     }
-    let ready = Ready { version: version.to_string(), notes_url, dir: dir.clone() };
-    let _ = std::fs::write(dir.join(MARKER), serde_json::to_string(&ready).unwrap_or_default());
+    let ready = Ready {
+        version: version.to_string(),
+        notes_url,
+        dir: dir.clone(),
+    };
+    let _ = std::fs::write(
+        dir.join(MARKER),
+        serde_json::to_string(&ready).unwrap_or_default(),
+    );
     Ok(ready)
 }
 
@@ -123,7 +139,10 @@ fn check_links(root: &Path, rel: &Path) -> Result<()> {
         return crate::check_link(rel, &target).map_err(bad_archive);
     }
     if meta.is_dir() {
-        for entry in std::fs::read_dir(&here).map_err(|e| bad_archive(e.to_string()))?.flatten() {
+        for entry in std::fs::read_dir(&here)
+            .map_err(|e| bad_archive(e.to_string()))?
+            .flatten()
+        {
             check_links(root, &rel.join(entry.file_name()))?;
         }
     }
@@ -150,7 +169,10 @@ fn read_marker(dir: &Path) -> Option<Ready> {
 }
 
 fn newer(version: &str, current: &str) -> bool {
-    match (semver::Version::parse(version), semver::Version::parse(current)) {
+    match (
+        semver::Version::parse(version),
+        semver::Version::parse(current),
+    ) {
         (Ok(v), Ok(c)) => v > c,
         _ => false,
     }
@@ -205,7 +227,11 @@ mod tests {
     fn cleanup_keeps_a_newer_ready_tree_and_drops_obsolete_ones() {
         let root = std::env::temp_dir().join(format!("kut-cleanup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for (name, version) in [("keel-update-a", Some("0.2.4")), ("keel-update-b", Some("0.2.3")), ("keel-update-c", None)] {
+        for (name, version) in [
+            ("keel-update-a", Some("0.2.4")),
+            ("keel-update-b", Some("0.2.3")),
+            ("keel-update-c", None),
+        ] {
             let d = root.join(name);
             std::fs::create_dir_all(d.join("stage/Keel.app")).unwrap();
             if let Some(v) = version {
@@ -214,12 +240,24 @@ mod tests {
         }
         std::fs::create_dir_all(root.join("unrelated")).unwrap();
         cleanup_stale(&root, "0.2.3", None);
-        assert!(root.join("keel-update-a").exists(), "newer ready tree stays");
-        assert!(!root.join("keel-update-b").exists(), "installed version goes");
-        assert!(root.join("keel-update-c").exists(), "young unmarked dir stays");
+        assert!(
+            root.join("keel-update-a").exists(),
+            "newer ready tree stays"
+        );
+        assert!(
+            !root.join("keel-update-b").exists(),
+            "installed version goes"
+        );
+        assert!(
+            root.join("keel-update-c").exists(),
+            "young unmarked dir stays"
+        );
         assert!(root.join("unrelated").exists());
         cleanup_stale(&root, "0.2.3", Some(&root.join("keel-update-c")));
-        assert!(!root.join("keel-update-a").exists(), "replaced by a newer stage");
+        assert!(
+            !root.join("keel-update-a").exists(),
+            "replaced by a newer stage"
+        );
         assert!(root.join("keel-update-c").exists());
         let _ = std::fs::remove_dir_all(root);
     }

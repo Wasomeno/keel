@@ -441,9 +441,12 @@ impl KeelWindow {
                                     .child(Icon::Alert.el(zpx(14.)))
                                     .child("Keel harness is unavailable"),
                             )
-                            .child(div().t_small().text_color(c(t.text_muted)).child(
-                                "Restart Keel to retry.",
-                            )),
+                            .child(
+                                div()
+                                    .t_small()
+                                    .text_color(c(t.text_muted))
+                                    .child("Restart Keel to retry."),
+                            ),
                     ],
                     t,
                 ));

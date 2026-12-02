@@ -299,12 +299,7 @@ mod tests {
             "/skill:pdf-tools extract doc.pdf"
         );
         assert_eq!(
-            translate_skill_at(
-                "/pdf-tools",
-                Some(&project),
-                &agent,
-                &tmp.join("home")
-            ),
+            translate_skill_at("/pdf-tools", Some(&project), &agent, &tmp.join("home")),
             "/skill:pdf-tools"
         );
         assert_eq!(
@@ -317,12 +312,7 @@ mod tests {
             "/review the diff"
         );
         assert_eq!(
-            translate_skill_at(
-                "just text",
-                Some(&project),
-                &agent,
-                &tmp.join("home")
-            ),
+            translate_skill_at("just text", Some(&project), &agent, &tmp.join("home")),
             "just text"
         );
         assert_eq!(

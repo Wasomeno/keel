@@ -187,8 +187,13 @@ impl DocsStore {
     pub fn commit(&mut self, updated_at: i64) -> Result<(), StoreError> {
         let mut rows: Vec<(String, Vec<u8>, i64)> = Vec::new();
         let mut marks: Vec<(String, Vec<u8>, i64)> = Vec::new();
-        let unchanged = |written: &HashMap<String, (Vec<u8>, i64)>, doc_id: &str, version: &[u8], cursor: i64| {
-            written.get(doc_id).is_some_and(|(v, c)| v == version && *c == cursor)
+        let unchanged = |written: &HashMap<String, (Vec<u8>, i64)>,
+                         doc_id: &str,
+                         version: &[u8],
+                         cursor: i64| {
+            written
+                .get(doc_id)
+                .is_some_and(|(v, c)| v == version && *c == cursor)
         };
         for (chat_id, doc) in &self.sessions {
             let doc_id = session_doc_id(chat_id);
@@ -202,13 +207,22 @@ impl DocsStore {
         }
         let registry_cursor = self.cursors.get(REGISTRY_DOC_ID).copied().unwrap_or(0);
         let registry_version = self.registry.version_key();
-        if !unchanged(&self.written, REGISTRY_DOC_ID, &registry_version, registry_cursor) {
+        if !unchanged(
+            &self.written,
+            REGISTRY_DOC_ID,
+            &registry_version,
+            registry_cursor,
+        ) {
             rows.push((
                 REGISTRY_DOC_ID.to_string(),
                 self.registry.export_snapshot()?,
                 registry_cursor,
             ));
-            marks.push((REGISTRY_DOC_ID.to_string(), registry_version, registry_cursor));
+            marks.push((
+                REGISTRY_DOC_ID.to_string(),
+                registry_version,
+                registry_cursor,
+            ));
         }
         if rows.is_empty() {
             return Ok(());
@@ -759,7 +773,11 @@ mod tests {
             let mut store = DocsStore::open(&dir.0).unwrap();
             store.create_session(session("a")).unwrap();
             store.create_session(session("b")).unwrap();
-            store.session("a").unwrap().append_message("m", "user", 1).unwrap();
+            store
+                .session("a")
+                .unwrap()
+                .append_message("m", "user", 1)
+                .unwrap();
             store.set_cursor(&session_doc_id("a"), 3).unwrap();
             store.commit(1).unwrap();
         }

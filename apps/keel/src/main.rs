@@ -15,10 +15,10 @@
 //! Keel does not ship an automated Linux installer or package manager script;
 //! the unit file serves as documentation-as-a-unit.
 
-mod mcp_browser;
-mod mcp_ui;
 mod daemon;
 mod log;
+mod mcp_browser;
+mod mcp_ui;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -108,6 +108,16 @@ fn headed(data_dir: PathBuf, port: u16) -> i32 {
         Err(err) => return err.code(),
     };
     let engine = held.engine;
+    if let (Some(engine_sig), Some(guard)) = (engine.clone(), held.guard.as_ref()) {
+        let sock_path = guard.sock_path().cloned();
+        guard.on_shutdown_signal(move || {
+            engine_sig.shutdown();
+            if let Some(path) = sock_path {
+                let _ = std::fs::remove_file(path);
+            }
+            std::process::exit(0);
+        });
+    }
     keel_update::init(keel_update::Config {
         public_key: include_str!("../update-key.pub"),
         #[cfg(target_os = "macos")]
@@ -118,7 +128,7 @@ fn headed(data_dir: PathBuf, port: u16) -> i32 {
     });
     keel_ui::run(data_dir, held.guard, port, move || {
         if let Some(engine) = &engine {
-            engine.flush();
+            engine.shutdown();
         }
     });
     0
@@ -135,10 +145,11 @@ fn headless(data_dir: PathBuf, port: u16) -> i32 {
         return daemon::engine_elsewhere_exit_code();
     };
     let engine = held.engine;
-    // SIGINT or SIGTERM (launchd/systemd stop), then flush and drop engine and guard.
+    // SIGINT or SIGTERM (launchd/systemd stop), then shut down all running
+    // sessions/children and flush before dropping the guard.
     guard.wait_for_shutdown_signal();
     if let Some(engine) = &engine {
-        engine.flush();
+        engine.shutdown();
     }
     0
 }
@@ -229,7 +240,10 @@ fn open_engine_store(
     let device_id = layout.device_id().to_string();
     let store = DocsStore::open(layout.profile_dir()).map_err(|err| err.to_string())?;
     *slot.lock().expect("store slot") = Some(store);
-    Ok(Identity { device_id, scope: "local".to_string() })
+    Ok(Identity {
+        device_id,
+        scope: "local".to_string(),
+    })
 }
 
 /// `-v` without `KEEL_LOG`.
@@ -243,8 +257,9 @@ fn init_tracing(verbose: bool, data_dir: &Path) {
         Err(_) if verbose => VERBOSE_LOG.to_string(),
         Err(_) => "info,keel_ui=warn,loro_internal=warn,loro=warn".to_string(),
     };
-    let filter = tracing_subscriber::EnvFilter::try_new(directive)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,keel_ui=warn,loro_internal=warn,loro=warn"));
+    let filter = tracing_subscriber::EnvFilter::try_new(directive).unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("info,keel_ui=warn,loro_internal=warn,loro=warn")
+    });
     let log_dir = data_dir.join("logs");
     let writer = log::RotatingLogWriter::new(&log_dir, "keel.log");
     let _ = tracing_subscriber::fmt()

@@ -9,11 +9,11 @@ use gpui::{
     ScrollHandle, SpringAnimation, SpringConfig, Window, div, prelude::*, px, relative,
 };
 use gpui_base::input::InputState;
-use keel_proto::{ChatStatus, DisplayStatus};
 use keel_proto::bots::{
     self, Bot, BotAppearance, BotAttire, BotColor, BotEyes, BotHair, BotMustache, BotSize,
     BotsStore, DR_KEELEE_ID,
 };
+use keel_proto::{ChatStatus, DisplayStatus};
 use keel_theme::Tokens;
 
 use super::sidebar::{filled_button, text_button};
@@ -24,9 +24,7 @@ use crate::creature::{
 };
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
-use crate::style::{
-    KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, c, r_md, zpx,
-};
+use crate::style::{KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, c, r_md, zpx};
 
 /// Filter tabs on the Bots directory page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,7 +94,12 @@ impl Default for BotModeSwap {
 }
 
 impl BotModeSwap {
-    fn current_mix(&self, active_mode: BotModelMode, now: std::time::Instant, reduced: bool) -> f32 {
+    fn current_mix(
+        &self,
+        active_mode: BotModelMode,
+        now: std::time::Instant,
+        reduced: bool,
+    ) -> f32 {
         let rest = active_mode.mix_value();
         if reduced {
             return rest;
@@ -608,7 +611,11 @@ impl KeelWindow {
         if chat.tombstoned {
             return DisplayStatus::Idle;
         }
-        keel_proto::display_status(chat.status, chat.last_seen_at, crate::state::AppState::now_ms())
+        keel_proto::display_status(
+            chat.status,
+            chat.last_seen_at,
+            crate::state::AppState::now_ms(),
+        )
     }
 
     /// The room row's second line: latest message, else the bot's promise.
@@ -1142,7 +1149,7 @@ impl KeelWindow {
             return;
         }
         if let Some(chat_id) = self.current_chat.clone() {
-            self.send_text(&chat_id, text, false, true, None, cx);
+            self.send_text(&chat_id, text, true, None, cx);
             cx.notify();
         }
     }
@@ -1174,7 +1181,7 @@ impl KeelWindow {
         // Right sidebar and its toggle trigger are hidden on Bot DMs.
         let right_pad = f32::from(zpx(14.));
 
-        // Align the left edge of the bot creature avatar with `col_left` and the right edge
+        // Align the bot name with `col_left` and the right edge
         // of the `...` button with `col_right` (symmetrically matching the centered composer
         // and user/bot chat bubbles).
         let pane_w = self.chat_pane_width(window).unwrap_or(1100.);
@@ -1212,8 +1219,6 @@ impl KeelWindow {
         let is_creator = bot.is_creator();
         let menu_open = self.bots.show_header_menu;
 
-        let avatar_path = self.bot_avatar_path(&bot);
-
         let more_menu = self
             .menu_phase("bot-header-menu", menu_open, cx)
             .map(|leaving| {
@@ -1231,35 +1236,25 @@ impl KeelWindow {
                 ];
                 if !is_creator {
                     items.push(
-                        menu_action(
-                            "bot-menu-customize",
-                            Icon::PenLine.el(zpx(14.)),
-                            false,
-                            t,
-                        )
-                        .child("Customize")
-                        .on_click(cx.listener({
-                            let id = bot_id_cust.clone();
-                            move |this, _: &ClickEvent, window, cx| {
-                                this.bots.show_header_menu = false;
-                                this.open_bot_customizer(&id, window, cx);
-                            }
-                        }))
-                        .into_any_element(),
+                        menu_action("bot-menu-customize", Icon::PenLine.el(zpx(14.)), false, t)
+                            .child("Customize")
+                            .on_click(cx.listener({
+                                let id = bot_id_cust.clone();
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.bots.show_header_menu = false;
+                                    this.open_bot_customizer(&id, window, cx);
+                                }
+                            }))
+                            .into_any_element(),
                     );
                 }
                 items.push(
-                    menu_action(
-                        "bot-menu-reset",
-                        Icon::Reset.el(zpx(14.)),
-                        false,
-                        t,
-                    )
-                    .child("Clear conversation")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.reset_bot_chat(&bot_id_reset, cx);
-                    }))
-                    .into_any_element(),
+                    menu_action("bot-menu-reset", Icon::Reset.el(zpx(14.)), false, t)
+                        .child("Clear conversation")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.reset_bot_chat(&bot_id_reset, cx);
+                        }))
+                        .into_any_element(),
                 );
                 if !is_creator {
                     items.push(menu_separator(t).into_any_element());
@@ -1328,41 +1323,6 @@ impl KeelWindow {
                 )
             })
             .child(
-                // Avatar with presence indicator dot.
-                div()
-                    .id("bot-header-avatar-btn")
-                    .relative()
-                    .flex_none()
-                    .when(!is_creator, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.opacity(0.92))
-                            .active(|s| s.opacity(0.8))
-                            .on_click(cx.listener({
-                                let id = bot.id.clone();
-                                move |this, _: &ClickEvent, window, cx| {
-                                    this.open_bot_customizer(&id, window, cx);
-                                }
-                            }))
-                    })
-                    .child(render_bot_avatar(
-                        &bot.id,
-                        bot.appearance,
-                        avatar_path.as_deref(),
-                        is_creator,
-                        if working {
-                            BotMood::Working
-                        } else if awaiting {
-                            BotMood::Awaiting
-                        } else {
-                            BotMood::Idle
-                        },
-                        44.,
-                        self.clock_epoch,
-                        t,
-                        reduced,
-                    )),
-            )
-            .child(
                 div()
                     .min_w_0()
                     .flex()
@@ -1399,14 +1359,15 @@ impl KeelWindow {
                     .relative()
                     .flex_none()
                     .child(
-                        icon_button("bot-header-more-btn", Icon::Ellipsis, t)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        icon_button("bot-header-more-btn", Icon::Ellipsis, t).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
                                 if this.menu_just_dismissed("bot-header-menu") {
                                     return;
                                 }
                                 this.bots.show_header_menu = !this.bots.show_header_menu;
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
                     .children(more_menu),
             )
@@ -1451,8 +1412,14 @@ impl KeelWindow {
             ]
         } else {
             vec![
-                ("Say hi & check scope", "hey! introduce yourself in one sentence and tell me what you're built for"),
-                ("Start a quick task", "ready to work — ask me what we're tackling first"),
+                (
+                    "Say hi & check scope",
+                    "hey! introduce yourself in one sentence and tell me what you're built for",
+                ),
+                (
+                    "Start a quick task",
+                    "ready to work — ask me what we're tackling first",
+                ),
             ]
         };
 
@@ -2090,9 +2057,9 @@ impl KeelWindow {
                 .when_some(badge_for(mode), |d, b| {
                     d.child(div().opacity(frame.in_opacity).child(render_left_badge(b)))
                 }),
-            None => div().min_h(zpx(20.)).when_some(badge_for(mode), |d, b| {
-                d.child(render_left_badge(b))
-            }),
+            None => div()
+                .min_h(zpx(20.))
+                .when_some(badge_for(mode), |d, b| d.child(render_left_badge(b))),
         };
 
         let name_measure_cell = studio_h.left_name_h.clone();
@@ -2304,53 +2271,47 @@ impl KeelWindow {
             .flex_col()
             .gap_1p5()
             .child(section_label("ACCENT COLOR"))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(BotColor::ALL.iter().copied().map(|col| {
-                        let selected = appearance.color == col;
-                        let col_accent = c(col.accent_rgba());
-                        div()
-                            .id(ElementId::Name(format!("bot-col-{:?}", col).into()))
-                            .size(zpx(28.))
-                            .rounded_full()
-                            .p(zpx(2.))
-                            .border_2()
-                            .border_color(if selected {
-                                col_accent
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .active(|s| s.opacity(0.78))
-                            .child(
-                                div()
-                                    .size_full()
-                                    .rounded_full()
-                                    .bg(col_accent)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(selected, |d| {
-                                        d.text_color(gpui::white())
-                                            .child(Icon::Check.el(zpx(12.)))
-                                    }),
-                            )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if let Some(d) = &mut this.bots.customize {
-                                    d.appearance.color = col;
-                                    d.pop_at = Some(std::time::Instant::now());
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            );
+            .child(div().flex().flex_row().flex_wrap().gap_2().children(
+                BotColor::ALL.iter().copied().map(|col| {
+                    let selected = appearance.color == col;
+                    let col_accent = c(col.accent_rgba());
+                    div()
+                        .id(ElementId::Name(format!("bot-col-{:?}", col).into()))
+                        .size(zpx(28.))
+                        .rounded_full()
+                        .p(zpx(2.))
+                        .border_2()
+                        .border_color(if selected {
+                            col_accent
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .active(|s| s.opacity(0.78))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_full()
+                                .bg(col_accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |d| {
+                                    d.text_color(gpui::white()).child(Icon::Check.el(zpx(12.)))
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(d) = &mut this.bots.customize {
+                                d.appearance.color = col;
+                                d.pop_at = Some(std::time::Instant::now());
+                                cx.notify();
+                            }
+                        }))
+                }),
+            ));
 
         let build_body_for = |which: BotModelMode, interactive: bool, cx: &mut Context<Self>| {
             if which == BotModelMode::CustomMedia {
@@ -2395,7 +2356,11 @@ impl KeelWindow {
                 );
                 let attire_section = trait_grid_section(
                     "ATTIRE",
-                    if interactive { "bot-att" } else { "bot-out-att" },
+                    if interactive {
+                        "bot-att"
+                    } else {
+                        "bot-out-att"
+                    },
                     BotAttire::ALL,
                     appearance.attire,
                     appearance,
@@ -2411,7 +2376,11 @@ impl KeelWindow {
                 );
                 let eyes_section = trait_grid_section(
                     "EYES",
-                    if interactive { "bot-eye" } else { "bot-out-eye" },
+                    if interactive {
+                        "bot-eye"
+                    } else {
+                        "bot-out-eye"
+                    },
                     BotEyes::ALL,
                     appearance.eyes,
                     appearance,
@@ -2427,7 +2396,11 @@ impl KeelWindow {
                 );
                 let hair_section = trait_grid_section(
                     "HAIR",
-                    if interactive { "bot-hair" } else { "bot-out-hair" },
+                    if interactive {
+                        "bot-hair"
+                    } else {
+                        "bot-out-hair"
+                    },
                     BotHair::ALL,
                     appearance.hair,
                     appearance,
@@ -2443,7 +2416,11 @@ impl KeelWindow {
                 );
                 let mustache_section = trait_grid_section(
                     "MUSTACHE",
-                    if interactive { "bot-stache" } else { "bot-out-stache" },
+                    if interactive {
+                        "bot-stache"
+                    } else {
+                        "bot-out-stache"
+                    },
                     BotMustache::ALL,
                     appearance.mustache,
                     appearance,
@@ -2459,7 +2436,9 @@ impl KeelWindow {
                 );
 
                 let traits_col = div()
-                    .id(ElementId::Name(format!("bot-cust-{pfx}traits-scroll").into()))
+                    .id(ElementId::Name(
+                        format!("bot-cust-{pfx}traits-scroll").into(),
+                    ))
                     .flex_none()
                     .w_full()
                     .pt_3p5()
@@ -2527,7 +2506,10 @@ impl KeelWindow {
                 };
                 let left_natural = 32.0 + 24.0 + 208.0 + pills_h + name_h + footer_natural;
                 let desired = left_natural.max(right_h);
-                if target_h_ref.get().is_none_or(|prev| (desired - prev).abs() > 0.5) {
+                if target_h_ref
+                    .get()
+                    .is_none_or(|prev| (desired - prev).abs() > 0.5)
+                {
                     target_h_ref.set(Some(desired));
                     window.refresh();
                 }
@@ -2586,7 +2568,9 @@ impl KeelWindow {
             .child(right_controls);
         let active_studio_target = match mode {
             BotModelMode::Creature => studio_h.creature_h.get().or_else(|| studio_h.media_h.get()),
-            BotModelMode::CustomMedia => studio_h.media_h.get().or_else(|| studio_h.creature_h.get()),
+            BotModelMode::CustomMedia => {
+                studio_h.media_h.get().or_else(|| studio_h.creature_h.get())
+            }
         };
         let studio_row: AnyElement = match active_studio_target {
             Some(target_h) if !reduced => div()
@@ -2600,7 +2584,11 @@ impl KeelWindow {
                 )
                 .child(studio_base.h_full())
                 .into_any_element(),
-            _ => div().relative().w_full().child(studio_base).into_any_element(),
+            _ => div()
+                .relative()
+                .w_full()
+                .child(studio_base)
+                .into_any_element(),
         };
 
         let header = div()
@@ -2621,12 +2609,9 @@ impl KeelWindow {
                             .text_color(c(t.text))
                             .child("Customize Bot"),
                     )
-                    .child(
-                        div()
-                            .t_small()
-                            .text_color(c(t.text_muted))
-                            .child("Tune name, accent color, 3D creature traits, or a custom image / GIF."),
-                    ),
+                    .child(div().t_small().text_color(c(t.text_muted)).child(
+                        "Tune name, accent color, 3D creature traits, or a custom image / GIF.",
+                    )),
             )
             .child(
                 div()
@@ -2735,11 +2720,7 @@ impl KeelWindow {
             );
 
         let card_motion = if leaving {
-            crate::motion::dismiss(
-                card,
-                ("bot-cust-card-out", modal_gen as usize),
-                reduced,
-            )
+            crate::motion::dismiss(card, ("bot-cust-card-out", modal_gen as usize), reduced)
         } else {
             crate::motion::appear(
                 card,
@@ -2785,8 +2766,7 @@ impl KeelWindow {
                 .child(card_motion)
                 .with_animation(
                     ("bot-cust-scrim-in", modal_gen as usize),
-                    gpui::Animation::new(crate::motion::FAST)
-                        .with_easing(crate::motion::ease_out),
+                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
                     |el, delta| el.opacity(delta),
                 )
                 .into_any_element()
@@ -2801,12 +2781,12 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (leaving, del_gen, bot_id) = match (&self.bots.confirming_delete, &self.bots.delete_leaving)
-        {
-            (Some(id), _) => (false, self.bots.delete_gen, id.clone()),
-            (None, Some((g, id))) => (true, *g, id.clone()),
-            _ => return None,
-        };
+        let (leaving, del_gen, bot_id) =
+            match (&self.bots.confirming_delete, &self.bots.delete_leaving) {
+                (Some(id), _) => (false, self.bots.delete_gen, id.clone()),
+                (None, Some((g, id))) => (true, *g, id.clone()),
+                _ => return None,
+            };
         let bot_name = self
             .bots
             .store
@@ -2869,8 +2849,14 @@ impl KeelWindow {
         let card_motion = if leaving {
             crate::motion::dismiss(card, ("bot-del-out", del_gen as usize), reduced)
         } else {
-            crate::motion::appear(card, ("bot-del-in", del_gen as usize), crate::motion::BASE, 12., reduced)
-                .into_any_element()
+            crate::motion::appear(
+                card,
+                ("bot-del-in", del_gen as usize),
+                crate::motion::BASE,
+                12.,
+                reduced,
+            )
+            .into_any_element()
         };
 
         Some(
@@ -3019,14 +3005,6 @@ impl KeelWindow {
         let expanded_pl = f32::from(zpx(14.));
         let left_pad = (1.0 - open) * collapsed_pl + open * expanded_pl;
 
-        let summary_text = if coworkers == 0 {
-            "No coworkers".to_string()
-        } else if active_total > 0 {
-            format!("{active_total} active")
-        } else {
-            format!("{coworkers}")
-        };
-
         let query = self.bots_filter.read(cx).value().to_string();
         let has_query = !query.trim().is_empty();
         let search = div()
@@ -3157,24 +3135,11 @@ impl KeelWindow {
             .child(
                 div()
                     .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(zpx(7.))
-                    .child(
-                        div()
-                            .text_size(zpx(16.))
-                            .line_height(zpx(20.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child("Bots"),
-                    )
-                    .child(
-                        div()
-                            .t_caption()
-                            .text_color(c(t.text_faint))
-                            .child(summary_text),
-                    ),
+                    .text_size(zpx(16.))
+                    .line_height(zpx(20.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child("Bots"),
             )
             .child(drag_region("bots-list-drag"))
             .child(
@@ -3417,6 +3382,8 @@ impl KeelWindow {
             && self.messages.is_empty()
             && self.transcript.items.is_empty()
             && !self.awaiting_first_output
+            && !self.dev_live
+            && !self.bot_loader_presence.mounted(std::time::Instant::now())
             && self.active_status() != Some(ChatStatus::Running))
             || (!chat_bound && bot.chat_id.is_none());
 
@@ -3453,7 +3420,9 @@ impl KeelWindow {
                     .child(self.render_question_panel(t, window, cx).into_any_element())
                     .child(self.timeline_view.clone());
             } else {
-                let composer = self.render_bot_composer(&bot, t, window, cx).into_any_element();
+                let composer = self
+                    .render_bot_composer(&bot, t, window, cx)
+                    .into_any_element();
                 let dock_h = self.dock_h.clone();
                 pane = pane
                     .child(
@@ -3928,68 +3897,64 @@ impl KeelWindow {
                     .enumerate()
                     .map(|(ix, (title, desc, prompt))| {
                         let prompt = prompt.to_string();
-                        div()
-                            .w_full()
-                            .child(
-                                div()
-                                    .id(ElementId::Name(format!("bots-empty-starter-{ix}").into()))
-                                    .w_full()
-                                    .min_h(zpx(64.))
-                                    .px(zpx(12.))
-                                    .py(zpx(10.))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(zpx(12.))
-                                    .cursor_pointer()
-                                    .rounded(zpx(8.))
-                                    .hover_fade(c(t.hover), None)
-                                    .child(
-                                        div()
-                                            .size(zpx(40.))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .bg(c(t.surface))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(c(t.text_faint))
-                                            .child(Icon::Plus.el(zpx(14.))),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(zpx(4.))
-                                            .child(
-                                                div()
-                                                    .text_size(zpx(14.5))
-                                                    .line_height(zpx(20.))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(c(t.text))
-                                                    .child(title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .t_small()
-                                                    .text_color(c(t.text_muted))
-                                                    .truncate()
-                                                    .child(desc),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.open_bot_with_prompt(
-                                                DR_KEELEE_ID,
-                                                prompt.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                            )
+                        div().w_full().child(
+                            div()
+                                .id(ElementId::Name(format!("bots-empty-starter-{ix}").into()))
+                                .w_full()
+                                .min_h(zpx(64.))
+                                .px(zpx(12.))
+                                .py(zpx(10.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(zpx(12.))
+                                .cursor_pointer()
+                                .rounded(zpx(8.))
+                                .hover_fade(c(t.hover), None)
+                                .child(
+                                    div()
+                                        .size(zpx(40.))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(c(t.surface))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(c(t.text_faint))
+                                        .child(Icon::Plus.el(zpx(14.))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(zpx(4.))
+                                        .child(
+                                            div()
+                                                .text_size(zpx(14.5))
+                                                .line_height(zpx(20.))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(c(t.text))
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .t_small()
+                                                .text_color(c(t.text_muted))
+                                                .truncate()
+                                                .child(desc),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.open_bot_with_prompt(
+                                        DR_KEELEE_ID,
+                                        prompt.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
                     }),
             )
             .into_any_element()
@@ -4201,7 +4166,11 @@ impl KeelWindow {
                     .gap(zpx(8.))
                     .child(meta_cell("CREATED", created_text, false))
                     .child(meta_cell("ID", bot.id.clone(), true))
-                    .child(meta_cell("TYPE", format!("{role_label} · {thread_label}"), false)),
+                    .child(meta_cell(
+                        "TYPE",
+                        format!("{role_label} · {thread_label}"),
+                        false,
+                    )),
             )
             .child(
                 div()
@@ -4252,14 +4221,18 @@ impl KeelWindow {
                                             .el(zpx(11.)),
                                         )
                                         .child(if copied_recently { "Copied" } else { "Copy" })
-                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                prompt_for_copy.clone(),
-                                            ));
-                                            this.bots.info_copied_at =
-                                                Some(std::time::Instant::now());
-                                            cx.notify();
-                                        })),
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        prompt_for_copy.clone(),
+                                                    ),
+                                                );
+                                                this.bots.info_copied_at =
+                                                    Some(std::time::Instant::now());
+                                                cx.notify();
+                                            },
+                                        )),
                                 )
                             }),
                     )
@@ -4419,11 +4392,7 @@ impl KeelWindow {
             .child(footer);
 
         let card_motion = if leaving {
-            crate::motion::dismiss(
-                card,
-                ("bot-info-card-out", info_gen as usize),
-                reduced,
-            )
+            crate::motion::dismiss(card, ("bot-info-card-out", info_gen as usize), reduced)
         } else {
             crate::motion::appear(
                 card,
@@ -4469,8 +4438,7 @@ impl KeelWindow {
                 .child(card_motion)
                 .with_animation(
                     ("bot-info-scrim-in", info_gen as usize),
-                    gpui::Animation::new(crate::motion::FAST)
-                        .with_easing(crate::motion::ease_out),
+                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
                     |el, delta| el.opacity(delta),
                 )
                 .into_any_element()
@@ -4525,7 +4493,12 @@ mod tests {
         assert!(mid_frame.out_stage_x < 0.);
 
         // Interrupting mid-flight reverses with zero opacity or position discontinuity.
-        swap.start(BotModelMode::CustomMedia, BotModelMode::Creature, mid, false);
+        swap.start(
+            BotModelMode::CustomMedia,
+            BotModelMode::Creature,
+            mid,
+            false,
+        );
         let (rev_prev, rev_frame) = swap
             .frame(BotModelMode::Creature, mid, false)
             .expect("reversed swap active");

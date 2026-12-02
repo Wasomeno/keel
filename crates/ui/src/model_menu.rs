@@ -140,13 +140,12 @@ fn format_token(tok: &str) -> String {
     }
     // Single letter + version ("v4.1", "m2.7", "k3") or OpenAI reasoning ("o3", "o4").
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_digit() {
-        let first = if bytes[0].eq_ignore_ascii_case(&b'o')
-            && bytes[1..].iter().all(u8::is_ascii_digit)
-        {
-            'o'
-        } else {
-            (bytes[0] as char).to_ascii_uppercase()
-        };
+        let first =
+            if bytes[0].eq_ignore_ascii_case(&b'o') && bytes[1..].iter().all(u8::is_ascii_digit) {
+                'o'
+            } else {
+                (bytes[0] as char).to_ascii_uppercase()
+            };
         let mut out = String::with_capacity(tok.len());
         out.push(first);
         out.push_str(&tok[1..]);
@@ -435,23 +434,24 @@ pub fn version(id: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let mut run = String::new();
     let mut after_dot = false;
-    let flush = |run: &mut String, out: &mut Vec<u32>, after_dot: bool, next: Option<char>| -> bool {
-        if run.is_empty() {
-            return true;
-        }
-        let keep = run.len() <= 3;
-        if keep {
-            if after_dot && next != Some('.') && run.len() > 1 && run.ends_with('0') {
-                let trimmed = run.trim_end_matches('0');
-                let normalized = if trimmed.is_empty() { "0" } else { trimmed };
-                out.push(normalized.parse().unwrap_or(0));
-            } else {
-                out.push(run.parse().unwrap_or(0));
+    let flush =
+        |run: &mut String, out: &mut Vec<u32>, after_dot: bool, next: Option<char>| -> bool {
+            if run.is_empty() {
+                return true;
             }
-        }
-        run.clear();
-        keep
-    };
+            let keep = run.len() <= 3;
+            if keep {
+                if after_dot && next != Some('.') && run.len() > 1 && run.ends_with('0') {
+                    let trimmed = run.trim_end_matches('0');
+                    let normalized = if trimmed.is_empty() { "0" } else { trimmed };
+                    out.push(normalized.parse().unwrap_or(0));
+                } else {
+                    out.push(run.parse().unwrap_or(0));
+                }
+            }
+            run.clear();
+            keep
+        };
     let mut prev_dot = false;
     for ch in base(id).chars() {
         if ch.is_ascii_digit() {
@@ -524,7 +524,8 @@ pub fn group(models: &[ModelOption]) -> Vec<Group> {
                         j != i
                             && !snaps[j]
                             && ((variants[j] == variants[i] && versions[j] > versions[i])
-                                || (versions[i][0] > 0 && versions[j].first() > versions[i].first()))
+                                || (versions[i][0] > 0
+                                    && versions[j].first() > versions[i].first()))
                     })
             };
             let (mut older, mut current): (Vec<usize>, Vec<usize>) =
@@ -753,8 +754,14 @@ mod tests {
         assert_eq!(family("xai/grok-4", "Grok 4"), "Grok");
         assert_eq!(family("fable-1", "Fable"), "Fable");
         assert_eq!(family("x/claude-3-7-something", "Claude 3.7"), "Claude");
-        assert_eq!(family("minimax/minimax-m3.1-flash", "MiniMax M3.1 Flash"), "MiniMax");
-        assert_eq!(family("nvidia/nemotron-3.5-super", "Nemotron 3.5 Super"), "Nemotron");
+        assert_eq!(
+            family("minimax/minimax-m3.1-flash", "MiniMax M3.1 Flash"),
+            "MiniMax"
+        );
+        assert_eq!(
+            family("nvidia/nemotron-3.5-super", "Nemotron 3.5 Super"),
+            "Nemotron"
+        );
         assert_eq!(family("acme/frobnicator-2", "Frobnicator"), OTHER);
     }
 
@@ -902,7 +909,10 @@ mod tests {
         assert_eq!(provider("grok-code-fast-1", ""), "xAI");
         assert_eq!(provider("frobnicator", "Frobnicator"), OTHER);
         assert_eq!(
-            display_provider("neuralwatt/deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017"),
+            display_provider(
+                "neuralwatt/deepseek-v4-1-flash-1017",
+                "DeepSeek V4.1 Flash 1017"
+            ),
             Some("NeuralWatt".to_string())
         );
         assert_eq!(
@@ -1049,7 +1059,10 @@ mod tests {
             format_name("nemotron-3.5-super-vl-free"),
             "Nemotron 3.5 Super VL Free"
         );
-        assert_eq!(format_name("stealth/glyph-cluster:free"), "Glyph Cluster Free");
+        assert_eq!(
+            format_name("stealth/glyph-cluster:free"),
+            "Glyph Cluster Free"
+        );
         assert_eq!(
             format_name("Claude Haiku 4.5 (latest)"),
             "Claude Haiku 4.5 (latest)"
@@ -1058,15 +1071,15 @@ mod tests {
             format_name("claude-haiku-4-5-20251001"),
             "Claude Haiku 4.5 (2025-10-01)"
         );
-        assert_eq!(
-            format_name("gpt-4o-2024-08-06"),
-            "GPT-4o (2024-08-06)"
-        );
+        assert_eq!(format_name("gpt-4o-2024-08-06"), "GPT-4o (2024-08-06)");
         assert_eq!(
             format_name("DeepSeek V4 Flash Vision (exp) (CC)"),
             "DeepSeek V4 Flash Vision (exp) (CC)"
         );
-        assert_eq!(format_name("Kimi K2.7 Code HighSpeed (CC)"), "Kimi K2.7 Code HighSpeed (CC)");
+        assert_eq!(
+            format_name("Kimi K2.7 Code HighSpeed (CC)"),
+            "Kimi K2.7 Code HighSpeed (CC)"
+        );
         assert_eq!(format_name("Model A"), "Model A");
         assert_eq!(format_name(""), "");
     }

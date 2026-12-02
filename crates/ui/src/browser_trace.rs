@@ -637,12 +637,10 @@ pub fn subject(op: BrowserOp, args: &Args, out: &Outcome) -> String {
             .or_else(|| url.map(|u| site(u, false)))
             .unwrap_or_else(|| "page".to_string()),
         BrowserOp::Screenshot => page.map(|p| format!("of {p}")).unwrap_or_default(),
-        BrowserOp::NewTab | BrowserOp::Back | BrowserOp::Forward => {
-            page.or_else(|| url.map(|u| site(u, false))).unwrap_or_default()
-        }
-        BrowserOp::Console | BrowserOp::Network => {
-            url.map(|u| site(u, false)).unwrap_or_default()
-        }
+        BrowserOp::NewTab | BrowserOp::Back | BrowserOp::Forward => page
+            .or_else(|| url.map(|u| site(u, false)))
+            .unwrap_or_default(),
+        BrowserOp::Console | BrowserOp::Network => url.map(|u| site(u, false)).unwrap_or_default(),
         BrowserOp::Reload => page
             .or_else(|| url.map(|u| site(u, false)))
             .unwrap_or_else(|| "page".to_string()),
@@ -1141,11 +1139,19 @@ mod tests {
             ..Outcome::default()
         };
         assert_eq!(
-            line("browser_navigate", r#"{"url":"http://localhost:3000/a"}"#, &on_a("")),
+            line(
+                "browser_navigate",
+                r#"{"url":"http://localhost:3000/a"}"#,
+                &on_a("")
+            ),
             ("Opened", "the A page".to_string())
         );
         assert_eq!(
-            line("browser_click", r#"{"ref":"e12"}"#, &on_a("clicked button (e12)")),
+            line(
+                "browser_click",
+                r#"{"ref":"e12"}"#,
+                &on_a("clicked button (e12)")
+            ),
             ("Clicked", "the button in the A page".to_string())
         );
         assert_eq!(

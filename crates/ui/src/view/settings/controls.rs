@@ -329,7 +329,11 @@ impl KeelWindow {
         let pill_h = CONTROL_H - BORDER * 2. - PAD * 2.;
         let total_w = BORDER * 2. + PAD * 2. + item_w * count as f32;
         let left = PAD + current_ix as f32 * item_w;
-        let pill_fill = if is_dark(t) { c(t.selected) } else { c(t.window) };
+        let pill_fill = if is_dark(t) {
+            c(t.selected)
+        } else {
+            c(t.window)
+        };
 
         let pill = div()
             .absolute()
@@ -424,10 +428,7 @@ pub(in crate::view) fn toggle(id: String, on: bool, t: Tokens) -> gpui::Stateful
             ElementId::Name(format!("settings-toggle-{spring_id}").into()),
             SpringAnimation::new(KNOB_SPRING).to(on),
             move |el, phase| {
-                let left = phase.interpolate(
-                    zpx(INSET),
-                    zpx(TRACK_W - BORDER * 2. - KNOB - INSET),
-                );
+                let left = phase.interpolate(zpx(INSET), zpx(TRACK_W - BORDER * 2. - KNOB - INSET));
                 el.bg(phase.interpolate_clamped(off_fill, on_fill))
                     .border_color(phase.interpolate_clamped(off_edge, on_edge))
                     .child(

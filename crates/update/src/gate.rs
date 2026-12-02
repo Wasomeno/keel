@@ -81,8 +81,11 @@ fn app_of(exe: &Path) -> Option<PathBuf> {
     let macos = exe.parent()?;
     let contents = macos.parent()?;
     let app = contents.parent()?;
-    (named(exe, "keel") && named(macos, "MacOS") && named(contents, "Contents") && named(app, "Keel.app"))
-        .then(|| app.to_path_buf())
+    (named(exe, "keel")
+        && named(macos, "MacOS")
+        && named(contents, "Contents")
+        && named(app, "Keel.app"))
+    .then(|| app.to_path_buf())
 }
 
 /// `access(W_OK)`: honors read-only volumes, not only mode bits.
@@ -105,12 +108,19 @@ mod tests {
         let app = root.join(name);
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::write(app.join("Contents/MacOS/keel"), b"#!/bin/sh\n").unwrap();
-        std::fs::write(app.join("Contents/Info.plist"), PLIST.replace("com.keel.dev", id)).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            PLIST.replace("com.keel.dev", id),
+        )
+        .unwrap();
         app.join("Contents/MacOS/keel")
     }
 
     fn temp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("keel-update-test-gate-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "keel-update-test-gate-{tag}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -151,7 +161,11 @@ mod tests {
     #[test]
     fn translocated_or_read_only_must_move() {
         let dir = temp("tl");
-        let exe = fake_app(&dir.join("AppTranslocation/ABC/d"), "Keel.app", "com.keel.dev");
+        let exe = fake_app(
+            &dir.join("AppTranslocation/ABC/d"),
+            "Keel.app",
+            "com.keel.dev",
+        );
         assert_eq!(gate_exe(&exe, writable), Err(GateError::MustMove));
         let exe = fake_app(&dir.join("ro"), "Keel.app", "com.keel.dev");
         assert_eq!(gate_exe(&exe, |_| false), Err(GateError::MustMove));

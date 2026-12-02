@@ -3,21 +3,17 @@
 //! global reset to defaults.
 
 use gpui::{
-    AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, Keystroke, Window,
-    div, prelude::*,
+    AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, Keystroke, Window, div,
+    prelude::*,
 };
 use keel_theme::Tokens;
 
 use super::super::KeelWindow;
-use super::controls::{
-    ButtonKind, button, card_group_header, icon_button, settings_card,
-};
+use super::controls::{ButtonKind, button, card_group_header, icon_button, settings_card};
 use super::{SettingsTab, ShortcutRecordingState};
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
-use crate::keys::{
-    self, CandidateOutcome, ShortcutCategory, ShortcutSpec,
-};
+use crate::keys::{self, CandidateOutcome, ShortcutCategory, ShortcutSpec};
 use crate::style::{CONTROL_H, INPUT_H, KeelStyled, MONO, ROW_MIN_H, c, r_md, r_sm, zpx};
 
 fn keycap_shadow(t: Tokens) -> Vec<gpui::BoxShadow> {
@@ -59,12 +55,7 @@ fn keycap(label: String, t: Tokens) -> gpui::Div {
         .child(label)
 }
 
-fn matches_query(
-    spec: &ShortcutSpec,
-    query: &str,
-    effective: &str,
-    compact: &str,
-) -> bool {
+fn matches_query(spec: &ShortcutSpec, query: &str, effective: &str, compact: &str) -> bool {
     if query.is_empty() {
         return true;
     }
@@ -160,12 +151,7 @@ impl KeelWindow {
         }
     }
 
-    fn save_shortcut(
-        &mut self,
-        id: &'static str,
-        keystroke: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn save_shortcut(&mut self, id: &'static str, keystroke: String, cx: &mut Context<Self>) {
         let os = keys::current_os();
         let default = keys::shortcut_by_id(id)
             .map(|s| s.default_for_os(os))
@@ -207,11 +193,7 @@ impl KeelWindow {
         self.state.ui_settings.shortcuts.remove(id);
         self.state.save_settings();
         keys::apply(cx, &self.state.ui_settings.shortcuts);
-        if self
-            .shortcut_recording
-            .as_ref()
-            .is_some_and(|r| r.id == id)
-        {
+        if self.shortcut_recording.as_ref().is_some_and(|r| r.id == id) {
             self.shortcut_recording = None;
         }
         cx.notify();
@@ -226,11 +208,7 @@ impl KeelWindow {
         cx.notify();
     }
 
-    pub(super) fn render_shortcuts_tab(
-        &mut self,
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    pub(super) fn render_shortcuts_tab(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
         let os = keys::current_os();
         let query = self.shortcuts_filter.read(cx).value().to_string();
         let has_query = !query.trim().is_empty();
@@ -320,10 +298,12 @@ impl KeelWindow {
                                     true,
                                     t,
                                 )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.shortcut_reset_confirm = None;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.shortcut_reset_confirm = None;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 button(
@@ -333,9 +313,11 @@ impl KeelWindow {
                                     true,
                                     t,
                                 )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.reset_all_shortcuts(cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.reset_all_shortcuts(cx);
+                                    },
+                                )),
                             )
                         } else {
                             d.child(
@@ -346,11 +328,13 @@ impl KeelWindow {
                                     true,
                                     t,
                                 )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.cancel_shortcut_recording(cx);
-                                    this.shortcut_reset_confirm = Some(1);
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.cancel_shortcut_recording(cx);
+                                        this.shortcut_reset_confirm = Some(1);
+                                        cx.notify();
+                                    },
+                                )),
                             )
                         }
                     }),
@@ -364,11 +348,8 @@ impl KeelWindow {
                     if spec.category != cat {
                         return false;
                     }
-                    let eff = keys::effective_binding(
-                        &self.state.ui_settings.shortcuts,
-                        spec.id,
-                        os,
-                    );
+                    let eff =
+                        keys::effective_binding(&self.state.ui_settings.shortcuts, spec.id, os);
                     let compact = keys::display_compact(&eff, os);
                     matches_query(spec, &query, &eff, &compact)
                 })
@@ -417,11 +398,13 @@ impl KeelWindow {
                             true,
                             t,
                         )
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.shortcuts_filter
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| {
+                                this.shortcuts_filter
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                cx.notify();
+                            },
+                        )),
                     )
                     .into_any_element(),
             );
@@ -456,10 +439,7 @@ impl KeelWindow {
         let tokens = keys::display_tokens(&effective, os);
         let is_custom = keys::is_customized(&self.state.ui_settings.shortcuts, id, os);
         let default_display = keys::display_compact(spec.default_for_os(os), os);
-        let recording = self
-            .shortcut_recording
-            .as_ref()
-            .filter(|r| r.id == id);
+        let recording = self.shortcut_recording.as_ref().filter(|r| r.id == id);
 
         let title_line = div()
             .flex()
@@ -492,12 +472,7 @@ impl KeelWindow {
                         .items_center()
                         .gap(zpx(4.))
                         .child(div().size(zpx(5.)).rounded_full().bg(c(t.accent)))
-                        .child(
-                            div()
-                                .t_caption()
-                                .text_color(c(t.accent))
-                                .child("Custom"),
-                        ),
+                        .child(div().t_caption().text_color(c(t.accent)).child("Custom")),
                 )
             });
 
@@ -540,12 +515,7 @@ impl KeelWindow {
                 .map(|d| {
                     if !held.is_empty() {
                         d.children(held.into_iter().map(|tok| keycap(tok, t)))
-                            .child(
-                                div()
-                                    .t_caption()
-                                    .text_color(c(t.text_muted))
-                                    .child("…"),
-                            )
+                            .child(div().t_caption().text_color(c(t.text_muted)).child("…"))
                     } else {
                         d.child(
                             div()
@@ -572,10 +542,12 @@ impl KeelWindow {
                             true,
                             t,
                         )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.clear_shortcut(id, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.clear_shortcut(id, cx);
+                            },
+                        )),
                     )
                 })
                 .child(capture_pill)

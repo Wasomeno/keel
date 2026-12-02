@@ -642,13 +642,12 @@ impl KeelWindow {
             bubble_max_w: None,
             plan_running: false,
             plan_cards: std::rc::Rc::new(std::collections::HashMap::new()),
-            citations: Default::default(),
-            current_citations: None,
             subagent_info: Default::default(),
             bot_theme: None,
             bot_messages: Rc::new(std::collections::HashMap::new()),
             mention_bots: Rc::new(Vec::new()),
             bot_avatars: Rc::new(std::collections::HashMap::new()),
+            plain_thinking: false,
             probe: None,
         });
         let items = md.items.clone();

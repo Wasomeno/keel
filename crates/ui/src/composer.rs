@@ -1,9 +1,9 @@
 //! Composer, Questions, and Pickers component for Keel.
 //!
 //! Controls:
-//! - Send / Steer / Stop morph button:
+//! - Send / Queue / Stop morph button:
 //!   - Idle, any text: Send. Enter sends, Shift+Enter inserts newline.
-//!   - Running, field non-empty: Steer. Enter queues steer.
+//!   - Running, field non-empty or images attached: Queue a new turn.
 //!   - Running, field empty: Stop. Enter interrupts.
 //! - AwaitingInput: composer replaced by Question panel. Digits 1-9 pick option.
 //!   Paging if multiple questions. Required questions ignore Escape. Stop interrupts.
@@ -18,7 +18,7 @@ use keel_proto::{QuestionKind, UserInputAnswer, UserInputQuestion};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryButtonAction {
     Send,
-    Steer,
+    Queue,
     Stop,
 }
 
@@ -26,20 +26,20 @@ impl PrimaryButtonAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::Send => "Send",
-            Self::Steer => "Steer",
+            Self::Queue => "Queue message",
             Self::Stop => "Stop",
         }
     }
 }
 
 /// Compute the primary button action from chat status and text input.
-pub fn compute_button_action(is_running: bool, text: &str) -> PrimaryButtonAction {
+pub fn compute_button_action(is_running: bool, has_content: bool) -> PrimaryButtonAction {
     if !is_running {
         PrimaryButtonAction::Send
-    } else if text.trim().is_empty() {
-        PrimaryButtonAction::Stop
+    } else if has_content {
+        PrimaryButtonAction::Queue
     } else {
-        PrimaryButtonAction::Steer
+        PrimaryButtonAction::Stop
     }
 }
 
@@ -357,23 +357,24 @@ mod tests {
 
     #[test]
     fn button_action_morphs_correctly() {
-        // Idle with any text -> Send
-        assert_eq!(compute_button_action(false, ""), PrimaryButtonAction::Send);
         assert_eq!(
-            compute_button_action(false, "hello"),
+            compute_button_action(false, false),
+            PrimaryButtonAction::Send
+        );
+        assert_eq!(
+            compute_button_action(false, true),
             PrimaryButtonAction::Send
         );
 
-        // Running with text -> Steer
+        // Text or attachments queue a new turn while the current one runs.
         assert_eq!(
-            compute_button_action(true, "faster"),
-            PrimaryButtonAction::Steer
+            compute_button_action(true, true),
+            PrimaryButtonAction::Queue
         );
 
         // Running with empty text -> Stop
-        assert_eq!(compute_button_action(true, ""), PrimaryButtonAction::Stop);
         assert_eq!(
-            compute_button_action(true, "   "),
+            compute_button_action(true, false),
             PrimaryButtonAction::Stop
         );
     }

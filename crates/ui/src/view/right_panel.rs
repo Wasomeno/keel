@@ -1,11 +1,11 @@
 //! Unified right side panel: one top tab bar, launcher home, resize handle,
-//! and fullscreen expand shared across Changes, Browser, Terminal, and File.
+//! and fullscreen expand shared across Changes, Browser, Terminal, File, and Sidechats.
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, ElementId, FocusHandle,
-    FontWeight, IntoElement, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, ElementId, FocusHandle, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, SharedString, Window, div, prelude::*, px,
 };
 use keel_theme::Tokens;
 
@@ -14,15 +14,9 @@ use super::files_panel::FilesTab;
 use super::{KeelWindow, drag_region, icon_button};
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
-use crate::motion::{FAST, ease_out_strong, panel_slide_geometry, stagger_in};
-use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_MD, RADIUS_XL, c, zpx};
+use crate::motion::{panel_slide_geometry, stagger_in};
+use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_MD, c, zpx};
 
-/// Spacing inside the launcher and between cards.
-const LAUNCHER_MAX_W: f32 = 348.;
-const LAUNCHER_CARD_H: f32 = 108.;
-const LAUNCHER_GAP: f32 = 12.;
-/// Stagger delay between cards in the 2×2 launcher entrance.
-const LAUNCHER_STAGGER_MS: u64 = 24;
 /// Tab geometry bounds in the unified top strip.
 const TAB_MIN_W: f32 = 56.;
 const TAB_MAX_W: f32 = 148.;
@@ -34,6 +28,7 @@ pub(super) enum LauncherAction {
     Browser,
     Terminal,
     File,
+    Sidechat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +37,7 @@ pub(super) enum RightTabKind {
     Changes,
     File,
     Subagents,
+    Sidechat(String),
     Browser(u64),
     Terminal(String),
 }
@@ -50,6 +46,49 @@ pub(super) enum RightTabKind {
 pub(super) struct RightTab {
     pub(super) id: u64,
     pub(super) kind: RightTabKind,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TabPresence {
+    id: u64,
+    kind: RightTabKind,
+    chat: Option<String>,
+}
+
+struct TabTransition {
+    from: TabPresence,
+    started: Instant,
+    direction: f32,
+    from_opacity: f32,
+    from_offset: f32,
+}
+
+#[derive(Clone, Copy)]
+struct TabFrame {
+    enter: f32,
+    enter_x: f32,
+    exit: f32,
+    exit_x: f32,
+    selection: f32,
+}
+
+impl TabTransition {
+    fn frame(&self, now: Instant) -> Option<TabFrame> {
+        let k = now.saturating_duration_since(self.started).as_secs_f32()
+            / crate::motion::BASE.as_secs_f32();
+        if k >= 1. {
+            return None;
+        }
+        let enter = crate::motion::ease_out(k);
+        let exit = crate::motion::ease_out((k * 1.45).min(1.));
+        Some(TabFrame {
+            enter: 0.25 + 0.75 * enter,
+            enter_x: self.direction * 6. * (1. - enter),
+            exit: self.from_opacity * (1. - exit),
+            exit_x: self.from_offset - self.direction * 6. * exit,
+            selection: 0.55 + 0.45 * enter,
+        })
+    }
 }
 
 pub(super) struct RightPanel {
@@ -62,11 +101,11 @@ pub(super) struct RightPanel {
     pub(super) tabs: Vec<RightTab>,
     pub(super) active: usize,
     next_id: u64,
+    present_tab: Option<TabPresence>,
+    tab_transition: Option<TabTransition>,
     /// Tabs with `id < settled_tab_id` existed when the drawer opened, so they
     /// slide in solidly with the panel instead of replaying a child entrance.
     pub(super) settled_tab_id: u64,
-    launcher_gen: u64,
-    pub(super) animate_launcher: bool,
     /// When the user clicks Terminal on a Launcher tab, record its tab id so
     /// the spawned shell replaces that Launcher tab cleanly in place.
     pub(super) pending_terminal_launcher: Option<u64>,
@@ -90,9 +129,9 @@ impl RightPanel {
             }],
             active: 0,
             next_id: 2,
+            present_tab: None,
+            tab_transition: None,
             settled_tab_id: 2,
-            launcher_gen: 0,
-            animate_launcher: false,
             pending_terminal_launcher: None,
             nav_seq: 0,
             tab_scroll: gpui::ScrollHandle::default(),
@@ -114,6 +153,50 @@ impl RightPanel {
         self.tabs.iter().position(|t| t.id == id)
     }
 
+    /// Keyboard shortcuts should show the destination immediately.
+    pub(super) fn skip_tab_transition(&mut self) {
+        self.present_tab = None;
+        self.tab_transition = None;
+    }
+
+    fn observe_tab(&mut self, tab: TabPresence, now: Instant, animate: bool) -> Option<TabFrame> {
+        let previous = self.present_tab.replace(tab.clone());
+        if !animate {
+            self.tab_transition = None;
+        } else if previous.as_ref() != Some(&tab) {
+            let interrupted = self
+                .tab_transition
+                .as_ref()
+                .and_then(|motion| motion.frame(now));
+            self.tab_transition = previous.filter(|from| from.chat == tab.chat).map(|from| {
+                let direction = if let (Some(from_ix), Some(to_ix)) =
+                    (self.tab_pos(from.id), self.tab_pos(tab.id))
+                {
+                    if to_ix < from_ix { -1. } else { 1. }
+                } else if matches!(tab.kind, RightTabKind::Launcher) {
+                    -1.
+                } else {
+                    1.
+                };
+                TabTransition {
+                    from,
+                    started: now,
+                    direction,
+                    from_opacity: interrupted.map_or(1., |frame| frame.enter),
+                    from_offset: interrupted.map_or(0., |frame| frame.enter_x),
+                }
+            });
+        }
+        let frame = self
+            .tab_transition
+            .as_ref()
+            .and_then(|motion| motion.frame(now));
+        if frame.is_none() {
+            self.tab_transition = None;
+        }
+        frame
+    }
+
     pub(super) fn mark_tabs_settled(&mut self) {
         self.settled_tab_id = self.next_id;
     }
@@ -127,6 +210,9 @@ impl KeelWindow {
             | RightTabKind::Changes
             | RightTabKind::File
             | RightTabKind::Subagents => true,
+            RightTabKind::Sidechat(id) => self
+                .sidechat_parent(id)
+                .is_some_and(|parent| chat == Some(parent)),
             RightTabKind::Browser(id) => self
                 .browser
                 .tab_ix(*id)
@@ -155,8 +241,10 @@ impl KeelWindow {
         let mut seen_terminal = Vec::new();
         let browser = &self.browser;
         let terminal = &self.terminal;
+        let chats = &self.state.chats;
         self.right_panel.tabs.retain(|tab| match &tab.kind {
             RightTabKind::Launcher => true,
+            RightTabKind::Sidechat(id) => chats.get(id).is_some_and(|chat| !chat.tombstoned),
             RightTabKind::Changes => {
                 if seen_changes {
                     false
@@ -205,8 +293,6 @@ impl KeelWindow {
             let tab = self.right_panel.alloc_tab(RightTabKind::Launcher);
             self.right_panel.tabs.push(tab);
             self.right_panel.active = self.right_panel.tabs.len() - 1;
-            self.right_panel.animate_launcher = false;
-            self.right_panel.launcher_gen += 1;
             return;
         }
         if !visible.contains(&self.right_panel.active) {
@@ -355,7 +441,6 @@ impl KeelWindow {
         rp.expanded = false;
         rp.expand_from = 0.;
         rp.expand_anim = None;
-        rp.animate_launcher = false;
         rp.settled_tab_id = rp.next_id;
         self.sync_active_right_tab_on_enter(Some(window), cx);
         self.schedule_right_panel_settle(cx);
@@ -370,6 +455,7 @@ impl KeelWindow {
         let rp = &mut self.right_panel;
         rp.tips.clear();
         rp.open = false;
+        rp.skip_tab_transition();
         rp.expanded = false;
         rp.expand_from = 0.;
         rp.expand_anim = None;
@@ -444,6 +530,11 @@ impl KeelWindow {
                     window.focus(&self.right_panel.focus, cx);
                 }
             }
+            Some(RightTabKind::Sidechat(id)) => {
+                if let Some(window) = window {
+                    self.focus_sidechat(&id, window, cx);
+                }
+            }
             Some(RightTabKind::Browser(id)) => {
                 if let Some(b_ix) = self.browser.tab_ix(id) {
                     if let Some(window) = window {
@@ -466,7 +557,12 @@ impl KeelWindow {
     }
 
     fn sync_browser_address_deferred(&mut self, b_ix: usize, cx: &mut Context<Self>) {
-        let Some(url) = self.browser.tabs.get(b_ix).map(|t| t.page.url.clone().unwrap_or_default()) else {
+        let Some(url) = self
+            .browser
+            .tabs
+            .get(b_ix)
+            .map(|t| t.page.url.clone().unwrap_or_default())
+        else {
             return;
         };
         let handle = self.browser.handle;
@@ -474,7 +570,9 @@ impl KeelWindow {
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.browser.address.update(cx, |s, cx| s.set_value(url, window, cx));
+                    this.browser
+                        .address
+                        .update(cx, |s, cx| s.set_value(url, window, cx));
                     if this.is_browser_tab_showing(b_ix) {
                         this.unpark_tab(b_ix, window, cx);
                     }
@@ -486,8 +584,7 @@ impl KeelWindow {
 
     /// True if `tabs` holds only the single initial untouched Launcher.
     fn has_only_untouched_launcher(&self) -> bool {
-        self.right_panel.tabs.len() == 1
-            && self.right_panel.tabs[0].kind == RightTabKind::Launcher
+        self.right_panel.tabs.len() == 1 && self.right_panel.tabs[0].kind == RightTabKind::Launcher
     }
 
     /// Ensure `kind` has a tab in `right_panel.tabs`; returns its `RightTab.id`.
@@ -507,7 +604,8 @@ impl KeelWindow {
             .tabs
             .get(self.right_panel.active)
             .is_some_and(|t| t.kind == RightTabKind::Launcher);
-        let can_replace = replace_launcher && (active_is_launcher || self.has_only_untouched_launcher());
+        let can_replace =
+            replace_launcher && (active_is_launcher || self.has_only_untouched_launcher());
 
         if let Some(existing_ix) = self.right_panel.tabs.iter().position(|t| t.kind == kind) {
             let existing_id = self.right_panel.tabs[existing_ix].id;
@@ -597,7 +695,10 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) {
         let was_open_on_subagents = self.right_panel.open
-            && matches!(self.right_panel_active_kind(), Some(RightTabKind::Subagents));
+            && matches!(
+                self.right_panel_active_kind(),
+                Some(RightTabKind::Subagents)
+            );
         if !was_open_on_subagents {
             self.open_right_tab(RightTabKind::Subagents, window, cx);
             // Panel itself is sliding in; jump straight to the selected detail.
@@ -663,10 +764,6 @@ impl KeelWindow {
         }
         self.normalize_right_tabs();
         if matches!(self.right_panel_active_kind(), Some(RightTabKind::Launcher)) {
-            if was_open {
-                self.right_panel.animate_launcher = true;
-                self.right_panel.launcher_gen += 1;
-            }
             window.focus(&self.right_panel.focus, cx);
             cx.notify();
             return;
@@ -687,16 +784,12 @@ impl KeelWindow {
         if !was_open {
             self.right_panel.settled_tab_id = self.right_panel.next_id;
         }
-        self.right_panel.animate_launcher = was_open;
-        if was_open {
-            self.right_panel.launcher_gen += 1;
-        }
         self.right_panel.nav_seq = self.right_panel.nav_seq.wrapping_add(1);
         self.sync_active_right_tab_on_enter(Some(window), cx);
         cx.notify();
     }
 
-    /// Activate one launcher action card from the 2×2 home grid.
+    /// Activate a row in the right panel launcher.
     pub(super) fn right_launch(
         &mut self,
         action: LauncherAction,
@@ -724,6 +817,10 @@ impl KeelWindow {
                 let bid = self.acquire_user_browser_tab();
                 self.right_ensure_kind(RightTabKind::Browser(bid), true, true, Some(window), cx);
             }
+            LauncherAction::Sidechat => {
+                self.right_panel.pending_terminal_launcher = None;
+                self.launch_sidechat(window, cx);
+            }
             LauncherAction::Terminal => {
                 let replace_id = self
                     .right_panel
@@ -750,7 +847,6 @@ impl KeelWindow {
             return;
         };
         self.right_panel.active = ix;
-        self.right_panel.animate_launcher = false;
         self.right_panel.nav_seq = self.right_panel.nav_seq.wrapping_add(1);
         self.sync_active_right_tab_on_enter(window, cx);
         cx.notify();
@@ -785,7 +881,10 @@ impl KeelWindow {
                     self.teardown_terminal_tab(t_ix, cx);
                 }
             }
-            RightTabKind::Launcher | RightTabKind::Changes | RightTabKind::Subagents => {}
+            RightTabKind::Launcher
+            | RightTabKind::Changes
+            | RightTabKind::Subagents
+            | RightTabKind::Sidechat(_) => {}
         }
 
         let was_active = pos == self.right_panel.active;
@@ -805,19 +904,14 @@ impl KeelWindow {
             let launcher = self.right_panel.alloc_tab(RightTabKind::Launcher);
             self.right_panel.tabs.push(launcher);
             self.right_panel.active = self.right_panel.tabs.len() - 1;
-            self.right_panel.animate_launcher = true;
-            self.right_panel.launcher_gen += 1;
             self.sync_active_right_tab_on_enter(Some(window), cx);
             cx.notify();
             return;
         }
 
         if was_active || self.right_panel.active >= self.right_panel.tabs.len() {
-            let next_vis_ix = vis_pos
-                .map(|vp| vp.min(vis_after.len() - 1))
-                .unwrap_or(0);
+            let next_vis_ix = vis_pos.map(|vp| vp.min(vis_after.len() - 1)).unwrap_or(0);
             self.right_panel.active = vis_after[next_vis_ix];
-            self.right_panel.animate_launcher = false;
             self.right_panel.nav_seq = self.right_panel.nav_seq.wrapping_add(1);
             self.sync_active_right_tab_on_enter(Some(window), cx);
         }
@@ -896,68 +990,77 @@ impl KeelWindow {
         let (pad_side, pad_full) = (8., f32::from(self.traffic_lights_inset()));
         let pad_left = (pad_side + (pad_full - pad_side) * fraction).round();
 
+        let content_w = if expanding || expanded {
+            current_w
+        } else {
+            full
+        };
+        let kind = self
+            .right_panel_active_kind()
+            .cloned()
+            .unwrap_or(RightTabKind::Launcher);
+        let tab = TabPresence {
+            id: self.right_panel.tabs[self.right_panel.active].id,
+            kind: kind.clone(),
+            chat: self.current_chat.clone(),
+        };
+        let animate = open && !toggling && !expanding && !self.reduced();
+        let transition = self.right_panel.observe_tab(tab, Instant::now(), animate);
+        if transition.is_some() {
+            window.request_animation_frame();
+        }
         let header = self
-            .render_right_panel_header(current_w, pad_left, t, cx)
+            .render_right_panel_header(current_w, pad_left, transition, t, cx)
             .pl(px(pad_left))
             .into_any_element();
 
-        let active_kind = self.right_panel_active_kind().cloned();
-        let content_w = if expanding || expanded { current_w } else { full };
-        let body_content: AnyElement = match active_kind {
-            Some(RightTabKind::Launcher) | None => {
-                self.render_right_launcher(t, cx).into_any_element()
-            }
-            Some(RightTabKind::Changes) => {
-                div()
-                    .id("right-files-scope")
-                    .track_focus(&self.files.focus)
-                    .key_context(crate::keys::FILES)
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_changes_content(content_w, t, window, cx))
-                    .into_any_element()
-            }
-            Some(RightTabKind::File) => {
-                div()
-                    .id("right-files-scope")
-                    .track_focus(&self.files.focus)
-                    .key_context(crate::keys::FILES)
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_files_tree_content(content_w, t, window, cx))
-                    .into_any_element()
-            }
-            Some(RightTabKind::Subagents) => {
-                self.render_subagents_panel_content(content_w, t, window, cx)
-            }
-            Some(RightTabKind::Browser(id)) => {
-                if let Some(b_ix) = self.browser.tab_ix(id)
-                    && self.browser.active != b_ix
+        let outgoing = transition
+            .filter(|frame| frame.exit > 0.)
+            .and_then(|frame| {
+                let from = self.right_panel.tab_transition.as_ref()?.from.kind.clone();
+                // A browser or terminal renderer can change the active native surface.
+                // Changes and Files also share the same viewer. Never mount two
+                // renderers that would compete for those resources.
+                if matches!(from, RightTabKind::Browser(_) | RightTabKind::Terminal(_))
+                    || (matches!(from, RightTabKind::Changes | RightTabKind::File)
+                        && matches!(kind, RightTabKind::Changes | RightTabKind::File))
                 {
-                    self.browser.active = b_ix;
+                    return None;
                 }
-                div()
-                    .id("right-browser-scope")
-                    .track_focus(&self.browser.focus)
-                    .key_context(crate::keys::BROWSER)
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_browser_content(t, window, cx))
-                    .into_any_element()
-            }
-            Some(RightTabKind::Terminal(id)) => {
-                if let Some(t_ix) = self.terminal.tab_ix(&id) {
-                    self.terminal.active = t_ix;
-                }
-                self.render_terminal_content(&id, t, dark, window, cx)
-            }
-        };
+                Some(
+                    div()
+                        .id("right-tab-exit")
+                        .absolute()
+                        .top_0()
+                        .left(zpx(frame.exit_x))
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .opacity(frame.exit)
+                        .child(self.render_right_tab_body(from, content_w, t, dark, window, cx)),
+                )
+            });
+        let body_content = div()
+            .id("right-tab-viewport")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .children(outgoing)
+            .child(
+                // Keep the incoming hitbox stationary and above the outgoing
+                // layer, even when the incoming content is still translucent.
+                div().size_full().occlude().child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .when_some(transition, |d, frame| {
+                            d.relative().left(zpx(frame.enter_x)).opacity(frame.enter)
+                        })
+                        .child(self.render_right_tab_body(kind, content_w, t, dark, window, cx)),
+                ),
+            );
 
         let body = div()
             .size_full()
@@ -1010,30 +1113,94 @@ impl KeelWindow {
         vec![spacer, pane]
     }
 
+    fn render_right_tab_body(
+        &mut self,
+        kind: RightTabKind,
+        content_w: f32,
+        t: Tokens,
+        dark: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match kind {
+            RightTabKind::Launcher => self.render_right_launcher(t, cx).into_any_element(),
+            RightTabKind::Changes => div()
+                .id("right-files-scope")
+                .track_focus(&self.files.focus)
+                .key_context(crate::keys::FILES)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.render_changes_content(content_w, t, window, cx))
+                .into_any_element(),
+            RightTabKind::File => div()
+                .id("right-files-scope")
+                .track_focus(&self.files.focus)
+                .key_context(crate::keys::FILES)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.render_files_tree_content(content_w, t, window, cx))
+                .into_any_element(),
+            RightTabKind::Subagents => {
+                self.render_subagents_panel_content(content_w, t, window, cx)
+            }
+            RightTabKind::Sidechat(id) => self.render_sidechat(&id, content_w, t, window, cx),
+            RightTabKind::Browser(id) => {
+                if let Some(b_ix) = self.browser.tab_ix(id)
+                    && self.browser.active != b_ix
+                {
+                    self.browser.active = b_ix;
+                }
+                div()
+                    .id("right-browser-scope")
+                    .track_focus(&self.browser.focus)
+                    .key_context(crate::keys::BROWSER)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_browser_content(t, window, cx))
+                    .into_any_element()
+            }
+            RightTabKind::Terminal(id) => {
+                if let Some(t_ix) = self.terminal.tab_ix(&id) {
+                    self.terminal.active = t_ix;
+                }
+                self.render_terminal_content(&id, t, dark, window, cx)
+            }
+        }
+    }
+
     fn render_right_panel_header(
         &mut self,
         panel_w: f32,
         pad_left: f32,
+        transition: Option<TabFrame>,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let reduced = self.reduced();
         let chat = self.current_chat.as_deref();
         let visible = self.visible_right_indices(chat);
-        let lone_launcher = visible.len() == 1
-            && self.right_panel.tabs[visible[0]].kind == RightTabKind::Launcher;
+        let lone_launcher =
+            visible.len() == 1 && self.right_panel.tabs[visible[0]].kind == RightTabKind::Launcher;
         let show_bottom_border = !lone_launcher;
 
         let available_strip = (panel_w - pad_left - 8. - 26. - 68. - 12.).max(120.);
-        let needed_min = visible.len() as f32 * TAB_MIN_W
-            + visible.len().saturating_sub(1) as f32 * TAB_SEP_W;
+        let needed_min =
+            visible.len() as f32 * TAB_MIN_W + visible.len().saturating_sub(1) as f32 * TAB_SEP_W;
         let scroll_tabs = !lone_launcher && needed_min > available_strip;
 
         if !lone_launcher
             && let Some(vis_pos) = visible.iter().position(|&ix| ix == self.right_panel.active)
         {
             if !scroll_tabs {
-                self.right_panel.tab_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.right_panel
+                    .tab_scroll
+                    .set_offset(gpui::point(px(0.), px(0.)));
                 self.right_panel.last_scrolled_tab = None;
             } else {
                 let key = (
@@ -1067,7 +1234,8 @@ impl KeelWindow {
                     let tab = &self.right_panel.tabs[ix];
                     let id = tab.id;
                     let active = ix == self.right_panel.active;
-                    let prev_active = vis_pos > 0 && visible[vis_pos - 1] == self.right_panel.active;
+                    let prev_active =
+                        vis_pos > 0 && visible[vis_pos - 1] == self.right_panel.active;
                     let group = format!("right-tab-{id}");
 
                     let (icon, label, dot, subtle_tag, spin_icon): (
@@ -1138,6 +1306,9 @@ impl KeelWindow {
                                 (Some(Icon::Globe), "Browser".into(), None, None, false)
                             }
                         }
+                        RightTabKind::Sidechat(_) => {
+                            (Some(Icon::Comment), "Sidechat".into(), None, None, false)
+                        }
                         RightTabKind::Terminal(tid) => {
                             if let Some(tix) = self.terminal.tab_ix(tid) {
                                 let tt = &self.terminal.tabs[tix];
@@ -1197,70 +1368,65 @@ impl KeelWindow {
                         })
                     };
 
-                    let pill = div()
-                        .id(("right-tab", id as usize))
-                        .relative()
-                        .hover_probe(group.clone())
-                        .group(group)
-                        .when(scroll_tabs, |d| d.flex_none().max_w(zpx(TAB_MAX_W)))
-                        .when(!scroll_tabs, |d| {
-                            d.flex_shrink(1.)
-                                .min_w(zpx(TAB_MIN_W))
-                                .max_w(zpx(TAB_MAX_W))
-                        })
-                        .h(zpx(26.))
-                        .pl(zpx(8.))
-                        .pr(zpx(if active { 4. } else { 8. }))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(zpx(5.))
-                        .rounded(RADIUS_MD)
-                        .border_1()
-                        .t_small()
-                        .map(|d| {
-                            if active {
-                                d.bg(c(t.floating))
-                                    .border_color(c(t.border))
-                                    .text_color(c(t.text))
-                                    .font_weight(FontWeight::MEDIUM)
-                            } else {
-                                d.border_color(gpui::transparent_black())
-                                    .text_color(c(t.text_muted))
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(c(t.text)))
-                                    .hover_fade(c(t.hover), None)
-                                    .active(|s| s.bg(c(t.selected)).opacity(0.9))
-                            }
-                        })
-                        .children(dot.map(|col| {
-                            div().flex_none().size(zpx(6.)).rounded_full().bg(c(col))
-                        }))
-                        .children(icon_el)
-                        .child(div().min_w_0().truncate().child(label))
-                        .children(subtle_tag.map(|tag| {
-                            div()
-                                .flex_none()
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .child(tag)
-                        }))
-                        .child(if active {
-                            close.into_any_element()
-                        } else {
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right(zpx(3.))
-                                .flex()
-                                .items_center()
-                                .child(close)
-                                .into_any_element()
-                        })
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.right_activate_tab_id(id, Some(window), cx);
-                        }));
+                    let pill =
+                        div()
+                            .id(("right-tab", id as usize))
+                            .relative()
+                            .hover_probe(group.clone())
+                            .group(group)
+                            .when(scroll_tabs, |d| d.flex_none().max_w(zpx(TAB_MAX_W)))
+                            .when(!scroll_tabs, |d| {
+                                d.flex_shrink(1.)
+                                    .min_w(zpx(TAB_MIN_W))
+                                    .max_w(zpx(TAB_MAX_W))
+                            })
+                            .h(zpx(26.))
+                            .pl(zpx(8.))
+                            // The close button stays in flow for every tab so
+                            // its slot is reserved and the label truncates
+                            // before it instead of running underneath it.
+                            .pr(zpx(4.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(zpx(5.))
+                            .rounded(RADIUS_MD)
+                            .border_1()
+                            .t_small()
+                            .map(|d| {
+                                if active {
+                                    d.bg(c(t.floating)
+                                        .opacity(transition.map_or(1., |frame| frame.selection)))
+                                        .border_color(c(t.border).opacity(
+                                            transition.map_or(1., |frame| frame.selection),
+                                        ))
+                                        .text_color(c(t.text))
+                                        .font_weight(FontWeight::MEDIUM)
+                                } else {
+                                    d.border_color(gpui::transparent_black())
+                                        .text_color(c(t.text_muted))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(c(t.text)))
+                                        .hover_fade(c(t.hover), None)
+                                        .active(|s| s.bg(c(t.selected)).opacity(0.9))
+                                }
+                            })
+                            .children(dot.map(|col| {
+                                div().flex_none().size(zpx(6.)).rounded_full().bg(c(col))
+                            }))
+                            .children(icon_el)
+                            .child(div().min_w_0().truncate().child(label))
+                            .children(subtle_tag.map(|tag| {
+                                div()
+                                    .flex_none()
+                                    .t_caption()
+                                    .text_color(c(t.text_faint))
+                                    .child(tag)
+                            }))
+                            .child(close)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.right_activate_tab_id(id, Some(window), cx);
+                            }));
 
                     let slot_extra = if vis_pos > 0 { TAB_SEP_W } else { 0. };
                     let show_sep = !active && !prev_active;
@@ -1278,24 +1444,13 @@ impl KeelWindow {
                         .flex_row()
                         .items_center()
                         .when(vis_pos > 0, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .px(zpx(2.))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(1.))
-                                            .h(zpx(14.))
-                                            .rounded_full()
-                                            .bg(if show_sep {
-                                                c(t.border)
-                                            } else {
-                                                gpui::transparent_black()
-                                            }),
-                                    ),
-                            )
+                            d.child(div().flex_none().px(zpx(2.)).flex().items_center().child(
+                                div().w(px(1.)).h(zpx(14.)).rounded_full().bg(if show_sep {
+                                    c(t.border)
+                                } else {
+                                    gpui::transparent_black()
+                                }),
+                            ))
                         })
                         .child(pill);
 
@@ -1310,9 +1465,9 @@ impl KeelWindow {
 
         let new_tab_btn = (!lone_launcher).then(|| {
             self.right_tip_target(
-                icon_button("right-new-tab", Icon::Plus, t).on_click(cx.listener(
-                    |this, _: &ClickEvent, window, cx| this.right_new_tab(window, cx),
-                )),
+                icon_button("right-new-tab", Icon::Plus, t).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.right_new_tab(window, cx)),
+                ),
                 "right-new-tab",
                 cx,
             )
@@ -1351,9 +1506,9 @@ impl KeelWindow {
                 },
                 t,
             )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.toggle_right_panel_expand(cx)
-            })),
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_right_panel_expand(cx)),
+            ),
             "right-panel-expand",
             cx,
         );
@@ -1380,102 +1535,70 @@ impl KeelWindow {
     }
 
     fn render_right_launcher(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
-        let reduced = self.reduced();
-        let animate = !reduced && self.right_panel.animate_launcher;
-        let launcher_gen = self.right_panel.launcher_gen;
-        let card = |ix: usize, action: LauncherAction, icon: Icon, label: &'static str| {
-            let group = format!("right-launcher-card-{ix}");
-            let el = div()
-                .id(("right-launcher", ix))
-                .group(group.clone())
-                .flex_1()
-                .min_w_0()
-                .h(zpx(LAUNCHER_CARD_H))
-                .px_3()
-                .rounded(RADIUS_XL)
-                .border_1()
-                .border_color(c(t.border))
-                .bg(c(t.surface).opacity(0.45))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(zpx(10.))
-                .cursor_pointer()
-                .hover(|s| s.border_color(c(t.text_faint).opacity(0.45)))
-                .hover_fade(c(t.surface), None)
-                .active(|s| s.bg(c(t.selected)).opacity(0.92))
-                .child(
-                    div()
-                        .text_color(c(t.text_muted))
-                        .group_hover(group.clone(), |s| s.text_color(c(t.text)))
-                        .child(icon.el(zpx(18.))),
-                )
-                .child(
-                    div()
-                        .t_body()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(t.text_muted))
-                        .group_hover(group, |s| s.text_color(c(t.text)))
-                        .child(label),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.right_launch(action, window, cx);
-                }));
-
-            if !animate {
-                return el.into_any_element();
-            }
-            let delay = Duration::from_millis(ix as u64 * LAUNCHER_STAGGER_MS);
-            let total = FAST + delay;
-            el.with_animation(
-                ElementId::Name(format!("right-launcher-in-{launcher_gen}-{ix}").into()),
-                Animation::new(total).with_easing(ease_out_strong),
-                move |d, progress| {
-                    let delay_frac = delay.as_secs_f32() / total.as_secs_f32().max(0.001);
-                    let k = if progress <= delay_frac {
-                        0.
-                    } else {
-                        ((progress - delay_frac) / (1. - delay_frac)).clamp(0., 1.)
-                    };
-                    d.opacity(k).relative().top(px(5. * (1. - k)))
-                },
-            )
-            .into_any_element()
-        };
+        let actions = [
+            (LauncherAction::Changes, Icon::GitCompare, "Changes"),
+            (LauncherAction::Browser, Icon::Globe, "Browser"),
+            (LauncherAction::Terminal, Icon::Tool, "Terminal"),
+            (LauncherAction::File, Icon::File, "File"),
+            (LauncherAction::Sidechat, Icon::Branch, "Sidechat"),
+        ];
+        let show_sidechats = self.sidechat_launcher_parent().is_some();
 
         div()
             .id("right-launcher-root")
             .flex_1()
-            .size_full()
-            .px_6()
-            .flex()
-            .items_center()
-            .justify_center()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_4()
+            .py_3()
             .child(
                 div()
                     .w_full()
-                    .max_w(zpx(LAUNCHER_MAX_W))
+                    .max_w(zpx(348.))
+                    .mx_auto()
                     .flex()
                     .flex_col()
-                    .gap(zpx(LAUNCHER_GAP))
+                    .gap_1()
                     .child(
                         div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap(zpx(LAUNCHER_GAP))
-                            .child(card(0, LauncherAction::Changes, Icon::GitCompare, "Changes"))
-                            .child(card(1, LauncherAction::Browser, Icon::Globe, "Browser")),
+                            .px_2()
+                            .pb_1()
+                            .t_caption()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(t.text_muted))
+                            .child("Open in panel"),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap(zpx(LAUNCHER_GAP))
-                            .child(card(2, LauncherAction::Terminal, Icon::Tool, "Terminal"))
-                            .child(card(3, LauncherAction::File, Icon::File, "File")),
+                    .children(
+                        actions
+                            .into_iter()
+                            .filter(|(action, _, _)| {
+                                *action != LauncherAction::Sidechat || show_sidechats
+                            })
+                            .map(|(action, icon, label)| {
+                                div()
+                                    .id(("right-launcher-row", action as usize))
+                                    .w_full()
+                                    .h(zpx(38.))
+                                    .px_2()
+                                    .rounded(RADIUS_MD)
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .t_body()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c(t.hover)))
+                                    .active(|s| s.bg(c(t.selected)))
+                                    .child(icon.el(zpx(16.)).text_color(c(t.text_muted)))
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                    .child(Icon::Forward.el(zpx(13.)).text_color(c(t.text_faint)))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.right_launch(action, window, cx);
+                                        },
+                                    ))
+                            }),
                     ),
             )
     }
@@ -1786,11 +1909,13 @@ impl KeelWindow {
                             .mt(zpx(1.))
                             .font_family(crate::style::MONO)
                             .t_caption()
-                            .text_color(c(if is_running || status == "error" || status == "blocked" {
-                                status_col
-                            } else {
-                                t.text_faint
-                            }))
+                            .text_color(c(
+                                if is_running || status == "error" || status == "blocked" {
+                                    status_col
+                                } else {
+                                    t.text_faint
+                                },
+                            ))
                             .child(right_meta),
                     )
                     .into_any_element()
@@ -1851,6 +1976,17 @@ impl KeelWindow {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        let effective_model = if !model.is_empty() {
+            model.as_str()
+        } else {
+            self.current_chat
+                .as_deref()
+                .and_then(|id| self.state.chats.get(id))
+                .map(|c| c.model.as_str())
+                .filter(|m| !m.is_empty())
+                .unwrap_or(self.selected_model.as_str())
+        };
+        let plain_thinking = crate::trace_view::is_openai_6_model(effective_model);
         let read_only = record
             .get("read_only")
             .and_then(|v| v.as_bool())
@@ -1936,7 +2072,9 @@ impl KeelWindow {
                     let weak = weak.clone();
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, window, cx| {
-                            weak.update(cx, |view, cx| view.open_file_result(path.into(), window, cx))
+                            weak.update(cx, |view, cx| {
+                                view.open_file_result(path.into(), window, cx)
+                            })
                         });
                     });
                     return;
@@ -1945,7 +2083,9 @@ impl KeelWindow {
                     let weak = weak.clone();
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, window, cx| {
-                            weak.update(cx, |view, cx| view.open_file_at(path.into(), line, window, cx))
+                            weak.update(cx, |view, cx| {
+                                view.open_file_at(path.into(), line, window, cx)
+                            })
                         });
                     });
                     return;
@@ -2021,13 +2161,12 @@ impl KeelWindow {
             probe: None,
             plan_running: is_running,
             plan_cards: Default::default(),
-            citations: Default::default(),
-            current_citations: None,
             subagent_info: Default::default(),
             bot_theme: None,
             bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
             mention_bots: std::rc::Rc::new(Vec::new()),
             bot_avatars: std::rc::Rc::new(std::collections::HashMap::new()),
+            plain_thinking,
         };
 
         let mut meta_items: Vec<String> = Vec::new();
@@ -2080,7 +2219,10 @@ impl KeelWindow {
                 .px_4()
                 .pt_2()
                 .child(crate::trace_view::live_status_chrome(
-                    div().whitespace_nowrap().child(status_text).into_any_element(),
+                    div()
+                        .whitespace_nowrap()
+                        .child(status_text)
+                        .into_any_element(),
                     None,
                     t,
                     reduced,
@@ -2116,41 +2258,37 @@ impl KeelWindow {
                     .flex_col()
                     .gap(zpx(6.))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("right-subagent-back")
-                                    .h(zpx(24.))
-                                    .px(zpx(6.))
-                                    .ml(zpx(-6.))
-                                    .rounded(crate::style::RADIUS_SM)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .t_small()
-                                    .text_color(c(t.text_muted))
-                                    .cursor_pointer()
-                                    .hover_fade(c(t.hover), Some(c(t.selected)))
-                                    .hover(|s| s.text_color(c(t.text)))
-                                    .active(|s| s.opacity(0.8))
-                                    .child(Icon::Back.el(zpx(13.)))
-                                    .child("Subagents")
-                                    .child(
-                                        div()
-                                            .ml_1()
-                                            .font_family(crate::style::MONO)
-                                            .t_caption()
-                                            .text_color(c(t.text_faint))
-                                            .child("Esc"),
-                                    )
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.close_subagent_session(cx)
-                                    })),
-                            ),
+                        div().flex().flex_row().items_center().child(
+                            div()
+                                .id("right-subagent-back")
+                                .h(zpx(24.))
+                                .px(zpx(6.))
+                                .ml(zpx(-6.))
+                                .rounded(crate::style::RADIUS_SM)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .t_small()
+                                .text_color(c(t.text_muted))
+                                .cursor_pointer()
+                                .hover_fade(c(t.hover), Some(c(t.selected)))
+                                .hover(|s| s.text_color(c(t.text)))
+                                .active(|s| s.opacity(0.8))
+                                .child(Icon::Back.el(zpx(13.)))
+                                .child("Subagents")
+                                .child(
+                                    div()
+                                        .ml_1()
+                                        .font_family(crate::style::MONO)
+                                        .t_caption()
+                                        .text_color(c(t.text_faint))
+                                        .child("Esc"),
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.close_subagent_session(cx)
+                                })),
+                        ),
                     )
                     .child(
                         div()
@@ -2191,11 +2329,7 @@ impl KeelWindow {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c(color))
                                     .child(
-                                        div()
-                                            .size(zpx(5.))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .bg(c(color)),
+                                        div().size(zpx(5.)).flex_none().rounded_full().bg(c(color)),
                                     )
                                     .child(label),
                             ),
@@ -2244,41 +2378,34 @@ impl KeelWindow {
                     .children(live_footer)
                     .when(!blocked.is_empty(), |d| {
                         d.child(
-                            div()
-                                .w_full()
-                                .px_4()
-                                .pt_2()
-                                .child(
-                                    div()
-                                        .rounded(RADIUS_MD)
-                                        .bg(c(t.surface))
-                                        .border_1()
-                                        .border_color(c(t.warning))
-                                        .px_3()
-                                        .py_2()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .t_small()
-                                        .text_color(c(t.text))
-                                        .child(
-                                            div()
-                                                .text_color(c(t.warning))
-                                                .child(Icon::Alert.el(zpx(13.))),
-                                        )
-                                        .child(format!("Waiting for input: {blocked}")),
-                                ),
+                            div().w_full().px_4().pt_2().child(
+                                div()
+                                    .rounded(RADIUS_MD)
+                                    .bg(c(t.surface))
+                                    .border_1()
+                                    .border_color(c(t.warning))
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .t_small()
+                                    .text_color(c(t.text))
+                                    .child(
+                                        div()
+                                            .text_color(c(t.warning))
+                                            .child(Icon::Alert.el(zpx(13.))),
+                                    )
+                                    .child(format!("Waiting for input: {blocked}")),
+                            ),
                         )
                     }),
             )
             .into_any_element()
     }
 
-    pub(super) fn right_tip_label(
-        &self,
-        id: &str,
-    ) -> Option<(String, Option<gpui::SharedString>)> {
+    pub(super) fn right_tip_label(&self, id: &str) -> Option<(String, Option<gpui::SharedString>)> {
         let key_for = |shortcut_id: &str| {
             crate::keys::display_for_tooltip(
                 &self.state.ui_settings.shortcuts,
@@ -2298,11 +2425,7 @@ impl KeelWindow {
         Some((text.to_string(), key))
     }
 
-    pub(super) fn render_right_tip(
-        &mut self,
-        t: Tokens,
-        window: &Window,
-    ) -> Option<AnyElement> {
+    pub(super) fn render_right_tip(&mut self, t: Tokens, window: &Window) -> Option<AnyElement> {
         let reduced = self.reduced();
         let mut tips = std::mem::take(&mut self.right_panel.tips);
         let el = tips.render(|id| self.right_tip_label(id), t, window, reduced);
@@ -2360,6 +2483,45 @@ impl KeelWindow {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tab_presence_enters_and_exits_without_overshoot() {
+        let started = Instant::now();
+        let mut motion = TabTransition {
+            from: TabPresence {
+                id: 1,
+                kind: RightTabKind::Launcher,
+                chat: None,
+            },
+            started,
+            direction: 1.,
+            from_opacity: 1.,
+            from_offset: 0.,
+        };
+        let first = motion.frame(started).unwrap();
+        let midway = motion.frame(started + Duration::from_millis(80)).unwrap();
+        assert_eq!(
+            (first.enter, first.enter_x, first.exit, first.exit_x),
+            (0.25, 6., 1., 0.)
+        );
+        assert!(midway.enter > first.enter && midway.enter < 1.);
+        assert!(midway.enter_x > 0. && midway.enter_x < first.enter_x);
+        assert!(midway.exit < first.exit && midway.exit_x < 0.);
+        assert!(midway.selection > first.selection);
+        assert!(motion.frame(started + crate::motion::BASE).is_none());
+
+        // A reversal starts the outgoing layer at the interrupted entry pose.
+        motion.started = started + Duration::from_millis(80);
+        motion.direction = -1.;
+        motion.from_opacity = midway.enter;
+        motion.from_offset = midway.enter_x;
+        let reversed = motion.frame(motion.started).unwrap();
+        assert_eq!(
+            (reversed.exit, reversed.exit_x),
+            (midway.enter, midway.enter_x)
+        );
+        assert!(reversed.enter_x < 0.);
+    }
+
     /// Minimal pure helper mirror for tab state invariants (no GPUI context needed).
     fn visible_ids<'a>(
         tabs: &'a [RightTab],
@@ -2374,6 +2536,7 @@ mod tests {
                 | RightTabKind::Subagents => true,
                 RightTabKind::Browser(id) => visible_browsers.contains(id),
                 RightTabKind::Terminal(id) => visible_terminals.iter().any(|s| *s == id),
+                RightTabKind::Sidechat(_) => false,
             })
             .map(|t| t.id)
             .collect()

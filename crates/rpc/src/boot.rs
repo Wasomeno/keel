@@ -66,12 +66,14 @@ pub enum Outcome {
     BindFailed,
 }
 
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Owns the engine runtime, the lock file, and the in-process client half.
 ///
 /// Field order is drop order: the runtime and the host (engine, store) go
 /// first, `engine.lock` is released last.
 pub struct ServerGuard {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     shutdown: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     client: Mutex<Option<(DuplexStream, FrameReader)>>,
@@ -83,11 +85,11 @@ pub struct ServerGuard {
 
 impl ServerGuard {
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.runtime.block_on(future)
+        self.runtime.as_ref().expect("runtime").block_on(future)
     }
 
     pub fn handle(&self) -> tokio::runtime::Handle {
-        self.runtime.handle().clone()
+        self.runtime.as_ref().expect("runtime").handle().clone()
     }
 
     pub fn sock_path(&self) -> Option<&PathBuf> {
@@ -100,9 +102,10 @@ impl ServerGuard {
 
     /// Install the engine and run its supervisor on this runtime.
     pub fn install_host(&self, host: Arc<dyn EngineHost>) {
+        let runtime = self.runtime.as_ref().expect("runtime");
         let task = {
             let host = Arc::clone(&host);
-            self.runtime.spawn(async move {
+            runtime.spawn(async move {
                 host.supervise().await;
             })
         };
@@ -119,7 +122,7 @@ impl ServerGuard {
     pub fn duplex_write(&self, json: &str) -> std::io::Result<()> {
         let mut guard = self.client.lock().expect("duplex");
         let (io, _) = guard.as_mut().ok_or_else(taken)?;
-        self.runtime.block_on(async {
+        self.block_on(async {
             crate::codec::write_frame(io, json.as_bytes())
                 .await
                 .map_err(std::io::Error::from)
@@ -129,8 +132,7 @@ impl ServerGuard {
     pub fn duplex_read(&self) -> std::io::Result<Vec<u8>> {
         let mut guard = self.client.lock().expect("duplex");
         let (io, frames) = guard.as_mut().ok_or_else(taken)?;
-        self.runtime
-            .block_on(frames.next_raw(io))
+        self.block_on(frames.next_raw(io))
             .map_err(std::io::Error::from)
     }
 
@@ -138,7 +140,7 @@ impl ServerGuard {
     pub fn duplex_read_timeout(&self, timeout: Duration) -> std::io::Result<Vec<u8>> {
         let mut guard = self.client.lock().expect("duplex");
         let (io, frames) = guard.as_mut().ok_or_else(taken)?;
-        self.runtime.block_on(async {
+        self.block_on(async {
             match tokio::time::timeout(timeout, frames.next_raw(io)).await {
                 Ok(frame) => frame.map_err(std::io::Error::from),
                 Err(_) => Err(std::io::Error::new(
@@ -153,26 +155,15 @@ impl ServerGuard {
     /// The caller then drops the engine and this guard, which flushes and
     /// removes `keel.sock`.
     pub fn wait_for_shutdown_signal(&self) {
-        self.runtime.block_on(async {
-            #[cfg(unix)]
-            {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut term = signal(SignalKind::terminate()).ok();
-                let term = async {
-                    match term.as_mut() {
-                        Some(term) => {
-                            term.recv().await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                tokio::select! {
-                    _ = ctrl_c_or_pending() => tracing::info!(target: "keel_rpc", "SIGINT, shutting down"),
-                    _ = term => tracing::info!(target: "keel_rpc", "SIGTERM, shutting down"),
-                }
-            }
-            #[cfg(not(unix))]
-            ctrl_c_or_pending().await;
+        self.block_on(wait_signal());
+    }
+
+    /// Run `handler` on the engine runtime if SIGINT or SIGTERM arrives.
+    pub fn on_shutdown_signal(&self, handler: impl FnOnce() + Send + 'static) {
+        let runtime = self.runtime.as_ref().expect("runtime");
+        runtime.spawn(async move {
+            wait_signal().await;
+            handler();
         });
     }
 
@@ -180,6 +171,28 @@ impl ServerGuard {
     pub fn wait_for_ctrl_c(&self) {
         self.wait_for_shutdown_signal();
     }
+}
+
+async fn wait_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let term = async {
+            match term.as_mut() {
+                Some(term) => {
+                    term.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c_or_pending() => tracing::info!(target: "keel_rpc", "SIGINT, shutting down"),
+            _ = term => tracing::info!(target: "keel_rpc", "SIGTERM, shutting down"),
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c_or_pending().await;
 }
 
 async fn ctrl_c_or_pending() {
@@ -200,6 +213,9 @@ impl Drop for ServerGuard {
         }
         if let Some(ref path) = self.sock_path {
             let _ = std::fs::remove_file(path);
+        }
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
     }
 }
@@ -249,11 +265,19 @@ where
 #[cfg(unix)]
 fn stop_engine(config: &BootConfig) -> bool {
     let run = |cmd: &str, args: &[&str]| {
-        std::process::Command::new(cmd).args(args).output().ok().map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let port = format!("-iTCP:{}", config.port);
     let Some(pid) = run("/usr/sbin/lsof", &["-nP", "-t", &port, "-sTCP:LISTEN"])
-        .and_then(|out| out.lines().next().and_then(|line| line.trim().parse::<i32>().ok()))
+        .and_then(|out| {
+            out.lines()
+                .next()
+                .and_then(|line| line.trim().parse::<i32>().ok())
+        })
         .filter(|pid| *pid > 1 && *pid != std::process::id() as i32)
     else {
         return false;
@@ -269,7 +293,8 @@ fn stop_engine(config: &BootConfig) -> bool {
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if let Ok(LockResult::Acquired(lock)) = lock::try_lock(&config.data_dir.join("engine.lock")) {
+        if let Ok(LockResult::Acquired(lock)) = lock::try_lock(&config.data_dir.join("engine.lock"))
+        {
             drop(lock);
             return true;
         }
@@ -374,7 +399,7 @@ fn start_engine(
                 tasks.push(ut);
             }
             Ok(Outcome::Engine(ServerGuard {
-                runtime,
+                runtime: Some(runtime),
                 shutdown,
                 tasks: Mutex::new(tasks),
                 client: Mutex::new(Some((client, FrameReader::default()))),
@@ -408,7 +433,7 @@ fn start_engine(
                     tasks.push(ut);
                 }
                 Ok(Outcome::Engine(ServerGuard {
-                    runtime,
+                    runtime: Some(runtime),
                     shutdown,
                     tasks: Mutex::new(tasks),
                     client: Mutex::new(Some((client, FrameReader::default()))),

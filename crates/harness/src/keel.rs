@@ -13,9 +13,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use keel_proto::HarnessId;
 #[cfg(test)]
 use keel_proto::PermissionMode;
-use keel_proto::HarnessId;
 
 /// Folder under Keel's data dir that belongs to the Keel harness.
 pub const KEEL_HARNESS_DIR: &str = "harnesses/keel";
@@ -207,7 +207,10 @@ pub fn ensure_web_search_defaults(agent: &Path) {
     if cfg.get("maxInlineContentChars").is_none() {
         cfg["maxInlineContentChars"] = serde_json::json!(DEFAULT_MAX_INLINE_WEB_CONTENT_CHARS);
         let _ = std::fs::create_dir_all(agent);
-        let _ = std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
+        let _ = std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+        );
     }
 }
 
@@ -527,7 +530,12 @@ mod tests {
             env(Some(PermissionMode::FullAccess))[4],
             ("AGY_SKIP_PERMISSIONS", "1".to_string())
         );
-        for permission in [None, Some(PermissionMode::Ask), Some(PermissionMode::AutoEdit), Some(PermissionMode::FullAccess)] {
+        for permission in [
+            None,
+            Some(PermissionMode::Ask),
+            Some(PermissionMode::AutoEdit),
+            Some(PermissionMode::FullAccess),
+        ] {
             let mode = env(permission)
                 .into_iter()
                 .find(|(key, _)| *key == "AGY_ACP_MODE")

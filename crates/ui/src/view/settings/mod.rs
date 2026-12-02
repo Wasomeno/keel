@@ -40,23 +40,21 @@ pub(super) enum SettingsTab {
     Notifications,
     Shortcuts,
     Accounts,
+    // Retained for the debug socket, not shown in the Settings rail.
     Memory,
     Integrations,
 }
 
-impl SettingsTab {
-    #[cfg(test)]
-    pub(super) fn index(self) -> usize {
-        match self {
-            Self::General => 0,
-            Self::Notifications => 1,
-            Self::Shortcuts => 2,
-            Self::Accounts => 3,
-            Self::Memory => 4,
-            Self::Integrations => 5,
-        }
-    }
+const SETTINGS_NAV_GROUPS: [&[SettingsTab]; 2] = [
+    &[
+        SettingsTab::General,
+        SettingsTab::Notifications,
+        SettingsTab::Shortcuts,
+    ],
+    &[SettingsTab::Accounts],
+];
 
+impl SettingsTab {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -94,16 +92,16 @@ impl SettingsTab {
     /// Vertical offset of this item inside the nav list. Two groups, no labels:
     /// General, Notifications, and Shortcuts, then a 12px gap, then the agent items.
     /// Items are [`NAV_ITEM_H`] tall and 2px apart.
-    fn rail_y(self) -> f32 {
+    fn rail_y(self) -> Option<f32> {
         let step = NAV_ITEM_H + ITEM_GAP;
-        match self {
-            Self::General => 0.,
-            Self::Notifications => step,
-            Self::Shortcuts => step * 2.,
-            Self::Accounts => step * 2. + NAV_ITEM_H + GROUP_GAP,
-            Self::Memory => step * 2. + NAV_ITEM_H + GROUP_GAP + step,
-            Self::Integrations => step * 2. + NAV_ITEM_H + GROUP_GAP + step * 2.,
+        let mut top = 0.;
+        for group in SETTINGS_NAV_GROUPS {
+            if let Some(index) = group.iter().position(|&tab| tab == self) {
+                return Some(top + index as f32 * step);
+            }
+            top += group.len() as f32 * step - ITEM_GAP + GROUP_GAP;
         }
+        None
     }
 }
 
@@ -395,14 +393,14 @@ pub(super) struct SkillsPage {
     pub installed_scroll: gpui::ScrollHandle,
     pub installed_usage_filter: Option<String>,
     pub installed_strip_origin: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
-    pub installed_chip_bounds:
-        std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
+    pub installed_chip_bounds: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>,
+    >,
     pub category_filter: Option<String>,
     pub category_menu_open: bool,
     pub catalog_author_filter: Option<String>,
     pub catalog_filter_menu_open: bool,
-    pub catalog_filter_btn_bounds:
-        std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub catalog_filter_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub installing: std::collections::HashSet<String>,
     pub install_errors: std::collections::HashMap<String, String>,
     pub modal_catalog: Option<CatalogSkillRow>,
@@ -428,8 +426,9 @@ pub(super) struct SkillsPage {
     pub filter_at: Option<std::time::Instant>,
     pub filter_forward: bool,
     pub category_strip_origin: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
-    pub category_chip_bounds:
-        std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
+    pub category_chip_bounds: std::rc::Rc<
+        std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>,
+    >,
 }
 
 impl Default for SkillsPage {
@@ -606,7 +605,9 @@ impl KeelWindow {
         self.browser_sites_synced = false;
         self.load_agent_status(cx);
         self.load_skills(cx);
-        self.load_memory(cx);
+        if self.settings_tab == SettingsTab::Memory {
+            self.load_memory(cx);
+        }
         cx.notify();
     }
 
@@ -725,18 +726,20 @@ impl KeelWindow {
         let update_ready = matches!(self.updates.status, keel_update::Status::Ready { .. })
             && self.updates.ready.is_some();
 
-        let sliding_pill = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .h(zpx(NAV_ITEM_H))
-            .rounded(r_md())
-            .bg(c(t.selected))
-            .with_spring(
-                "settings-rail-pill",
-                SpringAnimation::new(controls::PILL_SPRING).to(zpx(active.rail_y())),
-                |el, y| el.top(y),
-            );
+        let sliding_pill = active.rail_y().map(|y| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(zpx(NAV_ITEM_H))
+                .rounded(r_md())
+                .bg(c(t.selected))
+                .with_spring(
+                    "settings-rail-pill",
+                    SpringAnimation::new(controls::PILL_SPRING).to(zpx(y)),
+                    |el, y| el.top(y),
+                )
+        });
 
         let render_item = |tab: SettingsTab| {
             let is_active = tab == active;
@@ -795,15 +798,13 @@ impl KeelWindow {
             .w_full()
             .flex()
             .flex_col()
-            .child(sliding_pill)
+            .children(sliding_pill)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(zpx(ITEM_GAP))
-                    .child(render_item(SettingsTab::General))
-                    .child(render_item(SettingsTab::Notifications))
-                    .child(render_item(SettingsTab::Shortcuts)),
+                    .children(SETTINGS_NAV_GROUPS[0].iter().copied().map(render_item)),
             )
             .child(div().h(zpx(GROUP_GAP)))
             .child(
@@ -811,9 +812,7 @@ impl KeelWindow {
                     .flex()
                     .flex_col()
                     .gap(zpx(ITEM_GAP))
-                    .child(render_item(SettingsTab::Accounts))
-                    .child(render_item(SettingsTab::Memory))
-                    .child(render_item(SettingsTab::Integrations)),
+                    .children(SETTINGS_NAV_GROUPS[1].iter().copied().map(render_item)),
             );
 
         div()
@@ -940,26 +939,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_tabs_have_monotonic_rail_positions() {
-        let tabs = [
-            SettingsTab::General,
-            SettingsTab::Notifications,
-            SettingsTab::Shortcuts,
-            SettingsTab::Accounts,
-            SettingsTab::Memory,
-            SettingsTab::Integrations,
-        ];
-        for pair in tabs.windows(2) {
-            assert!(pair[0].rail_y() < pair[1].rail_y());
-            assert!(pair[0].index() < pair[1].index());
-        }
+    fn settings_rail_omits_memory_and_integrations() {
         // 30px items, 2px apart, 12px between the two groups, no group labels.
-        assert_eq!(SettingsTab::General.rail_y(), 0.);
-        assert_eq!(SettingsTab::Notifications.rail_y(), 32.);
-        assert_eq!(SettingsTab::Shortcuts.rail_y(), 64.);
-        assert_eq!(SettingsTab::Accounts.rail_y(), 106.);
-        assert_eq!(SettingsTab::Memory.rail_y(), 138.);
-        assert_eq!(SettingsTab::Integrations.rail_y(), 170.);
+        assert_eq!(SettingsTab::General.rail_y(), Some(0.));
+        assert_eq!(SettingsTab::Notifications.rail_y(), Some(32.));
+        assert_eq!(SettingsTab::Shortcuts.rail_y(), Some(64.));
+        assert_eq!(SettingsTab::Accounts.rail_y(), Some(106.));
+        assert_eq!(SettingsTab::Integrations.rail_y(), None);
+        assert_eq!(SettingsTab::Memory.rail_y(), None);
         assert_eq!(
             SettingsTab::from_name("notifications"),
             Some(SettingsTab::Notifications)

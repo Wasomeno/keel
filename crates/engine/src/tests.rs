@@ -85,6 +85,163 @@ fn chat(engine: &Engine) -> String {
         .expect("chat")
 }
 
+#[tokio::test]
+async fn sidechat_persists_source_and_snapshot_without_resuming_parent() {
+    let tmp = Tmp::new("sidechat");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let parent = chat(&engine);
+    let parent_doc = engine.ensure_session(&parent).unwrap();
+    parent_doc.append_message("u", "user", 1).unwrap();
+    parent_doc
+        .append_text("u", "text", "first question")
+        .unwrap();
+    parent_doc.append_message("a", "assistant", 2).unwrap();
+    parent_doc.append_text("a", "text", "first answer").unwrap();
+    parent_doc.append_message("later", "user", 3).unwrap();
+    parent_doc
+        .append_text("later", "text", "not inherited")
+        .unwrap();
+    engine.store_native(&parent, "parent-native", None);
+    engine.set_chat_permission(&parent, "auto_edit").unwrap();
+
+    let (outbound, _rx) = Outbound::pair();
+    let call = |engine: &Engine, method: &str, params: Value| {
+        serde_json::from_str::<Value>(
+            &engine
+                .handle(
+                    &RpcRequest {
+                        id: "test".into(),
+                        method: method.into(),
+                        params,
+                    },
+                    &outbound,
+                )
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let create = |engine: &Engine, parent: &str, source: &str| {
+        call(
+            engine,
+            "create_sidechat",
+            json!({"parent_chat_id": parent, "message_id": source}),
+        )
+    };
+    let open = |engine: &Engine, parent: &str| {
+        call(engine, "create_sidechat", json!({"parent_chat_id": parent}))
+    };
+    let empty = chat(&engine);
+    let empty_open = open(&engine, &empty);
+    let empty_child = empty_open["result"]["chat_id"].as_str().unwrap();
+    assert_eq!(empty_open["result"]["source"]["message_id"], "");
+    assert!(
+        engine
+            .ensure_session(empty_child)
+            .unwrap()
+            .view()
+            .meta
+            .sidechat_context
+            .is_empty()
+    );
+    assert_eq!(open(&engine, &empty)["result"], empty_open["result"]);
+
+    let with_history = chat(&engine);
+    let history_doc = engine.ensure_session(&with_history).unwrap();
+    history_doc.append_message("first", "user", 1).unwrap();
+    history_doc.append_text("first", "text", "earlier").unwrap();
+    history_doc.append_message("last", "assistant", 2).unwrap();
+    history_doc.append_text("last", "text", "latest").unwrap();
+    let history_open = open(&engine, &with_history);
+    let history_child = history_open["result"]["chat_id"].as_str().unwrap();
+    assert_eq!(history_open["result"]["source"]["message_id"], "last");
+    let history_child_doc = engine.ensure_session(history_child).unwrap();
+    assert_eq!(
+        history_child_doc.view().meta.sidechat_context,
+        "User: earlier\nAssistant: latest\n"
+    );
+    assert!(history_child_doc.view().messages.is_empty());
+
+    assert_eq!(
+        create(&engine, &parent, "missing")["error"]["code"],
+        "bad_params"
+    );
+    engine
+        .queue_command(&parent, send("still running"))
+        .unwrap();
+    let child = create(&engine, &parent, "a")["result"]["chat_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        engine.live_runs(),
+        1,
+        "creating the child doesn't start a run"
+    );
+    assert_eq!(create(&engine, &child, "a")["error"]["code"], "bad_params");
+    parent_doc.append_text("a", "text", " later edit").unwrap();
+    let child_doc = engine.ensure_session(&child).unwrap();
+    let child_view = child_doc.view();
+    assert!(child_view.messages.is_empty());
+    assert!(child_view.meta.native_session.is_empty());
+    assert_eq!(child_view.meta.cwd, parent_doc.view().meta.cwd);
+    let expected = "User: first question\nAssistant: first answer\n";
+    assert_eq!(child_view.meta.sidechat_context, expected);
+    {
+        let rows = engine.lock().store.registry().view().chats;
+        let row = rows.iter().find(|row| row.id == child).unwrap();
+        assert_eq!(row.permission, "auto_edit");
+        assert_eq!(row.sidechat_source.as_ref().unwrap().message_id, "a");
+    }
+
+    engine
+        .queue_command(&child, send("child follow-up"))
+        .unwrap();
+    assert_eq!(engine.live_runs(), 2);
+    assert!(
+        engine
+            .ensure_session(&parent)
+            .unwrap()
+            .view()
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("child follow-up"))
+    );
+    engine.shutdown();
+    drop(engine);
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    assert_eq!(open(&engine, &parent)["result"]["chat_id"], child);
+    assert_eq!(
+        open(&engine, &with_history)["result"],
+        history_open["result"]
+    );
+    assert_eq!(
+        engine
+            .ensure_session(&child)
+            .unwrap()
+            .view()
+            .meta
+            .sidechat_context,
+        expected
+    );
+    assert!(
+        call(&engine, "delete_chats", json!({"chat_ids": [parent]}))
+            .get("result")
+            .is_some()
+    );
+    assert!(
+        !engine
+            .lock()
+            .store
+            .registry()
+            .view()
+            .chats
+            .iter()
+            .any(|row| row.id == child)
+    );
+}
+
 fn send(text: &str) -> UserCommand {
     UserCommand::Send {
         command_id: Uuid::new_v4(),
@@ -142,6 +299,7 @@ fn put_chat(
         .registry()
         .put_chat(&ChatRow {
             id: chat_id.to_string(),
+            sidechat_source: None,
             device_id: device.to_string(),
             title: chat_id.to_string(),
             archived,
@@ -852,6 +1010,55 @@ async fn question_then_answer_reaches_the_mock() {
         receipt_of(&engine, &id, "q1").map(|r| r.decision),
         Some(keel_proto::Decision::Answered)
     );
+}
+
+#[tokio::test]
+async fn subscribe_chat_replays_unanswered_questions() {
+    let question = UserInputQuestion {
+        id: "perm-1".to_string(),
+        kind: QuestionKind::Confirm,
+        prompt: "Allow edit?".to_string(),
+        options: Vec::new(),
+        required: true,
+        tool: None,
+        multi: false,
+        other: false,
+    };
+    let tmp = Tmp::new("resubscribe-question");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::script(vec![
+        Step::Emit(AgentEvent::Question {
+            id: "perm-1".to_string(),
+            questions: vec![question.clone()],
+            subagent: None,
+        }),
+        Step::Wait,
+        Step::Emit(AgentEvent::Done {
+            status: TurnStatus::Completed {},
+        }),
+    ]));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = chat(&engine);
+    engine.queue_command(&id, send("go")).expect("start");
+    until(&engine, || {
+        engine.chat_status(&id).as_deref() == Some("awaiting_input")
+    })
+    .await;
+
+    let (outbound, mut rx) = Outbound::pair();
+    let reply = engine.rpc_subscribe_chat("sub-late", &json!({ "chat_id": &id }), &outbound);
+    assert!(reply.contains("\"stream\":"), "{reply}");
+
+    let mut replayed = None;
+    while let Ok(frame) = rx.try_recv() {
+        let wire: Value = serde_json::from_str(&frame).expect("stream frame");
+        if wire["event"]["agent_event"]["type"] == "question" {
+            replayed = Some(wire["event"]["agent_event"].clone());
+        }
+    }
+    let replayed = replayed.expect("expected replayed pending question on subscribe_chat");
+    assert_eq!(replayed["id"], "perm-1");
+    assert_eq!(replayed["questions"][0]["prompt"], "Allow edit?");
 }
 
 /// The receipt a settled question left in the chat's doc.
@@ -1803,9 +2010,10 @@ async fn steer_during_a_live_run_is_delivered_not_queued() {
         QueueStatus::Processed
     );
     until(&engine, || {
-        harness.observed().iter().any(|msg| {
-            matches!(msg, ControlMsg::Steer { text } if text == "hold the next edit")
-        })
+        harness
+            .observed()
+            .iter()
+            .any(|msg| matches!(msg, ControlMsg::Steer { text } if text == "hold the next edit"))
     })
     .await;
     let queued = engine.lock().store.session(&id).expect("session").view();
@@ -1814,6 +2022,172 @@ async fn steer_during_a_live_run_is_delivered_not_queued() {
         .iter()
         .any(|cmd| cmd.kind == "steer" && cmd.outcome.as_deref() != Some("processed"));
     assert!(!pending, "a live steer is not left queued");
+}
+
+#[tokio::test]
+async fn queued_sends_stay_out_of_history_until_their_own_turns_start() {
+    let tmp = Tmp::new("queued-sends");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::script(vec![
+        Step::Emit(AgentEvent::Text {
+            message_id: "reused-driver-id".into(),
+            part_id: "text".into(),
+            delta: "working".into(),
+            subagent: None,
+        }),
+        Step::Wait,
+        Step::Emit(AgentEvent::Text {
+            message_id: "reused-driver-id".into(),
+            part_id: "text".into(),
+            delta: " done".into(),
+            subagent: None,
+        }),
+        Step::Emit(AgentEvent::Done {
+            status: TurnStatus::Completed {},
+        }),
+    ]));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = chat(&engine);
+    let subscribe = || {
+        let (outbound, rx) = Outbound::pair();
+        engine.rpc_subscribe_chat("sub", &json!({ "chat_id": &id }), &outbound);
+        rx
+    };
+    let mut live = subscribe();
+    let read_events = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+        let mut events = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let mut wire: Value = serde_json::from_str(&frame).expect("stream frame");
+            let event = wire["event"].take();
+            if event["path"] == "queued_sends" {
+                events.push(event["view"].clone());
+            } else if event["view"]["role"] == "user" {
+                events.push(event["view"]["parts"][0]["body"].clone());
+            } else if event["agent_event"]["type"] == "done" {
+                events.push(json!("done"));
+            }
+        }
+        events
+    };
+    let submit = |text: &str| {
+        let wire = engine.rpc_queue("send", &json!({ "chat_id": &id, "command": send(text) }));
+        serde_json::from_str::<Value>(&wire).unwrap()["result"]["status"].clone()
+    };
+    let finish = || {
+        // Release the mock's running step without sending another prompt.
+        engine.lock().live[&id]
+            .control
+            .send(ControlMsg::Answer { answers: vec![] })
+            .unwrap();
+    };
+    assert_eq!(submit("first"), "processed");
+    until(&engine, || harness.runs() == 1).await;
+    assert_eq!(submit("second"), "queued");
+    assert_eq!(submit("third"), "queued");
+    assert_eq!(engine.chat_status(&id).as_deref(), Some("running"));
+    assert!(harness.observed().is_empty());
+    assert!(
+        !engine
+            .message_text(&id)
+            .iter()
+            .any(|text| text == "second" || text == "third")
+    );
+    assert_eq!(
+        read_events(&mut live),
+        [
+            json!("first"),
+            json!({"count": 1, "previews": ["second"]}),
+            json!({"count": 2, "previews": ["second", "third"]}),
+        ]
+    );
+    let mut reopened = subscribe();
+    assert_eq!(
+        read_events(&mut reopened),
+        [
+            json!("first"),
+            json!({"count": 2, "previews": ["second", "third"]})
+        ]
+    );
+
+    finish();
+    until(&engine, || harness.runs() == 2).await;
+    assert_eq!(harness.initial_text(), "second");
+    assert_eq!(
+        read_events(&mut reopened),
+        [
+            json!("done"),
+            json!("second"),
+            json!({"count": 1, "previews": ["third"]})
+        ]
+    );
+    finish();
+    until(&engine, || harness.runs() == 3).await;
+    assert_eq!(harness.initial_text(), "third");
+    assert_eq!(
+        read_events(&mut reopened),
+        [
+            json!("done"),
+            json!("third"),
+            json!({"count": 0, "previews": []})
+        ]
+    );
+    finish();
+    until(&engine, || engine.live_runs() == 0).await;
+    let expected = [
+        "first",
+        "working done",
+        "second",
+        "working done",
+        "third",
+        "working done",
+    ];
+    assert_eq!(engine.message_text(&id), expected);
+    drop(engine);
+    let reopened = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    assert_eq!(reopened.message_text(&id), expected);
+}
+
+#[tokio::test]
+async fn hidden_approved_plan_reaches_harness_and_replays_after_restart() {
+    let tmp = Tmp::new("approved-plan");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::script(vec![Step::Emit(AgentEvent::Done {
+        status: TurnStatus::Completed {},
+    })]));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = chat(&engine);
+    let text = "Implement the approved plan below.\n\n{\"row_id\":\"m#ui-plan\",\"steps\":[{\"title\":\"Edited step\",\"kind\":\"edit\",\"targets\":[\"src/main.rs\"],\"note\":\"Keep the API\"}]}";
+    let subscribe = |engine: &Engine| {
+        let (outbound, rx) = Outbound::pair();
+        engine.rpc_subscribe_chat("sub", &json!({ "chat_id": &id }), &outbound);
+        rx
+    };
+    let read_control = |mut rx: tokio::sync::mpsc::UnboundedReceiver<String>| {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|frame| serde_json::from_str::<Value>(&frame).expect("stream frame"))
+            .find_map(|frame| {
+                let view = &frame["event"]["view"];
+                (view["role"] == "control")
+                    .then(|| view["parts"][0]["body"].as_str().unwrap().to_owned())
+            })
+    };
+    let live = subscribe(&engine);
+    let mut command = send(text);
+    if let UserCommand::Send { shown, .. } = &mut command {
+        *shown = false;
+    }
+    let response = engine.rpc_queue("send", &json!({ "chat_id": &id, "command": command }));
+    assert_eq!(
+        serde_json::from_str::<Value>(&response).unwrap()["result"]["status"],
+        "processed"
+    );
+    until(&engine, || harness.runs() == 1 && engine.live_runs() == 0).await;
+    assert_eq!(harness.initial_text(), text);
+    assert_eq!(read_control(live).as_deref(), Some(text));
+    drop(engine);
+    let reopened = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    assert_eq!(read_control(subscribe(&reopened)).as_deref(), Some(text));
+    assert_eq!(harness.runs(), 1, "reopening must not execute again");
 }
 
 #[tokio::test]
@@ -1976,6 +2350,7 @@ async fn ensure_session_maps_every_harness() {
                 .registry()
                 .put_chat(&ChatRow {
                     id: chat_id.clone(),
+                    sidechat_source: None,
                     device_id: "other".into(),
                     title: "t".into(),
                     archived: false,
@@ -3389,7 +3764,10 @@ fn suggestion_drops_em_dashes() {
         super::clean_suggestion("a — add GPU-failure fallback").as_deref(),
         Some("a, add GPU-failure fallback")
     );
-    assert_eq!(super::clean_suggestion("fix it—now").as_deref(), Some("fix it, now"));
+    assert_eq!(
+        super::clean_suggestion("fix it—now").as_deref(),
+        Some("fix it, now")
+    );
     assert_eq!(super::clean_suggestion(" — ").as_deref(), None);
     assert_eq!(super::clean_suggestion("\"NONE\"").as_deref(), None);
 }
@@ -3529,7 +3907,10 @@ async fn a_ui_tool_call_stores_the_plan_on_its_message() {
     let id = chat(&engine);
     engine.set_chat_plan_mode(&id, true).expect("plan");
     engine.queue_command(&id, send("go")).expect("start");
-    until(&engine, || engine.chat_status(&id).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&id).as_deref() == Some("idle")
+    })
+    .await;
     assert!(harness.plan_mode());
     let state = engine.lock();
     let view = state.store.session(&id).expect("session").view();
@@ -3666,14 +4047,22 @@ fn boot_drops_chats_of_removed_harnesses() {
 
 #[test]
 fn memory_rpcs_write_list_prompt_and_refuse_bad_params() {
-    assert_eq!(keel_harness::MEMORY_PROTO, keel_rpc::PROTO_VERSION, "the memory extension's hello");
+    assert_eq!(
+        keel_harness::MEMORY_PROTO,
+        keel_rpc::PROTO_VERSION,
+        "the memory extension's hello"
+    );
     let tmp = Tmp::new("memory-rpc");
     let clock = Arc::new(ManualClock::new(5_000));
     let harness = Arc::new(MockHarness::silent());
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let (outbound, _rx) = Outbound::pair();
     let call = |method: &str, params: Value| -> Value {
-        let request = RpcRequest { id: method.into(), method: method.into(), params };
+        let request = RpcRequest {
+            id: method.into(),
+            method: method.into(),
+            params,
+        };
         serde_json::from_str(&engine.handle(&request, &outbound).expect("sync reply")).unwrap()
     };
     let home = tmp.path().join("profile/harnesses/keel");
@@ -3681,7 +4070,10 @@ fn memory_rpcs_write_list_prompt_and_refuse_bad_params() {
     let empty = call("memory_list", json!({}));
     assert_eq!(empty["result"]["user"]["notes"], json!([]), "{empty}");
     assert_eq!(empty["result"]["project"], Value::Null, "{empty}");
-    assert!(!home.join("agent/memory").exists(), "a read creates nothing");
+    assert!(
+        !home.join("agent/memory").exists(),
+        "a read creates nothing"
+    );
 
     let wrote = call(
         "memory_write",
@@ -3692,29 +4084,55 @@ fn memory_rpcs_write_list_prompt_and_refuse_bad_params() {
     assert!(home.join("agent/memory/tabs.md").is_file());
 
     let list = call("memory_list", json!({}));
-    assert_eq!(list["result"]["user"]["notes"][0]["slug"], json!("tabs"), "{list}");
+    assert_eq!(
+        list["result"]["user"]["notes"][0]["slug"],
+        json!("tabs"),
+        "{list}"
+    );
     let prompt = call("memory_prompt", json!({}));
     let text = prompt["result"]["text"].as_str().unwrap();
     assert!(text.starts_with(keel_harness::MEMORY_PREAMBLE), "{text}");
-    assert!(text.contains("- [tabs](tabs.md) — Indent with tabs"), "{text}");
+    assert!(
+        text.contains("- [tabs](tabs.md) — Indent with tabs"),
+        "{text}"
+    );
     assert!(text.contains("This chat has no folder."), "{text}");
     let read = call("memory_read", json!({ "scope": "user", "slug": "tabs" }));
     assert_eq!(read["result"]["body"], json!("Kevin wants tabs."), "{read}");
 
     for (method, params) in [
-        ("memory_write", json!({ "scope": "user", "action": "upsert", "slug": "../x", "type": "user", "description": "d" })),
-        ("memory_write", json!({ "scope": "user", "action": "shred", "slug": "tabs" })),
-        ("memory_write", json!({ "scope": "project", "action": "archive", "slug": "tabs" })),
-        ("memory_read", json!({ "scope": "user", "cwd": "relative/dir" })),
+        (
+            "memory_write",
+            json!({ "scope": "user", "action": "upsert", "slug": "../x", "type": "user", "description": "d" }),
+        ),
+        (
+            "memory_write",
+            json!({ "scope": "user", "action": "shred", "slug": "tabs" }),
+        ),
+        (
+            "memory_write",
+            json!({ "scope": "project", "action": "archive", "slug": "tabs" }),
+        ),
+        (
+            "memory_read",
+            json!({ "scope": "user", "cwd": "relative/dir" }),
+        ),
         ("memory_read", json!({ "scope": "galaxy" })),
     ] {
         let reply = call(method, params.clone());
-        assert_eq!(reply["error"]["code"], json!("bad_params"), "{params} -> {reply}");
+        assert_eq!(
+            reply["error"]["code"],
+            json!("bad_params"),
+            "{params} -> {reply}"
+        );
     }
 
     let deleted = call("memory_delete", json!({ "scope": "user", "slug": "tabs" }));
     assert!(deleted.get("result").is_some(), "{deleted}");
-    assert_eq!(call("memory_list", json!({}))["result"]["user"]["notes"], json!([]));
+    assert_eq!(
+        call("memory_list", json!({}))["result"]["user"]["notes"],
+        json!([])
+    );
 }
 
 #[test]
@@ -3725,7 +4143,11 @@ fn scratch_chats_get_isolated_dirs_and_delete_cleans_them_up() {
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let (outbound, _rx) = Outbound::pair();
     let call = |method: &str, params: Value| -> Value {
-        let request = RpcRequest { id: method.into(), method: method.into(), params };
+        let request = RpcRequest {
+            id: method.into(),
+            method: method.into(),
+            params,
+        };
         serde_json::from_str(&engine.handle(&request, &outbound).expect("sync reply")).unwrap()
     };
 
@@ -3735,8 +4157,14 @@ fn scratch_chats_get_isolated_dirs_and_delete_cleans_them_up() {
     );
     assert_eq!(bad["error"]["code"], json!("bad_params"), "{bad}");
 
-    let a = call("create_chat", json!({ "harness": "mock", "model": "mock", "scratch": true }));
-    let b = call("create_chat", json!({ "harness": "mock", "model": "mock", "scratch": true }));
+    let a = call(
+        "create_chat",
+        json!({ "harness": "mock", "model": "mock", "scratch": true }),
+    );
+    let b = call(
+        "create_chat",
+        json!({ "harness": "mock", "model": "mock", "scratch": true }),
+    );
     let chat_a = a["result"]["chat_id"].as_str().unwrap().to_string();
     let chat_b = b["result"]["chat_id"].as_str().unwrap().to_string();
     let space_a = a["result"]["space_id"].as_str().unwrap().to_string();
@@ -3768,8 +4196,14 @@ fn scratch_chats_get_isolated_dirs_and_delete_cleans_them_up() {
 
     let deleted = call("delete_chats", json!({ "chat_ids": [chat_a] }));
     assert!(deleted.get("result").is_some(), "{deleted}");
-    assert!(!cwd_a.exists(), "deleted chat's scratch folder should be removed");
-    assert!(cwd_b.join("other.md").is_file(), "sibling scratch folder must remain");
+    assert!(
+        !cwd_a.exists(),
+        "deleted chat's scratch folder should be removed"
+    );
+    assert!(
+        cwd_b.join("other.md").is_file(),
+        "sibling scratch folder must remain"
+    );
 }
 
 #[test]
@@ -3780,7 +4214,11 @@ fn scratch_and_legacy_no_project_dirs_have_no_project_memory_or_skills() {
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let (outbound, _rx) = Outbound::pair();
     let call = |method: &str, params: Value| -> Value {
-        let request = RpcRequest { id: method.into(), method: method.into(), params };
+        let request = RpcRequest {
+            id: method.into(),
+            method: method.into(),
+            params,
+        };
         serde_json::from_str(&engine.handle(&request, &outbound).expect("sync reply")).unwrap()
     };
 
@@ -3806,7 +4244,13 @@ fn scratch_and_legacy_no_project_dirs_have_no_project_memory_or_skills() {
         let list = call("memory_list", json!({ "cwd": dir }));
         assert_eq!(list["result"]["project"], Value::Null, "{list}");
         let prompt = call("memory_prompt", json!({ "cwd": dir }));
-        assert!(prompt["result"]["text"].as_str().unwrap().contains("This chat has no folder."), "{prompt}");
+        assert!(
+            prompt["result"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("This chat has no folder."),
+            "{prompt}"
+        );
         let write = call(
             "memory_write",
             json!({ "scope": "project", "cwd": dir, "action": "upsert", "slug": "x", "type": "project", "description": "d", "body": "b" }),
@@ -3823,11 +4267,18 @@ fn move_chat_to_folder_promotes_scratch_and_checks_collisions() {
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let (outbound, _rx) = Outbound::pair();
     let call = |method: &str, params: Value| -> Value {
-        let request = RpcRequest { id: method.into(), method: method.into(), params };
+        let request = RpcRequest {
+            id: method.into(),
+            method: method.into(),
+            params,
+        };
         serde_json::from_str(&engine.handle(&request, &outbound).expect("sync reply")).unwrap()
     };
 
-    let created = call("create_chat", json!({ "harness": "mock", "model": "mock", "scratch": true }));
+    let created = call(
+        "create_chat",
+        json!({ "harness": "mock", "model": "mock", "scratch": true }),
+    );
     let chat_id = created["result"]["chat_id"].as_str().unwrap().to_string();
     let scratch_space_id = created["result"]["space_id"].as_str().unwrap().to_string();
     let old_cwd = PathBuf::from(created["result"]["cwd"].as_str().unwrap());
@@ -3853,7 +4304,11 @@ fn move_chat_to_folder_promotes_scratch_and_checks_collisions() {
         "move_chat_to_folder",
         json!({ "chat_id": chat_id, "path": repo::scratch_root(&data_dir) }),
     );
-    assert_eq!(bad_scratch["error"]["code"], json!("bad_params"), "{bad_scratch}");
+    assert_eq!(
+        bad_scratch["error"]["code"],
+        json!("bad_params"),
+        "{bad_scratch}"
+    );
 
     let clean = tmp.path().join("clean_target");
     fs::create_dir_all(&clean).unwrap();
@@ -3865,7 +4320,10 @@ fn move_chat_to_folder_promotes_scratch_and_checks_collisions() {
     let new_space_id = moved["result"]["space_id"].as_str().unwrap().to_string();
     assert_ne!(new_space_id, scratch_space_id);
     assert_eq!(moved["result"]["cwd"], json!(canon_clean.to_string_lossy()));
-    assert_eq!(fs::read_to_string(clean.join("notes/plan.md")).unwrap(), "draft plan");
+    assert_eq!(
+        fs::read_to_string(clean.join("notes/plan.md")).unwrap(),
+        "draft plan"
+    );
     assert!(!old_cwd.exists());
 
     let view = engine.lock().store.registry().view();
@@ -3903,7 +4361,9 @@ async fn prepare_start_marks_scratch_and_recreates_missing_dir() {
     assert!(!cwd.exists());
 
     assert_eq!(
-        engine.queue_command(&chat_id, send("hello scratch")).unwrap(),
+        engine
+            .queue_command(&chat_id, send("hello scratch"))
+            .unwrap(),
         QueueStatus::Processed
     );
     until(&engine, || harness.runs() > 0).await;
@@ -4089,8 +4549,14 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
             "anti_jobs": ["never bikeshed formatting"]
         }),
     );
-    let bot_id = created["result"]["bot_id"].as_str().expect("bot_id").to_string();
-    let chat_id = created["result"]["chat_id"].as_str().expect("chat_id").to_string();
+    let bot_id = created["result"]["bot_id"]
+        .as_str()
+        .expect("bot_id")
+        .to_string();
+    let chat_id = created["result"]["chat_id"]
+        .as_str()
+        .expect("chat_id")
+        .to_string();
     assert_eq!(bot_id, "scout");
     assert!(!chat_id.is_empty());
 
@@ -4118,12 +4584,26 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
         }),
     );
     assert_eq!(updated["result"]["bot"]["name"], json!("Captain Scout"));
-    assert_eq!(updated["result"]["bot"]["appearance"]["color"], json!("indigo"));
-    assert_eq!(updated["result"]["bot"]["appearance"]["attire"], json!("cape"));
-    assert_eq!(updated["result"]["bot"]["appearance"]["size"], json!("large"));
+    assert_eq!(
+        updated["result"]["bot"]["appearance"]["color"],
+        json!("indigo")
+    );
+    assert_eq!(
+        updated["result"]["bot"]["appearance"]["attire"],
+        json!("cape")
+    );
+    assert_eq!(
+        updated["result"]["bot"]["appearance"]["size"],
+        json!("large")
+    );
 
     // 4b. Custom image/GIF avatar persists, survives unrelated updates, and clears on null.
-    let avatar_dir = tmp.path().join("profile").join("bots").join("scout").join("avatar");
+    let avatar_dir = tmp
+        .path()
+        .join("profile")
+        .join("bots")
+        .join("scout")
+        .join("avatar");
     std::fs::create_dir_all(&avatar_dir).expect("avatar dir");
     std::fs::write(avatar_dir.join("avatar-1.gif"), b"GIF89a").expect("gif");
     std::fs::write(avatar_dir.join("stale.png"), b"old").expect("stale");
@@ -4132,14 +4612,23 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
         "bots_update",
         json!({ "id": "scout", "avatar": "avatar-1.gif" }),
     );
-    assert_eq!(with_avatar["result"]["bot"]["avatar"], json!("avatar-1.gif"));
+    assert_eq!(
+        with_avatar["result"]["bot"]["avatar"],
+        json!("avatar-1.gif")
+    );
     assert!(avatar_dir.join("avatar-1.gif").exists());
     assert!(!avatar_dir.join("stale.png").exists());
 
-    let renamed = call("bots_update", json!({ "id": "scout", "name": "Scout Prime" }));
+    let renamed = call(
+        "bots_update",
+        json!({ "id": "scout", "name": "Scout Prime" }),
+    );
     assert_eq!(renamed["result"]["bot"]["avatar"], json!("avatar-1.gif"));
 
-    let bad_avatar = call("bots_update", json!({ "id": "scout", "avatar": "../escape.gif" }));
+    let bad_avatar = call(
+        "bots_update",
+        json!({ "id": "scout", "avatar": "../escape.gif" }),
+    );
     assert_eq!(bad_avatar["error"]["code"], json!("bad_params"));
 
     let cleared = call("bots_update", json!({ "id": "scout", "avatar": null }));
@@ -4147,7 +4636,12 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
     assert!(!avatar_dir.exists());
 
     // 5. Resetting DM creates a fresh 1:1 chat id while preserving per-bot OptMem data.
-    let scout_mem_dir = tmp.path().join("profile").join("bots").join("scout").join("memory");
+    let scout_mem_dir = tmp
+        .path()
+        .join("profile")
+        .join("bots")
+        .join("scout")
+        .join("memory");
     std::fs::create_dir_all(&scout_mem_dir).expect("create bot memory dir");
     let scout_log = scout_mem_dir.join("LOG.txt");
     std::fs::write(&scout_log, "entry-1\n").expect("write bot LOG.txt");
@@ -4164,7 +4658,11 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
     let deleted = call("bots_delete", json!({ "id": "scout" }));
     assert_eq!(deleted["result"]["deleted"], json!("scout"));
     assert!(
-        !tmp.path().join("profile").join("bots").join("scout").exists(),
+        !tmp.path()
+            .join("profile")
+            .join("bots")
+            .join("scout")
+            .exists(),
         "deleting a bot must clean up its bots/<id>/ memory directory"
     );
     let final_list = call("bots_list", json!({}));
@@ -4252,7 +4750,9 @@ async fn tagged_bot_turn_uses_chat_folder_permission_and_own_session() {
     );
     assert_eq!(
         harness.cwd(),
-        Path::new("/tmp/keel-work").canonicalize().expect("work dir")
+        Path::new("/tmp/keel-work")
+            .canonicalize()
+            .expect("work dir")
     );
     assert_eq!(harness.permission(), PermissionMode::AutoEdit);
     assert!(!harness.allow_external_paths());
@@ -4263,7 +4763,10 @@ async fn tagged_bot_turn_uses_chat_folder_permission_and_own_session() {
         "a tagged bot turn must not take over the chat's own session"
     );
 
-    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
     {
         let state = engine.lock();
         let view = state.store.session(&chat).expect("session").view();
@@ -4315,7 +4818,10 @@ async fn bot_dm_turn_runs_with_full_access_and_external_paths() {
     assert!(harness.scratch());
     assert!(harness.allow_external_paths());
 
-    until(&engine, || engine.chat_status(&bot_chat).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&bot_chat).as_deref() == Some("idle")
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -4327,7 +4833,15 @@ async fn typed_mention_routes_to_the_bot_and_uses_its_chat_model() {
     let chat = chat(&engine);
     {
         let mut state = engine.lock();
-        put_chat(&mut state.store, DEVICE, "rivet-dm", DEVICE, 0, false, "idle");
+        put_chat(
+            &mut state.store,
+            DEVICE,
+            "rivet-dm",
+            DEVICE,
+            0,
+            false,
+            "idle",
+        );
         state
             .store
             .registry()
@@ -4354,7 +4868,10 @@ async fn typed_mention_routes_to_the_bot_and_uses_its_chat_model() {
     assert_eq!(harness.bot().as_deref(), Some("rivet"));
     assert_eq!(harness.model(), "mock-bot");
     assert_eq!(harness.reasoning().as_deref(), Some("high"));
-    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
 
     let state = engine.lock();
     let view = state.store.session(&chat).expect("session").view();
@@ -4375,7 +4892,15 @@ async fn a_bot_model_falls_back_to_its_dm_session_meta() {
     let chat = chat(&engine);
     {
         let mut state = engine.lock();
-        put_chat(&mut state.store, DEVICE, "rivet-dm", DEVICE, 0, false, "idle");
+        put_chat(
+            &mut state.store,
+            DEVICE,
+            "rivet-dm",
+            DEVICE,
+            0,
+            false,
+            "idle",
+        );
         // Only the session meta knows the pick; the registry row stays empty.
         state
             .store
@@ -4420,7 +4945,10 @@ async fn a_completed_main_reply_handoffs_its_mention_to_the_bot() {
         .queue_command(&chat, send("say hi to rivet"))
         .expect("send");
     until(&engine, || harness.runs() == 2).await;
-    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
 
     let roster = harness
         .main_available_bots()
@@ -4486,7 +5014,10 @@ async fn a_handoff_reads_a_mention_from_any_assistant_message_in_the_turn() {
         .queue_command(&chat, send("say hi to rivet"))
         .expect("send");
     until(&engine, || harness.runs() == 2).await;
-    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
 
     assert_eq!(harness.bot().as_deref(), Some("rivet"));
     assert!(
@@ -4507,11 +5038,12 @@ async fn a_bot_mentioning_itself_does_not_start_another_turn() {
     let chat = chat(&engine);
     write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
 
-    engine
-        .queue_command(&chat, send("say hi"))
-        .expect("send");
+    engine.queue_command(&chat, send("say hi")).expect("send");
     until(&engine, || harness.runs() == 2).await;
-    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
     for _ in 0..8 {
         engine.drive().await;
     }
@@ -4538,7 +5070,10 @@ async fn bot_mentions_stop_at_the_hop_cap() {
         .queue_command(&chat, send("start the chain"))
         .expect("send");
     until(&engine, || harness.runs() == 3).await;
-    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
     for _ in 0..8 {
         engine.drive().await;
     }
@@ -4596,7 +5131,11 @@ async fn an_unavailable_bot_target_leaves_a_visible_error_and_no_run() {
     for error in errors {
         assert!(error.text.contains("not available here"), "{}", error.text);
     }
-    assert!(view.commands.iter().all(|command| command.outcome.as_deref() == Some("error")));
+    assert!(
+        view.commands
+            .iter()
+            .all(|command| command.outcome.as_deref() == Some("error"))
+    );
 }
 
 #[tokio::test]
@@ -4609,9 +5148,14 @@ async fn shared_chat_hands_missed_turns_to_the_next_participant() {
     write_bot(&tmp.path().join("profile"), "scout", "Scout");
 
     // Main answers first.
-    engine.queue_command(&chat_id, send("hi main")).expect("main");
+    engine
+        .queue_command(&chat_id, send("hi main"))
+        .expect("main");
     until(&engine, || harness.runs() == 1).await;
-    until(&engine, || engine.chat_status(&chat_id).as_deref() == Some("idle")).await;
+    until(&engine, || {
+        engine.chat_status(&chat_id).as_deref() == Some("idle")
+    })
+    .await;
     engine.testing_put_bot_native(&chat_id, "scout", "/tmp/scout.jsonl");
 
     // The tagged bot gets the main turn it missed, but not its own prompt.
@@ -4645,11 +5189,180 @@ async fn shared_chat_hands_missed_turns_to_the_next_participant() {
         .queue_command(&chat_id, send_to("find it", "scout"))
         .expect("bot first");
     until(&engine, || scripted.runs() == 1).await;
-    until(&engine, || engine.chat_status(&chat_id).as_deref() == Some("idle")).await;
-    engine.queue_command(&chat_id, send("now main")).expect("main");
+    until(&engine, || {
+        engine.chat_status(&chat_id).as_deref() == Some("idle")
+    })
+    .await;
+    engine
+        .queue_command(&chat_id, send("now main"))
+        .expect("main");
     until(&engine, || scripted.runs() == 2).await;
     let context = scripted.chat_context().expect("main context");
     assert!(context.contains("User: find it"), "{context}");
     assert!(context.contains("Scout: found it"), "{context}");
     assert!(!context.contains("now main"), "{context}");
+}
+
+#[tokio::test]
+async fn shutdown_stops_live_runs_evicts_harnesses_and_leaves_chats_idle() {
+    struct EvictHarness {
+        inner: Arc<MockHarness>,
+        evicts: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl keel_harness::Harness for EvictHarness {
+        fn id(&self) -> HarnessId {
+            self.inner.id()
+        }
+        fn display_name(&self) -> &str {
+            self.inner.display_name()
+        }
+        fn installed(&self) -> bool {
+            self.inner.installed()
+        }
+        fn executable(&self) -> Option<std::path::PathBuf> {
+            self.inner.executable()
+        }
+        fn version(&self) -> &str {
+            self.inner.version()
+        }
+        async fn models(&self) -> Result<Vec<keel_harness::Model>, keel_harness::HarnessError> {
+            self.inner.models().await
+        }
+        async fn reasoning_levels(
+            &self,
+            model: &keel_harness::ModelId,
+        ) -> Result<Vec<keel_harness::ReasoningLevel>, keel_harness::HarnessError> {
+            self.inner.reasoning_levels(model).await
+        }
+        fn evict_all(&self) {
+            self.evicts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn run(
+            &self,
+            spec: keel_harness::SessionSpec,
+            controls: keel_harness::RunControls,
+        ) -> Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<Item = Result<AgentEvent, keel_harness::HarnessError>>
+                        + Send,
+                >,
+            >,
+            keel_harness::HarnessError,
+        > {
+            self.inner.run(spec, controls).await
+        }
+    }
+
+    let tmp = Tmp::new("engine-shutdown");
+    let clock = Arc::new(ManualClock::new(10_000));
+    let inner = Arc::new(MockHarness::script(vec![
+        Step::Emit(AgentEvent::ToolStarted {
+            tool_id: "t-open".to_string(),
+            name: "bash".to_string(),
+            input_bytes: 4,
+            detail: "sleep 60".to_string(),
+            label: String::new(),
+            subagent: None,
+            kind: Some("execute".to_string()),
+        }),
+        Step::Wait,
+    ]));
+    let harness = Arc::new(EvictHarness {
+        inner,
+        evicts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let store = DocsStore::open(tmp.path().join("profile")).expect("store");
+    let engine = Engine::open(EngineConfig {
+        store,
+        device_id: DEVICE.to_string(),
+        scope: "local".to_string(),
+        clock: clock.clone(),
+        harnesses: vec![harness.clone()],
+        compaction_bytes: COMPACTION_BYTES,
+    });
+    let chat_id = chat(&engine);
+    let (outbound, mut rx) = Outbound::pair();
+    let sub_req = RpcRequest {
+        id: "s1".into(),
+        method: "subscribe_chat".into(),
+        params: json!({ "chat_id": chat_id }),
+    };
+    assert!(engine.handle(&sub_req, &outbound).is_some());
+
+    engine.queue_command(&chat_id, send("run")).expect("send");
+    until(&engine, || {
+        let state = engine.lock();
+        state.live.contains_key(&chat_id)
+            && state.store.session(&chat_id).is_some_and(|doc| {
+                doc.view().messages.iter().any(|m| {
+                    m.parts
+                        .iter()
+                        .any(|p| matches!(p, PartView::Tool(row) if row.tool_id == "t-open"))
+                })
+            })
+    })
+    .await;
+
+    let browser_sock = crate::compute_data_dir(&tmp.path().join("profile")).join("browser.sock");
+    std::fs::write(&browser_sock, b"").expect("create dummy sock");
+
+    // Calling shutdown multiple times is idempotent and waits cleanly.
+    engine.shutdown();
+    engine.shutdown();
+
+    assert_eq!(
+        harness.evicts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "shutdown should evict harnesses exactly once"
+    );
+    assert_eq!(engine.live_runs(), 0);
+    assert_eq!(engine.chat_status(&chat_id).as_deref(), Some("idle"));
+    assert!(
+        !browser_sock.exists(),
+        "browser.sock should be removed on shutdown"
+    );
+
+    let view = engine
+        .lock()
+        .store
+        .session(&chat_id)
+        .expect("session")
+        .view();
+    let tool_status = view
+        .messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .find_map(|p| match p {
+            PartView::Tool(row) if row.tool_id == "t-open" => Some(row.state.clone()),
+            _ => None,
+        });
+    assert_eq!(tool_status.as_deref(), Some("cancelled"));
+
+    let mut saw_stream_closed = false;
+    while let Ok(frame) = rx.try_recv() {
+        let val: Value = serde_json::from_str(&frame).expect("stream json");
+        if val["event"]["type"] == "stream_closed" && val["event"]["reason"] == "shutdown" {
+            saw_stream_closed = true;
+        }
+    }
+    assert!(saw_stream_closed, "subscribers must receive stream_closed");
+
+    // Reopening from disk must NOT trigger aborted recovery for a cleanly shut-down chat.
+    drop(outbound);
+    drop(rx);
+    drop(engine);
+    let reopened_store = DocsStore::open(tmp.path().join("profile")).expect("reopen store");
+    let reopened = Engine::open(EngineConfig {
+        store: reopened_store,
+        device_id: DEVICE.to_string(),
+        scope: "local".to_string(),
+        clock,
+        harnesses: vec![harness],
+        compaction_bytes: COMPACTION_BYTES,
+    });
+    assert_eq!(reopened.chat_status(&chat_id).as_deref(), Some("idle"));
 }

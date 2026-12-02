@@ -41,10 +41,10 @@ pub(super) struct TranscriptSyncKey {
     open_lines_ptr: usize,
     plan_running: bool,
     plan_cards: std::collections::HashMap<String, crate::plan::CardState>,
-    citations_ptr: usize,
     subagents: std::collections::BTreeMap<String, serde_json::Value>,
     geo_trace_on: bool,
     loader_row: Option<usize>,
+    handoff_row: Option<usize>,
     loader_seed: (std::time::Instant, usize),
     loader_verbs_ptr: usize,
     loader_look: Option<crate::motion::RowLook>,
@@ -52,13 +52,12 @@ pub(super) struct TranscriptSyncKey {
     bot_theme: Option<crate::transcript::BotChatTheme>,
     bot_messages_gen: u64,
     mention_bots: Vec<keel_proto::bots::Bot>,
+    plain_thinking: bool,
 }
 
 use super::{KeelWindow, drag_region, editor_style, icon_button};
 use crate::icons::Icon;
-use crate::style::{
-    HEADER_HEIGHT, KeelStyled, RADIUS_MD, RADIUS_SM, SANS, apply_base_theme, c,
-};
+use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_MD, RADIUS_SM, SANS, apply_base_theme, c};
 use crate::transcript::{RowAction, RowContext};
 
 impl Render for KeelWindow {
@@ -376,11 +375,13 @@ impl Render for KeelWindow {
                             .map(|d| {
                                 let active_bot = self.active_bot().cloned();
                                 if self.projects.home_open() {
-                                    d.child(self.render_project_home(t, cx))
-                                        .child(self.render_header(t, window, true, false, false, cx))
+                                    d.child(self.render_project_home(t, cx)).child(
+                                        self.render_header(t, window, true, false, false, cx),
+                                    )
                                 } else if skills_open {
-                                    d.child(self.render_skills_page(t, cx))
-                                        .child(self.render_header(t, window, true, false, false, cx))
+                                    d.child(self.render_skills_page(t, cx)).child(
+                                        self.render_header(t, window, true, false, false, cx),
+                                    )
                                 } else if bots_open {
                                     d.child(self.render_bots_page(t, show_question, window, cx))
                                 } else if hero {
@@ -388,7 +389,9 @@ impl Render for KeelWindow {
                                         .render_composer(t, window, true, cx)
                                         .into_any_element();
                                     d.child(self.render_hero_center(composer, hero_gen, reduced))
-                                        .child(self.render_header(t, window, true, false, false, cx))
+                                        .child(
+                                            self.render_header(t, window, true, false, false, cx),
+                                        )
                                 } else if let Some(bot) = active_bot {
                                     // Wait until the chat subscription + initial snapshot have
                                     // hydrated (`chat_stream.is_some()`) so switching to a bot
@@ -401,7 +404,12 @@ impl Render for KeelWindow {
                                     let empty_dm = hydrated
                                         && self.messages.is_empty()
                                         && self.transcript.items.is_empty()
+                                        && self.queued_sends.count == 0
                                         && !self.awaiting_first_output
+                                        && !self.dev_live
+                                        && !self
+                                            .bot_loader_presence
+                                            .mounted(std::time::Instant::now())
                                         && self.active_status() != Some(ChatStatus::Running);
                                     let body = if empty_dm {
                                         self.render_bot_welcome(bot.clone(), t, cx)
@@ -418,74 +426,85 @@ impl Render for KeelWindow {
                                         )
                                         .child(self.render_bot_header(bot, t, window, cx))
                                 } else {
-                                    d.child(self.render_transcript(t, window, cx).into_any_element())
-                                        // The loader rides inline after the newest row; with
-                                        // no rows yet there is nothing to sit under.
-                                        .children(
-                                            self.transcript
-                                                .items
-                                                .is_empty()
-                                                .then(|| self.render_thinking(t))
-                                                .flatten(),
-                                        )
-                                        .child(self.render_header(t, window, false, exiting, false, cx))
+                                    d.child(
+                                        self.render_transcript(t, window, cx).into_any_element(),
+                                    )
+                                    // The loader rides inline after the newest row; with
+                                    // no rows yet there is nothing to sit under.
+                                    .children(
+                                        self.transcript
+                                            .items
+                                            .is_empty()
+                                            .then(|| self.render_thinking(t))
+                                            .flatten(),
+                                    )
+                                    .child(self.render_header(t, window, false, exiting, false, cx))
                                 }
                             })
                             .children(page_timer)
-                            .when(!hero && !self.projects.home_open() && !skills_open && !bots_open, |d| {
-                                self.sync_chat_timeline(t, cx);
-                                if show_question {
-                                    self.dock_h.set(0.);
-                                    return d
-                                        .child(self.render_question_panel(t, window, cx).into_any_element())
-                                        .child(self.timeline_view.clone());
-                                }
-                                let composer = if let Some(bot) = self.active_bot().cloned() {
-                                    self.render_bot_composer(&bot, t, window, cx)
-                                        .into_any_element()
-                                } else {
-                                    self.render_composer(t, window, false, cx)
-                                        .into_any_element()
-                                };
-                                let composer = if exiting {
-                                    self.render_composer_drop(composer, window, hero_gen, reduced)
-                                } else {
-                                    composer
-                                };
-                                // The composer floats over the transcript's foot; the
-                                // transcript reserves its height as room under the newest row. Held still while
-                                // the hero drop morphs it.
-                                let dock_h = self.dock_h.clone();
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .child(composer)
-                                        .children(super::dev::GeoTrace::probe(
-                                            &self.geo_trace,
-                                            |g| &g.dock,
-                                        ))
-                                        .when(!exiting, |d| {
-                                            d.child(
-                                                gpui::canvas(
-                                                    move |bounds, window, _| {
-                                                        let h = f32::from(bounds.size.height);
-                                                        if (dock_h.get() - h).abs() > 0.5 {
-                                                            dock_h.set(h);
-                                                            window.refresh();
-                                                        }
-                                                    },
-                                                    |_, _, _, _| {},
-                                                )
-                                                .absolute()
-                                                .inset_0(),
+                            .when(
+                                !hero && !self.projects.home_open() && !skills_open && !bots_open,
+                                |d| {
+                                    self.sync_chat_timeline(t, cx);
+                                    if show_question {
+                                        self.dock_h.set(0.);
+                                        return d
+                                            .child(
+                                                self.render_question_panel(t, window, cx)
+                                                    .into_any_element(),
                                             )
-                                        }),
-                                )
-                                .child(self.timeline_view.clone())
-                            })
+                                            .child(self.timeline_view.clone());
+                                    }
+                                    let composer = if let Some(bot) = self.active_bot().cloned() {
+                                        self.render_bot_composer(&bot, t, window, cx)
+                                            .into_any_element()
+                                    } else {
+                                        self.render_composer(t, window, false, cx)
+                                            .into_any_element()
+                                    };
+                                    let composer = if exiting {
+                                        self.render_composer_drop(
+                                            composer, window, hero_gen, reduced,
+                                        )
+                                    } else {
+                                        composer
+                                    };
+                                    // The composer floats over the transcript's foot; the
+                                    // transcript reserves its height as room under the newest row. Held still while
+                                    // the hero drop morphs it.
+                                    let dock_h = self.dock_h.clone();
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left_0()
+                                            .right_0()
+                                            .children(self.render_queued_sends(t))
+                                            .child(composer)
+                                            .children(super::dev::GeoTrace::probe(
+                                                &self.geo_trace,
+                                                |g| &g.dock,
+                                            ))
+                                            .when(!exiting, |d| {
+                                                d.child(
+                                                    gpui::canvas(
+                                                        move |bounds, window, _| {
+                                                            let h = f32::from(bounds.size.height);
+                                                            if (dock_h.get() - h).abs() > 0.5 {
+                                                                dock_h.set(h);
+                                                                window.refresh();
+                                                            }
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0(),
+                                                )
+                                            }),
+                                    )
+                                    .child(self.timeline_view.clone())
+                                },
+                            )
                             .children(self.render_chat_menu(t, cx))
                             .children(self.render_lightbox(t, window, cx)),
                     ),
@@ -536,7 +555,11 @@ impl KeelWindow {
     /// Sleek non-blocking hairline sweep along the top edge of the window when
     /// the user triggers ⌘R (`RefreshApp`). Fast ease-out-strong travel with a
     /// luminous leading edge that dissolves smoothly before settling.
-    fn render_app_refresh_bar(&mut self, t: Tokens, window: &mut Window) -> Option<gpui::AnyElement> {
+    fn render_app_refresh_bar(
+        &mut self,
+        t: Tokens,
+        window: &mut Window,
+    ) -> Option<gpui::AnyElement> {
         let (started, _gen) = self.app_refresh?;
         let elapsed_ms = started.elapsed().as_secs_f32() * 1000.;
         let reduced = self.reduced();
@@ -711,6 +734,7 @@ impl KeelWindow {
             // A never-used chat needs no history load, so it skips the skeleton.
             Some(id) => {
                 self.transcript.items.is_empty()
+                    && self.queued_sends.count == 0
                     && (self.chat_stream.is_some()
                         || self
                             .state
@@ -853,9 +877,7 @@ impl KeelWindow {
             "toggle_right_panel",
             crate::keys::current_os(),
         );
-        let suffix = panel_key
-            .map(|k| format!(" ({k})"))
-            .unwrap_or_default();
+        let suffix = panel_key.map(|k| format!(" ({k})")).unwrap_or_default();
         let tip_text = if open {
             format!("Hide panel{suffix}")
         } else {
@@ -1411,11 +1433,9 @@ impl KeelWindow {
             .tooltip_show_delay(crate::view::tooltip::delay())
             .child(display_title);
         let label_el = match anim_rev {
-            Some(rev) => crate::motion::fade_in(
-                label,
-                ("header-chat-title-fade", rev),
-                self.reduced(),
-            ),
+            Some(rev) => {
+                crate::motion::fade_in(label, ("header-chat-title-fade", rev), self.reduced())
+            }
             None => label.into_any_element(),
         };
         Some(
@@ -1493,11 +1513,7 @@ impl KeelWindow {
         if items.is_empty() {
             return None;
         }
-        let mut row = div()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .overflow_hidden();
+        let mut row = div().min_w_0().flex().items_center().overflow_hidden();
         for (ix, (seg_id, label, tip, max_w_px)) in items.into_iter().enumerate() {
             if ix > 0 {
                 row = row.child(render_breadcrumb_chevron(t));
@@ -1610,7 +1626,10 @@ impl KeelWindow {
         let measure = |text: &str, weight: gpui::FontWeight, window: &mut Window| {
             let run = gpui::TextRun {
                 len: text.len(),
-                font: gpui::Font { weight, ..gpui::font(SANS) },
+                font: gpui::Font {
+                    weight,
+                    ..gpui::font(SANS)
+                },
                 color: gpui::black(),
                 background_color: None,
                 underline: None,
@@ -1624,11 +1643,19 @@ impl KeelWindow {
                     .width,
             )
         };
-        for (line, weight) in self.step_line.iter_mut()
+        for (line, weight) in self
+            .step_line
+            .iter_mut()
             .map(|line| (line, gpui::FontWeight::NORMAL))
-            .chain(self.tool_lines.values_mut().map(|line| (line, gpui::FontWeight::MEDIUM)))
+            .chain(
+                self.tool_lines
+                    .values_mut()
+                    .map(|line| (line, gpui::FontWeight::MEDIUM)),
+            )
         {
-            let shown_w = *line.shown_w.get_or_insert_with(|| measure(&line.shown, weight, window));
+            let shown_w = *line
+                .shown_w
+                .get_or_insert_with(|| measure(&line.shown, weight, window));
             if let Some(swap) = line.from.as_mut() {
                 if swap.from_w.is_none() {
                     swap.from_w = Some(measure(&swap.from, weight, window));
@@ -1706,13 +1733,18 @@ impl KeelWindow {
             .flatten()
             .map(|bot| self.bot_chat_theme(&bot));
         let is_bot_turn = running_bot.is_some();
-        let trace_status = !is_bot_turn && self.transcript.has_live_turn_summary();
-        let bot_waiting_for_reply = running_bot.as_ref().is_some_and(|bot| {
-            self.transcript.items.last().is_none_or(|last| {
-                if last.role == "user" {
-                    return true;
-                }
-                if !is_bot_dm {
+        let trace_status = !is_bot_dm && !is_bot_turn && self.transcript.has_live_turn_summary();
+        let dm_reply = is_bot_dm
+            .then(|| first_bot_dm_reply(&self.transcript.items))
+            .flatten();
+        let bot_waiting_for_reply = if is_bot_dm {
+            dm_reply.is_none()
+        } else {
+            running_bot.as_ref().is_some_and(|bot| {
+                self.transcript.items.last().is_none_or(|last| {
+                    if last.role == "user" {
+                        return true;
+                    }
                     let last_bot = self
                         .messages
                         .get(&last.message_id)
@@ -1720,10 +1752,10 @@ impl KeelWindow {
                     if last_bot != Some(bot.id.as_str()) {
                         return true;
                     }
-                }
-                crate::transcript::is_bot_hidden_trace_block(&last.block)
+                    crate::transcript::is_bot_hidden_trace_block(&last.block)
+                })
             })
-        });
+        };
         let loader_row = (running
             && self.current_chat.is_some()
             && if is_bot_turn {
@@ -1731,11 +1763,28 @@ impl KeelWindow {
             } else {
                 !trace_status
             })
-            .then(|| self.transcript.items.len().checked_sub(1))
-            .flatten();
+        .then(|| self.transcript.items.len().checked_sub(1))
+        .flatten();
         // The loader fades and rises in when a run starts (not when it hops
         // to a new last row), and fades out collapsing when the run ends.
         let loader_now = std::time::Instant::now();
+        let dm_only_loader = is_bot_dm && running && bot_waiting_for_reply;
+        if dm_only_loader {
+            self.bot_loader_reply = None;
+        } else if !reduced
+            && self.bot_loader_reply.is_none()
+            && self.bot_loader_presence.mounted(loader_now)
+        {
+            self.bot_loader_reply =
+                dm_reply.map(|ix| self.transcript.items[ix].row_id().to_string());
+        }
+        self.bot_loader_presence
+            .set(dm_only_loader, loader_now, reduced);
+        if self.bot_loader_presence.animating(loader_now)
+            || (dm_only_loader && self.transcript.items.is_empty() && !reduced)
+        {
+            window.request_animation_frame();
+        }
         if loader_row.is_some() && self.loader_row.is_none() {
             self.loader_at = Some(loader_now);
             self.loader_exit = None;
@@ -1791,12 +1840,36 @@ impl KeelWindow {
         if exit.is_none() {
             self.loader_exit = None;
         }
-        if loader_row.is_some() {
-            self.loader_bot = running_bot.clone().map(|bot| (bot, !is_bot_dm));
-        } else if exit.is_none() {
+        if loader_row.is_some() || dm_only_loader {
+            let previous = self.loader_bot.take();
+            self.loader_bot = running_bot.map(|bot| {
+                let line = is_bot_dm.then(|| {
+                    let label = self.bot_loader_label();
+                    let previous = previous
+                        .and_then(|(old, line)| (old.id == bot.id).then_some(line).flatten());
+                    let mut line = super::next_step_line(
+                        if reduced { None } else { previous },
+                        label,
+                        loader_now,
+                    );
+                    measure_bot_loader_line(&mut line, window);
+                    line
+                });
+                (bot, line)
+            });
+        } else if exit.is_none() && !self.bot_loader_presence.mounted(loader_now) {
             self.loader_bot = None;
         }
+        let dm_look = self
+            .loader_bot
+            .as_ref()
+            .is_some_and(|(_, label)| label.is_some());
         let look = match (loader_row, exit) {
+            _ if dm_look && self.bot_loader_presence.animating(loader_now) => Some(
+                bot_loader_look(self.bot_loader_presence.look_at(loader_now).opacity),
+            ),
+            (None, Some(_)) if dm_look => Some(bot_loader_look(0.)),
+            _ if dm_look => None,
             (Some(_), _) => self
                 .loader_at
                 .and_then(|at| crate::motion::row_enter(at, loader_now, reduced)),
@@ -1805,19 +1878,26 @@ impl KeelWindow {
             }
             _ => None,
         };
-        if look.is_some() {
+        if look.is_some() && !dm_look {
             window.request_animation_frame();
         }
-        // While it leaves it stays on the row it was under (or the last).
+        // For the handoff, the new reply owns the loader's slot. Never put
+        // the fading loader below the reply as a second stacked row.
         let last = self.transcript.items.len().checked_sub(1);
-        let loader_row = loader_row.or_else(|| exit.and_then(|(ix, _)| last.map(|l| ix.min(l))));
+        let handoff_row = dm_reply.filter(|&ix| {
+            !reduced && self.bot_loader_reply.as_deref() == Some(self.transcript.items[ix].row_id())
+        });
+        let loader_row = loader_row.or_else(|| {
+            if dm_look && self.bot_loader_presence.animating(loader_now) {
+                handoff_row.or(last)
+            } else {
+                exit.filter(|_| !dm_look)
+                    .and_then(|(ix, _)| last.map(|l| ix.min(l)))
+            }
+        });
         let loader = loader_row.map(|_| {
             let (since, seed) = self.loader_seed;
             let verbs = self.loader_verbs;
-            let (bot, bot_avatar) = match &self.loader_bot {
-                Some((bot, show_avatar)) => (Some(bot.clone()), *show_avatar),
-                None => (None, false),
-            };
             InlineLoader {
                 tokens: t,
                 verbs,
@@ -1825,8 +1905,7 @@ impl KeelWindow {
                 seed,
                 reduced,
                 look,
-                bot,
-                bot_avatar,
+                bot: self.loader_bot.clone(),
             }
         });
         let timer = self.render_timer_corners(t, HEADER_HEIGHT, cx);
@@ -1882,9 +1961,10 @@ impl KeelWindow {
                 let wrap_hold = Some((col_w - rem).max(120.));
                 // Design pixels. Prose matches the docked composer; diagrams
                 // keep this full content width.
-                let content_w = wrap_hold.map_or(f32::from(crate::style::TRANSCRIPT_MAX_WIDTH), |w| {
-                    w / crate::style::zoom()
-                });
+                let content_w = wrap_hold
+                    .map_or(f32::from(crate::style::TRANSCRIPT_MAX_WIDTH), |w| {
+                        w / crate::style::zoom()
+                    });
                 self.mr_hydrate_cards(cx);
                 let items_gen = self.transcript.items_gen();
                 let diagram_menu = if self.lightbox.is_some() {
@@ -1901,8 +1981,15 @@ impl KeelWindow {
                 let bubble_max_w = wrap_hold.map(|w| 0.85 * w);
                 let column = self.column_max();
                 let open_lines = self.open_lines_rc();
-                let citations = self.transcript.citations_map();
                 let bot_theme = self.active_bot().map(|bot| self.bot_chat_theme(bot));
+                let chat_model = self
+                    .current_chat
+                    .as_deref()
+                    .and_then(|id| self.state.chats.get(id))
+                    .map(|c| c.model.as_str())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or(self.selected_model.as_str());
+                let plain_thinking = crate::trace_view::is_openai_6_model(chat_model);
                 let mention_bots = self.bots.store.bots.clone();
                 let bot_avatars: std::rc::Rc<
                     std::collections::HashMap<String, std::path::PathBuf>,
@@ -1910,8 +1997,7 @@ impl KeelWindow {
                     mention_bots
                         .iter()
                         .filter_map(|bot| {
-                            self.bot_avatar_path(bot)
-                                .map(|path| (bot.id.clone(), path))
+                            self.bot_avatar_path(bot).map(|path| (bot.id.clone(), path))
                         })
                         .collect(),
                 );
@@ -1954,17 +2040,20 @@ impl KeelWindow {
                     open_lines_ptr: std::rc::Rc::as_ptr(&open_lines) as usize,
                     plan_running,
                     plan_cards: self.plan_cards.clone(),
-                    citations_ptr: std::rc::Rc::as_ptr(&citations) as usize,
                     subagents: self.subagents.clone(),
                     geo_trace_on: self.geo_trace.on.get(),
                     loader_row,
+                    handoff_row,
                     loader_seed: self.loader_seed,
                     loader_verbs_ptr: self.loader_verbs.as_ptr() as usize,
                     loader_look: look,
-                    loader_bot_id: loader.as_ref().and_then(|l| l.bot.as_ref().map(|b| b.id.clone())),
+                    loader_bot_id: loader
+                        .as_ref()
+                        .and_then(|l| l.bot.as_ref().map(|(b, _)| b.id.clone())),
                     bot_theme: bot_theme.clone(),
                     bot_messages_gen: self.bot_messages_gen,
                     mention_bots: mention_bots.clone(),
+                    plain_thinking,
                 };
                 let frame_now = std::time::Instant::now();
                 let transcript_animating = look.is_some() || loader_row.is_some();
@@ -1991,7 +2080,9 @@ impl KeelWindow {
                                 let weak = weak.clone();
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
-                                        weak.update(cx, |view, cx| view.open_file_result(path.into(), window, cx))
+                                        weak.update(cx, |view, cx| {
+                                            view.open_file_result(path.into(), window, cx)
+                                        })
                                     });
                                 });
                                 return;
@@ -2000,7 +2091,9 @@ impl KeelWindow {
                                 let weak = weak.clone();
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
-                                        weak.update(cx, |view, cx| view.open_file_at(path.into(), line, window, cx))
+                                        weak.update(cx, |view, cx| {
+                                            view.open_file_at(path.into(), line, window, cx)
+                                        })
                                     });
                                 });
                                 return;
@@ -2009,7 +2102,9 @@ impl KeelWindow {
                                 let weak = weak.clone();
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
-                                        weak.update(cx, |view, cx| view.show_file_diff(path, window, cx))
+                                        weak.update(cx, |view, cx| {
+                                            view.show_file_diff(path, window, cx)
+                                        })
                                     });
                                 });
                                 return;
@@ -2017,37 +2112,54 @@ impl KeelWindow {
                             // Run and a diagram node also need the window (the
                             // terminal panel, the composer).
                             if let RowAction::Run { .. }
-                                | RowAction::InsertInTerminal { .. }
-                                | RowAction::AskAbout { .. }
-                                | RowAction::ResumeRetry
-                                | RowAction::ResumeStartFresh
-                                | RowAction::PlanApprove { .. }
-                                | RowAction::PlanEdit { .. }
-                                | RowAction::PlanAsk { .. }
-                                | RowAction::PlanDone { .. }
-                                | RowAction::PlanAdd { .. }
-                                | RowAction::PlanDelete { .. }
-                                | RowAction::PlanDrag { .. }
-                                | RowAction::PlanDrop { .. }
-                                | RowAction::PlanToggle { .. }
-                                | RowAction::PlanToggleTargets { .. }
-                                | RowAction::PlanToggleModeMenu { .. }
-                                | RowAction::PlanSetManual { .. }
-                                | RowAction::PlanSetMode { .. }
-                                | RowAction::OpenSubagent { .. }
-                                | RowAction::CustomizeBot { .. } = &action
+                            | RowAction::InsertInTerminal { .. }
+                            | RowAction::AskAbout { .. }
+                            | RowAction::ResumeRetry
+                            | RowAction::ResumeStartFresh
+                            | RowAction::PlanApprove { .. }
+                            | RowAction::PlanEdit { .. }
+                            | RowAction::PlanAsk { .. }
+                            | RowAction::PlanDone { .. }
+                            | RowAction::PlanAdd { .. }
+                            | RowAction::PlanDelete { .. }
+                            | RowAction::PlanDrag { .. }
+                            | RowAction::PlanDrop { .. }
+                            | RowAction::PlanToggle { .. }
+                            | RowAction::PlanToggleTargets { .. }
+                            | RowAction::PlanToggleModeMenu { .. }
+                            | RowAction::PlanSetManual { .. }
+                            | RowAction::PlanSetMode { .. }
+                            | RowAction::OpenSubagent { .. }
+                            | RowAction::CustomizeBot { .. } = &action
                             {
                                 let weak = weak.clone();
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
                                         weak.update(cx, |view, cx| match action {
-                                            RowAction::Run { row_id, command, risky } => view.run_command(row_id, command, risky, window, cx),
-                                            RowAction::InsertInTerminal { text } => view.insert_in_terminal(text, window, cx),
-                                            RowAction::AskAbout { label } => view.ask_about(&label, window, cx),
-                                            RowAction::ResumeRetry => view.retry_last_prompt(window, cx),
-                                            RowAction::ResumeStartFresh => view.start_fresh_prompt(window, cx),
-                                            RowAction::OpenSubagent { subagent_id } => view.open_subagent_in_panel(&subagent_id, window, cx),
-                                            RowAction::CustomizeBot { bot_id } => view.open_bot_customizer(&bot_id, window, cx),
+                                            RowAction::Run {
+                                                row_id,
+                                                command,
+                                                risky,
+                                            } => {
+                                                view.run_command(row_id, command, risky, window, cx)
+                                            }
+                                            RowAction::InsertInTerminal { text } => {
+                                                view.insert_in_terminal(text, window, cx)
+                                            }
+                                            RowAction::AskAbout { label } => {
+                                                view.ask_about(&label, window, cx)
+                                            }
+                                            RowAction::ResumeRetry => {
+                                                view.retry_last_prompt(window, cx)
+                                            }
+                                            RowAction::ResumeStartFresh => {
+                                                view.start_fresh_prompt(window, cx)
+                                            }
+                                            RowAction::OpenSubagent { subagent_id } => view
+                                                .open_subagent_in_panel(&subagent_id, window, cx),
+                                            RowAction::CustomizeBot { bot_id } => {
+                                                view.open_bot_customizer(&bot_id, window, cx)
+                                            }
                                             other => view.plan_action(other, window, cx),
                                         })
                                     });
@@ -2062,19 +2174,35 @@ impl KeelWindow {
                                 }
                                 RowAction::OpenImage { path } => view.open_inline_image(&path, cx),
                                 RowAction::OpenImageGallery { paths, index } => {
-                                    let resolved = paths.iter().map(|p| view.resolve_image_path(p)).collect();
+                                    let resolved =
+                                        paths.iter().map(|p| view.resolve_image_path(p)).collect();
                                     view.open_image_gallery(resolved, index, cx);
                                 }
                                 RowAction::OpenDiagram { row_id, source } => {
                                     let view_state = Default::default();
-                                    view.open_lightbox(super::Lightbox::Diagram { row_id, source, view: view_state }, cx);
+                                    view.open_lightbox(
+                                        super::Lightbox::Diagram {
+                                            row_id,
+                                            source,
+                                            view: view_state,
+                                        },
+                                        cx,
+                                    );
                                 }
-                                RowAction::CopyImage { row_id, source, tokens } => {
+                                RowAction::CopyImage {
+                                    row_id,
+                                    source,
+                                    tokens,
+                                } => {
                                     view.diagram_menu = None;
                                     view.copy_image(row_id, source, tokens, cx);
                                     cx.notify();
                                 }
-                                RowAction::CopyChartImage { row_id, chart, tokens } => {
+                                RowAction::CopyChartImage {
+                                    row_id,
+                                    chart,
+                                    tokens,
+                                } => {
                                     view.diagram_menu = None;
                                     view.copy_chart_image(row_id, *chart, tokens, cx);
                                     cx.notify();
@@ -2098,19 +2226,59 @@ impl KeelWindow {
                                         cx.notify();
                                     }
                                 }
-                                RowAction::OpenSubagent { .. } | RowAction::CustomizeBot { .. } => {}
+                                RowAction::OpenSubagent { .. } | RowAction::CustomizeBot { .. } => {
+                                }
                                 RowAction::OpenBot { bot_id } => view.open_bot(&bot_id, cx),
                                 RowAction::Choose { text } => view.choose(text, cx),
                                 RowAction::OpenUrl { url } => cx.open_url(&url),
-                                RowAction::Merge { row_id, message_id, part_id } => view.merge_mr(row_id, message_id, part_id, cx),
-                                RowAction::RefreshMr { row_id, message_id, part_id } => {
+                                RowAction::Merge {
+                                    row_id,
+                                    message_id,
+                                    part_id,
+                                } => view.merge_mr(row_id, message_id, part_id, cx),
+                                RowAction::RefreshMr {
+                                    row_id,
+                                    message_id,
+                                    part_id,
+                                } => {
                                     view.refresh_mr_card(row_id, message_id, part_id, cx);
                                     cx.notify();
                                 }
-                                RowAction::OpenFullOutput { title, content, error } => {
-                                    view.open_lightbox(super::Lightbox::Output { title, content, error }, cx);
+                                RowAction::OpenFullOutput {
+                                    title,
+                                    content,
+                                    error,
+                                } => {
+                                    view.open_lightbox(
+                                        super::Lightbox::Output {
+                                            title,
+                                            content,
+                                            error,
+                                        },
+                                        cx,
+                                    );
                                 }
-                                RowAction::OpenFile { .. } | RowAction::OpenFileAt { .. } | RowAction::OpenFileDiff { .. } | RowAction::Run { .. } | RowAction::InsertInTerminal { .. } | RowAction::AskAbout { .. } | RowAction::ResumeRetry | RowAction::ResumeStartFresh | RowAction::PlanApprove { .. } | RowAction::PlanEdit { .. } | RowAction::PlanAsk { .. } | RowAction::PlanDone { .. } | RowAction::PlanAdd { .. } | RowAction::PlanDelete { .. } | RowAction::PlanDrag { .. } | RowAction::PlanDrop { .. } | RowAction::PlanToggle { .. } | RowAction::PlanToggleTargets { .. } | RowAction::PlanToggleModeMenu { .. } | RowAction::PlanSetManual { .. } | RowAction::PlanSetMode { .. } => {}
+                                RowAction::OpenFile { .. }
+                                | RowAction::OpenFileAt { .. }
+                                | RowAction::OpenFileDiff { .. }
+                                | RowAction::Run { .. }
+                                | RowAction::InsertInTerminal { .. }
+                                | RowAction::AskAbout { .. }
+                                | RowAction::ResumeRetry
+                                | RowAction::ResumeStartFresh
+                                | RowAction::PlanApprove { .. }
+                                | RowAction::PlanEdit { .. }
+                                | RowAction::PlanAsk { .. }
+                                | RowAction::PlanDone { .. }
+                                | RowAction::PlanAdd { .. }
+                                | RowAction::PlanDelete { .. }
+                                | RowAction::PlanDrag { .. }
+                                | RowAction::PlanDrop { .. }
+                                | RowAction::PlanToggle { .. }
+                                | RowAction::PlanToggleTargets { .. }
+                                | RowAction::PlanToggleModeMenu { .. }
+                                | RowAction::PlanSetManual { .. }
+                                | RowAction::PlanSetMode { .. } => {}
                             });
                         }),
                         order: 0,
@@ -2120,9 +2288,17 @@ impl KeelWindow {
                         armed_runs: std::rc::Rc::new(self.armed_runs.clone()),
                         run_at,
                         step_from: self.step_line.as_ref().and_then(|line| line.from.clone()),
-                        tool_from: std::rc::Rc::new(self.tool_lines.iter()
-                            .filter_map(|(id, line)| line.from.clone().filter(|swap| swap.running(frame_now))
-                                .map(|swap| (id.clone(), swap))).collect()),
+                        tool_from: std::rc::Rc::new(
+                            self.tool_lines
+                                .iter()
+                                .filter_map(|(id, line)| {
+                                    line.from
+                                        .clone()
+                                        .filter(|swap| swap.running(frame_now))
+                                        .map(|swap| (id.clone(), swap))
+                                })
+                                .collect(),
+                        ),
                         muted: false,
                         now: frame_now,
                         now_ms: crate::trace_view::now_ms(),
@@ -2137,8 +2313,6 @@ impl KeelWindow {
                         bubble_max_w,
                         plan_running,
                         plan_cards: std::rc::Rc::new(self.plan_cards.clone()),
-                        citations,
-                        current_citations: None,
                         subagent_info: std::rc::Rc::new(
                             self.subagents
                                 .iter()
@@ -2159,7 +2333,8 @@ impl KeelWindow {
                                             turns: sub
                                                 .get("turns")
                                                 .and_then(|v| v.as_u64())
-                                                .unwrap_or(0) as u32,
+                                                .unwrap_or(0)
+                                                as u32,
                                             duration_ms: sub
                                                 .get("duration_ms")
                                                 .and_then(|v| v.as_u64()),
@@ -2181,12 +2356,22 @@ impl KeelWindow {
                         bot_messages: bot_messages.clone(),
                         mention_bots: std::rc::Rc::new(mention_bots),
                         bot_avatars,
+                        plain_thinking,
                         probe: self.geo_trace.on.get().then(|| {
                             let tr = self.geo_trace.clone();
-                            std::rc::Rc::new(move |which: crate::transcript::RowProbe| match which {
-                                crate::transcript::RowProbe::Code => super::dev::GeoTrace::probe(&tr, |g| &g.code),
-                                crate::transcript::RowProbe::Tool => super::dev::GeoTrace::probe(&tr, |g| &g.tool),
-                            }) as std::rc::Rc<dyn Fn(crate::transcript::RowProbe) -> Option<gpui::AnyElement>>
+                            std::rc::Rc::new(
+                                move |which: crate::transcript::RowProbe| match which {
+                                    crate::transcript::RowProbe::Code => {
+                                        super::dev::GeoTrace::probe(&tr, |g| &g.code)
+                                    }
+                                    crate::transcript::RowProbe::Tool => {
+                                        super::dev::GeoTrace::probe(&tr, |g| &g.tool)
+                                    }
+                                },
+                            )
+                                as std::rc::Rc<
+                                    dyn Fn(crate::transcript::RowProbe) -> Option<gpui::AnyElement>,
+                                >
                         }),
                     });
                     let list_state = self.transcript.list_state.clone();
@@ -2200,6 +2385,7 @@ impl KeelWindow {
                             dock_h,
                             loader_row,
                             loader,
+                            handoff_row,
                         });
                         cx.notify();
                     });
@@ -2760,7 +2946,11 @@ impl KeelWindow {
             .items_center()
             .gap_1p5()
             .cursor_pointer()
-            .text_color(crate::style::c(if copied { t.success } else { t.text_muted }))
+            .text_color(crate::style::c(if copied {
+                t.success
+            } else {
+                t.text_muted
+            }))
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             .hover(move |s| s.text_color(crate::style::c(if copied { t.success } else { t.text })))
             .active(|s| s.opacity(0.85))
@@ -2770,7 +2960,11 @@ impl KeelWindow {
             }))
             .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Copy image", t)).into())
             .tooltip_show_delay(crate::view::tooltip::delay())
-            .child(if copied { Icon::Check.el(zpx(12.)) } else { Icon::Copy.el(zpx(12.)) })
+            .child(if copied {
+                Icon::Check.el(zpx(12.))
+            } else {
+                Icon::Copy.el(zpx(12.))
+            })
             .child(if copied { "Copied" } else { "Copy" });
 
         let open_path = current.clone();
@@ -2850,43 +3044,43 @@ impl KeelWindow {
             .child(title_pill)
             .child(actions_pill);
 
-        let nav_button = |id: &'static str, enabled: bool, turn: f32, tip: &'static str, delta: isize| {
-            let btn = div()
-                .id(id)
-                .occlude()
-                .size(zpx(40.))
-                .flex_none()
-                .rounded_full()
-                .bg(crate::style::c(t.floating))
-                .border_1()
-                .border_color(crate::style::c(t.border).opacity(0.25))
-                .shadow(pill_shadow.clone())
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Icon::ChevronDown
-                        .el(zpx(16.))
-                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(turn))),
-                );
-            if enabled {
-                btn.cursor_pointer()
-                    .text_color(crate::style::c(t.text))
-                    .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
-                    .active(|s| s.opacity(0.82))
-                    .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(tip, t)).into())
-                    .tooltip_show_delay(crate::view::tooltip::delay())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.lightbox_step(delta, cx);
-                        cx.stop_propagation();
-                    }))
-            } else {
-                btn.opacity(0.32)
-                    .text_color(crate::style::c(t.text_faint))
-                    .on_click(|_, _, cx| cx.stop_propagation())
-            }
-        };
+        let nav_button =
+            |id: &'static str, enabled: bool, turn: f32, tip: &'static str, delta: isize| {
+                let btn =
+                    div()
+                        .id(id)
+                        .occlude()
+                        .size(zpx(40.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(crate::style::c(t.floating))
+                        .border_1()
+                        .border_color(crate::style::c(t.border).opacity(0.25))
+                        .shadow(pill_shadow.clone())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(Icon::ChevronDown.el(zpx(16.)).with_transformation(
+                            gpui::Transformation::rotate(gpui::percentage(turn)),
+                        ));
+                if enabled {
+                    btn.cursor_pointer()
+                        .text_color(crate::style::c(t.text))
+                        .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
+                        .active(|s| s.opacity(0.82))
+                        .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(tip, t)).into())
+                        .tooltip_show_delay(crate::view::tooltip::delay())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.lightbox_step(delta, cx);
+                            cx.stop_propagation();
+                        }))
+                } else {
+                    btn.opacity(0.32)
+                        .text_color(crate::style::c(t.text_faint))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                }
+            };
 
         let img_el = gpui::img(current.clone())
             .size_full()
@@ -2973,79 +3167,74 @@ impl KeelWindow {
 
         let thumb_px = 48.0 * crate::style::zoom();
         let strip = (total > 1).then(|| {
-            div()
-                .w_full()
-                .flex_none()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("lightbox-image-strip")
-                        .occlude()
-                        .max_w_full()
-                        .overflow_x_scroll()
-                        .p(zpx(6.))
-                        .rounded(crate::style::RADIUS_LG)
-                        .bg(crate::style::c(t.floating))
-                        .border_1()
-                        .border_color(crate::style::c(t.border).opacity(0.25))
-                        .shadow(pill_shadow)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(zpx(6.))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .children(items.iter().enumerate().map(|(ix, path)| {
-                            let active = ix == current_ix;
-                            let thumb_name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                            div()
-                                .id(ElementId::Name(format!("lightbox-thumb-{ix}").into()))
-                                .size(zpx(48.))
-                                .flex_none()
-                                .rounded(crate::style::RADIUS_MD)
-                                .overflow_hidden()
-                                .bg(crate::style::c(t.surface))
-                                .cursor_pointer()
-                                .when(active, |d| {
-                                    d.border_2()
-                                        .border_color(crate::style::c(t.focus))
-                                        .opacity(1.0)
-                                })
-                                .when(!active, |d| {
-                                    d.border_1()
-                                        .border_color(crate::style::c(t.border))
-                                        .opacity(0.55)
-                                        .hover(|s| {
-                                            s.opacity(0.92)
-                                                .border_color(crate::style::c(t.focus).opacity(0.6))
-                                        })
-                                })
-                                .active(|s| s.opacity(0.85))
-                                .tooltip(move |_, cx| {
-                                    let label = thumb_name.clone();
-                                    cx.new(move |_| crate::view::Tip::new(label, t)).into()
-                                })
-                                .tooltip_show_delay(crate::view::tooltip::delay())
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.lightbox_select(ix, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(
-                                    gpui::img(crate::thumbs::source(
-                                        path.clone(),
-                                        thumb_px,
-                                        thumb_px,
-                                        true,
-                                    ))
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Cover),
-                                )
-                        })),
-                )
+            div().w_full().flex_none().flex().justify_center().child(
+                div()
+                    .id("lightbox-image-strip")
+                    .occlude()
+                    .max_w_full()
+                    .overflow_x_scroll()
+                    .p(zpx(6.))
+                    .rounded(crate::style::RADIUS_LG)
+                    .bg(crate::style::c(t.floating))
+                    .border_1()
+                    .border_color(crate::style::c(t.border).opacity(0.25))
+                    .shadow(pill_shadow)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(items.iter().enumerate().map(|(ix, path)| {
+                        let active = ix == current_ix;
+                        let thumb_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                        div()
+                            .id(ElementId::Name(format!("lightbox-thumb-{ix}").into()))
+                            .size(zpx(48.))
+                            .flex_none()
+                            .rounded(crate::style::RADIUS_MD)
+                            .overflow_hidden()
+                            .bg(crate::style::c(t.surface))
+                            .cursor_pointer()
+                            .when(active, |d| {
+                                d.border_2()
+                                    .border_color(crate::style::c(t.focus))
+                                    .opacity(1.0)
+                            })
+                            .when(!active, |d| {
+                                d.border_1()
+                                    .border_color(crate::style::c(t.border))
+                                    .opacity(0.55)
+                                    .hover(|s| {
+                                        s.opacity(0.92)
+                                            .border_color(crate::style::c(t.focus).opacity(0.6))
+                                    })
+                            })
+                            .active(|s| s.opacity(0.85))
+                            .tooltip(move |_, cx| {
+                                let label = thumb_name.clone();
+                                cx.new(move |_| crate::view::Tip::new(label, t)).into()
+                            })
+                            .tooltip_show_delay(crate::view::tooltip::delay())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.lightbox_select(ix, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                gpui::img(crate::thumbs::source(
+                                    path.clone(),
+                                    thumb_px,
+                                    thumb_px,
+                                    true,
+                                ))
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Cover),
+                            )
+                    })),
+            )
         });
 
         div()
@@ -3094,7 +3283,8 @@ impl KeelWindow {
                 .hover(move |s| s.text_color(crate::style::c(t.text)))
                 .active(|s| s.opacity(0.85))
                 .on_click(move |_, window, _| {
-                    view.borrow_mut().zoom_center_animated(1. / 1.25, natural, reduced);
+                    view.borrow_mut()
+                        .zoom_center_animated(1. / 1.25, natural, reduced);
                     window.refresh();
                 })
                 .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Zoom out", t)).into())
@@ -3122,7 +3312,10 @@ impl KeelWindow {
                     fit.borrow_mut().reset();
                     window.refresh();
                 })
-                .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Reset to fit (100%)", t)).into())
+                .tooltip(move |_, cx| {
+                    cx.new(|_| crate::view::Tip::new("Reset to fit (100%)", t))
+                        .into()
+                })
                 .tooltip_show_delay(crate::view::tooltip::delay())
                 .child(format!("{percent}%"))
         };
@@ -3142,7 +3335,8 @@ impl KeelWindow {
                 .hover(move |s| s.text_color(crate::style::c(t.text)))
                 .active(|s| s.opacity(0.85))
                 .on_click(move |_, window, _| {
-                    view.borrow_mut().zoom_center_animated(1.25, natural, reduced);
+                    view.borrow_mut()
+                        .zoom_center_animated(1.25, natural, reduced);
                     window.refresh();
                 })
                 .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Zoom in", t)).into())
@@ -3260,35 +3454,31 @@ impl KeelWindow {
                     this.note_menu_dismissed("viewer-diagram-menu");
                     cx.notify();
                 }))
-                .child(
-                    self.dropdown_action(
-                        "viewer-copy-code",
-                        Icon::Code,
-                        "Copy as code",
-                        keyboard_opened && selected_ix == 0,
-                        t,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.diagram_menu = None;
-                            this.copy_code(code_id.clone(), code_src.clone(), cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                )
-                .child(
-                    self.dropdown_action(
-                        "viewer-copy-image",
-                        Icon::Image,
-                        "Copy as image",
-                        keyboard_opened && selected_ix == 1,
-                        t,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.diagram_menu = None;
-                            this.copy_image(image_id.clone(), image_src.clone(), t, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                );
+                .child(self.dropdown_action(
+                    "viewer-copy-code",
+                    Icon::Code,
+                    "Copy as code",
+                    keyboard_opened && selected_ix == 0,
+                    t,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.diagram_menu = None;
+                        this.copy_code(code_id.clone(), code_src.clone(), cx);
+                        cx.stop_propagation();
+                    }),
+                ))
+                .child(self.dropdown_action(
+                    "viewer-copy-image",
+                    Icon::Image,
+                    "Copy as image",
+                    keyboard_opened && selected_ix == 1,
+                    t,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.diagram_menu = None;
+                        this.copy_image(image_id.clone(), image_src.clone(), t, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ));
 
             Some(if keyboard_opened || reduced {
                 menu_el.into_any_element()
@@ -3298,10 +3488,7 @@ impl KeelWindow {
                         ElementId::Name(format!("viewer-copy-menu-in-{row_id}").into()),
                         gpui::Animation::new(std::time::Duration::from_millis(150))
                             .with_easing(crate::motion::ease_out_strong),
-                        |el, delta| {
-                            el.opacity(delta)
-                                .top(zpx(42. - 4. * (1. - delta)))
-                        },
+                        |el, delta| el.opacity(delta).top(zpx(42. - 4. * (1. - delta))),
                     )
                     .into_any_element()
             })
@@ -3351,12 +3538,7 @@ impl KeelWindow {
             .t_caption()
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(copy_trigger)
-            .child(
-                div()
-                    .h(zpx(14.))
-                    .w_px()
-                    .bg(crate::style::c(t.border)),
-            )
+            .child(div().h(zpx(14.)).w_px().bg(crate::style::c(t.border)))
             .child(close_button);
 
         let top_right = div()
@@ -3591,46 +3773,95 @@ impl KeelWindow {
             .into_any_element()
     }
 
+    fn render_queued_sends(&self, t: Tokens) -> Option<impl IntoElement> {
+        use crate::style::{KeelStyled, c};
+
+        let queue = &self.queued_sends;
+        if queue.count == 0 {
+            return None;
+        }
+        let count = queue.count;
+        let title = if count == 1 {
+            "1 message queued".into()
+        } else {
+            format!("{count} messages queued")
+        };
+        let remaining = count.saturating_sub(queue.previews.len());
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(zpx(16.))
+                .pb(zpx(6.))
+                .child(
+                    div()
+                        .id("queued-sends")
+                        .w_full()
+                        .max_w(zpx(560.))
+                        .max_h(zpx(112.))
+                        .overflow_y_scroll()
+                        .rounded_md()
+                        .bg(c(t.surface))
+                        .px(zpx(12.))
+                        .py(zpx(6.))
+                        .child(div().t_caption().text_color(c(t.text_muted)).child(title))
+                        .children(queue.previews.iter().map(|preview| {
+                            div()
+                                .t_caption()
+                                .text_color(c(t.text))
+                                .truncate()
+                                .child(preview.clone())
+                        }))
+                        .children((remaining > 0).then(|| {
+                            div()
+                                .t_caption()
+                                .text_color(c(t.text_muted))
+                                .child(format!("+{remaining} more"))
+                        })),
+                ),
+        )
+    }
+
     /// The turn's loader, standalone: only used while a running chat has no
     /// rows yet. Otherwise it renders inline as the turn's last line.
     pub(super) fn render_thinking(&self, t: Tokens) -> Option<impl IntoElement> {
-        if self.active_status() != Some(ChatStatus::Running) {
+        let now = std::time::Instant::now();
+        let dm = self.active_bot().is_some();
+        let running = self.active_status() == Some(ChatStatus::Running) || self.dev_live;
+        if (dm && !self.bot_loader_presence.mounted(now)) || (!dm && !running) {
             return None;
         }
-        let is_bot_dm = self.active_bot().is_some();
-        let body = if let Some(bot) = self.active_run_bot() {
-            let avatar_path = self.bot_avatar_path(bot);
+        let bot = if dm {
+            self.loader_bot.clone()
+        } else {
+            self.active_run_bot()
+                .map(|bot| (self.bot_chat_theme(bot), None))
+        };
+        let is_bot = bot.is_some();
+        let (since, seed) = self.loader_seed;
+        let reduced = self.reduced();
+        let loader = InlineLoader {
+            tokens: t,
+            verbs: self.loader_verbs,
+            since,
+            seed,
+            reduced,
+            look: dm.then(|| bot_loader_look(self.bot_loader_presence.look_at(now).opacity)),
+            bot,
+        };
+        let body = loader.render(self.clock_epoch);
+        let body = if is_bot && !dm {
             crate::motion::appear(
-                div().w_full().child(crate::creature::render_bot_typing_loader(
-                    &bot.id,
-                    bot.appearance,
-                    avatar_path.as_deref(),
-                    bot.is_creator(),
-                    !is_bot_dm,
-                    self.clock_epoch,
-                    t,
-                    self.reduced(),
-                    None,
-                )),
+                div().w_full().child(body),
                 ("bot-thinking-in", self.chat_gen as usize),
                 crate::motion::BASE,
                 5.,
-                self.reduced(),
+                reduced,
             )
             .into_any_element()
         } else {
-            let (since, seed) = self.loader_seed;
-            let loader = InlineLoader {
-                tokens: t,
-                verbs: self.loader_verbs,
-                since,
-                seed,
-                reduced: self.reduced(),
-                look: None,
-                bot: None,
-                bot_avatar: false,
-            };
-            loader.render(self.clock_epoch)
+            body
         };
         // Same column as the transcript list; the loader brings the rows' `px_4`.
         // Clear of the floating composer.
@@ -3642,6 +3873,15 @@ impl KeelWindow {
                 .justify_center()
                 .child(div().w_full().max_w(self.column_max()).child(body)),
         )
+    }
+
+    fn bot_loader_label(&self) -> &str {
+        // Same live wording as the regular chat's folded activity line.
+        let label = self
+            .dev_step
+            .as_deref()
+            .or_else(|| self.step_line.as_ref().map(|line| line.shown.as_str()));
+        bot_bubble_label(label)
     }
 
     /// The error toast: top center under the header. Drops in, leaves on
@@ -3752,11 +3992,7 @@ impl KeelWindow {
         )
     }
 
-    fn render_chat_menu(
-        &mut self,
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    fn render_chat_menu(&mut self, t: Tokens, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let chat_id = self.current_chat.clone()?;
         let open = self.show_chat_menu && self.renaming_chat.is_none();
         let leaving = self.menu_phase("chat-title-menu", open, cx)?;
@@ -3820,22 +4056,118 @@ pub(super) struct InlineLoader {
     pub(super) reduced: bool,
     /// Mid entrance or exit (timestamp-driven); `None` at rest.
     pub(super) look: Option<crate::motion::RowLook>,
-    /// Active or exiting bot when running a Bot DM or `@Bot` turn.
-    pub(super) bot: Option<crate::transcript::BotChatTheme>,
-    /// Show the bot's working creature alongside the typing bubble (in shared chats).
-    pub(super) bot_avatar: bool,
+    /// DM bots have a progress label. Shared-chat @mentions keep the compact typing indicator.
+    pub(super) bot: Option<(crate::transcript::BotChatTheme, Option<super::StepLine>)>,
+}
+
+fn measure_bot_loader_line(line: &mut super::StepLine, window: &mut Window) {
+    let measure = |text: &str| {
+        let run = gpui::TextRun {
+            len: text.len(),
+            font: gpui::font(SANS),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(
+                    text.to_owned().into(),
+                    zpx(crate::creature::BOT_LOADER_TEXT_SIZE),
+                    &[run],
+                    None,
+                )
+                .width,
+        )
+    };
+    let width = *line.shown_w.get_or_insert_with(|| measure(&line.shown));
+    if let Some(swap) = &mut line.from {
+        swap.from_w.get_or_insert_with(|| measure(&swap.from));
+        swap.to_w = Some(width);
+    }
+}
+
+fn bot_bubble_label(label: Option<&str>) -> &str {
+    match label.map(keel_proto::trim_progress_label) {
+        None | Some("" | "Thinking") => "....",
+        Some(label) => label,
+    }
+}
+
+fn first_bot_dm_reply(items: &[crate::transcript::TranscriptRowItem]) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(_, item)| item.role != "user")
+        .filter(|(_, item)| {
+            item.role == "assistant"
+                && item.leaving.is_none()
+                && !crate::transcript::is_bot_hidden_trace_block(&item.block)
+        })
+        .last()
+        .map(|(ix, _)| ix)
+}
+
+fn bot_loader_look(progress: f32) -> crate::motion::RowLook {
+    // Make room before drawing the character. In reverse it fades before
+    // the row folds, so the list's clip never cuts through its silhouette.
+    const SPACE: f32 = 0.36;
+    let opacity = ((progress - SPACE) / (1. - SPACE)).clamp(0., 1.);
+    crate::motion::RowLook {
+        opacity,
+        dy: 2. * (1. - opacity),
+        height: (progress / SPACE).clamp(0., 1.),
+    }
 }
 
 impl InlineLoader {
+    pub(super) fn animates_label(&self) -> bool {
+        !self.reduced && self.bot.as_ref().is_some_and(|(_, label)| label.is_some())
+    }
+
     pub(super) fn render(self, clock_epoch: std::time::Instant) -> gpui::AnyElement {
+        self.render_with_label(clock_epoch, None)
+    }
+
+    pub(super) fn render_with_label(
+        self,
+        clock_epoch: std::time::Instant,
+        label: Option<&str>,
+    ) -> gpui::AnyElement {
         let t = self.tokens;
-        if let Some(bot) = self.bot {
+        if let Some((bot, label)) = self.bot {
+            if let Some(label) = label {
+                let now = std::time::Instant::now();
+                let content = crate::creature::bot_loader_text(
+                    &label.shown,
+                    if self.reduced {
+                        None
+                    } else {
+                        label.from.as_ref()
+                    },
+                    label.shown_w,
+                    now,
+                    clock_epoch,
+                    t,
+                    self.reduced,
+                );
+                return crate::creature::render_bot_dm_loader(
+                    &bot,
+                    content,
+                    clock_epoch,
+                    t,
+                    self.reduced,
+                    self.look,
+                );
+            }
             return crate::creature::render_bot_typing_loader(
                 &bot.id,
                 bot.appearance,
                 bot.avatar_path.as_deref(),
                 bot.is_creator,
-                self.bot_avatar,
                 clock_epoch,
                 t,
                 self.reduced,
@@ -3843,8 +4175,10 @@ impl InlineLoader {
             );
         }
         // The grid's animation re-renders every frame, so the verb and timer tick on their own.
-        let verb = self.verbs[(self.seed + (self.since.elapsed().as_secs() / VERB_SECS) as usize)
-            % self.verbs.len()];
+        let verb = label.unwrap_or_else(|| {
+            self.verbs[(self.seed + (self.since.elapsed().as_secs() / VERB_SECS) as usize)
+                % self.verbs.len()]
+        });
         // `px_4`: the transcript rows' inset (`render_row`), so the grid's
         // left edge is the assistant text's left edge.
         let look = self.look.unwrap_or(crate::motion::RowLook {
@@ -3861,7 +4195,10 @@ impl InlineLoader {
             .px_4()
             .child(
                 crate::trace_view::live_status_chrome(
-                    div().whitespace_nowrap().child(verb.to_string()).into_any_element(),
+                    div()
+                        .whitespace_nowrap()
+                        .child(verb.to_string())
+                        .into_any_element(),
                     None,
                     t,
                     self.reduced,
@@ -3987,7 +4324,79 @@ fn render_breadcrumb_chevron(t: Tokens) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::tool_verbs;
+    use super::{bot_bubble_label, bot_loader_look, first_bot_dm_reply, tool_verbs};
+
+    #[test]
+    fn bot_handoff_uses_first_visible_reply_after_the_latest_prompt() {
+        use crate::{markdown::TranscriptBlock, transcript::TranscriptRowItem};
+        let row = |id: &str, role: &str, trace: bool, leaving: bool| {
+            let born = std::time::Instant::now();
+            TranscriptRowItem {
+                message_id: id.to_owned(),
+                role: role.to_owned(),
+                block: if trace {
+                    TranscriptBlock::TurnSummary {
+                        id: id.to_owned(),
+                        label: "Thinking".into(),
+                        failed: false,
+                        expanded: false,
+                        live: true,
+                    }
+                } else {
+                    TranscriptBlock::UserMessage {
+                        id: id.to_owned(),
+                        text: "Example".into(),
+                        blocks: vec![],
+                    }
+                },
+                born,
+                enter: None,
+                leaving: leaving.then_some(born),
+            }
+        };
+        let mut items = vec![
+            row("old", "assistant", false, false),
+            row("prompt", "user", false, false),
+            row("old-interim", "assistant", false, true),
+            row("thinking", "assistant", true, false),
+        ];
+        assert_eq!(first_bot_dm_reply(&items), None);
+        items.extend([
+            row("reply", "assistant", false, false),
+            row("other", "assistant", false, false),
+            row("hidden-tail", "assistant", true, false),
+        ]);
+        assert_eq!(first_bot_dm_reply(&items), Some(4));
+        items.push(row("next", "user", false, false));
+        assert_eq!(first_bot_dm_reply(&items), None);
+    }
+
+    #[test]
+    fn bot_dm_bubble_keeps_live_step_copy_but_replaces_thinking_with_four_dots() {
+        for label in [None, Some(""), Some("Thinking"), Some(" Thinking… ")] {
+            assert_eq!(bot_bubble_label(label), "....");
+        }
+        for label in [
+            "Reading source files",
+            "Checking results +2",
+            "Writing memory",
+        ] {
+            assert_eq!(bot_bubble_label(Some(label)), label);
+        }
+    }
+
+    #[test]
+    fn bot_loader_never_draws_a_partially_clipped_stage() {
+        assert_eq!(bot_loader_look(0.).height, 0.);
+        for step in 0..=100 {
+            let look = bot_loader_look(step as f32 / 100.);
+            if look.opacity > 0. {
+                assert_eq!(look.height, 1.);
+            }
+        }
+        assert_eq!(bot_loader_look(1.).opacity, 1.);
+        assert_eq!(bot_loader_look(1.).dy, 0.);
+    }
 
     #[test]
     fn memory_loader_names_the_action() {

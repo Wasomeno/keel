@@ -490,7 +490,11 @@ impl<E: IntoElement + Styled + 'static> Element for RevealOnHover<E> {
         let strong = self.strong;
         let state =
             window.with_element_state(id.unwrap(), |s: Option<Rc<RefCell<Option<Fade>>>>, _| {
-                let s = s.unwrap_or_else(|| Rc::new(RefCell::new(Some(Fade::new_with(false, in_dur, out_dur, strong)))));
+                let s = s.unwrap_or_else(|| {
+                    Rc::new(RefCell::new(Some(Fade::new_with(
+                        false, in_dur, out_dur, strong,
+                    ))))
+                });
                 (s.clone(), s)
             });
         let (v, moving) = state

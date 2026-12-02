@@ -188,16 +188,13 @@ impl KeelWindow {
                             .flex()
                             .flex_col()
                             .gap(zpx(2.))
-                            .child(
-                                div()
-                                    .t_body()
-                                    .text_color(c(t.text))
-                                    .child(if custom.is_some() {
-                                        "Custom image"
-                                    } else {
-                                        "Default landscape"
-                                    }),
-                            )
+                            .child(div().t_body().text_color(c(t.text)).child(
+                                if custom.is_some() {
+                                    "Custom image"
+                                } else {
+                                    "Default landscape"
+                                },
+                            ))
                             .child(
                                 div()
                                     .t_small()

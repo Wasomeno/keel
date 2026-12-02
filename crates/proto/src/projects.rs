@@ -28,8 +28,16 @@ pub struct ProjectFolder {
 impl ProjectFolder {
     /// The mark's letter, upper case.
     pub fn mark(&self) -> String {
-        let from = if self.letter.trim().is_empty() { &self.alias } else { &self.letter };
-        from.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
+        let from = if self.letter.trim().is_empty() {
+            &self.alias
+        } else {
+            &self.letter
+        };
+        from.trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".into())
     }
 }
 
@@ -87,7 +95,9 @@ impl Projects {
 
     pub fn by_name(&self, name: &str) -> Option<&Project> {
         let name = name.trim();
-        self.projects.iter().find(|p| p.name.eq_ignore_ascii_case(name) || p.id == name)
+        self.projects
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name) || p.id == name)
     }
 
     /// The chat's project and its folders in scope, primary first.
@@ -102,12 +112,20 @@ impl Projects {
     /// first. Empty for a chat outside any project.
     pub fn roots_for_chat(&self, chat: &str) -> Vec<(String, String)> {
         self.for_chat(chat)
-            .map(|(_, fs)| fs.into_iter().map(|f| (f.alias.clone(), f.path.clone())).collect())
+            .map(|(_, fs)| {
+                fs.into_iter()
+                    .map(|f| (f.alias.clone(), f.path.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     pub fn chats_of(&self, project: &str) -> Vec<&str> {
-        self.chats.iter().filter(|(_, l)| l.project == project).map(|(c, _)| c.as_str()).collect()
+        self.chats
+            .iter()
+            .filter(|(_, l)| l.project == project)
+            .map(|(c, _)| c.as_str())
+            .collect()
     }
 }
 
@@ -125,10 +143,26 @@ pub fn in_scope<'a>(project: &'a Project, scope: &[String]) -> Vec<&'a ProjectFo
 /// A short alias for a folder: its name's last word, lower case
 /// (`resona-finance-cms` -> `cms`), made unique against `taken`.
 pub fn default_alias(path: &str, taken: &[String]) -> String {
-    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("folder");
-    let word = name.rsplit(['-', '_', '.', ' ']).find(|w| !w.is_empty()).unwrap_or(name);
-    let base: String = word.to_lowercase().chars().filter(|c| c.is_alphanumeric()).take(12).collect();
-    let base = if base.is_empty() { "folder".to_string() } else { base };
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("folder");
+    let word = name
+        .rsplit(['-', '_', '.', ' '])
+        .find(|w| !w.is_empty())
+        .unwrap_or(name);
+    let base: String = word
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(12)
+        .collect();
+    let base = if base.is_empty() {
+        "folder".to_string()
+    } else {
+        base
+    };
     let mut alias = base.clone();
     let mut n = 2;
     while taken.iter().any(|t| t == &alias) {
@@ -140,7 +174,11 @@ pub fn default_alias(path: &str, taken: &[String]) -> String {
 
 /// Whether `alias` can name a root: letters, digits, `-` and `_`.
 pub fn valid_alias(alias: &str) -> bool {
-    !alias.is_empty() && alias.len() <= 24 && alias.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    !alias.is_empty()
+        && alias.len() <= 24
+        && alias
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `@alias` / `@alias/rest` (as the files pane and the engine spell a path
@@ -148,7 +186,10 @@ pub fn valid_alias(alias: &str) -> bool {
 pub fn split_root<'a>(roots: &'a [(String, String)], path: &'a str) -> Option<(&'a str, &'a str)> {
     let tail = path.strip_prefix('@')?;
     let (alias, rest) = tail.split_once('/').unwrap_or((tail, ""));
-    roots.iter().find(|(a, _)| a == alias).map(|(_, abs)| (abs.as_str(), rest))
+    roots
+        .iter()
+        .find(|(a, _)| a == alias)
+        .map(|(_, abs)| (abs.as_str(), rest))
 }
 
 /// Every `@alias/...` in `text` naming one of `roots`, spelled out as the
@@ -166,10 +207,13 @@ pub fn resolve_mentions(text: &str, roots: &[(String, String)]) -> String {
         let ch = rest.chars().next().unwrap_or(' ');
         if ch == '@' && prev.is_none_or(|p| p.is_whitespace() || "([{\"'`".contains(p)) {
             let after = &rest[1..];
-            let word_end = after.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).unwrap_or(after.len());
+            let word_end = after
+                .find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(after.len());
             let alias = &after[..word_end];
             let next = after[word_end..].chars().next();
-            let ends = next.is_none_or(|c| c == '/' || c.is_whitespace() || ",.;:)]}\"'`!?".contains(c));
+            let ends =
+                next.is_none_or(|c| c == '/' || c.is_whitespace() || ",.;:)]}\"'`!?".contains(c));
             if ends && let Some((_, abs)) = roots.iter().find(|(a, _)| a == alias) {
                 out.push('@');
                 out.push_str(abs.trim_end_matches('/'));
@@ -185,7 +229,8 @@ pub fn resolve_mentions(text: &str, roots: &[(String, String)]) -> String {
     out
 }
 
-const PROJECT_ROOTS_HEADER: &str = include_str!("../../../prompts/project-roots.md").trim_ascii_end();
+const PROJECT_ROOTS_HEADER: &str =
+    include_str!("../../../prompts/project-roots.md").trim_ascii_end();
 
 /// What the agent is told about the project, out of sight of the chat.
 pub fn roots_prompt(project: &str, roots: &[(String, String)]) -> String {
@@ -203,15 +248,27 @@ mod tests {
     use super::*;
 
     fn roots() -> Vec<(String, String)> {
-        vec![("web".into(), "/r/web".into()), ("api".into(), "/r/api".into())]
+        vec![
+            ("web".into(), "/r/web".into()),
+            ("api".into(), "/r/api".into()),
+        ]
     }
 
     #[test]
     fn mentions_spell_out_roots() {
         let r = roots();
-        assert_eq!(resolve_mentions("see @api/src/x.ts and @web", &r), "see @/r/api/src/x.ts and @/r/web");
-        assert_eq!(resolve_mentions("mail me@api/x or @other/y", &r), "mail me@api/x or @other/y");
-        assert_eq!(resolve_mentions("(@api/a), @apix", &r), "(@/r/api/a), @apix");
+        assert_eq!(
+            resolve_mentions("see @api/src/x.ts and @web", &r),
+            "see @/r/api/src/x.ts and @/r/web"
+        );
+        assert_eq!(
+            resolve_mentions("mail me@api/x or @other/y", &r),
+            "mail me@api/x or @other/y"
+        );
+        assert_eq!(
+            resolve_mentions("(@api/a), @apix", &r),
+            "(@/r/api/a), @apix"
+        );
     }
 
     #[test]
@@ -228,13 +285,30 @@ mod tests {
             id: "p".into(),
             name: "P".into(),
             folders: vec![
-                ProjectFolder { path: "/w".into(), alias: "web".into(), ..Default::default() },
-                ProjectFolder { path: "/a".into(), alias: "api".into(), ..Default::default() },
-                ProjectFolder { path: "/l".into(), alias: "landing".into(), ..Default::default() },
+                ProjectFolder {
+                    path: "/w".into(),
+                    alias: "web".into(),
+                    ..Default::default()
+                },
+                ProjectFolder {
+                    path: "/a".into(),
+                    alias: "api".into(),
+                    ..Default::default()
+                },
+                ProjectFolder {
+                    path: "/l".into(),
+                    alias: "landing".into(),
+                    ..Default::default()
+                },
             ],
             created_at: 0,
         };
-        let names = |s: &[String]| in_scope(&p, s).iter().map(|f| f.alias.clone()).collect::<Vec<_>>();
+        let names = |s: &[String]| {
+            in_scope(&p, s)
+                .iter()
+                .map(|f| f.alias.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(&[]), ["web", "api", "landing"]);
         assert_eq!(names(&["landing".into()]), ["web", "landing"]);
         assert_eq!(default_alias("/x/resona-finance-cms", &[]), "cms");

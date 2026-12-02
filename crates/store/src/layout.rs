@@ -198,7 +198,10 @@ mod tests {
             sidebar_collapsed: false,
             drafts,
             zoom: Some(1.25),
-            notifications: keel_proto::NotifySettings { badge: keel_proto::BadgeStyle::Dot, ..Default::default() },
+            notifications: keel_proto::NotifySettings {
+                badge: keel_proto::BadgeStyle::Dot,
+                ..Default::default()
+            },
             background: Some("bg-1.jpg".into()),
             background_dim: Some(0.4),
             dotify_nudge: true,

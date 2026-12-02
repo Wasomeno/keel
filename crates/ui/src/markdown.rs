@@ -512,19 +512,7 @@ pub enum TranscriptBlock {
         columns: Vec<crate::compare::Column>,
     },
     /// An approvable plan. Not the harness plan event or the right-panel steps.
-    PlanCard {
-        id: String,
-        plan: crate::plan::Plan,
-    },
-    /// Evidence & source citations linked to inline `[1]`, `[2]` badges.
-    /// `expanded` is the user's open/closed choice (lists of more than four
-    /// grouped rows start closed). It is part of [`Self::content_len`] so the
-    /// transcript's height memo does not reuse a collapsed height.
-    Citations {
-        id: String,
-        citations: crate::citations::Citations,
-        expanded: bool,
-    },
+    PlanCard { id: String, plan: crate::plan::Plan },
     /// Narration the agent wrote between steps (a paragraph, list, heading
     /// or quote), shown muted inside an open turn fold. It keeps the inner
     /// row's id, so text moving into the fold stays the same row.
@@ -559,8 +547,7 @@ impl TranscriptBlock {
             | Self::Steps { id, .. }
             | Self::Callout { id, .. }
             | Self::Compare { id, .. }
-            | Self::PlanCard { id, .. }
-            | Self::Citations { id, .. } => id,
+            | Self::PlanCard { id, .. } => id,
             Self::Interim(inner) => inner.id(),
         }
     }
@@ -592,8 +579,7 @@ impl TranscriptBlock {
             | Self::Steps { id, .. }
             | Self::Callout { id, .. }
             | Self::Compare { id, .. }
-            | Self::PlanCard { id, .. }
-            | Self::Citations { id, .. } => *id = new_id,
+            | Self::PlanCard { id, .. } => *id = new_id,
             Self::Interim(inner) => inner.set_id(new_id),
         }
     }
@@ -688,9 +674,6 @@ impl TranscriptBlock {
                     + plan.footer.len()
                     + plan.steps.iter().map(|s| s.title.len() + 1).sum::<usize>()
             }
-            Self::Citations {
-                citations, expanded, ..
-            } => citations.content_len() + usize::from(*expanded),
         }
     }
 }

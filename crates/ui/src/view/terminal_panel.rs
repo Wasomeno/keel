@@ -108,10 +108,11 @@ impl KeelWindow {
         }
 
         let chat = self.current_chat.clone();
-        let existing_ix = pick_tab(&self.terminal.tabs, self.terminal.active, &chat).or_else(|| {
-            (!self.terminal.tabs.is_empty())
-                .then(|| self.terminal.active.min(self.terminal.tabs.len() - 1))
-        });
+        let existing_ix =
+            pick_tab(&self.terminal.tabs, self.terminal.active, &chat).or_else(|| {
+                (!self.terminal.tabs.is_empty())
+                    .then(|| self.terminal.active.min(self.terminal.tabs.len() - 1))
+            });
 
         if let Some(ix) = existing_ix {
             let tid = self.terminal.tabs[ix].id.clone();

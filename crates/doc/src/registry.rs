@@ -10,6 +10,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use keel_proto::rpc::SidechatSource;
 use keel_proto::{ChatStatus, TokenUsage};
 use loro::{ExportMode, LoroDoc, LoroMap, Subscription, ToJson, VersionVector};
 
@@ -33,6 +34,7 @@ pub struct SpaceRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRow {
     pub id: String,
+    pub sidechat_source: Option<SidechatSource>,
     pub device_id: String,
     pub title: String,
     pub archived: bool,
@@ -262,7 +264,10 @@ impl RegistryDoc {
         {
             return Err(DocError::Tombstoned(row.id.clone()));
         }
-        if let Some(space) = doc.get_map("spaces").get(row.space_id.as_str()).and_then(as_map)
+        if let Some(space) = doc
+            .get_map("spaces")
+            .get(row.space_id.as_str())
+            .and_then(as_map)
             && map_bool(&space, "tombstoned")
         {
             return Err(DocError::Tombstoned(row.space_id.clone()));
@@ -284,7 +289,12 @@ impl RegistryDoc {
     /// Add a turn's tokens to the chat's total for that model and record its
     /// context. Only the host writes it: it ran the turn. A later turn that
     /// doesn't report the context keeps the last known one.
-    pub fn add_chat_usage(&self, actor: &str, id: &str, usage: &TokenUsage) -> Result<(), DocError> {
+    pub fn add_chat_usage(
+        &self,
+        actor: &str,
+        id: &str,
+        usage: &TokenUsage,
+    ) -> Result<(), DocError> {
         let doc = &self.inner.doc;
         let chat = require_chat(doc, id)?;
         let host = map_str(&chat, "device_id");
@@ -294,8 +304,16 @@ impl RegistryDoc {
                 host,
             });
         }
-        let model = if usage.model.is_empty() { map_str(&chat, "model") } else { usage.model.clone() };
-        let model = if model.is_empty() { "default".to_string() } else { model };
+        let model = if usage.model.is_empty() {
+            map_str(&chat, "model")
+        } else {
+            usage.model.clone()
+        };
+        let model = if model.is_empty() {
+            "default".to_string()
+        } else {
+            model
+        };
         let totals = ensure_map(&ensure_map(&chat, "usage")?, &model)?;
         for (key, add) in [
             ("input", usage.input),
@@ -438,7 +456,12 @@ impl RegistryDoc {
     /// Liveness and preview, without `last_message_at`: streamed output and
     /// heartbeats call this, so they never move the chat in the sidebar's
     /// order. Only a sent prompt (or creation) bumps `last_message_at`.
-    pub fn mark_live(&self, id: &str, last_seen_at: i64, last_message_preview: Option<&str>) -> Result<(), DocError> {
+    pub fn mark_live(
+        &self,
+        id: &str,
+        last_seen_at: i64,
+        last_message_preview: Option<&str>,
+    ) -> Result<(), DocError> {
         let doc = &self.inner.doc;
         let chat = require_chat(doc, id)?;
         chat.insert("last_seen_at", last_seen_at)?;
@@ -536,7 +559,10 @@ impl RegistryDoc {
     /// Their session docs stay on disk, as with `delete_space`.
     pub fn delete_chats(&self, ids: &[String]) -> Result<(), DocError> {
         let doc = &self.inner.doc;
-        let chats = ids.iter().map(|id| require_chat(doc, id)).collect::<Result<Vec<_>, _>>()?;
+        let chats = ids
+            .iter()
+            .map(|id| require_chat(doc, id))
+            .collect::<Result<Vec<_>, _>>()?;
         for chat in chats {
             chat.insert("tombstoned", true)?;
         }
@@ -615,6 +641,10 @@ fn require_chat(doc: &LoroDoc, id: &str) -> Result<LoroMap, DocError> {
 
 fn write_chat(chat: &LoroMap, row: &ChatRow) -> Result<(), DocError> {
     chat.insert("id", row.id.as_str())?;
+    if let Some(source) = &row.sidechat_source {
+        chat.insert("sidechat_parent", source.parent_chat_id.as_str())?;
+        chat.insert("sidechat_message", source.message_id.as_str())?;
+    }
     chat.insert("device_id", row.device_id.as_str())?;
     chat.insert("title", row.title.as_str())?;
     chat.insert("archived", row.archived)?;
@@ -711,8 +741,13 @@ fn read_registry(doc: &LoroDoc) -> RegistryView {
 }
 
 fn read_chat(map: &LoroMap) -> ChatRow {
+    let parent_chat_id = map_str(map, "sidechat_parent");
     ChatRow {
         id: map_str(map, "id"),
+        sidechat_source: (!parent_chat_id.is_empty()).then(|| SidechatSource {
+            parent_chat_id,
+            message_id: map_str(map, "sidechat_message"),
+        }),
         device_id: map_str(map, "device_id"),
         title: map_str(map, "title"),
         archived: map_bool(map, "archived"),
@@ -778,6 +813,7 @@ mod tests {
     fn chat(id: &str, space_id: &str, device: &str) -> ChatRow {
         ChatRow {
             id: id.into(),
+            sidechat_source: None,
             device_id: device.into(),
             title: id.into(),
             archived: false,
@@ -806,7 +842,16 @@ mod tests {
         registry.put_chat(&chat("c1", "s1", "host")).unwrap();
         registry.put_chat(&chat("c2", "s2", "host")).unwrap();
         registry.set_chat_model("c1", "pi", "high").unwrap();
-        assert_eq!(registry.view().chats.iter().find(|c| c.id == "c1").unwrap().reasoning, "high");
+        assert_eq!(
+            registry
+                .view()
+                .chats
+                .iter()
+                .find(|c| c.id == "c1")
+                .unwrap()
+                .reasoning,
+            "high"
+        );
 
         let session = SessionDoc::create(NewSession {
             chat_id: "c1".into(),
@@ -854,10 +899,19 @@ mod tests {
         let before = registry.commits();
         registry.delete_chats(&["c1".into(), "c3".into()]).unwrap();
         assert_eq!(registry.commits(), before + 1);
-        let ids: Vec<_> = registry.view().chats.into_iter().map(|row| row.id).collect();
+        let ids: Vec<_> = registry
+            .view()
+            .chats
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
         assert_eq!(ids, vec!["c2"]);
         // One unknown id: nothing changes.
-        assert!(registry.delete_chats(&["c2".into(), "nope".into()]).is_err());
+        assert!(
+            registry
+                .delete_chats(&["c2".into(), "nope".into()])
+                .is_err()
+        );
         assert_eq!(registry.view().chats.len(), 1);
     }
 
@@ -943,7 +997,8 @@ mod tests {
         let a = RegistryDoc::create().unwrap();
         a.put_space(&space("s1", "host")).unwrap();
         a.put_chat(&chat("c1", "s1", "host")).unwrap();
-        a.set_chat_status("host", "c1", ChatStatus::Running).unwrap();
+        a.set_chat_status("host", "c1", ChatStatus::Running)
+            .unwrap();
 
         let mut hijack = chat("c1", "s1", "other");
         hijack.status = "idle".into();
@@ -990,18 +1045,32 @@ mod tests {
             context_used,
             context_window,
         };
-        registry.add_chat_usage("host", "c1", &turn("", 5, Some(115), Some(1000))).unwrap();
-        registry.add_chat_usage("host", "c1", &turn("", 7, None, None)).unwrap();
-        registry.add_chat_usage("host", "c1", &turn("other", 1, Some(300), None)).unwrap();
-        assert!(registry.add_chat_usage("guest", "c1", &turn("", 1, None, None)).is_err());
+        registry
+            .add_chat_usage("host", "c1", &turn("", 5, Some(115), Some(1000)))
+            .unwrap();
+        registry
+            .add_chat_usage("host", "c1", &turn("", 7, None, None))
+            .unwrap();
+        registry
+            .add_chat_usage("host", "c1", &turn("other", 1, Some(300), None))
+            .unwrap();
+        assert!(
+            registry
+                .add_chat_usage("guest", "c1", &turn("", 1, None, None))
+                .is_err()
+        );
         // put_chat (a rename, a re-create) leaves the totals alone.
         registry.put_chat(&chat("c1", "s1", "host")).unwrap();
         let usage = registry.view().chats[0].usage.clone();
         // An empty model is the chat's own ("pi").
-        assert_eq!(usage.models.iter().map(|m| (m.model.as_str(), m.input, m.output, m.cache_read)).collect::<Vec<_>>(), [
-            ("other", 1, 10, 100),
-            ("pi", 12, 20, 200),
-        ]);
+        assert_eq!(
+            usage
+                .models
+                .iter()
+                .map(|m| (m.model.as_str(), m.input, m.output, m.cache_read))
+                .collect::<Vec<_>>(),
+            [("other", 1, 10, 100), ("pi", 12, 20, 200),]
+        );
         assert_eq!((usage.context_used, usage.context_window), (300, 1000));
     }
 
@@ -1023,8 +1092,18 @@ mod tests {
         registry.set_chat_plan_mode("c1", true).unwrap();
         registry.set_chat_permission("c1", "auto_edit").unwrap();
         let saved = RegistryDoc::from_import(&registry.export_snapshot().unwrap()).unwrap();
-        let c1 = saved.view().chats.into_iter().find(|c| c.id == "c1").unwrap();
-        let c2 = saved.view().chats.into_iter().find(|c| c.id == "c2").unwrap();
+        let c1 = saved
+            .view()
+            .chats
+            .into_iter()
+            .find(|c| c.id == "c1")
+            .unwrap();
+        let c2 = saved
+            .view()
+            .chats
+            .into_iter()
+            .find(|c| c.id == "c2")
+            .unwrap();
         assert!(c1.plan_mode);
         assert_eq!(c1.permission, "auto_edit");
         assert!(!c2.plan_mode);

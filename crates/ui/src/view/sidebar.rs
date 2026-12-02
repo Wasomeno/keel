@@ -8,8 +8,8 @@ use gpui::{AnyElement, ClickEvent, Context, ElementId, IntoElement, div, prelude
 use keel_theme::Tokens;
 
 use super::{
-    KeelWindow, drag_region, menu_action, menu_hint, menu_separator, sidebar_menu,
-    sidebar_menu_at, status_dot,
+    KeelWindow, drag_region, menu_action, menu_hint, menu_separator, sidebar_menu, sidebar_menu_at,
+    status_dot,
 };
 use crate::icons::Icon;
 use crate::state::{AppState, SPACE_ROW_CAP, SpaceSection};
@@ -55,7 +55,10 @@ enum SidebarItem {
     /// A space's "Show N more" (0: "Show less").
     More(String, usize, bool),
     /// An empty "Chats" section (top-level) or an open project with no chats (nested).
-    Empty { id: String, nested: bool },
+    Empty {
+        id: String,
+        nested: bool,
+    },
     /// No folders under "Spaces" yet.
     NoSpaces,
 }
@@ -81,23 +84,6 @@ fn section_title(label: &'static str, chevron: AnyElement, t: Tokens) -> gpui::D
                 .text_color(c(t.text_faint).opacity(0.85))
                 .child(chevron),
         )
-}
-
-fn section_count_pill(count: usize, t: Tokens) -> gpui::Div {
-    div()
-        .flex_none()
-        .h(zpx(18.))
-        .min_w(zpx(20.))
-        .px(zpx(6.))
-        .rounded_full()
-        .bg(c(t.hover).opacity(0.65))
-        .flex()
-        .items_center()
-        .justify_center()
-        .t_caption()
-        .font_family(crate::style::MONO)
-        .text_color(c(t.text_faint))
-        .child(count.to_string())
 }
 
 /// A quiet placeholder under an empty sidebar group ("No projects", "No spaces", "No chats").
@@ -430,11 +416,12 @@ impl KeelWindow {
             .flex_col()
             .gap(zpx(2.))
             .child(
-                nav_row("sidebar-new-chat-btn", Icon::Plus, "New Chat", false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                nav_row("sidebar-new-chat-btn", Icon::Plus, "New Chat", false).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.start_new_chat(cx);
                         this.composer.update(cx, |s, cx| s.focus(window, cx));
-                    })),
+                    }),
+                ),
             )
             .child(
                 nav_row("sidebar-bots-btn", Icon::Creature, "Bots", bots_active)
@@ -444,8 +431,7 @@ impl KeelWindow {
                             if this.bots.selected_bot.is_some() {
                                 this.bots.selected_bot = None;
                                 this.bots.show_header_menu = false;
-                                this.bots.right_pane_gen =
-                                    this.bots.right_pane_gen.wrapping_add(1);
+                                this.bots.right_pane_gen = this.bots.right_pane_gen.wrapping_add(1);
                                 cx.notify();
                             } else if this.active_bot().is_none() {
                                 this.close_pages();
@@ -457,15 +443,16 @@ impl KeelWindow {
                     })),
             )
             .child(
-                nav_row("sidebar-skills-btn", Icon::Puzzle, "Skills", skills_active)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                nav_row("sidebar-skills-btn", Icon::Puzzle, "Skills", skills_active).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
                         if this.skills.open && !this.settings_open {
                             this.close_pages();
                             cx.notify();
                         } else {
                             this.open_skills(cx);
                         }
-                    })),
+                    }),
+                ),
             )
             .child(
                 div()
@@ -629,7 +616,8 @@ impl KeelWindow {
     ) -> gpui::Stateful<gpui::Div> {
         let menu_open = self.show_projects_menu;
         let collapsed = self.state.is_section_collapsed("projects");
-        let chevron = self.render_fold_chevron("sec:projects", "sec-chevron-projects", collapsed, t);
+        let chevron =
+            self.render_fold_chevron("sec:projects", "sec-chevron-projects", collapsed, t);
         div()
             .id("projects-header-group")
             .hover_probe("projects-header")
@@ -647,24 +635,30 @@ impl KeelWindow {
                 this.toggle_section_fold("projects", cx);
             }))
             .child(section_title("Projects", chevron, t))
-            .child(reveal_on_hover("projects-overflow-reveal", "projects-header", if menu_open { 1. } else { 0. }, 1.,
-                        div()
-                            .relative()
-                            .child(
-                                header_button("projects-overflow-btn".into(), Icon::Ellipsis, t)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        if this.menu_just_dismissed("projects-overflow-menu") {
-                                            return;
-                                        }
-                                        this.show_projects_menu = !this.show_projects_menu;
-                                        cx.notify();
-                                    })),
-                            )
-                            .children(
-                                self.menu_phase("projects-overflow-menu", self.show_projects_menu, cx)
-                                    .map(|leaving| self.render_projects_menu(leaving, t, cx)),
-                            )))
+            .child(reveal_on_hover(
+                "projects-overflow-reveal",
+                "projects-header",
+                if menu_open { 1. } else { 0. },
+                1.,
+                div()
+                    .relative()
+                    .child(
+                        header_button("projects-overflow-btn".into(), Icon::Ellipsis, t).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                if this.menu_just_dismissed("projects-overflow-menu") {
+                                    return;
+                                }
+                                this.show_projects_menu = !this.show_projects_menu;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .children(
+                        self.menu_phase("projects-overflow-menu", self.show_projects_menu, cx)
+                            .map(|leaving| self.render_projects_menu(leaving, t, cx)),
+                    ),
+            ))
     }
 
     fn render_projects_menu(
@@ -753,9 +747,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .when(!focused, |d| {
-                        d.child(section_title("Spaces", chevron, t))
-                    })
+                    .when(!focused, |d| d.child(section_title("Spaces", chevron, t)))
                     .when(focused, |d| {
                         d.child(
                             div()
@@ -782,12 +774,20 @@ impl KeelWindow {
                                 })),
                         )
                     })
-                    .child(reveal_on_hover("spaces-overflow-reveal", "spaces-header", if self.state.show_overflow_menu { 1. } else { 0. }, 1.,
+                    .child(reveal_on_hover(
+                        "spaces-overflow-reveal",
+                        "spaces-header",
+                        if self.state.show_overflow_menu {
+                            1.
+                        } else {
+                            0.
+                        },
+                        1.,
                         div()
                             .relative()
                             .child(
-                                header_button("overflow-btn".into(), Icon::Ellipsis, t)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                header_button("overflow-btn".into(), Icon::Ellipsis, t).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
                                         cx.stop_propagation();
                                         if this.menu_just_dismissed("overflow-menu") {
                                             return;
@@ -796,12 +796,14 @@ impl KeelWindow {
                                             !this.state.show_overflow_menu;
                                         this.state.space_menu = None;
                                         cx.notify();
-                                    })),
+                                    }),
+                                ),
                             )
                             .children(
                                 self.menu_phase("overflow-menu", self.state.show_overflow_menu, cx)
                                     .map(|leaving| self.render_overflow_menu(leaving, t, cx)),
-                            ))),
+                            ),
+                    )),
             )
     }
 
@@ -828,24 +830,33 @@ impl KeelWindow {
                     this.new_chat_in_space(new_id.clone(), cx);
                 }))
                 .into_any_element(),
-            menu_action("space-focus", if focused { Icon::EyeOff.el(zpx(14.)) } else { Icon::Eye.el(zpx(14.)) }, false, t)
-                .child(if focused {
-                    "Show all spaces"
+            menu_action(
+                "space-focus",
+                if focused {
+                    Icon::EyeOff.el(zpx(14.))
                 } else {
-                    "Show only this space"
-                })
-                .when(!focused, |d| d.child(menu_hint("⌥-click", t)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.state.space_menu = None;
-                    this.state.new_chat_no_project = false;
-                    this.state.space_filter = if focused {
-                        None
-                    } else {
-                        Some(focus_id.clone())
-                    };
-                    cx.notify();
-                }))
-                .into_any_element(),
+                    Icon::Eye.el(zpx(14.))
+                },
+                false,
+                t,
+            )
+            .child(if focused {
+                "Show all spaces"
+            } else {
+                "Show only this space"
+            })
+            .when(!focused, |d| d.child(menu_hint("⌥-click", t)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.state.space_menu = None;
+                this.state.new_chat_no_project = false;
+                this.state.space_filter = if focused {
+                    None
+                } else {
+                    Some(focus_id.clone())
+                };
+                cx.notify();
+            }))
+            .into_any_element(),
             menu_separator(t).into_any_element(),
             menu_action("rename-space-action", Icon::FilePen.el(zpx(14.)), false, t)
                 .child("Rename")
@@ -1206,7 +1217,9 @@ impl KeelWindow {
                         SidebarItem::NoProjects,
                     ));
                 } else {
-                    for (p_ix, project) in self.projects.store.projects.clone().into_iter().enumerate() {
+                    for (p_ix, project) in
+                        self.projects.store.projects.clone().into_iter().enumerate()
+                    {
                         let p_id = project.id.clone();
                         let open = self.projects.unfolded.contains(&p_id);
                         let first = p_ix == 0;
@@ -1367,9 +1380,7 @@ impl KeelWindow {
                     SidebarItem::ProjectHeader(project, open, first) => {
                         self.render_project_header(project, open, first, t, cx)
                     }
-                    SidebarItem::SpacesHeader(gap) => {
-                        self.render_sidebar_header(gap, t, cx)
-                    }
+                    SidebarItem::SpacesHeader(gap) => self.render_sidebar_header(gap, t, cx),
                     SidebarItem::Header(section, gap) => {
                         self.render_space_header(section, gap, t, cx)
                     }
@@ -1393,10 +1404,11 @@ impl KeelWindow {
                         }
                     }
                     SidebarItem::NoSpaces => {
-                        empty_row("spaces-empty-row".into(), "No spaces", false, true, t)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        empty_row("spaces-empty-row".into(), "No spaces", false, true, t).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.pick_folder_for_new_chat(cx);
-                            }))
+                            }),
+                        )
                     }
                     SidebarItem::Row(chat, status, nested) => {
                         let ix = row_ix;
@@ -1486,10 +1498,9 @@ impl KeelWindow {
             })
     }
 
-    /// A space's header: chevron, name, and, folded, its chat count. The
-    /// urgent mark sits left of the count only when that row is not already
-    /// listed. Click folds; ⌥-click shows only this space. `+` and `⋯`
-    /// appear on hover.
+    /// A space's header: chevron, name, and an urgent mark when folded and
+    /// the marked row is not already listed. Click folds; ⌥-click shows only
+    /// this space. `+` and `⋯` appear on hover.
     fn render_space_header(
         &mut self,
         section: SpaceSection,
@@ -1502,7 +1513,6 @@ impl KeelWindow {
         let SpaceSection {
             space_id,
             name,
-            total,
             urgent,
             collapsed,
             loose,
@@ -1542,12 +1552,8 @@ impl KeelWindow {
 
         let group = format!("space-h-{space_id}");
         let menu_open = self.state.space_menu.as_deref() == Some(&space_id);
-        let chevron = self.render_fold_chevron(
-            &space_id,
-            &format!("chevron-{space_id}"),
-            collapsed,
-            t,
-        );
+        let chevron =
+            self.render_fold_chevron(&space_id, &format!("chevron-{space_id}"), collapsed, t);
         let (toggle_id, new_id, menu_id) = (space_id.clone(), space_id.clone(), space_id.clone());
         div()
             .id(ElementId::Name(format!("space-header-{space_id}").into()))
@@ -1565,7 +1571,9 @@ impl KeelWindow {
                     .items_center()
                     .gap(zpx(8.))
                     .rounded(zpx(8.))
-                    .when(!focused, |d| d.cursor_pointer().hover_fade(c(t.hover), None))
+                    .when(!focused, |d| {
+                        d.cursor_pointer().hover_fade(c(t.hover), None)
+                    })
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if this.state.space_filter.is_some() {
                             return;
@@ -1605,13 +1613,14 @@ impl KeelWindow {
                             .group_hover(group.clone(), |s| s.text_color(c(t.text)))
                             .child(name),
                     )
-                    .when(collapsed, |d| {
-                        d.when(show_mark, |d| {
-                            d.children(status_dot(urgent, &format!("space-{space_id}"), t, reduced))
-                        })
-                        .when(total > 0, |d| d.child(section_count_pill(total, t)))
+                    .when(collapsed && show_mark, |d| {
+                        d.children(status_dot(urgent, &format!("space-{space_id}"), t, reduced))
                     })
-                    .child(reveal_on_hover("space-new-reveal", group, if menu_open { 1. } else { 0. }, 1.,
+                    .child(reveal_on_hover(
+                        "space-new-reveal",
+                        group,
+                        if menu_open { 1. } else { 0. },
+                        1.,
                         div()
                             .relative()
                             .flex()
@@ -1644,7 +1653,8 @@ impl KeelWindow {
                                     .map(|leaving| {
                                         self.render_space_menu(space_id.clone(), leaving, t, cx)
                                     }),
-                            ))),
+                            ),
+                    )),
             )
     }
 
@@ -1829,118 +1839,128 @@ impl KeelWindow {
                                     self.reduced(),
                                 ))
                             })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(zpx(13.5))
-                            .line_height(zpx(18.))
-                            .font_weight(if active {
-                                gpui::FontWeight::MEDIUM
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(c(if active { t.text } else { t.text_muted }))
-                            .child(title),
-                    )
-                    .children(self.unread_mark(&chat.id, t))
-                    .child(reveal_on_hover("archive-reveal", group.clone(), 0., 1.,
-                        div()
-                            .id(ElementId::Name(format!("archive-btn-{}", chat.id).into()))
-                            .size(zpx(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(RADIUS_SM)
-                            .text_color(c(t.text_faint))
-                            .hover(|s| s.text_color(c(t.text)))
-                            .hover_fade(c(t.hover), None)
-                            .child(Icon::Archive.el(zpx(12.)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                // Don't let the row's click reopen the tab.
-                                cx.stop_propagation();
-                                this.chat_summary_press(&archive_id, cx);
-                                this.archive_chat(archive_id.clone(), cx);
-                            }))))
-                    .child(reveal_on_hover("delete-reveal", group, 0., 1.,
-                        div()
-                            .id(ElementId::Name(format!("delete-btn-{}", chat.id).into()))
-                            .size(zpx(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(RADIUS_SM)
-                            .text_color(c(t.text_faint))
-                            .hover(|s| s.text_color(c(t.danger)))
-                            .hover_fade(c(t.hover), None)
-                            .child(Icon::Trash.el(zpx(12.)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.chat_summary_press(&delete_id, cx);
-                                this.ask_delete_chats(vec![delete_id.clone()], cx);
-                            })))),
-            )
-            .child(
-                div()
-                    // Fixed, so the row pitch holds with an empty line.
-                    .h(zpx(15.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_size(zpx(11.5))
-                    .line_height(zpx(15.))
-                    .text_color(c(t.text_faint))
-                    .children(model.map(|(provider, name)| {
-                        div()
-                            .flex_initial()
-                            .min_w_0()
-                            .when(has_git, |d| d.max_w(zpx(140.)))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .when_some(provider, |d, p| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .whitespace_nowrap()
-                                        .text_color(c(t.text_faint).opacity(0.85))
-                                        .child(p),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .px(zpx(3.))
-                                        .text_color(c(t.text_faint).opacity(0.6))
-                                        .child("/"),
-                                )
-                            })
                             .child(
                                 div()
-                                    .flex_initial()
+                                    .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(name),
+                                    .text_size(zpx(13.5))
+                                    .line_height(zpx(18.))
+                                    .font_weight(if active {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(c(if active { t.text } else { t.text_muted }))
+                                    .child(title),
                             )
-                    }))
-                    // The space is the section header now; the branch gets the room.
-                    .children(git.map(|git| {
+                            .children(self.unread_mark(&chat.id, t))
+                            .child(reveal_on_hover(
+                                "archive-reveal",
+                                group.clone(),
+                                0.,
+                                1.,
+                                div()
+                                    .id(ElementId::Name(format!("archive-btn-{}", chat.id).into()))
+                                    .size(zpx(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(RADIUS_SM)
+                                    .text_color(c(t.text_faint))
+                                    .hover(|s| s.text_color(c(t.text)))
+                                    .hover_fade(c(t.hover), None)
+                                    .child(Icon::Archive.el(zpx(12.)))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        // Don't let the row's click reopen the tab.
+                                        cx.stop_propagation();
+                                        this.chat_summary_press(&archive_id, cx);
+                                        this.archive_chat(archive_id.clone(), cx);
+                                    })),
+                            ))
+                            .child(reveal_on_hover(
+                                "delete-reveal",
+                                group,
+                                0.,
+                                1.,
+                                div()
+                                    .id(ElementId::Name(format!("delete-btn-{}", chat.id).into()))
+                                    .size(zpx(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(RADIUS_SM)
+                                    .text_color(c(t.text_faint))
+                                    .hover(|s| s.text_color(c(t.danger)))
+                                    .hover_fade(c(t.hover), None)
+                                    .child(Icon::Trash.el(zpx(12.)))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.chat_summary_press(&delete_id, cx);
+                                        this.ask_delete_chats(vec![delete_id.clone()], cx);
+                                    })),
+                            )),
+                    )
+                    .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_family(crate::style::MONO)
-                            .child(git)
-                    })),
-                ),
+                            // Fixed, so the row pitch holds with an empty line.
+                            .h(zpx(15.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_size(zpx(11.5))
+                            .line_height(zpx(15.))
+                            .text_color(c(t.text_faint))
+                            .children(model.map(|(provider, name)| {
+                                div()
+                                    .flex_initial()
+                                    .min_w_0()
+                                    .when(has_git, |d| d.max_w(zpx(140.)))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .when_some(provider, |d, p| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .text_color(c(t.text_faint).opacity(0.85))
+                                                .child(p),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(zpx(3.))
+                                                .text_color(c(t.text_faint).opacity(0.6))
+                                                .child("/"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_initial()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(name),
+                                    )
+                            }))
+                            // The space is the section header now; the branch gets the room.
+                            .children(git.map(|git| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family(crate::style::MONO)
+                                    .child(git)
+                            })),
+                    ),
             )
             .children(status_dot(status, &chat.id, t, self.reduced()))
     }
@@ -2154,8 +2174,10 @@ pub(super) fn header_shows_status(
     shown: impl IntoIterator<Item = keel_proto::DisplayStatus>,
 ) -> bool {
     use keel_proto::DisplayStatus;
-    matches!(urgent, DisplayStatus::Running | DisplayStatus::AwaitingInput)
-        && !shown.into_iter().any(|status| status == urgent)
+    matches!(
+        urgent,
+        DisplayStatus::Running | DisplayStatus::AwaitingInput
+    ) && !shown.into_iter().any(|status| status == urgent)
 }
 
 pub(super) fn text_button(

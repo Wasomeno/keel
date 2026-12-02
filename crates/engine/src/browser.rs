@@ -510,6 +510,25 @@ impl BrowserHost {
         });
     }
 
+    /// The engine is shutting down: fail any pending browser requests and cancel
+    /// UI work across every chat.
+    pub fn cancel_all(&self) {
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.inner
+            .roots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.push(SubscribeEvent::BrowserCancel {
+            request_id: String::new(),
+            chat: String::new(),
+        });
+    }
+
     /// Send an event to the UI; false when none is subscribed.
     fn push(&self, event: SubscribeEvent) -> bool {
         let client = self.inner.client.lock().unwrap_or_else(|p| p.into_inner());

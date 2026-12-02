@@ -19,6 +19,7 @@ mod journal;
 mod limits;
 mod push;
 pub mod repo;
+mod sidechat;
 pub mod terminal;
 pub mod workspace;
 
@@ -29,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -121,6 +122,7 @@ struct Inner {
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<RunEvent>>>,
     shutdown: watch::Sender<bool>,
     shutdown_rx: Mutex<Option<watch::Receiver<bool>>>,
+    shutdown_once: Once,
     repo_watcher: Mutex<Option<repo::RepoWatcher>>,
     /// `list_models` results per harness name, for the process lifetime.
     models: Mutex<HashMap<String, Value>>,
@@ -184,6 +186,7 @@ struct Live {
     carry: Vec<keel_doc::CommandView>,
     /// Questions shown and not yet settled; each leaves a receipt when it is.
     asked: Vec<keel_proto::UserInputQuestion>,
+    asked_id: Option<String>,
 }
 
 struct Fold {
@@ -204,6 +207,7 @@ struct Sub {
     chat: Option<String>,
     /// What this subscriber last received per message id (see [`push`]).
     pushed: std::cell::RefCell<HashMap<String, push::Pushed>>,
+    queued_sends: std::cell::RefCell<keel_proto::rpc::QueuedSends>,
 }
 
 struct Start {
@@ -305,6 +309,7 @@ impl Engine {
                 events_rx: Mutex::new(Some(events_rx)),
                 shutdown,
                 shutdown_rx: Mutex::new(Some(shutdown_rx)),
+                shutdown_once: Once::new(),
                 repo_watcher: Mutex::new(None),
                 models: Mutex::new(HashMap::new()),
                 sign_ins: Arc::default(),
@@ -335,12 +340,65 @@ impl Engine {
         ids
     }
 
-    /// Writes every document now. Called on shutdown: background tasks hold
-    /// engine clones, so `Inner` is not dropped at exit.
+    /// Writes every document now.
     pub fn flush(&self) {
         let now = self.now();
         let mut state = self.lock();
         let _ = save(&mut state, now, false, self.inner.compaction_bytes);
+    }
+
+    /// Cleanly stops every live run, harness session, child process, terminal,
+    /// watcher, and socket, then flushes persisted state. Safe to call more
+    /// than once: concurrent callers wait until shutdown completes.
+    pub fn shutdown(&self) {
+        self.inner.shutdown_once.call_once(|| {
+            let now = self.now();
+            let _ = self.inner.shutdown.send(true);
+            {
+                let mut state = self.lock();
+                let live_chats: Vec<String> = state.live.keys().cloned().collect();
+                for chat_id in live_chats {
+                    if let Some(run) = state.live.get_mut(&chat_id)
+                        && !run.interrupt_sent
+                    {
+                        let _ = run.control.send(ControlMsg::Interrupt);
+                        run.interrupt_sent = true;
+                        run.interrupt_at = Some(now);
+                    }
+                    self.inner.browser.cancel_chat(&chat_id);
+                    self.end_questions(&mut state, &chat_id, keel_proto::Decision::Stopped, now);
+                    self.finish_run_cleanup(
+                        &mut state,
+                        &chat_id,
+                        now,
+                        TurnStatus::Interrupted {},
+                        TurnStatus::Interrupted {},
+                        ChatStatus::Idle,
+                        false,
+                    );
+                }
+                push_shutdown_subs(&state);
+                let _ = save(&mut state, now, true, self.inner.compaction_bytes);
+            }
+            for harness in &self.inner.harnesses {
+                harness.evict_all();
+            }
+            self.inner.terminals.close_all();
+            self.inner.browser.cancel_all();
+            if let Ok(mut sign_ins) = self.inner.sign_ins.lock() {
+                for (_, (_, abort)) in sign_ins.drain() {
+                    if let Some(handle) = abort {
+                        handle.abort();
+                    }
+                }
+            }
+            if let Ok(mut watcher) = self.inner.repo_watcher.lock() {
+                *watcher = None;
+            }
+            let browser_sock = browser::BrowserHost::path(&compute_data_dir(&self.inner.profile));
+            let _ = std::fs::remove_file(browser_sock);
+            tracing::info!(target: "keel_engine", scope = %self.inner.scope, "shutdown");
+        });
     }
 
     /// The chat's session document. A chat known only from the registry (no
@@ -395,7 +453,10 @@ impl Engine {
         if self.ensure_session(chat_id).is_none() {
             return Err(EngineError::UnknownChat);
         }
-        if matches!(&command, UserCommand::Send { .. } | UserCommand::Steer { .. }) {
+        if matches!(
+            &command,
+            UserCommand::Send { .. } | UserCommand::Steer { .. }
+        ) {
             self.lock().auto_bot_hops.remove(chat_id);
         }
         let now = self.now();
@@ -691,6 +752,7 @@ impl Engine {
         };
         let row = ChatRow {
             id: chat_id.clone(),
+            sidechat_source: None,
             device_id: device_id.clone(),
             title: title.to_string(),
             archived: false,
@@ -1111,7 +1173,8 @@ impl Engine {
                 .collect();
             if !gone.is_empty() {
                 let removals = self.worktree_removals(&state, |chat| gone.contains(&chat.id));
-                let scratch_removals = self.scratch_removals(&state, |chat| gone.contains(&chat.id));
+                let scratch_removals =
+                    self.scratch_removals(&state, |chat| gone.contains(&chat.id));
                 if state.store.registry().delete_chats(&gone).is_ok() {
                     tracing::info!(target: "keel_engine", count = gone.len(), "dropped chats of removed harnesses");
                     state.dirty = true;
@@ -1465,12 +1528,13 @@ impl Engine {
             } => {
                 let message_id = self.assistant_message(state, chat_id, now);
                 if let Some(doc) = state.store.session(chat_id) {
-                    let mut row = tool_in_message(doc, &message_id, &tool_id).unwrap_or_else(|| {
-                        keel_doc::ToolRow {
-                            tool_id: tool_id.clone(),
-                            ..Default::default()
-                        }
-                    });
+                    let mut row =
+                        tool_in_message(doc, &message_id, &tool_id).unwrap_or_else(|| {
+                            keel_doc::ToolRow {
+                                tool_id: tool_id.clone(),
+                                ..Default::default()
+                            }
+                        });
                     row.tool_id = tool_id;
                     row.name = name;
                     row.state = "running".to_string();
@@ -1491,24 +1555,21 @@ impl Engine {
                 self.push_message(state, chat_id, &message_id);
                 Vec::new()
             }
-            AgentEvent::ToolLabel {
-                tool_id,
-                label,
-                ..
-            } => {
+            AgentEvent::ToolLabel { tool_id, label, .. } => {
                 if label.is_empty() {
                     return Vec::new();
                 }
                 let message_id = self.assistant_message(state, chat_id, now);
                 let updated = state.store.session(chat_id).and_then(|doc| {
-                    let mut row = tool_in_message(doc, &message_id, &tool_id).unwrap_or_else(|| {
-                        keel_doc::ToolRow {
-                            tool_id: tool_id.clone(),
-                            state: "running".to_string(),
-                            started_ms: Some(now),
-                            ..Default::default()
-                        }
-                    });
+                    let mut row =
+                        tool_in_message(doc, &message_id, &tool_id).unwrap_or_else(|| {
+                            keel_doc::ToolRow {
+                                tool_id: tool_id.clone(),
+                                state: "running".to_string(),
+                                started_ms: Some(now),
+                                ..Default::default()
+                            }
+                        });
                     if row.label == label {
                         return None;
                     }
@@ -1647,8 +1708,9 @@ impl Engine {
                 self.push_message(state, chat_id, &message_id);
                 Vec::new()
             }
-            AgentEvent::Question { questions, .. } => {
+            AgentEvent::Question { id, questions, .. } => {
                 if let Some(live) = state.live.get_mut(chat_id) {
+                    live.asked_id = Some(id);
                     for question in questions {
                         live.asked.retain(|q| q.id != question.id);
                         live.asked.push(question);
@@ -1922,23 +1984,14 @@ impl Engine {
                 } else {
                     row.name.clone()
                 };
-                if let Some(mut record) = doc
-                    .view()
-                    .subagents
-                    .into_iter()
-                    .find(|s| s.id == sub)
-                {
+                if let Some(mut record) = doc.view().subagents.into_iter().find(|s| s.id == sub) {
                     record.active_tool = active_hint;
                     let _ = doc.upsert_subagent(&record);
                 }
                 state.dirty = true;
                 self.push_subagent(state, chat_id, sub);
             }
-            AgentEvent::ToolLabel {
-                tool_id,
-                label,
-                ..
-            } => {
+            AgentEvent::ToolLabel { tool_id, label, .. } => {
                 if label.is_empty() {
                     return Vec::new();
                 }
@@ -1975,12 +2028,7 @@ impl Engine {
                 } else {
                     row.name.clone()
                 };
-                if let Some(mut record) = doc
-                    .view()
-                    .subagents
-                    .into_iter()
-                    .find(|s| s.id == sub)
-                {
+                if let Some(mut record) = doc.view().subagents.into_iter().find(|s| s.id == sub) {
                     record.active_tool = active_hint;
                     let _ = doc.upsert_subagent(&record);
                 }
@@ -2073,12 +2121,7 @@ impl Engine {
                         })
                     })
                     .unwrap_or_default();
-                if let Some(mut record) = doc
-                    .view()
-                    .subagents
-                    .into_iter()
-                    .find(|s| s.id == sub)
-                {
+                if let Some(mut record) = doc.view().subagents.into_iter().find(|s| s.id == sub) {
                     record.active_tool = next_active;
                     let _ = doc.upsert_subagent(&record);
                 }
@@ -2235,14 +2278,10 @@ impl Engine {
         let mut starts = self.after_run(state, chat_id, carry, now);
         // If the human queued nothing, a completed reply that names a bot
         // hands the next turn to it. The hop cap bounds bot-to-bot chains.
-        if completed && starts.is_empty()
-            && let Some(start) = self.auto_bot_start(
-                state,
-                chat_id,
-                from_bot.as_deref(),
-                &turn_messages,
-                now,
-            )
+        if completed
+            && starts.is_empty()
+            && let Some(start) =
+                self.auto_bot_start(state, chat_id, from_bot.as_deref(), &turn_messages, now)
         {
             starts.push(start);
         }
@@ -2396,6 +2435,30 @@ impl Engine {
         now: i64,
         reason: &str,
     ) -> Vec<keel_doc::CommandView> {
+        self.finish_run_cleanup(
+            state,
+            chat_id,
+            now,
+            TurnStatus::Aborted {},
+            TurnStatus::Errored {
+                message: reason.to_string(),
+            },
+            ChatStatus::Aborted,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_run_cleanup(
+        &self,
+        state: &mut State,
+        chat_id: &str,
+        now: i64,
+        journal_status: TurnStatus,
+        live_status: TurnStatus,
+        chat_status: ChatStatus,
+        flush_now: bool,
+    ) -> Vec<keel_doc::CommandView> {
         self.flush_folds(state, chat_id, now, true);
         let messages = state
             .live
@@ -2403,10 +2466,25 @@ impl Engine {
             .map(|live| live.turn_messages.clone())
             .unwrap_or_default();
         self.cancel_open_tools(state, chat_id, &messages, now);
+        let open_subs: Vec<String> = state
+            .store
+            .session(chat_id)
+            .map(|doc| {
+                doc.view()
+                    .subagents
+                    .into_iter()
+                    .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
+                    .map(|sub| sub.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for sub_id in open_subs {
+            self.end_subagent(state, chat_id, &sub_id, &journal_status, now);
+        }
         let mut carry = Vec::new();
         if let Some(mut live) = state.live.remove(chat_id) {
             let event = AgentEvent::Done {
-                status: TurnStatus::Aborted {},
+                status: journal_status,
             };
             let _ = live.journal.append_event(now, &event);
             // Viewers learn the turn ended and why.
@@ -2414,9 +2492,7 @@ impl Engine {
                 state,
                 chat_id,
                 &AgentEvent::Done {
-                    status: TurnStatus::Errored {
-                        message: reason.to_string(),
-                    },
+                    status: live_status,
                 },
             );
             if let Some(task) = live.task.take() {
@@ -2424,8 +2500,10 @@ impl Engine {
             }
             carry = std::mem::take(&mut live.carry);
         }
-        self.set_status(state, chat_id, ChatStatus::Aborted);
-        let _ = save(state, now, true, self.inner.compaction_bytes);
+        self.set_status(state, chat_id, chat_status);
+        if flush_now {
+            let _ = save(state, now, true, self.inner.compaction_bytes);
+        }
         tracing::info!(target: "keel_engine", chat_id, "run end");
         carry
     }
@@ -2450,12 +2528,8 @@ impl Engine {
             {
                 false
             } else {
-                let _ = doc.append_message_attributed(
-                    message_id,
-                    "assistant",
-                    bot_id.as_deref(),
-                    now,
-                );
+                let _ =
+                    doc.append_message_attributed(message_id, "assistant", bot_id.as_deref(), now);
                 true
             }
         };
@@ -2513,7 +2587,10 @@ impl Engine {
         let asked = state
             .live
             .get_mut(chat_id)
-            .map(|live| std::mem::take(&mut live.asked))
+            .map(|live| {
+                live.asked_id = None;
+                std::mem::take(&mut live.asked)
+            })
             .unwrap_or_default();
         let receipts = asked
             .iter()
@@ -2710,6 +2787,7 @@ impl Engine {
                 .append_command(&self.inner.device_id, &self.inner.device_id, &command, now)
                 .map_err(map_doc)?;
             save(state, now, false, self.inner.compaction_bytes)?;
+            self.push_queued_sends(state, chat_id);
             return Ok(Queued {
                 status: QueueStatus::Queued,
                 starts: Vec::new(),
@@ -2791,7 +2869,12 @@ impl Engine {
                 "steer" if live => {
                     // Rule 2: the processed mark is committed before execution.
                     self.mark_committed(state, chat_id, command_id, Outcome::Processed, now);
-                    let steer_text = self.resolve_project_mentions(chat_id, &command.text);
+                    let inherited = state
+                        .store
+                        .session(chat_id)
+                        .and_then(|doc| doc.view().meta.sidechat_project);
+                    let steer_text =
+                        self.resolve_project_mentions(chat_id, &command.text, inherited.as_ref());
                     let steer_text = if let Some(agent) = keel_harness::pi_agent_dir() {
                         let cwd = state.store.session(chat_id).map(|d| d.view().meta.cwd);
                         let cwd = cwd.as_deref().map(Path::new);
@@ -2801,9 +2884,7 @@ impl Engine {
                     };
                     let sent = state.live.get(chat_id).is_some_and(|run| {
                         run.control
-                            .send(ControlMsg::Steer {
-                                text: steer_text,
-                            })
+                            .send(ControlMsg::Steer { text: steer_text })
                             .is_ok()
                     });
                     if !sent && let Some(run) = state.live.get_mut(chat_id) {
@@ -2844,6 +2925,9 @@ impl Engine {
                                 ));
                             }
                         }
+                        if run.asked.is_empty() {
+                            run.asked_id = None;
+                        }
                         let _ = run.control.send(ControlMsg::Answer { answers });
                     }
                     self.write_receipts(state, chat_id, receipts, now);
@@ -2882,6 +2966,7 @@ impl Engine {
             }
         }
         let _ = save(state, now, false, self.inner.compaction_bytes);
+        self.push_queued_sends(state, chat_id);
         Queued { status, starts }
     }
 
@@ -2964,6 +3049,9 @@ impl Engine {
             }
             (meta, harness_id)
         };
+        // Publish the send at the turn boundary. The UI hides control messages
+        // but uses plan approval controls to restore the corresponding card.
+        self.push_message(state, chat_id, &command.message_id);
         if let Some(error) = bot_error {
             // The user's message stays visible; an error row says why no bot
             // answered, instead of the send failing silently.
@@ -3036,6 +3124,7 @@ impl Engine {
                 turn_messages: Vec::new(),
                 carry: Vec::new(),
                 asked: Vec::new(),
+                asked_id: None,
             },
         );
         if dm_bot.is_none()
@@ -3081,7 +3170,7 @@ impl Engine {
         let project = if is_scratch {
             None
         } else {
-            self.project_roots(chat_id, &meta.cwd)
+            self.project_roots(chat_id, &meta.cwd, meta.sidechat_project.as_ref())
         };
         if let Some(p) = &project {
             let roots: Vec<String> = p
@@ -3094,7 +3183,7 @@ impl Engine {
         let initial_text = match &project {
             Some(_) => keel_proto::projects::resolve_mentions(
                 &command.text,
-                &self.project_mention_roots(chat_id, &meta.cwd),
+                &self.project_mention_roots(chat_id, &meta.cwd, meta.sidechat_project.as_ref()),
             ),
             None => command.text.clone(),
         };
@@ -3258,6 +3347,8 @@ impl Engine {
                 resume,
                 initial_text,
                 chat_context,
+                sidechat_context: (!meta.sidechat_context.is_empty())
+                    .then_some(meta.sidechat_context),
                 available_bots,
                 // Only images stored on this device; a send from elsewhere whose
                 // bytes never arrived runs without them.
@@ -3337,8 +3428,13 @@ impl Engine {
 
     /// The chat's project folders in scope, primary first and standing at
     /// `cwd` (its checkout). `None` outside a project.
-    fn project_roots(&self, chat_id: &str, cwd: &str) -> Option<keel_harness::ProjectRoots> {
-        let projects = self.projects();
+    fn project_roots(
+        &self,
+        chat_id: &str,
+        cwd: &str,
+        inherited: Option<&keel_proto::projects::ChatScope>,
+    ) -> Option<keel_harness::ProjectRoots> {
+        let projects = self.projects_with_scope(chat_id, inherited);
         let (project, folders) = projects.for_chat(chat_id)?;
         let mut roots: Vec<(String, String)> = folders
             .iter()
@@ -3356,17 +3452,30 @@ impl Engine {
     }
 
     /// `@alias/...` in a steer, spelled out like the send's.
-    fn resolve_project_mentions(&self, chat_id: &str, text: &str) -> String {
+    fn resolve_project_mentions(
+        &self,
+        chat_id: &str,
+        text: &str,
+        inherited: Option<&keel_proto::projects::ChatScope>,
+    ) -> String {
         if !text.contains('@') {
             return text.to_string();
         }
-        keel_proto::projects::resolve_mentions(text, &self.project_mention_roots(chat_id, ""))
+        keel_proto::projects::resolve_mentions(
+            text,
+            &self.project_mention_roots(chat_id, "", inherited),
+        )
     }
 
     /// Every folder of the chat's project, scope or not (`@` reaches them
     /// all), the primary standing at `cwd` when given.
-    fn project_mention_roots(&self, chat_id: &str, cwd: &str) -> Vec<(String, String)> {
-        let projects = self.projects();
+    fn project_mention_roots(
+        &self,
+        chat_id: &str,
+        cwd: &str,
+        inherited: Option<&keel_proto::projects::ChatScope>,
+    ) -> Vec<(String, String)> {
+        let projects = self.projects_with_scope(chat_id, inherited);
         let Some((project, _)) = projects.for_chat(chat_id) else {
             return Vec::new();
         };
@@ -3385,6 +3494,18 @@ impl Engine {
                 )
             })
             .collect()
+    }
+
+    fn projects_with_scope(
+        &self,
+        chat_id: &str,
+        inherited: Option<&keel_proto::projects::ChatScope>,
+    ) -> keel_proto::projects::Projects {
+        let mut projects = self.projects();
+        if let Some(scope) = inherited {
+            projects.chats.insert(chat_id.to_string(), scope.clone());
+        }
+        projects
     }
 
     fn store_native(&self, chat_id: &str, native_id: &str, file: Option<&str>) {
@@ -3706,6 +3827,56 @@ impl Engine {
         }
     }
 
+    fn push_queued_sends(&self, state: &State, chat_id: &str) {
+        let mut subs = state
+            .subs
+            .iter()
+            .filter(|sub| sub.chat.as_deref() == Some(chat_id))
+            .peekable();
+        if subs.peek().is_none() {
+            return;
+        }
+        let Some(doc) = state.store.session(chat_id) else {
+            return;
+        };
+        let mut queue = keel_proto::rpc::QueuedSends::default();
+        for command in doc.view().commands {
+            if command.kind != "send" || !command.shown || command.outcome.is_some() {
+                continue;
+            }
+            queue.count += 1;
+            if queue.previews.len() < 8 {
+                let mut preview = clip(command.text.trim().lines().next().unwrap_or_default());
+                if !command.attachments.is_empty() {
+                    if !preview.is_empty() {
+                        preview.push_str(" · ");
+                    }
+                    let n = command.attachments.len();
+                    preview.push_str(&format!("{n} image{}", if n == 1 { "" } else { "s" }));
+                }
+                queue.previews.push(preview);
+            }
+        }
+        for sub in subs {
+            let mut previous = sub.queued_sends.borrow_mut();
+            if *previous == queue {
+                continue;
+            }
+            let item = RpcStreamItem {
+                stream: sub.stream.clone(),
+                event: SubscribeEvent::MirrorDiff {
+                    doc: DocKind::Session,
+                    path: "queued_sends".into(),
+                    view: serde_json::to_value(&queue).unwrap_or_default(),
+                },
+            };
+            if let Ok(json) = serde_json::to_string(&item) {
+                sub.outbound.push(&json);
+                *previous = queue.clone();
+            }
+        }
+    }
+
     fn push_message(&self, state: &State, chat_id: &str, message_id: &str) {
         let Some(doc) = state.store.session(chat_id) else {
             return;
@@ -3852,7 +4023,14 @@ impl Engine {
             return failure(id, RpcErrorCode::BadParams, "bad params");
         };
         match self.create_chat_impl(&params) {
-            Ok((chat_id, space_id, cwd)) => success(id, CreateResult { chat_id, space_id, cwd }),
+            Ok((chat_id, space_id, cwd)) => success(
+                id,
+                CreateResult {
+                    chat_id,
+                    space_id,
+                    cwd,
+                },
+            ),
             Err(err) => engine_failure(id, err),
         }
     }
@@ -4020,10 +4198,18 @@ impl Engine {
 
     /// Store or update a provider's API key on Keel's harness and drop cached models.
     fn rpc_set_provider_api_key(&self, id: &str, params: &Value) -> String {
-        let Some(provider) = params["provider"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(provider) = params["provider"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return failure(id, RpcErrorCode::BadParams, "provider is required");
         };
-        let Some(api_key) = params["api_key"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(api_key) = params["api_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return failure(id, RpcErrorCode::BadParams, "API key is required");
         };
         let Some(harness) = self
@@ -4033,7 +4219,11 @@ impl Engine {
             .find(|h| h.id() == HarnessId::Keel)
             .cloned()
         else {
-            return failure(id, RpcErrorCode::BadParams, "Keel's harness is not available");
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
         };
         let provider = provider.to_string();
         let api_key = api_key.to_string();
@@ -4057,7 +4247,11 @@ impl Engine {
 
     /// Remove a provider's stored credential (subscription or API key) and drop cached models.
     fn rpc_disconnect_provider(&self, id: &str, params: &Value) -> String {
-        let Some(provider) = params["provider"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(provider) = params["provider"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             return failure(id, RpcErrorCode::BadParams, "provider is required");
         };
         if let Some((_, Some(task))) = self
@@ -4076,7 +4270,11 @@ impl Engine {
             .find(|h| h.id() == HarnessId::Keel)
             .cloned()
         else {
-            return failure(id, RpcErrorCode::BadParams, "Keel's harness is not available");
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
         };
         let provider = provider.to_string();
         let result = block_on_timeout(
@@ -4093,7 +4291,11 @@ impl Engine {
                 success(id, serde_json::json!({}))
             }
             Some(Err(err)) => failure(id, RpcErrorCode::Internal, &err.to_string()),
-            None => failure(id, RpcErrorCode::Internal, "disconnecting provider timed out"),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "disconnecting provider timed out",
+            ),
         }
     }
 
@@ -4645,6 +4847,7 @@ impl Engine {
             outbound: outbound.clone(),
             chat: Some(params.chat_id.clone()),
             pushed: Default::default(),
+            queued_sends: Default::default(),
         });
         // Every transport writes the returned `{stream}` reply before it drains
         // `outbound`, so these initial diffs reach the client after the reply.
@@ -4652,6 +4855,7 @@ impl Engine {
         for (index, view) in messages {
             self.push_message_view(&state, &params.chat_id, index, &view);
         }
+        self.push_queued_sends(&state, &params.chat_id);
         let subagent_ids: Vec<String> = state
             .store
             .session(&params.chat_id)
@@ -4665,6 +4869,27 @@ impl Engine {
             .unwrap_or_default();
         for subagent_id in subagent_ids {
             self.push_subagent(&state, &params.chat_id, &subagent_id);
+        }
+        if let Some(live) = state.live.get(&params.chat_id)
+            && !live.asked.is_empty()
+        {
+            let question_id = live
+                .asked_id
+                .clone()
+                .unwrap_or_else(|| live.asked[0].id.clone());
+            let item = RpcStreamItem {
+                stream: stream.clone(),
+                event: SubscribeEvent::Live {
+                    agent_event: AgentEvent::Question {
+                        id: question_id,
+                        questions: live.asked.clone(),
+                        subagent: None,
+                    },
+                },
+            };
+            if let Ok(json) = serde_json::to_string(&item) {
+                outbound.push(&json);
+            }
         }
         success(id, StreamBody { stream })
     }
@@ -4705,6 +4930,7 @@ impl Engine {
             outbound: outbound.clone(),
             chat: None,
             pushed: Default::default(),
+            queued_sends: Default::default(),
         });
         for (space_id, view) in spaces {
             self.push_diff(
@@ -4826,16 +5052,34 @@ impl Engine {
             return failure(id, RpcErrorCode::BadParams, "bad params");
         };
         let mut state = self.lock();
-        let removals = self.worktree_removals(&state, |chat| params.chat_ids.contains(&chat.id));
-        let scratch_removals =
-            self.scratch_removals(&state, |chat| params.chat_ids.contains(&chat.id));
-        if let Err(err) = state.store.registry().delete_chats(&params.chat_ids) {
+        let mut chat_ids = params.chat_ids;
+        let children = state
+            .store
+            .registry()
+            .view()
+            .chats
+            .into_iter()
+            .filter(|chat| {
+                chat.sidechat_source
+                    .as_ref()
+                    .is_some_and(|source| chat_ids.contains(&source.parent_chat_id))
+            })
+            .map(|chat| chat.id)
+            .collect::<Vec<_>>();
+        for child in children {
+            if !chat_ids.contains(&child) {
+                chat_ids.push(child);
+            }
+        }
+        let removals = self.worktree_removals(&state, |chat| chat_ids.contains(&chat.id));
+        let scratch_removals = self.scratch_removals(&state, |chat| chat_ids.contains(&chat.id));
+        if let Err(err) = state.store.registry().delete_chats(&chat_ids) {
             return failure(id, RpcErrorCode::BadParams, &err.to_string());
         }
         state.dirty = true;
         let now = self.now();
         let _ = save(&mut state, now, false, self.inner.compaction_bytes);
-        for chat_id in &params.chat_ids {
+        for chat_id in &chat_ids {
             self.push_diff(
                 &state,
                 None,
@@ -4847,7 +5091,7 @@ impl Engine {
         drop(state);
         remove_worktrees(removals);
         remove_scratch_dirs(scratch_removals);
-        for chat_id in &params.chat_ids {
+        for chat_id in &chat_ids {
             self.evict_chat(chat_id);
         }
         success(id, serde_json::json!({}))
@@ -4865,7 +5109,11 @@ impl Engine {
         let data_dir = compute_data_dir(&self.inner.profile);
         view.chats
             .iter()
-            .filter(|chat| pick(chat) && chat.device_id == self.inner.device_id)
+            .filter(|chat| {
+                pick(chat)
+                    && chat.device_id == self.inner.device_id
+                    && chat.sidechat_source.is_none()
+            })
             .filter_map(|chat| {
                 let space = view.spaces.iter().find(|s| s.id == chat.space_id)?;
                 (space.device_id == self.inner.device_id
@@ -5278,7 +5526,10 @@ impl Engine {
         // `@alias/rest`: a path in any of the chat's project folders (scope
         // or not; `@` reaches them all). The primary stands at the chat's cwd.
         let (cwd, path) = if path.starts_with('@') {
-            let roots = self.project_mention_roots(chat_id, &chat.cwd);
+            let inherited = self
+                .ensure_session(chat_id)
+                .and_then(|doc| doc.view().meta.sidechat_project);
+            let roots = self.project_mention_roots(chat_id, &chat.cwd, inherited.as_ref());
             match keel_proto::projects::split_root(&roots, path) {
                 Some((root, rest)) => (PathBuf::from(root), rest.to_string()),
                 None => {
@@ -5414,7 +5665,10 @@ impl Engine {
 
     fn rpc_memory_prompt(&self, id: &str, params: &Value) -> String {
         match self.memory_cwd(params) {
-            Ok(cwd) => success(id, serde_json::json!({ "text": memory::prompt(&self.memory_home(), cwd.as_deref()) })),
+            Ok(cwd) => success(
+                id,
+                serde_json::json!({ "text": memory::prompt(&self.memory_home(), cwd.as_deref()) }),
+            ),
             Err(msg) => failure(id, RpcErrorCode::BadParams, msg),
         }
     }
@@ -5432,7 +5686,10 @@ impl Engine {
             Ok(scope) => scope,
             Err(err) => return memory_reply(id, Err(err)),
         };
-        let slug = params.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let slug = params
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         memory_reply(id, memory::read(&scope, slug))
     }
 
@@ -5441,16 +5698,33 @@ impl Engine {
             Ok(scope) => scope,
             Err(err) => return memory_reply(id, Err(err)),
         };
-        let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let text = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
         let slug = text("slug");
         let action = match text("action").as_str() {
-            "upsert" => memory::WriteAction::Upsert { kind: text("type"), description: text("description"), body: text("body") },
+            "upsert" => memory::WriteAction::Upsert {
+                kind: text("type"),
+                description: text("description"),
+                body: text("body"),
+            },
             "archive" => memory::WriteAction::Archive,
-            _ => return failure(id, RpcErrorCode::BadParams, "action must be upsert or archive"),
+            _ => {
+                return failure(
+                    id,
+                    RpcErrorCode::BadParams,
+                    "action must be upsert or archive",
+                );
+            }
         };
         memory_reply(
             id,
-            memory::write(&scope, &slug, action).map(|out| serde_json::json!({ "over_cap": out.over_cap, "text": out.text })),
+            memory::write(&scope, &slug, action)
+                .map(|out| serde_json::json!({ "over_cap": out.over_cap, "text": out.text })),
         )
     }
 
@@ -5459,8 +5733,14 @@ impl Engine {
             Ok(scope) => scope,
             Err(err) => return memory_reply(id, Err(err)),
         };
-        let slug = params.get("slug").and_then(Value::as_str).unwrap_or_default();
-        memory_reply(id, memory::delete(&scope, slug).map(|()| serde_json::json!({})))
+        let slug = params
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        memory_reply(
+            id,
+            memory::delete(&scope, slug).map(|()| serde_json::json!({})),
+        )
     }
 
     fn rpc_bots_list(&self, id: &str) -> String {
@@ -5502,10 +5782,7 @@ impl Engine {
             };
             if alive {
                 let bot = store.bots[bot_idx].clone();
-                return success(
-                    id,
-                    serde_json::json!({ "bot": bot, "chat_id": cid }),
-                );
+                return success(id, serde_json::json!({ "bot": bot, "chat_id": cid }));
             }
         }
         if params.reset
@@ -5645,9 +5922,9 @@ impl Engine {
         where
             D: serde::Deserializer<'de>,
         {
-            Ok(Some(
-                <Option<String> as serde::Deserialize>::deserialize(deserializer)?,
-            ))
+            Ok(Some(<Option<String> as serde::Deserialize>::deserialize(
+                deserializer,
+            )?))
         }
         #[derive(serde::Deserialize)]
         struct UpdateBotParams {
@@ -5731,7 +6008,11 @@ impl Engine {
                     let _ = std::fs::remove_dir_all(&avatar_dir);
                 }
                 Some(keep) => {
-                    for entry in std::fs::read_dir(&avatar_dir).into_iter().flatten().flatten() {
+                    for entry in std::fs::read_dir(&avatar_dir)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                    {
                         if entry.file_name().to_str() != Some(keep.as_str()) {
                             let _ = std::fs::remove_file(entry.path());
                         }
@@ -5822,8 +6103,15 @@ impl Engine {
     }
 
     fn memory_scope(&self, params: &Value) -> Result<memory::ScopeDir, memory::MemoryError> {
-        let kind = memory::ScopeKind::parse(params.get("scope").and_then(Value::as_str).unwrap_or_default())?;
-        let cwd = self.memory_cwd(params).map_err(|m| memory::MemoryError::BadParams(m.to_string()))?;
+        let kind = memory::ScopeKind::parse(
+            params
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?;
+        let cwd = self
+            .memory_cwd(params)
+            .map_err(|m| memory::MemoryError::BadParams(m.to_string()))?;
         memory::resolve(&self.memory_home(), kind, cwd.as_deref())
     }
 
@@ -5879,12 +6167,7 @@ impl Engine {
         }
     }
 
-    fn rpc_browse_skills(
-        &self,
-        id: &str,
-        params: &Value,
-        outbound: &keel_rpc::Outbound,
-    ) -> String {
+    fn rpc_browse_skills(&self, id: &str, params: &Value, outbound: &keel_rpc::Outbound) -> String {
         let Some(agent) = keel_harness::pi_agent_dir().map(PathBuf::from) else {
             return failure(id, RpcErrorCode::Internal, "Keel's bundled Pi is missing");
         };
@@ -5917,7 +6200,11 @@ impl Engine {
         params: &Value,
         outbound: &keel_rpc::Outbound,
     ) -> String {
-        let Some(repo) = params.get("repo").and_then(Value::as_str).map(str::to_string) else {
+        let Some(repo) = params
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
             return failure(id, RpcErrorCode::BadParams, "repo is required");
         };
         let git_ref = params
@@ -6432,6 +6719,7 @@ impl EngineHost for Engine {
             "merge_mr" => self.rpc_merge_mr(&request.id, &request.params, outbound),
             "create_space" => self.rpc_create_space(&request.id, &request.params),
             "create_chat" => self.rpc_create(&request.id, &request.params),
+            "create_sidechat" => self.rpc_create_sidechat(&request.id, &request.params),
             "set_chat_options" => self.rpc_set_chat_options(&request.id, &request.params),
             // Loopback only: never in the device-room allow-list (it reads a local path).
             "attach_file" => self.rpc_attach_file(&request.id, &request.params),
@@ -6529,28 +6817,39 @@ impl EngineHost for Engine {
     }
 }
 
+fn push_shutdown_subs(state: &State) {
+    for sub in &state.subs {
+        let item = RpcStreamItem {
+            stream: sub.stream.clone(),
+            event: SubscribeEvent::StreamClosed {
+                reason: "shutdown".to_string(),
+            },
+        };
+        if let Ok(json) = serde_json::to_string(&item) {
+            sub.outbound.push(&json);
+        }
+    }
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
+        if self.shutdown_once.is_completed() {
+            return;
+        }
         for harness in &self.harnesses {
             harness.evict_all();
         }
         let _ = self.shutdown.send(true);
         self.terminals.close_all();
+        self.browser.cancel_all();
+        if let Ok(mut watcher) = self.repo_watcher.lock() {
+            *watcher = None;
+        }
         let mut state = match self.state.lock() {
             Ok(guard) => guard,
             Err(poison) => poison.into_inner(),
         };
-        for sub in &state.subs {
-            let item = RpcStreamItem {
-                stream: sub.stream.clone(),
-                event: SubscribeEvent::StreamClosed {
-                    reason: "shutdown".to_string(),
-                },
-            };
-            if let Ok(json) = serde_json::to_string(&item) {
-                sub.outbound.push(&json);
-            }
-        }
+        push_shutdown_subs(&state);
         let now = self.clock.now_ms();
         let _ = save(&mut state, now, true, self.compaction_bytes);
     }
@@ -6682,6 +6981,7 @@ fn space_json(space: &SpaceRow) -> Value {
 fn chat_json(chat: &ChatRow) -> Value {
     serde_json::json!({
         "id": chat.id,
+        "sidechat_source": chat.sidechat_source,
         "status": chat.status,
         "title": chat.title,
         "space_id": chat.space_id,
@@ -7439,13 +7739,7 @@ fn chat_context_block(
     let own_bot = has_history
         .then(|| participant.strip_prefix("bot:"))
         .flatten();
-    let start = view
-        .meta
-        .seen
-        .get(participant)
-        .copied()
-        .unwrap_or(0)
-        .max(0) as usize;
+    let start = view.meta.seen.get(participant).copied().unwrap_or(0).max(0) as usize;
     let mut lines: Vec<String> = Vec::new();
     for message in view.messages.iter().skip(start) {
         if message.id == current_message_id {

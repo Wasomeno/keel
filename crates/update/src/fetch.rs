@@ -50,7 +50,10 @@ pub fn download(
         .header("Content-Length")
         .and_then(|v| v.trim().parse::<u64>().ok());
     if length.is_some_and(|n| n != asset.size) {
-        return Err(UpdateError::new(msg::BAD_ARCHIVE, "Content-Length does not match size"));
+        return Err(UpdateError::new(
+            msg::BAD_ARCHIVE,
+            "Content-Length does not match size",
+        ));
     }
     let path = dir.join("archive.tar.xz");
     let mut file = std::fs::File::create(&path).map_err(unreachable)?;
@@ -67,7 +70,10 @@ pub fn download(
         }
         total += n as u64;
         if total > cap {
-            return Err(UpdateError::new(msg::BAD_ARCHIVE, "body is larger than size"));
+            return Err(UpdateError::new(
+                msg::BAD_ARCHIVE,
+                "body is larger than size",
+            ));
         }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(unreachable)?;
@@ -82,9 +88,16 @@ pub fn download(
     file.flush().map_err(unreachable)?;
     drop(file);
     if total != asset.size {
-        return Err(UpdateError::new(msg::BAD_ARCHIVE, format!("got {total} bytes, expected {}", asset.size)));
+        return Err(UpdateError::new(
+            msg::BAD_ARCHIVE,
+            format!("got {total} bytes, expected {}", asset.size),
+        ));
     }
-    let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     if hex != asset.sha256 {
         return Err(UpdateError::new(msg::BAD_ARCHIVE, "sha256 does not match"));
     }
@@ -155,7 +168,9 @@ mod tests {
 
     #[test]
     fn the_repo_key_is_a_real_minisign_key() {
-        assert!(public_key_usable(include_str!("../../../apps/keel/update-key.pub")));
+        assert!(public_key_usable(include_str!(
+            "../../../apps/keel/update-key.pub"
+        )));
     }
 
     #[test]

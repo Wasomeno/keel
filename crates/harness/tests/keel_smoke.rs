@@ -38,6 +38,7 @@ async fn keel_harness_answers_a_real_read_only_prompt() {
         resume: None,
         initial_text: "Reply with the word ok and nothing else. Do not use any tools.".into(),
         chat_context: None,
+        sidechat_context: None,
         available_bots: None,
         attachments: Vec::new(),
         report_session: Some(report),

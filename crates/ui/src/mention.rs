@@ -18,7 +18,11 @@ pub fn mention_query(text: &str, cursor: usize) -> Option<(usize, &str)> {
 /// the menu (`@Code Sc`). Only returns a token when the text after `@` is a
 /// prefix of a known bot name; otherwise prose after a completed mention does
 /// not keep the menu open. Case-insensitive.
-pub fn bot_mention_query<'a>(text: &'a str, cursor: usize, names: &[&str]) -> Option<(usize, &'a str)> {
+pub fn bot_mention_query<'a>(
+    text: &'a str,
+    cursor: usize,
+    names: &[&str],
+) -> Option<(usize, &'a str)> {
     let before = text.get(..cursor)?;
     let at = before.rfind('@')?;
     if let Some(prev) = before[..at].chars().next_back()

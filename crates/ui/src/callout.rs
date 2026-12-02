@@ -1,5 +1,5 @@
 //! One sentence the engine's generative UI pulled out of a reply (a `ui`
-//! part with `component: "callout"`): a note, a warning, or the result.
+//! part with `component: "callout"`): a note or a warning.
 
 use serde_json::Value;
 
@@ -7,7 +7,6 @@ use serde_json::Value;
 pub enum Kind {
     Note,
     Warning,
-    Result,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +16,7 @@ pub struct Callout {
 }
 
 impl Callout {
-    /// A callout spec; `None` for another component or empty text.
+    /// A callout spec; `None` for another component, retired `result` kind, or empty text.
     pub fn from_spec(spec: &Value) -> Option<Self> {
         if spec["component"] != "callout" {
             return None;
@@ -28,7 +27,7 @@ impl Callout {
         }
         let kind = match spec["kind"].as_str() {
             Some("warning") => Kind::Warning,
-            Some("result") => Kind::Result,
+            Some("result") => return None,
             _ => Kind::Note,
         };
         Some(Self { kind, text })
@@ -38,7 +37,6 @@ impl Callout {
         match self.kind {
             Kind::Note => "Note",
             Kind::Warning => "Warning",
-            Kind::Result => "Result",
         }
     }
 

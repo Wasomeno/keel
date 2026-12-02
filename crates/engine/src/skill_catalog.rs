@@ -235,10 +235,7 @@ pub fn browse_skills(
             None => (bundled_index()?, 0, "bundled".to_string()),
         }
     } else {
-        let should_fetch = force
-            || cached
-                .as_ref()
-                .is_none_or(|c| is_stale(c.fetched_at, now));
+        let should_fetch = force || cached.as_ref().is_none_or(|c| is_stale(c.fetched_at, now));
         if should_fetch {
             let etag = if force {
                 None
@@ -577,7 +574,10 @@ fn install_in_workdir(
     clean_path: &str,
     replace: bool,
 ) -> Result<(), String> {
-    let tarball_url = format!("https://codeload.github.com/{}/tar.gz/{}", entry.repo, git_ref);
+    let tarball_url = format!(
+        "https://codeload.github.com/{}/tar.gz/{}",
+        entry.repo, git_ref
+    );
     let archive_path = work_dir.join("repo.tar.gz");
     download_tarball(&tarball_url, &entry.repo, git_ref, &archive_path)?;
 
@@ -623,7 +623,11 @@ fn install_in_workdir(
     if !source_dir.is_dir() || !source_dir.join("SKILL.md").is_file() {
         return Err(format!(
             "SKILL.md was not found at '{}' in {}.",
-            if clean_path.is_empty() { "." } else { clean_path },
+            if clean_path.is_empty() {
+                "."
+            } else {
+                clean_path
+            },
             entry.repo
         ));
     }
@@ -677,7 +681,9 @@ fn download_tarball(
         let resp = match agent.get(tarball_url).set("User-Agent", "Keel").call() {
             Ok(resp) => resp,
             Err(ureq::Error::Status(404, _)) => {
-                return Err(format!("Repository or branch not found ({repo}@{git_ref})."));
+                return Err(format!(
+                    "Repository or branch not found ({repo}@{git_ref})."
+                ));
             }
             Err(ureq::Error::Status(code, _)) => {
                 return Err(format!("GitHub returned HTTP {code}."));
@@ -689,7 +695,10 @@ fn download_tarball(
         };
 
         let mut file = fs::File::create(archive_path).map_err(|err| err.to_string())?;
-        match std::io::copy(&mut resp.into_reader().take(MAX_TARBALL_BYTES + 1), &mut file) {
+        match std::io::copy(
+            &mut resp.into_reader().take(MAX_TARBALL_BYTES + 1),
+            &mut file,
+        ) {
             Ok(written) => {
                 drop(file);
                 if written > MAX_TARBALL_BYTES {
@@ -752,7 +761,11 @@ mod tests {
             assert!(!skill.id.is_empty());
             assert!(!skill.name.is_empty());
             assert!(!skill.description.is_empty());
-            assert!(!skill.tldr.trim().is_empty(), "missing tldr for {}", skill.id);
+            assert!(
+                !skill.tldr.trim().is_empty(),
+                "missing tldr for {}",
+                skill.id
+            );
             assert!(
                 !skill.tldr.contains('`'),
                 "tldr for {} should not contain literal markdown backticks",
@@ -779,12 +792,12 @@ mod tests {
     #[test]
     fn tarball_transport_errors_are_friendly() {
         assert!(
-            format_tarball_transport_error("https://codeload.github.com/...: Network Error: timed out reading response")
-                .contains("Timed out downloading skill from GitHub")
+            format_tarball_transport_error(
+                "https://codeload.github.com/...: Network Error: timed out reading response"
+            )
+            .contains("Timed out downloading skill from GitHub")
         );
-        assert!(
-            !format_tarball_transport_error("dns failed").contains("codeload.github.com")
-        );
+        assert!(!format_tarball_transport_error("dns failed").contains("codeload.github.com"));
     }
 
     #[test]

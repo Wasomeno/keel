@@ -52,7 +52,10 @@ impl PermissionMode {
 
     /// Unknown or empty is `Ask`: never widen access on a typo.
     pub fn parse(s: &str) -> Self {
-        Self::ALL.into_iter().find(|m| m.as_str() == s).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str() == s)
+            .unwrap_or_default()
     }
 }
 

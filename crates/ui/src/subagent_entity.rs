@@ -18,8 +18,7 @@
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, point, prelude::*, px,
-    size,
+    AnyElement, Bounds, Hsla, PathBuilder, Pixels, Point, Window, fill, point, prelude::*, px, size,
 };
 use keel_theme::Tokens;
 
@@ -90,7 +89,17 @@ pub fn render_entity(
     t: Tokens,
     reduced: bool,
 ) -> AnyElement {
-    render_entity_transformed(subagent_id, name, state, logical_size, 1.0, 0.0, clock_epoch, t, reduced)
+    render_entity_transformed(
+        subagent_id,
+        name,
+        state,
+        logical_size,
+        1.0,
+        0.0,
+        clock_epoch,
+        t,
+        reduced,
+    )
 }
 
 /// Render a 3D rounded-box subagent creature with an additional visual `scale`
@@ -595,7 +604,7 @@ fn eval_plan_pose(time: f32) -> Pose3D {
             gaze_x: lerp(-0.85, 0.75, stroke),
             gaze_y: 0.85,
             eye_scale: 0.94,
-            prop_dx: stroke,        // 0..1 across line 1
+            prop_dx: stroke,                // 0..1 across line 1
             prop_dy: 1.0 + scribble * 0.35, // pen down on page (line 1)
             fx: 0.0,
             aux: 0.02 + stroke * 0.48,
@@ -778,8 +787,18 @@ fn paint_rounded_plane(
     let corners = [
         (hx - r, -hy + r, -std::f32::consts::FRAC_PI_2, 0.0),
         (hx - r, hy - r, 0.0, std::f32::consts::FRAC_PI_2),
-        (-hx + r, hy - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
-        (-hx + r, -hy + r, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        (
+            -hx + r,
+            hy - r,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            -hx + r,
+            -hy + r,
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
     ];
     let mut pb = PathBuilder::fill();
     let mut started = false;
@@ -839,7 +858,8 @@ fn paint_3d_rounded_box(
     // 2. Lit top cap highlight when the box pitches forward (visible top face catching overhead light!).
     if cam.pitch > 0.01 {
         let top_vis = (cam.pitch * 3.5).clamp(0.0, 1.0);
-        let top_col = adjust_lightness(base, if dark_theme { 0.12 } else { 0.10 }).opacity(0.65 * top_vis);
+        let top_col =
+            adjust_lightness(base, if dark_theme { 0.12 } else { 0.10 }).opacity(0.65 * top_vis);
         let mut pb = PathBuilder::fill();
         let ix = hx - radius * 0.45;
         let iz = hz - 0.5;
@@ -898,7 +918,10 @@ fn paint_3d_sphere(
     let shadow = adjust_lightness(base, -0.12);
     window.paint_quad(
         fill(
-            Bounds::new(point(pt.x - px(r), pt.y - px(r)), size(px(r * 2.0), px(r * 2.0))),
+            Bounds::new(
+                point(pt.x - px(r), pt.y - px(r)),
+                size(px(r * 2.0), px(r * 2.0)),
+            ),
             shadow,
         )
         .corner_radii(px(r)),
@@ -931,13 +954,7 @@ fn paint_3d_sphere(
 }
 
 /// Paint a cute 3D side ear/nub on the left (`side = -1`) or right (`side = +1`) of the box.
-fn paint_3d_ear(
-    cam: &Cam3D,
-    hx: f32,
-    side: f32,
-    base: Hsla,
-    window: &mut Window,
-) {
+fn paint_3d_ear(cam: &Cam3D, hx: f32, side: f32, base: Hsla, window: &mut Window) {
     let ear_col = adjust_lightness(base, -0.10);
     let ear_hi = adjust_lightness(base, 0.04);
     let (pt, persp, _) = cam.project(Vec3::new(side * (hx + 0.75), 0.1, 0.0));
@@ -945,7 +962,10 @@ fn paint_3d_ear(
     let rh = 3.4 * persp * cam.scale;
     window.paint_quad(
         fill(
-            Bounds::new(point(pt.x - px(rw * 0.5), pt.y - px(rh * 0.5)), size(px(rw), px(rh))),
+            Bounds::new(
+                point(pt.x - px(rw * 0.5), pt.y - px(rh * 0.5)),
+                size(px(rw), px(rh)),
+            ),
             ear_col,
         )
         .corner_radii(px(rw * 0.5)),
@@ -1022,11 +1042,7 @@ fn paint_creature_3d(
     let body_color = body_palette(role, state, dark, t);
     let prop_tint = prop_palette(role, state, dark, t);
     // Deep ink eyes with crisp bright catchlights so faces pop against every colored box!
-    let eye_color = if dark {
-        c(0x1112_16FF)
-    } else {
-        c(0x1C1B_1AFF)
-    };
+    let eye_color = if dark { c(0x1112_16FF) } else { c(0x1C1B_1AFF) };
     let catchlight_color = c(0xFFFF_FFFF).opacity(0.95);
 
     // 1. Soft floor shadow (anchored beneath the 3D box; shrinks & softens on lift).
@@ -1058,9 +1074,13 @@ fn paint_creature_3d(
 
     // 3. Crown props that sit behind/atop the box before the front face.
     if matches!(role, SubagentRole::General) {
-        paint_3d_antenna(&cam, hy, state, pose, animate, body_color, prop_tint, dark, window);
+        paint_3d_antenna(
+            &cam, hy, state, pose, animate, body_color, prop_tint, dark, window,
+        );
     } else if let SubagentRole::Custom(variant) = role {
-        paint_3d_custom_crest(variant, &cam, hy, pose, animate, body_color, prop_tint, dark, window);
+        paint_3d_custom_crest(
+            variant, &cam, hy, pose, animate, body_color, prop_tint, dark, window,
+        );
     }
 
     // 4. The 3D Rounded-Corner Box body!
@@ -1078,7 +1098,10 @@ fn paint_creature_3d(
     let face_z = hz + 0.12;
     let blink = compute_blink(time, animate);
     let show_eyes = !matches!(role, SubagentRole::Explore)
-        || matches!(state, EntityState::Done | EntityState::Error | EntityState::Cancelled);
+        || matches!(
+            state,
+            EntityState::Done | EntityState::Error | EntityState::Cancelled
+        );
 
     if show_eyes {
         paint_3d_eyes(
@@ -1112,7 +1135,15 @@ fn paint_creature_3d(
     // 6. 3D Role-specific foreground props & personality secondary FX.
     match role {
         SubagentRole::Worker => {
-            paint_3d_hard_hat(&cam, hy, pose.prop_dx, pose.prop_dy, prop_tint, dark, window);
+            paint_3d_hard_hat(
+                &cam,
+                hy,
+                pose.prop_dx,
+                pose.prop_dy,
+                prop_tint,
+                dark,
+                window,
+            );
             if animate && state == EntityState::Running {
                 paint_worker_sparks(ox, oy, s, pose.fx, prop_tint, window);
             }
@@ -1171,7 +1202,10 @@ fn paint_creature_3d(
         let d = 3.6 * s;
         window.paint_quad(
             fill(
-                Bounds::new(point(pip.x - px(d * 0.5), pip.y - px(d * 0.5)), size(px(d), px(d))),
+                Bounds::new(
+                    point(pip.x - px(d * 0.5), pip.y - px(d * 0.5)),
+                    size(px(d), px(d)),
+                ),
                 c(t.warning).opacity(pulse),
             )
             .corner_radii(px(d * 0.5)),
@@ -1291,7 +1325,10 @@ fn paint_3d_eyes(
                     window.paint_quad(
                         fill(
                             Bounds::new(
-                                point(pt.x - px(pw * 0.24 + cd * 0.4), pt.y - px(ph * 0.24 + cd * 0.4)),
+                                point(
+                                    pt.x - px(pw * 0.24 + cd * 0.4),
+                                    pt.y - px(ph * 0.24 + cd * 0.4),
+                                ),
                                 size(px(cd), px(cd)),
                             ),
                             catchlight_color,
@@ -1337,7 +1374,10 @@ fn paint_3d_mouth(
             let d = 1.4 * persp * cam.scale;
             window.paint_quad(
                 fill(
-                    Bounds::new(point(pt.x - px(d * 0.5), pt.y - px(d * 0.5)), size(px(d), px(d))),
+                    Bounds::new(
+                        point(pt.x - px(d * 0.5), pt.y - px(d * 0.5)),
+                        size(px(d), px(d)),
+                    ),
                     eye_color.opacity(0.85),
                 )
                 .corner_radii(px(d * 0.5)),
@@ -1451,7 +1491,12 @@ fn paint_3d_hard_hat(
 
     // 2. Smooth 3D hemispherical dome extruded back-to-front for genuine volume.
     paint_dome_shell(-dome_rz * 0.62, 0.96, shell_shadow, window);
-    paint_dome_shell(-dome_rz * 0.15, 1.00, adjust_lightness(shell_base, -0.07), window);
+    paint_dome_shell(
+        -dome_rz * 0.15,
+        1.00,
+        adjust_lightness(shell_base, -0.07),
+        window,
+    );
     paint_dome_shell(dome_rz * 0.32, 0.99, shell_base, window);
     paint_dome_shell(dome_rz * 0.66, 0.94, shell_lit, window);
 
@@ -1648,7 +1693,10 @@ fn paint_3d_binoculars(
 
             window.paint_quad(
                 fill(
-                    Bounds::new(point(pt.x - px(r), pt.y - px(r)), size(px(r * 2.0), px(r * 2.0))),
+                    Bounds::new(
+                        point(pt.x - px(r), pt.y - px(r)),
+                        size(px(r * 2.0), px(r * 2.0)),
+                    ),
                     col,
                 )
                 .corner_radii(px(r)),
@@ -1759,7 +1807,10 @@ fn paint_3d_binoculars(
     let fh = 1.85 * scale_down * fpersp * cam.scale;
     window.paint_quad(
         fill(
-            Bounds::new(point(fpt.x - px(fw * 0.5), fpt.y - px(fh * 0.5)), size(px(fw), px(fh))),
+            Bounds::new(
+                point(fpt.x - px(fw * 0.5), fpt.y - px(fh * 0.5)),
+                size(px(fw), px(fh)),
+            ),
             adjust_lightness(accent, -0.06),
         )
         .corner_radii(px(fw * 0.35)),
@@ -1779,14 +1830,7 @@ fn paint_3d_binoculars(
 }
 
 /// 3D Round Architect Glasses for `plan`: true 3D circles projecting to perspective ellipses!
-fn paint_3d_glasses(
-    cam: &Cam3D,
-    hx: f32,
-    hz: f32,
-    lift_y: f32,
-    tint: Hsla,
-    window: &mut Window,
-) {
+fn paint_3d_glasses(cam: &Cam3D, hx: f32, hz: f32, lift_y: f32, tint: Hsla, window: &mut Window) {
     let y = -0.35 + lift_y;
     let z = hz + 0.85;
     let r = 2.45;
@@ -1912,7 +1956,12 @@ fn paint_3d_custom_crest(
         }
     } else {
         let cy = -hy - 3.1 + if animate { pose.prop_dy * 0.6 } else { 0.0 };
-        paint_four_point_star(cam.pt(Vec3::new(0.0, cy, 0.0)), 2.2 * cam.scale, tint, window);
+        paint_four_point_star(
+            cam.pt(Vec3::new(0.0, cy, 0.0)),
+            2.2 * cam.scale,
+            tint,
+            window,
+        );
     }
 }
 
@@ -1922,17 +1971,15 @@ fn paint_worker_sparks(ox: f32, oy: f32, s: f32, fx: f32, tint: Hsla, window: &m
         return;
     }
     let alpha = (1.0 - fx).powf(1.4);
-    let sparks = [
-        (19.4, 11.4, 3.2, -4.2, 1.65),
-        (19.7, 12.5, 2.5, -2.0, 1.25),
-    ];
+    let sparks = [(19.4, 11.4, 3.2, -4.2, 1.65), (19.7, 12.5, 2.5, -2.0, 1.25)];
     for (sx0, sy0, vx, vy, base_d) in sparks {
         let x = sx0 + vx * ease_out_cubic(fx);
         let y = sy0 + vy * fx + 3.2 * fx * fx;
         let d = base_d * (1.0 - fx * 0.45) * s;
         let pt = point(px(ox + x * s - d * 0.5), px(oy + y * s - d * 0.5));
         window.paint_quad(
-            fill(Bounds::new(pt, size(px(d), px(d))), tint.opacity(alpha)).corner_radii(px(d * 0.5)),
+            fill(Bounds::new(pt, size(px(d), px(d))), tint.opacity(alpha))
+                .corner_radii(px(d * 0.5)),
         );
     }
 }
@@ -2072,7 +2119,11 @@ fn paint_3d_notebook_and_pen(
     } else {
         // Raised thinking pose near the creature's right cheek
         let tap = pose.prop_dx;
-        let t0 = Vec3::new(3.5 + tap * 0.4, nb_y_top - 1.5 + pose.prop_dy * 0.5, nb_z_top + 1.0);
+        let t0 = Vec3::new(
+            3.5 + tap * 0.4,
+            nb_y_top - 1.5 + pose.prop_dy * 0.5,
+            nb_z_top + 1.0,
+        );
         let t1 = Vec3::new(t0.x + 2.6, t0.y - 3.5, t0.z + 0.7);
         (t0, t1)
     };
@@ -2108,7 +2159,10 @@ fn paint_3d_notebook_and_pen(
     let er = (0.78 * epersp * cam.scale).max(0.8);
     window.paint_quad(
         fill(
-            Bounds::new(point(ept.x - px(er), ept.y - px(er)), size(px(er * 2.0), px(er * 2.0))),
+            Bounds::new(
+                point(ept.x - px(er), ept.y - px(er)),
+                size(px(er * 2.0), px(er * 2.0)),
+            ),
             eraser_col,
         )
         .corner_radii(px(er)),
@@ -2139,7 +2193,10 @@ fn paint_plan_thought_fx(
         let pt1 = cam.pt(Vec3::new(6.4, -hy - 1.4, 0.0));
         window.paint_quad(
             fill(
-                Bounds::new(point(pt1.x - px(d1 * 0.5), pt1.y - px(d1 * 0.5)), size(px(d1), px(d1))),
+                Bounds::new(
+                    point(pt1.x - px(d1 * 0.5), pt1.y - px(d1 * 0.5)),
+                    size(px(d1), px(d1)),
+                ),
                 tint.opacity(0.75),
             )
             .corner_radii(px(d1 * 0.5)),
@@ -2148,7 +2205,10 @@ fn paint_plan_thought_fx(
         let pt2 = cam.pt(Vec3::new(8.0, -hy - 3.2, 0.0));
         window.paint_quad(
             fill(
-                Bounds::new(point(pt2.x - px(d2 * 0.5), pt2.y - px(d2 * 0.5)), size(px(d2), px(d2))),
+                Bounds::new(
+                    point(pt2.x - px(d2 * 0.5), pt2.y - px(d2 * 0.5)),
+                    size(px(d2), px(d2)),
+                ),
                 tint.opacity(0.88),
             )
             .corner_radii(px(d2 * 0.5)),

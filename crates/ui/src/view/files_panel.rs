@@ -1110,9 +1110,7 @@ impl KeelWindow {
         } else {
             icon_button("files-refresh", Icon::Reload, t)
                 .size(zpx(24.))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| super::dotify_ui::Tip::new("Refresh", t)).into()
-                })
+                .tooltip(move |_, cx| cx.new(|_| super::dotify_ui::Tip::new("Refresh", t)).into())
                 .tooltip_show_delay(crate::view::tooltip::delay())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.files_refresh_all(cx);
@@ -1731,152 +1729,153 @@ impl KeelWindow {
         let (dir, name) = path
             .rsplit_once('/')
             .map_or(("", path.as_str()), |(d, n)| (d, n));
-        let header =
-            div()
-                .h(HEADER_HEIGHT)
-                .flex_none()
-                .pl(zpx(if stacked { 6. } else { 12. }))
-                .pr_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(c(t.border))
-                .when(stacked, |d| {
-                    d.child(
-                        icon_button("files-back", Icon::Back, t).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.files.selected = None;
-                                cx.notify();
-                            },
-                        )),
+        let header = div()
+            .h(HEADER_HEIGHT)
+            .flex_none()
+            .pl(zpx(if stacked { 6. } else { 12. }))
+            .pr_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(c(t.border))
+            .when(stacked, |d| {
+                d.child(
+                    icon_button("files-back", Icon::Back, t).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.files.selected = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(c(t.text_faint))
+                    .child(Icon::for_path(name).el(zpx(14.))),
+            )
+            // Name first and strong, its folder after it and faint: the eye
+            // lands on the file, the path is there when wanted.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .t_small()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(t.text))
+                            .child(name.to_string()),
                     )
-                })
-                .child(
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .t_caption()
+                            .text_color(c(t.text_faint))
+                            .child(dir.to_string()),
+                    ),
+            )
+            // A quiet confirmation after a save, gone on its own.
+            .when(just_saved && !dirty, |d| {
+                d.child(appear(
                     div()
                         .flex_none()
-                        .text_color(c(t.text_faint))
-                        .child(Icon::for_path(name).el(zpx(14.))),
-                )
-                // Name first and strong, its folder after it and faint: the eye
-                // lands on the file, the path is there when wanted.
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
                         .flex_row()
-                        .items_baseline()
+                        .items_center()
+                        .gap_1()
+                        .t_caption()
+                        .text_color(c(t.success))
+                        .child(Icon::Check.el(zpx(12.)))
+                        .child("Saved"),
+                    "files-saved",
+                    crate::motion::FAST,
+                    2.,
+                    reduced,
+                ))
+            })
+            .when(dirty && !conflict, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
                         .gap_1p5()
-                        .overflow_hidden()
+                        .t_caption()
+                        .text_color(c(t.text_muted))
+                        .child(div().size(zpx(6.)).rounded_full().bg(c(t.warning)))
+                        .child("Unsaved"),
+                )
+                .child(
+                    text_button("files-discard", "Discard", t).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.files_discard(cx)),
+                    ),
+                )
+                .child({
+                    let save_key = crate::keys::display_for_id(
+                        &self.state.ui_settings.shortcuts,
+                        "files_save",
+                        crate::keys::current_os(),
+                    );
+                    solid_button("files-save", if saving { "Saving…" } else { "Save" }, t)
+                        .when_some(save_key, |d, k| d.child(kbd(k, true, t)))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.files_save(false, cx)),
+                        )
+                })
+            })
+            // The file changed in this chat: its diff, one click away.
+            .when(change.is_some() && !dirty, |d| {
+                let p = path.clone();
+                d.child(diffstat(
+                    change.as_ref().and_then(|c| c.added),
+                    change.as_ref().and_then(|c| c.removed),
+                    t,
+                ))
+                .child(
+                    icon_button("files-view-diff", Icon::FileDiff, t)
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| super::dotify_ui::Tip::new("View changes", t))
+                                .into()
+                        })
+                        .tooltip_show_delay(crate::view::tooltip::delay())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.show_file_diff(p.clone(), window, cx)
+                        })),
+                )
+            })
+            .when(markdown && loaded, |d| {
+                d.child(
+                    seg_track(t)
                         .child(
-                            div()
-                                .flex_none()
-                                .t_small()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(t.text))
-                                .child(name.to_string()),
+                            seg_item("files-md-preview", "Preview", None, preview, t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.files.viewer.md_source = false;
+                                    cx.notify();
+                                }),
+                            ),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .child(dir.to_string()),
+                            seg_item("files-md-source", "Source", None, !preview, t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.files.viewer.md_source = true;
+                                    cx.notify();
+                                }),
+                            ),
                         ),
                 )
-                // A quiet confirmation after a save, gone on its own.
-                .when(just_saved && !dirty, |d| {
-                    d.child(appear(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .t_caption()
-                            .text_color(c(t.success))
-                            .child(Icon::Check.el(zpx(12.)))
-                            .child("Saved"),
-                        "files-saved",
-                        crate::motion::FAST,
-                        2.,
-                        reduced,
-                    ))
-                })
-                .when(dirty && !conflict, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .t_caption()
-                            .text_color(c(t.text_muted))
-                            .child(div().size(zpx(6.)).rounded_full().bg(c(t.warning)))
-                            .child("Unsaved"),
-                    )
-                    .child(text_button("files-discard", "Discard", t).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.files_discard(cx)),
-                    ))
-                    .child({
-                        let save_key = crate::keys::display_for_id(
-                            &self.state.ui_settings.shortcuts,
-                            "files_save",
-                            crate::keys::current_os(),
-                        );
-                        solid_button("files-save", if saving { "Saving…" } else { "Save" }, t)
-                            .when_some(save_key, |d, k| d.child(kbd(k, true, t)))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.files_save(false, cx)
-                            }))
-                    })
-                })
-                // The file changed in this chat: its diff, one click away.
-                .when(change.is_some() && !dirty, |d| {
-                    let p = path.clone();
-                    d.child(diffstat(
-                        change.as_ref().and_then(|c| c.added),
-                        change.as_ref().and_then(|c| c.removed),
-                        t,
-                    ))
-                    .child(
-                        icon_button("files-view-diff", Icon::FileDiff, t)
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| super::dotify_ui::Tip::new("View changes", t))
-                                    .into()
-                            })
-                            .tooltip_show_delay(crate::view::tooltip::delay())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.show_file_diff(p.clone(), window, cx)
-                            })),
-                    )
-                })
-                .when(markdown && loaded, |d| {
-                    d.child(
-                        seg_track(t)
-                            .child(
-                                seg_item("files-md-preview", "Preview", None, preview, t).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.files.viewer.md_source = false;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                seg_item("files-md-source", "Source", None, !preview, t).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.files.viewer.md_source = true;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    )
-                });
+            });
         // The agent (or anyone) wrote the file since it was opened.
         let banner =
             conflict.then(|| {

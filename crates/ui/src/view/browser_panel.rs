@@ -310,7 +310,10 @@ impl HudPresence {
         }
         if self.reduced {
             let e = ease_out(raw);
-            return (self.from_opacity + (target_opacity - self.from_opacity) * e, 0.);
+            return (
+                self.from_opacity + (target_opacity - self.from_opacity) * e,
+                0.,
+            );
         }
         if self.shown {
             let move_e = glide_curve(raw);
@@ -483,7 +486,10 @@ impl gpui::Render for BrowserControlHudView {
         let (look_opacity, look_dy) = self.presence.look_at(now);
         let leaving = self.presence.leaving(now);
         let is_agent = matches!(state.mode, BrowserControlState::AgentInControl { .. });
-        let busy = matches!(state.mode, BrowserControlState::AgentInControl { busy: true });
+        let busy = matches!(
+            state.mode,
+            BrowserControlState::AgentInControl { busy: true }
+        );
 
         if want {
             match self.mode_is_agent {
@@ -529,7 +535,8 @@ impl gpui::Render for BrowserControlHudView {
             "You're in control".into()
         };
 
-        let target_w = super::composer_view::measure_label(window, &status_label, FontWeight::MEDIUM);
+        let target_w =
+            super::composer_view::measure_label(window, &status_label, FontWeight::MEDIUM);
         let label_changed = !self.label_roll.now.is_empty() && status_label != self.label_roll.now;
         let animate_inner = was_mounted && !state.reduced && !leaving;
         match &mut self.label_w {
@@ -562,11 +569,7 @@ impl gpui::Render for BrowserControlHudView {
             None => c(if is_agent { t.info } else { t.success }),
         };
 
-        let dot_base = div()
-            .flex_none()
-            .size(zpx(7.))
-            .rounded_full()
-            .bg(dot_color);
+        let dot_base = div().flex_none().size(zpx(7.)).rounded_full().bg(dot_color);
         let dot: AnyElement = if busy {
             crate::motion::pulse(
                 dot_base,
@@ -629,15 +632,20 @@ impl gpui::Render for BrowserControlHudView {
                 .child(
                     label_line(status_label, target_w)
                         .when(!width_moving, |d| d.max_w_full())
-                        .with_animation(("browser-hud-roll", roll_n * 2 + 1), roll_anim(), |el, d| {
-                            el.top(zpx(HUD_ROLL_TRAVEL * (1. - d))).opacity(d)
-                        }),
+                        .with_animation(
+                            ("browser-hud-roll", roll_n * 2 + 1),
+                            roll_anim(),
+                            |el, d| el.top(zpx(HUD_ROLL_TRAVEL * (1. - d))).opacity(d),
+                        ),
                 )
                 .child(
                     label_line(self.label_roll.prev.clone(), self.label_prev_w).with_animation(
                         ("browser-hud-roll", roll_n * 2),
                         roll_anim(),
-                        |el, d| el.top(zpx(-HUD_ROLL_TRAVEL * d)).opacity((1. - d * 1.5).max(0.)),
+                        |el, d| {
+                            el.top(zpx(-HUD_ROLL_TRAVEL * d))
+                                .opacity((1. - d * 1.5).max(0.))
+                        },
                     ),
                 )
                 .into_any_element()
@@ -857,36 +865,34 @@ impl gpui::Render for BrowserViewportView {
             })
             .track_focus(&focus)
             .key_context(crate::keys::BROWSER_VIEWPORT)
-            .on_action(cx.listener(
-                |this, _: &gpui_base::input::Copy, _window, cx| {
+            .on_action(
+                cx.listener(|this, _: &gpui_base::input::Copy, _window, cx| {
                     if !this.guarded
                         && let Some(native) = &this.page
                     {
                         native.copy();
                         cx.stop_propagation();
                     }
-                },
-            ))
-            .on_action(cx.listener(
-                |this, _: &gpui_base::input::Cut, _window, cx| {
-                    if !this.guarded
-                        && let Some(native) = &this.page
-                    {
-                        native.cut();
-                        cx.stop_propagation();
-                    }
-                },
-            ))
-            .on_action(cx.listener(
-                |this, _: &gpui_base::input::Paste, _window, cx| {
+                }),
+            )
+            .on_action(cx.listener(|this, _: &gpui_base::input::Cut, _window, cx| {
+                if !this.guarded
+                    && let Some(native) = &this.page
+                {
+                    native.cut();
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &gpui_base::input::Paste, _window, cx| {
                     if !this.guarded
                         && let Some(native) = &this.page
                     {
                         native.paste();
                         cx.stop_propagation();
                     }
-                },
-            ))
+                }),
+            )
             .on_action(cx.listener(
                 |this, _: &crate::keys::BrowserPasteAndMatchStyle, _window, cx| {
                     if !this.guarded
@@ -897,36 +903,36 @@ impl gpui::Render for BrowserViewportView {
                     }
                 },
             ))
-            .on_action(cx.listener(
-                |this, _: &gpui_base::input::SelectAll, _window, cx| {
+            .on_action(
+                cx.listener(|this, _: &gpui_base::input::SelectAll, _window, cx| {
                     if !this.guarded
                         && let Some(native) = &this.page
                     {
                         native.select_all();
                         cx.stop_propagation();
                     }
-                },
-            ))
-            .on_action(cx.listener(
-                |this, _: &gpui_base::input::Undo, _window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &gpui_base::input::Undo, _window, cx| {
                     if !this.guarded
                         && let Some(native) = &this.page
                     {
                         native.undo();
                         cx.stop_propagation();
                     }
-                },
-            ))
-            .on_action(cx.listener(
-                |this, _: &gpui_base::input::Redo, _window, cx| {
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &gpui_base::input::Redo, _window, cx| {
                     if !this.guarded
                         && let Some(native) = &this.page
                     {
                         native.redo();
                         cx.stop_propagation();
                     }
-                },
-            ))
+                }),
+            )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 if !this.guarded
                     && let Some(native) = &this.page
@@ -1105,11 +1111,7 @@ impl gpui::Render for BrowserViewportView {
                 if !this.guarded
                     && let Some(native) = &this.page
                 {
-                    native.handle_mouse_move(
-                        event.position,
-                        event.modifiers,
-                        event.pressed_button,
-                    );
+                    native.handle_mouse_move(event.position, event.modifiers, event.pressed_button);
                 }
             }))
             .on_hover(cx.listener(|this, hovered: &bool, window, _cx| {
@@ -1333,7 +1335,8 @@ impl BrowserPanel {
             resize_from: None,
             address: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Search or enter address")),
-            viewport: cx.new(|_| BrowserViewportView::new(focus.clone(), control_hud.clone(), parent)),
+            viewport: cx
+                .new(|_| BrowserViewportView::new(focus.clone(), control_hud.clone(), parent)),
             load_bar: cx.new(|_| BrowserLoadBarView::default()),
             control_hud,
             spinners: std::collections::HashMap::new(),
@@ -1496,12 +1499,7 @@ impl KeelWindow {
     }
 
     /// Show tab `ix`: the address follows it, and a parked page comes back.
-    pub(super) fn activate_tab(
-        &mut self,
-        ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.browser.tabs.len() {
             return;
         }
@@ -1835,10 +1833,7 @@ impl KeelWindow {
                 native.spin_soon();
                 let keep_going = this
                     .read_with(cx, |this, _| {
-                        this.browser
-                            .tabs
-                            .get(ix)
-                            .is_some_and(|t| t.page.loading)
+                        this.browser.tabs.get(ix).is_some_and(|t| t.page.loading)
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -3167,8 +3162,14 @@ mod host_tests {
         assert_eq!(p.look_at(t0), (0., HUD_ENTER_DY));
         let mid_in = t0 + Duration::from_millis(90);
         let (op_mid, dy_mid) = p.look_at(mid_in);
-        assert!(op_mid > 0.6 && op_mid < 1., "expected front-loaded fade, got {op_mid}");
-        assert!(dy_mid > 0. && dy_mid < HUD_ENTER_DY * 0.5, "expected fast settle, got {dy_mid}");
+        assert!(
+            op_mid > 0.6 && op_mid < 1.,
+            "expected front-loaded fade, got {op_mid}"
+        );
+        assert!(
+            dy_mid > 0. && dy_mid < HUD_ENTER_DY * 0.5,
+            "expected fast settle, got {dy_mid}"
+        );
         assert_eq!(p.look_at(t0 + HUD_ENTER), (1., 0.));
         assert!(!p.animating(t0 + HUD_ENTER));
 

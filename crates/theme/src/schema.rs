@@ -205,7 +205,10 @@ mod tests {
                 ("code", t.code),
             ] {
                 let primary = contrast(t.text, surface);
-                assert!(primary >= 4.5, "{name} text on {surface_name}: {primary:.2}");
+                assert!(
+                    primary >= 4.5,
+                    "{name} text on {surface_name}: {primary:.2}"
+                );
                 let muted = contrast(t.text_muted, surface);
                 assert!(muted >= 3.0, "{name} muted on {surface_name}: {muted:.2}");
             }

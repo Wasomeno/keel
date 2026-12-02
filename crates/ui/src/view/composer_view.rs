@@ -1,4 +1,4 @@
-//! Composer dock: text area, picker chips, primary Send / Steer / Stop.
+//! Composer dock: text area, picker chips, primary Send / Queue / Stop.
 
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::style::zpx;
@@ -6,7 +6,7 @@ use gpui::{AnyElement, ClickEvent, Context, IntoElement, div, prelude::*, px};
 use keel_proto::{ChatStatus, PermissionMode};
 use keel_theme::Tokens;
 
-use super::{KeelWindow, floating_menu_at, menu_item, menu_label, menu_separator};
+use super::{KeelWindow, Tip, floating_menu_at, menu_item, menu_label, menu_separator};
 use crate::composer::{PrimaryButtonAction, compute_button_action};
 use crate::icons::Icon;
 use crate::style::{KeelStyled, RADIUS_MD, c};
@@ -14,12 +14,53 @@ use crate::style::{KeelStyled, RADIUS_MD, c};
 /// Send button disc and icon ink: the same dark disc whether or not it can
 /// send; disabled only dims the whole button. Swaps at once (it follows
 /// typing, and keyboard changes don't animate).
-fn send_look(enabled: bool, t: Tokens) -> (gpui::Hsla, gpui::Hsla, f32) {
+pub(super) fn send_look(enabled: bool, t: Tokens) -> (gpui::Hsla, gpui::Hsla, f32) {
     (
         c(t.text),
         c(t.text_on_accent),
         if enabled { 1. } else { SEND_DISABLED },
     )
+}
+
+pub(super) fn composer_frame(
+    panel: gpui::Stateful<gpui::Div>,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    panel
+        .rounded(zpx(18.))
+        .bg(c(t.floating))
+        .border_1()
+        .border_color(c(t.border))
+        .flex()
+        .flex_col()
+}
+
+pub(super) fn docked_composer_body(
+    t: Tokens,
+    pending_images: impl IntoIterator<Item = AnyElement>,
+    input: impl IntoElement,
+    controls: impl IntoElement,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .px_3()
+        .pt_2p5()
+        .pb_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(pending_images)
+        .child(
+            div()
+                .w_full()
+                .px_1()
+                .min_h(zpx(32.))
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(input)),
+        )
+        .child(div().h(zpx(1.)).w_full().bg(c(t.border)).opacity(0.35))
+        .child(controls)
 }
 
 /// The disabled send button's opacity.
@@ -336,7 +377,8 @@ impl KeelWindow {
         self.branches_fresh = false;
         let running = self.active_status() == Some(ChatStatus::Running);
         let text = self.composer.read(cx).value().to_string();
-        let action = compute_button_action(running, &text);
+        let has_content = !text.trim().is_empty() || !self.pending_images.is_empty();
+        let action = compute_button_action(running, has_content);
         let open = self.open_picker();
         let accent = c(bot.appearance.color.accent_rgba());
 
@@ -482,14 +524,11 @@ impl KeelWindow {
         };
 
         let primary = {
-            let has_images = !self.pending_images.is_empty();
             let chat_ready = !self.bots.page_open
                 || self.active_bot().map(|b| b.id.as_str()) == Some(bot.id.as_str());
             let enabled = chat_ready
                 && self.attaching == 0
-                && (action == PrimaryButtonAction::Stop
-                    || !text.trim().is_empty()
-                    || (has_images && action == PrimaryButtonAction::Send));
+                && (action == PrimaryButtonAction::Stop || has_content);
             let icon = if action == PrimaryButtonAction::Stop {
                 Icon::Stop
             } else {
@@ -527,6 +566,7 @@ impl KeelWindow {
                         .active(|s| s.opacity(0.76))
                 })
                 .child(icon.el(zpx(if icon == Icon::Stop { 10. } else { 15. })))
+                .tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.handle_primary_button(window, cx)
                 }))
@@ -624,7 +664,10 @@ impl KeelWindow {
         }
         let running = self.active_status() == Some(ChatStatus::Running);
         let text = self.composer.read(cx).value().to_string();
-        let action = compute_button_action(running, &text);
+        let has_content = !text.trim().is_empty()
+            || !self.pending_refs.is_empty()
+            || !self.pending_images.is_empty();
+        let action = compute_button_action(running, has_content);
         let open = self.open_picker();
         let fit = if hero {
             // The session layout is decided afresh from the docked panel.
@@ -845,12 +888,8 @@ impl KeelWindow {
 
         // Round, light-on-dark send; a square for stop.
         let primary = {
-            let has_images = !self.pending_images.is_empty();
-            let enabled = self.attaching == 0
-                && (action == PrimaryButtonAction::Stop
-                    || !text.trim().is_empty()
-                    || !self.pending_refs.is_empty()
-                    || (has_images && action == PrimaryButtonAction::Send));
+            let enabled =
+                self.attaching == 0 && (action == PrimaryButtonAction::Stop || has_content);
             let icon = if action == PrimaryButtonAction::Stop {
                 Icon::Stop
             } else {
@@ -872,6 +911,7 @@ impl KeelWindow {
                 .opacity(opacity)
                 .when(enabled, |s| s.cursor_pointer().hover(|s| s.opacity(0.85)))
                 .child(icon.el(zpx(if icon == Icon::Stop { 10. } else { 15. })))
+                .tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.handle_primary_button(window, cx)
                 }))
@@ -960,11 +1000,13 @@ impl KeelWindow {
                     }
                 }),
             )
-            .capture_action(cx.listener(|this, _: &crate::keys::ApprovePlan, window, cx| {
-                if this.approve_pending_plan(window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
+            .capture_action(
+                cx.listener(|this, _: &crate::keys::ApprovePlan, window, cx| {
+                    if this.approve_pending_plan(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .capture_action(
                 cx.listener(|this, _: &gpui_base::input::IndentInline, window, cx| {
                     if this.accept_mention(None, true, window, cx) {
@@ -1001,13 +1043,8 @@ impl KeelWindow {
                     cx.notify();
                 }
             }))
-            .children(mention_menu)
-            .rounded(zpx(18.))
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(c(t.border))
-            .flex()
-            .flex_col()
+            .children(mention_menu);
+        let panel = composer_frame(panel, t)
             // Drop images anywhere on the composer.
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.border_color(c(t.accent)))
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
@@ -1052,99 +1089,80 @@ impl KeelWindow {
             .flatten()
             .map_or((None, 0.), |(el, h)| (Some(el), h));
         let panel = panel.map(|d| {
-                if hero {
-                    // One inset all round: the text, the paperclip's glyph and
-                    // the send button's edge sit HERO_INSET in from the sides;
-                    // the same padding above the text and below the controls.
-                    d.px(zpx(HERO_INSET))
-                        .pt(zpx(HERO_PAD_Y))
-                        .pb(zpx(HERO_PAD_Y))
-                        .gap(zpx(HERO_GAP))
-                        .children(pending_images)
-                        .child(input)
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                // Its 30 px hit area pads the 16 px glyph by 7 px:
-                                // pulled out so the glyph, not the box, lines up.
-                                .child(attach.ml(zpx(-ATTACH_GLYPH_PAD)))
-                                .children(permission_chip.take())
-                                .children(scope_chip.take())
-                                .child(div().flex_1())
-                                .child(model_effort)
-                                .child(primary),
-                        )
-                } else {
-                    let ctrl_w = self.composer_ctrl_w.clone();
-                    let level = fit.compact as usize;
-                    let cluster = div()
-                        .relative()
-                        .flex_none()
-                        .when(level >= 2, |d| d.flex_shrink(1.).min_w_0())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(model_effort)
-                        .child(primary)
-                        .child(
-                            gpui::canvas(
-                                move |bounds, window, _| {
-                                    let w = f32::from(bounds.size.width);
-                                    let mut widths = ctrl_w.borrow_mut();
-                                    if (widths[level] - w).abs() >= 0.5 {
-                                        widths[level] = w;
-                                        window.request_animation_frame();
-                                    }
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full(),
-                        );
-                    let text_box = div()
-                        .w_full()
-                        .px_1()
-                        .min_h(zpx(32.))
-                        .flex()
-                        .items_center()
-                        .child(div().flex_1().min_w_0().child(input));
-                    let bottom_bar = div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(attach)
-                        .children(permission_chip.take())
-                        .children(scope_chip.take())
-                        .child(div().flex_1())
-                        .child(cluster);
-
-                    d.when_some(todo_tray, |d, tray| d.child(tray)).child(
+            if hero {
+                // One inset all round: the text, the paperclip's glyph and
+                // the send button's edge sit HERO_INSET in from the sides;
+                // the same padding above the text and below the controls.
+                d.px(zpx(HERO_INSET))
+                    .pt(zpx(HERO_PAD_Y))
+                    .pb(zpx(HERO_PAD_Y))
+                    .gap(zpx(HERO_GAP))
+                    .children(pending_images)
+                    .child(input)
+                    .child(
                         div()
                             .w_full()
-                            .px_3()
-                            .pt_2p5()
-                            .pb_2()
+                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap_2()
-                            .children(pending_images)
-                            .child(text_box)
-                            .child(div().h(zpx(1.)).w_full().bg(c(t.border)).opacity(0.35))
-                            .child(bottom_bar),
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            // Its 30 px hit area pads the 16 px glyph by 7 px:
+                            // pulled out so the glyph, not the box, lines up.
+                            .child(attach.ml(zpx(-ATTACH_GLYPH_PAD)))
+                            .children(permission_chip.take())
+                            .children(scope_chip.take())
+                            .child(div().flex_1())
+                            .child(model_effort)
+                            .child(primary),
                     )
-                }
-            });
+            } else {
+                let ctrl_w = self.composer_ctrl_w.clone();
+                let level = fit.compact as usize;
+                let cluster = div()
+                    .relative()
+                    .flex_none()
+                    .when(level >= 2, |d| d.flex_shrink(1.).min_w_0())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(model_effort)
+                    .child(primary)
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, _| {
+                                let w = f32::from(bounds.size.width);
+                                let mut widths = ctrl_w.borrow_mut();
+                                if (widths[level] - w).abs() >= 0.5 {
+                                    widths[level] = w;
+                                    window.request_animation_frame();
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    );
+                let bottom_bar = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(attach)
+                    .children(permission_chip.take())
+                    .children(scope_chip.take())
+                    .child(div().flex_1())
+                    .child(cluster);
+
+                d.when_some(todo_tray, |d, tray| d.child(tray))
+                    .child(docked_composer_body(t, pending_images, input, bottom_bar))
+            }
+        });
 
         // Leaving the hero, the docked panel starts at the hero panel's height
         // and shrinks to its own settled height, controls pinned to the bottom.
@@ -1306,30 +1324,34 @@ impl KeelWindow {
         const SLOT_OUT_S: f32 = 0.15;
         const MAX_STACK: usize = 5;
 
-        let eval_slot = |entering: bool, started_at: std::time::Instant, from_p: f32| -> (f32, bool) {
-            let dur = if entering { SLOT_IN_S } else { SLOT_OUT_S };
-            let target = if entering { 1.0 } else { 0.0 };
-            let dist = (target - from_p).abs();
-            if dist <= 0.001 {
-                return (target, false);
-            }
-            let raw = (now.saturating_duration_since(started_at).as_secs_f32() / (dur * dist).max(0.04))
+        let eval_slot =
+            |entering: bool, started_at: std::time::Instant, from_p: f32| -> (f32, bool) {
+                let dur = if entering { SLOT_IN_S } else { SLOT_OUT_S };
+                let target = if entering { 1.0 } else { 0.0 };
+                let dist = (target - from_p).abs();
+                if dist <= 0.001 {
+                    return (target, false);
+                }
+                let raw = (now.saturating_duration_since(started_at).as_secs_f32()
+                    / (dur * dist).max(0.04))
                 .clamp(0.0, 1.0);
-            let eased = if entering {
-                crate::motion::ease_out_strong(raw)
-            } else {
-                crate::motion::ease_out(raw)
+                let eased = if entering {
+                    crate::motion::ease_out_strong(raw)
+                } else {
+                    crate::motion::ease_out(raw)
+                };
+                let p = from_p + (target - from_p) * eased;
+                (p, raw < 1.0)
             };
-            let p = from_p + (target - from_p) * eased;
-            (p, raw < 1.0)
-        };
 
         // 1. Reconcile per-creature slots (interruptible enter/exit for each subagent).
         if reduced {
             self.subagent_pill_slots = active
                 .iter()
                 .take(MAX_STACK)
-                .map(|(id, name, status)| (id.clone(), name.clone(), status.clone(), true, now, 1.0))
+                .map(|(id, name, status)| {
+                    (id.clone(), name.clone(), status.clone(), true, now, 1.0)
+                })
                 .collect();
         } else {
             let active_ids: std::collections::HashSet<&str> =
@@ -1381,39 +1403,39 @@ impl KeelWindow {
         }
 
         // 2. Interruptible pill presence (0 <-> >0 active subagents).
-        let eval_pill = |entering: bool, started_at: std::time::Instant, from_p: f32| -> (f32, bool) {
-            let dur = if entering { PILL_IN_S } else { PILL_OUT_S };
-            let target = if entering { 1.0 } else { 0.0 };
-            let dist = (target - from_p).abs();
-            if dist <= 0.001 {
-                return (target, false);
-            }
-            let raw = (now.saturating_duration_since(started_at).as_secs_f32() / (dur * dist).max(0.04))
+        let eval_pill =
+            |entering: bool, started_at: std::time::Instant, from_p: f32| -> (f32, bool) {
+                let dur = if entering { PILL_IN_S } else { PILL_OUT_S };
+                let target = if entering { 1.0 } else { 0.0 };
+                let dist = (target - from_p).abs();
+                if dist <= 0.001 {
+                    return (target, false);
+                }
+                let raw = (now.saturating_duration_since(started_at).as_secs_f32()
+                    / (dur * dist).max(0.04))
                 .clamp(0.0, 1.0);
-            let eased = if entering {
-                crate::motion::ease_out_strong(raw)
-            } else {
-                crate::motion::ease_out(raw)
+                let eased = if entering {
+                    crate::motion::ease_out_strong(raw)
+                } else {
+                    crate::motion::ease_out(raw)
+                };
+                let p = from_p + (target - from_p) * eased;
+                (p, raw < 1.0)
             };
-            let p = from_p + (target - from_p) * eased;
-            (p, raw < 1.0)
-        };
 
         let (pill_p, pill_animating) = match (running > 0, &mut self.subagent_pill_anim) {
-            (true, slot) => {
-                match slot {
-                    Some((at, true, from_p)) => eval_pill(true, *at, *from_p),
-                    Some((at, false, from_p)) => {
-                        let (cur_p, _) = eval_pill(false, *at, *from_p);
-                        *slot = Some((now, true, cur_p));
-                        eval_pill(true, now, cur_p)
-                    }
-                    None => {
-                        *slot = Some((now, true, 0.0));
-                        eval_pill(true, now, 0.0)
-                    }
+            (true, slot) => match slot {
+                Some((at, true, from_p)) => eval_pill(true, *at, *from_p),
+                Some((at, false, from_p)) => {
+                    let (cur_p, _) = eval_pill(false, *at, *from_p);
+                    *slot = Some((now, true, cur_p));
+                    eval_pill(true, now, cur_p)
                 }
-            }
+                None => {
+                    *slot = Some((now, true, 0.0));
+                    eval_pill(true, now, 0.0)
+                }
+            },
             (false, slot) => {
                 let Some((at, entering, from_p)) = slot.as_mut() else {
                     self.subagent_pill_slots.clear();
@@ -1588,22 +1610,18 @@ impl KeelWindow {
                 .top(zpx(-38. - todo_expand_h + dy))
                 .when(running > 0, |d| {
                     d.child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .bottom(zpx(34.))
-                            .child(
-                                crate::motion::reveal_on_hover_curved(
-                                    "composer-subagents-bubble",
-                                    "composer-subagents-pill",
-                                    0.,
-                                    1.,
-                                    std::time::Duration::from_millis(160),
-                                    std::time::Duration::from_millis(110),
-                                    bubble,
-                                )
-                                .with_offset(0., 4.),
-                            ),
+                        div().absolute().right_0().bottom(zpx(34.)).child(
+                            crate::motion::reveal_on_hover_curved(
+                                "composer-subagents-bubble",
+                                "composer-subagents-pill",
+                                0.,
+                                1.,
+                                std::time::Duration::from_millis(160),
+                                std::time::Duration::from_millis(110),
+                                bubble,
+                            )
+                            .with_offset(0., 4.),
+                        ),
                     )
                 })
                 .child(pill)
@@ -3662,7 +3680,7 @@ impl PillMotion {
     }
 }
 
-fn permission_label(mode: PermissionMode) -> &'static str {
+pub(super) fn permission_label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Ask => "Ask",
         PermissionMode::AutoEdit => "Auto-edit",
@@ -3678,7 +3696,7 @@ fn permission_detail(mode: PermissionMode) -> &'static str {
     }
 }
 
-fn permission_icon(mode: PermissionMode) -> Icon {
+pub(super) fn permission_icon(mode: PermissionMode) -> Icon {
     match mode {
         PermissionMode::Ask => Icon::Comment,
         PermissionMode::AutoEdit => Icon::FilePen,
@@ -3738,7 +3756,7 @@ const ROLL_TRAVEL: f32 = 9.;
 const EFFORT_CHIP_LABEL_W: f32 = 50.;
 
 /// An effort level as shown: "" is the harness default.
-fn effort_label(level: &str) -> String {
+pub(super) fn effort_label(level: &str) -> String {
     match level {
         "" => "Default".into(),
         "xhigh" => "Extra high".into(),

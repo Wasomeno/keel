@@ -14,8 +14,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 const SNAP: &str = r#""snapshot":{"type":"string","enum":["diff","full","none"],"description":"Page state in the reply: diff (default; what changed since your last look), full, or none"}"#;
-const REF: &str = r#""ref":{"type":"string","description":"Element ref from the snapshot, like e12"}"#;
-const SEL: &str = r#""selector":{"type":"string","description":"CSS selector, when there is no ref"}"#;
+const REF: &str =
+    r#""ref":{"type":"string","description":"Element ref from the snapshot, like e12"}"#;
+const SEL: &str =
+    r#""selector":{"type":"string","description":"CSS selector, when there is no ref"}"#;
 
 /// The tool list, kept short: models read every word of it on every turn.
 fn tools() -> Value {
@@ -120,20 +122,29 @@ pub fn run(socket: PathBuf) -> i32 {
 /// long result, so that line must come last. A screenshot's PNG becomes an
 /// image block, led by where it was saved and that the user already sees it.
 fn content(mut result: Value) -> Value {
-    let image = result.as_object_mut().and_then(|o| o.remove("image_base64"));
+    let image = result
+        .as_object_mut()
+        .and_then(|o| o.remove("image_base64"));
     let mime = result
         .as_object_mut()
         .and_then(|o| o.remove("image_mime"))
         .and_then(|m| m.as_str().map(str::to_string))
         .unwrap_or_else(|| "image/png".to_string());
-    let saved = result.get("saved_path").and_then(Value::as_str).map(str::to_string);
+    let saved = result
+        .get("saved_path")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let page = result
         .as_object_mut()
         .and_then(|o| o.remove("text"))
         .and_then(|t| t.as_str().map(str::to_string))
         .unwrap_or_default();
     let footer = serde_json::to_string(&result).unwrap_or_default();
-    let body = if page.trim().is_empty() { footer } else { format!("{}\n\n{footer}", page.trim_end()) };
+    let body = if page.trim().is_empty() {
+        footer
+    } else {
+        format!("{}\n\n{footer}", page.trim_end())
+    };
     let mut out = Vec::new();
     if let Some(path) = saved {
         out.push(json!({
@@ -141,7 +152,11 @@ fn content(mut result: Value) -> Value {
             "text": format!("Saved to {path} — the screenshot is shown to the user in the chat automatically (no need to attach or send it).")
         }));
     }
-    if let Some(data) = image.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(data) = image
+        .as_ref()
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         out.push(json!({ "type": "image", "data": data, "mimeType": mime }));
     }
     out.push(json!({ "type": "text", "text": body }));
@@ -158,12 +173,26 @@ struct Link {
 const READ_TIMEOUT: Duration = Duration::from_secs(65);
 
 const METHODS: &[&str] = &[
-    "open_pane", "navigate", "snapshot", "click", "type", "select_option", "press_key", "scroll", "wait_for",
-    "handle_dialog", "upload", "console", "screenshot",
+    "open_pane",
+    "navigate",
+    "snapshot",
+    "click",
+    "type",
+    "select_option",
+    "press_key",
+    "scroll",
+    "wait_for",
+    "handle_dialog",
+    "upload",
+    "console",
+    "screenshot",
 ];
 
 fn call_sock(link: &Link, tool: &str, args: Value) -> Result<Value, String> {
-    let Some(method) = tool.strip_prefix("browser_").filter(|m| METHODS.contains(m)) else {
+    let Some(method) = tool
+        .strip_prefix("browser_")
+        .filter(|m| METHODS.contains(m))
+    else {
         return Err(format!("unknown tool: {tool}"));
     };
     let socket = &link.socket;
@@ -189,12 +218,17 @@ fn call_sock(link: &Link, tool: &str, args: Value) -> Result<Value, String> {
     let mut reader = std::io::BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| match e.kind() {
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => "the browser didn't answer in time".to_string(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            "the browser didn't answer in time".to_string()
+        }
         _ => e.to_string(),
     })?;
     let reply: Value = serde_json::from_str(&line).map_err(|e| format!("bad sock reply: {e}"))?;
     if let Some(err) = reply.get("error") {
-        return Err(err["message"].as_str().unwrap_or("browser error").to_string());
+        return Err(err["message"]
+            .as_str()
+            .unwrap_or("browser error")
+            .to_string());
     }
     Ok(reply.get("result").cloned().unwrap_or(json!({})))
 }
@@ -206,37 +240,82 @@ mod tests {
     #[test]
     fn lists_every_tool_and_each_maps_to_a_method() {
         let tools = tools();
-        let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
         assert_eq!(names.len(), METHODS.len());
         for (name, method) in names.iter().zip(METHODS) {
             assert_eq!(name.strip_prefix("browser_"), Some(*method));
         }
         for t in tools.as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{t}");
-            assert!(t["description"].as_str().unwrap().len() < 220, "keep {} short", t["name"]);
+            assert!(
+                t["description"].as_str().unwrap().len() < 220,
+                "keep {} short",
+                t["name"]
+            );
         }
         // Concise: the whole list, as the model sees it.
-        assert!(tools.to_string().len() < 6500, "{}", tools.to_string().len());
+        assert!(
+            tools.to_string().len() < 6500,
+            "{}",
+            tools.to_string().len()
+        );
     }
 
     #[test]
     fn screenshot_becomes_an_image_block() {
-        let out = content(json!({"url": "http://a", "title": "A", "text": "", "open": true, "image_base64": "iVBOR"}));
-        assert_eq!(out[0], json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"}));
+        let out = content(
+            json!({"url": "http://a", "title": "A", "text": "", "open": true, "image_base64": "iVBOR"}),
+        );
+        assert_eq!(
+            out[0],
+            json!({"type": "image", "data": "iVBOR", "mimeType": "image/png"})
+        );
         let text = out[1]["text"].as_str().unwrap();
-        assert!(text.contains("http://a") && !text.contains("iVBOR"), "{text}");
+        assert!(
+            text.contains("http://a") && !text.contains("iVBOR"),
+            "{text}"
+        );
         // Page text is raw, the fields follow on one last line.
-        let out = content(json!({"url": "http://a", "title": "A", "text": "- button \"Go\" [ref=e1]\n- link \"Home\" [ref=e2]", "open": false}));
+        let out = content(
+            json!({"url": "http://a", "title": "A", "text": "- button \"Go\" [ref=e1]\n- link \"Home\" [ref=e2]", "open": false}),
+        );
         let text = out[0]["text"].as_str().unwrap();
-        assert!(text.starts_with("- button \"Go\" [ref=e1]\n- link"), "{text}");
-        assert_eq!(text.lines().last().unwrap(), r#"{"url":"http://a","title":"A","open":false}"#);
-        let out = content(json!({"url": "http://a", "title": "A", "text": "", "open": true, "image_base64": "iVBOR", "saved_path": "/d/screenshots/1.png"}));
+        assert!(
+            text.starts_with("- button \"Go\" [ref=e1]\n- link"),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines().last().unwrap(),
+            r#"{"url":"http://a","title":"A","open":false}"#
+        );
+        let out = content(
+            json!({"url": "http://a", "title": "A", "text": "", "open": true, "image_base64": "iVBOR", "saved_path": "/d/screenshots/1.png"}),
+        );
         let lead = out[0]["text"].as_str().unwrap();
-        assert!(lead.starts_with("Saved to /d/screenshots/1.png ") && lead.contains("shown to the user"), "{lead}");
+        assert!(
+            lead.starts_with("Saved to /d/screenshots/1.png ")
+                && lead.contains("shown to the user"),
+            "{lead}"
+        );
         assert_eq!(out[1]["type"], "image");
-        assert!(out[2]["text"].as_str().unwrap().contains("/d/screenshots/1.png"));
-        let out = content(json!({"url": "http://a", "title": "A", "text": "", "open": false, "image_base64": "/9j/", "image_mime": "image/jpeg", "saved_path": "/d/full.png"}));
-        assert_eq!(out[1], json!({"type": "image", "data": "/9j/", "mimeType": "image/jpeg"}));
+        assert!(
+            out[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("/d/screenshots/1.png")
+        );
+        let out = content(
+            json!({"url": "http://a", "title": "A", "text": "", "open": false, "image_base64": "/9j/", "image_mime": "image/jpeg", "saved_path": "/d/full.png"}),
+        );
+        assert_eq!(
+            out[1],
+            json!({"type": "image", "data": "/9j/", "mimeType": "image/jpeg"})
+        );
         assert!(!out[2]["text"].as_str().unwrap().contains("image_mime"));
         let out = content(json!({"url": null, "title": "", "text": "x", "open": false}));
         assert_eq!(out.as_array().unwrap().len(), 1);

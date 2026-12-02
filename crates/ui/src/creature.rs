@@ -295,15 +295,7 @@ pub fn render_creature_avatar(
                         0.0
                     };
                     paint_bot_3d(
-                        bounds,
-                        appearance,
-                        is_creator,
-                        mood,
-                        elapsed,
-                        phase,
-                        None,
-                        animate,
-                        t,
+                        bounds, appearance, is_creator, mood, elapsed, phase, None, animate, t,
                         window,
                     );
                 },
@@ -341,7 +333,8 @@ pub fn render_creature_stage(
             gpui::canvas(
                 move |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let pop_age = pop_at.map(|at| Instant::now().saturating_duration_since(at).as_secs_f32());
+                    let pop_age =
+                        pop_at.map(|at| Instant::now().saturating_duration_since(at).as_secs_f32());
                     let popping = !reduced && pop_age.is_some_and(|a| a < 0.68);
                     if animate || popping {
                         window.request_animation_frame();
@@ -374,10 +367,250 @@ pub fn render_creature_stage(
 
 /// Natural height (px) of the Bot typing loader bubble (`pt_2` + `34px` bubble + `pb_1`).
 pub const BOT_LOADER_H: f32 = 46.0;
+pub(crate) const BOT_LOADER_TEXT_SIZE: f32 = 12.;
+const BOT_DM_MODEL: f32 = 44.;
+const BOT_DM_BUBBLE: f32 = 26.;
+const BOT_DM_GAP: f32 = 4.;
+const BOT_DM_PAD: f32 = 6.;
+pub(crate) const BOT_DM_LOADER_HEIGHT: f32 =
+    2. * BOT_DM_PAD + BOT_DM_BUBBLE + BOT_DM_GAP + BOT_DM_MODEL;
+
+/// One closed silhouette, so there is no border seam where the tail begins.
+fn bot_bubble_outline(path: &mut PathBuilder, bounds: Bounds<Pixels>) {
+    let x = |offset| bounds.left() + zpx(offset);
+    let y = |offset| bounds.top() + zpx(offset);
+    let l = x(0.5);
+    let r = bounds.right() - zpx(0.5);
+    let t = y(0.5);
+    let b = bounds.bottom() - zpx(0.5);
+    let radius = zpx(11.);
+    let tail = x(BOT_DM_MODEL / 2.);
+    path.move_to(point(l + radius, t));
+    path.line_to(point(r - radius, t));
+    path.curve_to(point(r, t + radius), point(r, t));
+    path.line_to(point(r, b - radius));
+    path.curve_to(point(r - radius, b), point(r, b));
+    path.line_to(point(tail + zpx(5.), b));
+    path.curve_to(
+        point(tail + zpx(0.8), b + zpx(3.5)),
+        point(tail + zpx(3.5), b),
+    );
+    path.curve_to(
+        point(tail - zpx(0.8), b + zpx(3.5)),
+        point(tail, b + zpx(4.3)),
+    );
+    path.curve_to(point(tail - zpx(5.), b), point(tail - zpx(3.5), b));
+    path.line_to(point(l + radius, b));
+    path.curve_to(point(l, b - radius), point(l, b));
+    path.line_to(point(l, t + radius));
+    path.curve_to(point(l + radius, t), point(l, t));
+    path.close();
+}
+
+/// The bubble's chrome stays put while its wording glides through a shared
+/// line box. Sweep the highlight through the glyphs, including the dots,
+/// rather than washing over the bubble.
+pub(crate) fn bot_loader_text(
+    label: &str,
+    swap: Option<&crate::trace_view::StepSwap>,
+    width: Option<f32>,
+    now: Instant,
+    clock_epoch: Instant,
+    t: Tokens,
+    reduced: bool,
+) -> AnyElement {
+    use crate::trace_view::{STEP_RISE, glyph_center, glyph_half_width, shimmer_text};
+
+    let peak = c(t.text);
+    let base = if reduced { peak } else { c(t.text_muted) };
+    let clock = now.saturating_duration_since(clock_epoch).as_secs_f32() * 1000.;
+    let word = |text: &str, shimmer: bool| {
+        let len = text.chars().count();
+        let half = glyph_half_width(len);
+        let center = if shimmer && !reduced {
+            glyph_center(clock, 0., half)
+        } else {
+            None
+        };
+        div()
+            .min_w_0()
+            .max_w_full()
+            .truncate()
+            .font_family(crate::style::SANS)
+            .font_weight(gpui::FontWeight::NORMAL)
+            .text_size(zpx(BOT_LOADER_TEXT_SIZE))
+            .line_height(zpx(16.))
+            .text_color(base)
+            .child(shimmer_text(
+                text.to_owned(),
+                0,
+                len,
+                center,
+                half,
+                base,
+                peak,
+            ))
+    };
+    let Some(swap) = swap.filter(|s| !reduced && s.from != label && s.running(now)) else {
+        return word(label, true).into_any_element();
+    };
+    let (_, exit) = swap.progress(now);
+    let (alpha, lift, moving_width) = swap.arrival_at(now);
+    let out_alpha = swap.alpha * (1. - exit);
+    let layer = |text: &str, shimmering: bool, opacity: f32, lift: f32| {
+        word(text, shimmering)
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(zpx(4. - lift))
+            .text_center()
+            .opacity(opacity)
+    };
+
+    div()
+        .relative()
+        .min_w_0()
+        .max_w_full()
+        .h(zpx(24.))
+        .overflow_hidden()
+        .when_some(moving_width.or(width), |el, width| el.w(px(width.ceil())))
+        .when(out_alpha > 0.01, |el| {
+            el.child(layer(
+                &swap.from,
+                true,
+                out_alpha,
+                swap.lift + STEP_RISE * exit,
+            ))
+        })
+        .child(layer(label, true, alpha, lift))
+        .into_any_element()
+}
+
+/// Bot DM loader. Keep the creature on a fixed axis while the speech bubble
+/// grows to fit the current step. Only the character moves within the stage.
+pub fn render_bot_dm_loader(
+    bot: &crate::transcript::BotChatTheme,
+    label: AnyElement,
+    clock_epoch: Instant,
+    t: Tokens,
+    reduced: bool,
+    look: Option<crate::motion::RowLook>,
+) -> AnyElement {
+    let look = look.unwrap_or(crate::motion::RowLook {
+        opacity: 1.,
+        dy: 0.,
+        height: 1.,
+    });
+    let fill = c(t.surface);
+    let border = c(t.border).opacity(0.72);
+    let model = render_bot_avatar(
+        &bot.id,
+        bot.appearance,
+        bot.avatar_path.as_deref(),
+        bot.is_creator,
+        BotMood::Working,
+        if bot.avatar_path.is_some() {
+            34.
+        } else {
+            BOT_DM_MODEL
+        },
+        clock_epoch,
+        t,
+        reduced,
+    );
+    let model = if bot.avatar_path.is_some() && !reduced {
+        // Image avatars don't have joints. Give them the same anticipation,
+        // arc and settling rhythm as their 3D counterpart.
+        let size = bot.appearance.size;
+        let is_creator = bot.is_creator;
+        div()
+            .relative()
+            .child(model)
+            .with_animation(
+                "bot-loader-media",
+                gpui::Animation::new(std::time::Duration::from_secs(3)).repeat(),
+                move |el, delta| {
+                    let pose = evaluate_bot_pose(
+                        is_creator,
+                        size,
+                        BotMood::Working,
+                        delta * 3.,
+                        None,
+                        true,
+                    );
+                    // Fade the offset to zero at the loop seam.
+                    let envelope = (std::f32::consts::PI * delta).sin().powi(2);
+                    el.top(zpx(pose.bob_y * envelope * 2.))
+                },
+            )
+            .into_any_element()
+    } else {
+        model
+    };
+
+    div()
+        .w_full()
+        .flex_none()
+        .overflow_hidden()
+        .h(zpx(BOT_DM_LOADER_HEIGHT * look.height))
+        .px_4()
+        .child(
+            div()
+                .relative()
+                .top(zpx(if reduced { 0. } else { look.dy }))
+                .opacity(look.opacity)
+                .pt(zpx(BOT_DM_PAD))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(zpx(BOT_DM_GAP))
+                .child(
+                    div()
+                        .relative()
+                        .min_w(zpx(BOT_DM_MODEL))
+                        .max_w_full()
+                        .h(zpx(BOT_DM_BUBBLE))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |bounds, _, window, _| {
+                                    for (mut path, color) in [
+                                        (PathBuilder::fill(), fill),
+                                        (PathBuilder::stroke(zpx(1.)), border),
+                                    ] {
+                                        bot_bubble_outline(&mut path, bounds);
+                                        if let Ok(path) = path.build() {
+                                            window.paint_path(path, color);
+                                        }
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .size(zpx(BOT_DM_MODEL))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(model),
+                ),
+        )
+        .into_any_element()
+}
 
 /// Render the messaging-app Bot typing/working loader:
 /// a crisp chat bubble (`• • •`) with staggered bouncing dots matching the bot reply bubble's
-/// exact curvature and alignment. In shared chats (`show_avatar`), places the bot's working 3D
+/// exact curvature and alignment. In shared chats, places the bot's working 3D
 /// creature beside the bubble so the user knows which bot is responding. Honors `look` (`RowLook`)
 /// so entering and handing off to a bot reply smoothly glide in height, vertical offset, and
 /// opacity instead of snapping.
@@ -387,7 +620,6 @@ pub fn render_bot_typing_loader(
     appearance: BotAppearance,
     avatar_path: Option<&std::path::Path>,
     is_creator: bool,
-    show_avatar: bool,
     clock_epoch: Instant,
     t: Tokens,
     reduced: bool,
@@ -460,28 +692,23 @@ pub fn render_bot_typing_loader(
             .h(zpx(14.)),
         );
 
-    let content = if show_avatar {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(render_bot_avatar(
-                bot_id,
-                appearance,
-                avatar_path,
-                is_creator,
-                BotMood::Working,
-                20.,
-                clock_epoch,
-                t,
-                reduced,
-            ))
-            .child(bubble)
-            .into_any_element()
-    } else {
-        bubble.into_any_element()
-    };
+    let content = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(render_bot_avatar(
+            bot_id,
+            appearance,
+            avatar_path,
+            is_creator,
+            BotMood::Working,
+            20.,
+            clock_epoch,
+            t,
+            reduced,
+        ))
+        .child(bubble);
 
     div()
         .w_full()
@@ -1276,11 +1503,7 @@ fn paint_bot_3d(
     };
 
     let body_color = bot_body_palette(appearance.color, dark);
-    let eye_color = if dark {
-        c(0x1112_16FF)
-    } else {
-        c(0x1C1B_1AFF)
-    };
+    let eye_color = if dark { c(0x1112_16FF) } else { c(0x1C1B_1AFF) };
     let catchlight = c(0xFFFF_FFFF).opacity(0.95);
 
     // 1. Dynamic floor shadow (widens slightly under squash, shrinks & softens as the creature hops!).
@@ -1350,7 +1573,15 @@ fn paint_bot_3d(
         appearance.mustache,
         BotMustache::Einstein | BotMustache::Goatee
     ) {
-        paint_3d_smile(&cam, face_z, pose.gaze_x * 0.35, pose.cheer, mood, eye_color, sink);
+        paint_3d_smile(
+            &cam,
+            face_z,
+            pose.gaze_x * 0.35,
+            pose.cheer,
+            mood,
+            eye_color,
+            sink,
+        );
     }
 
     // 8. 3D Mustache layer floating crisply in front of the mouth plane!
@@ -1417,7 +1648,10 @@ fn paint_bot_3d(
         let d = 3.4 * s;
         sink.paint_quad(
             fill(
-                Bounds::new(point(pip.x - px(d * 0.5), pip.y - px(d * 0.5)), size(px(d), px(d))),
+                Bounds::new(
+                    point(pip.x - px(d * 0.5), pip.y - px(d * 0.5)),
+                    size(px(d), px(d)),
+                ),
                 c(t.warning).opacity(pulse),
             )
             .corner_radii(px(d * 0.5)),
@@ -1470,7 +1704,9 @@ fn paint_trait_preview(
     }
     let dark = is_dark(t.window);
     let trait_key = match trait_kind {
-        TraitPreview::Size(size) => TraitCacheKey::Size(BotAppearance { size, ..appearance }, is_creator),
+        TraitPreview::Size(size) => {
+            TraitCacheKey::Size(BotAppearance { size, ..appearance }, is_creator)
+        }
         TraitPreview::Attire(attire) => TraitCacheKey::Attire(attire, appearance.color),
         TraitPreview::Eyes(eyes) => TraitCacheKey::Eyes(eyes, appearance.color),
         TraitPreview::Hair(hair) => TraitCacheKey::Hair(hair, appearance.color),
@@ -1582,18 +1818,7 @@ fn paint_trait_preview(
             TraitPreview::Eyes(eyes) => {
                 paint_3d_rounded_box(&cam, hx, hy, hz, radius, 0, body_color, dark, sink);
                 paint_3d_eyes(
-                    eyes,
-                    &cam,
-                    hx,
-                    face_z,
-                    0.0,
-                    0.0,
-                    1.0,
-                    1.0,
-                    eye_color,
-                    catchlight,
-                    dark,
-                    sink,
+                    eyes, &cam, hx, face_z, 0.0, 0.0, 1.0, 1.0, eye_color, catchlight, dark, sink,
                 );
             }
             TraitPreview::Hair(hair) => {
@@ -1658,8 +1883,18 @@ fn paint_rounded_plane(
     let corners = [
         (hx - r, -hy + r, -std::f32::consts::FRAC_PI_2, 0.0),
         (hx - r, hy - r, 0.0, std::f32::consts::FRAC_PI_2),
-        (-hx + r, hy - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
-        (-hx + r, -hy + r, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        (
+            -hx + r,
+            hy - r,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            -hx + r,
+            -hy + r,
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
     ];
     let mut pb = PathBuilder::fill();
     let mut started = false;
@@ -1760,8 +1995,8 @@ fn paint_3d_rounded_box(
 
         if cam.pitch > 0.01 {
             let top_vis = (cam.pitch * 3.5).clamp(0.0, 1.0);
-            let top_col =
-                adjust_lightness(base, if dark_theme { 0.12 } else { 0.10 }).opacity(0.65 * top_vis);
+            let top_col = adjust_lightness(base, if dark_theme { 0.12 } else { 0.10 })
+                .opacity(0.65 * top_vis);
             let mut pb = PathBuilder::fill();
             let ix = hx - radius * 0.45;
             let iz = hz - 0.5;
@@ -1818,7 +2053,10 @@ fn paint_3d_sphere(
     let shadow = adjust_lightness(base, -0.12);
     window.paint_quad(
         fill(
-            Bounds::new(point(pt.x - px(r), pt.y - px(r)), size(px(r * 2.0), px(r * 2.0))),
+            Bounds::new(
+                point(pt.x - px(r), pt.y - px(r)),
+                size(px(r * 2.0), px(r * 2.0)),
+            ),
             shadow,
         )
         .corner_radii(px(r)),
@@ -1856,7 +2094,10 @@ fn paint_3d_ear(cam: &Cam3D, hx: f32, side: f32, base: Hsla, window: &mut dyn Pa
     let rh = 3.4 * persp * cam.scale;
     window.paint_quad(
         fill(
-            Bounds::new(point(pt.x - px(rw * 0.5), pt.y - px(rh * 0.5)), size(px(rw), px(rh))),
+            Bounds::new(
+                point(pt.x - px(rw * 0.5), pt.y - px(rh * 0.5)),
+                size(px(rw), px(rh)),
+            ),
             ear_col,
         )
         .corner_radii(px(rw * 0.5)),
@@ -1895,9 +2136,17 @@ fn paint_3d_cape_back(
     let mut pb = PathBuilder::fill();
     pb.move_to(cam.pt(Vec3::new(-hx + 0.4, 1.5, -hz * 0.4)));
     pb.line_to(cam.pt(Vec3::new(hx - 0.4, 1.5, -hz * 0.4)));
-    pb.line_to(cam.pt(Vec3::new(hx + 2.4 + sway_x * 0.7, hy + 1.8 + sway_y * 0.3, -hz - 1.2)));
+    pb.line_to(cam.pt(Vec3::new(
+        hx + 2.4 + sway_x * 0.7,
+        hy + 1.8 + sway_y * 0.3,
+        -hz - 1.2,
+    )));
     pb.line_to(cam.pt(Vec3::new(sway_x * 0.8, hy + 2.2 + sway_y * 0.3, -hz - 1.5)));
-    pb.line_to(cam.pt(Vec3::new(-hx - 2.4 + sway_x * 0.7, hy + 1.8 + sway_y * 0.3, -hz - 1.2)));
+    pb.line_to(cam.pt(Vec3::new(
+        -hx - 2.4 + sway_x * 0.7,
+        hy + 1.8 + sway_y * 0.3,
+        -hz - 1.2,
+    )));
     pb.close();
     if let Ok(path) = pb.build() {
         window.paint_path(path, cape_sh);
@@ -1905,8 +2154,16 @@ fn paint_3d_cape_back(
     let mut pb2 = PathBuilder::fill();
     pb2.move_to(cam.pt(Vec3::new(-hx + 0.6, 1.8, -hz * 0.2)));
     pb2.line_to(cam.pt(Vec3::new(hx - 0.6, 1.8, -hz * 0.2)));
-    pb2.line_to(cam.pt(Vec3::new(hx + 1.8 + sway_x * 0.5, hy + 1.2 + sway_y * 0.2, -hz - 0.6)));
-    pb2.line_to(cam.pt(Vec3::new(-hx - 1.8 + sway_x * 0.5, hy + 1.2 + sway_y * 0.2, -hz - 0.6)));
+    pb2.line_to(cam.pt(Vec3::new(
+        hx + 1.8 + sway_x * 0.5,
+        hy + 1.2 + sway_y * 0.2,
+        -hz - 0.6,
+    )));
+    pb2.line_to(cam.pt(Vec3::new(
+        -hx - 1.8 + sway_x * 0.5,
+        hy + 1.2 + sway_y * 0.2,
+        -hz - 0.6,
+    )));
     pb2.close();
     if let Ok(path) = pb2.build() {
         window.paint_path(path, cape_col);
@@ -2015,7 +2272,10 @@ fn paint_3d_attire(
             let cr = 0.88 * cpersp * cam.scale;
             window.paint_quad(
                 fill(
-                    Bounds::new(point(cpt.x - px(cr), cpt.y - px(cr)), size(px(cr * 2.0), px(cr * 2.0))),
+                    Bounds::new(
+                        point(cpt.x - px(cr), cpt.y - px(cr)),
+                        size(px(cr * 2.0), px(cr * 2.0)),
+                    ),
                     c(0x94A3_B8FF),
                 )
                 .corner_radii(px(cr)),
@@ -2023,7 +2283,10 @@ fn paint_3d_attire(
             let ir = cr * 0.62;
             window.paint_quad(
                 fill(
-                    Bounds::new(point(cpt.x - px(ir), cpt.y - px(ir)), size(px(ir * 2.0), px(ir * 2.0))),
+                    Bounds::new(
+                        point(cpt.x - px(ir), cpt.y - px(ir)),
+                        size(px(ir * 2.0), px(ir * 2.0)),
+                    ),
                     c(0x3341_55FF),
                 )
                 .corner_radii(px(ir)),
@@ -2050,7 +2313,11 @@ fn paint_3d_attire(
             for side in [-1.0_f32, 1.0_f32] {
                 let mut ds = PathBuilder::stroke(px(sw));
                 ds.move_to(cam.pt(Vec3::new(side * 1.35, y_top + 0.1, fz)));
-                ds.line_to(cam.pt(Vec3::new(side * 1.45 + sway_x * 0.2, y_top + 2.15, fz + 0.08)));
+                ds.line_to(cam.pt(Vec3::new(
+                    side * 1.45 + sway_x * 0.2,
+                    y_top + 2.15,
+                    fz + 0.08,
+                )));
                 if let Ok(path) = ds.build() {
                     window.paint_path(path, c(0xE2E8_F0FF));
                 }
@@ -2150,7 +2417,14 @@ fn paint_3d_attire(
             if let Ok(path) = rib.build() {
                 window.paint_path(path, c(0xC83A_4AFF));
             }
-            paint_3d_sphere(cam, Vec3::new(0.0, 2.85, fz + 0.25), 0.95, c(0xF5B9_38FF), dark, window);
+            paint_3d_sphere(
+                cam,
+                Vec3::new(0.0, 2.85, fz + 0.25),
+                0.95,
+                c(0xF5B9_38FF),
+                dark,
+                window,
+            );
         }
         BotAttire::Sweater => {
             let knit = c(0xF0E2_CCFF);
@@ -2225,7 +2499,10 @@ fn paint_3d_eyes(
                     window.paint_quad(
                         fill(
                             Bounds::new(
-                                point(pt.x - px(pw * 0.24 + cd * 0.4), pt.y - px(ph * 0.24 + cd * 0.4)),
+                                point(
+                                    pt.x - px(pw * 0.24 + cd * 0.4),
+                                    pt.y - px(ph * 0.24 + cd * 0.4),
+                                ),
                                 size(px(cd), px(cd)),
                             ),
                             catchlight,
@@ -2246,7 +2523,10 @@ fn paint_3d_eyes(
                 let rh = (3.05 * eye_scale * blink).max(0.85) * persp * cam.scale;
                 window.paint_quad(
                     fill(
-                        Bounds::new(point(pt.x - px(rw * 0.5), pt.y - px(rh * 0.5)), size(px(rw), px(rh))),
+                        Bounds::new(
+                            point(pt.x - px(rw * 0.5), pt.y - px(rh * 0.5)),
+                            size(px(rw), px(rh)),
+                        ),
                         c(0xFFFF_FFFF),
                     )
                     .corner_radii(px(rw.min(rh) * 0.5)),
@@ -2255,7 +2535,10 @@ fn paint_3d_eyes(
                 let ph = rh * 0.68;
                 window.paint_quad(
                     fill(
-                        Bounds::new(point(pt.x - px(pw * 0.5), pt.y - px(ph * 0.5)), size(px(pw), px(ph))),
+                        Bounds::new(
+                            point(pt.x - px(pw * 0.5), pt.y - px(ph * 0.5)),
+                            size(px(pw), px(ph)),
+                        ),
                         eye_color,
                     )
                     .corner_radii(px(pw.min(ph) * 0.5)),
@@ -2265,7 +2548,10 @@ fn paint_3d_eyes(
                     window.paint_quad(
                         fill(
                             Bounds::new(
-                                point(pt.x - px(pw * 0.25 + cd * 0.35), pt.y - px(ph * 0.25 + cd * 0.35)),
+                                point(
+                                    pt.x - px(pw * 0.25 + cd * 0.35),
+                                    pt.y - px(ph * 0.25 + cd * 0.35),
+                                ),
                                 size(px(cd), px(cd)),
                             ),
                             catchlight,
@@ -2283,7 +2569,10 @@ fn paint_3d_eyes(
                 let ph = 1.35 * blink * persp * cam.scale;
                 window.paint_quad(
                     fill(
-                        Bounds::new(point(pt.x - px(pw * 0.5), pt.y - px(ph * 0.5)), size(px(pw), px(ph))),
+                        Bounds::new(
+                            point(pt.x - px(pw * 0.5), pt.y - px(ph * 0.5)),
+                            size(px(pw), px(ph)),
+                        ),
                         eye_color,
                     )
                     .corner_radii(px(pw.min(ph) * 0.5)),
@@ -2341,7 +2630,10 @@ fn paint_3d_eyes(
             let ph = (2.45 * eye_scale * blink).max(0.65) * persp * cam.scale;
             window.paint_quad(
                 fill(
-                    Bounds::new(point(pt.x - px(pw * 0.5), pt.y - px(ph * 0.5)), size(px(pw), px(ph))),
+                    Bounds::new(
+                        point(pt.x - px(pw * 0.5), pt.y - px(ph * 0.5)),
+                        size(px(pw), px(ph)),
+                    ),
                     eye_color,
                 )
                 .corner_radii(px(pw.min(ph) * 0.5)),
@@ -2351,7 +2643,10 @@ fn paint_3d_eyes(
                 window.paint_quad(
                     fill(
                         Bounds::new(
-                            point(pt.x - px(pw * 0.24 + cd * 0.4), pt.y - px(ph * 0.24 + cd * 0.4)),
+                            point(
+                                pt.x - px(pw * 0.24 + cd * 0.4),
+                                pt.y - px(ph * 0.24 + cd * 0.4),
+                            ),
                             size(px(cd), px(cd)),
                         ),
                         catchlight,
@@ -2449,7 +2744,10 @@ fn paint_3d_smile(
         let d = 1.35 * persp * cam.scale;
         window.paint_quad(
             fill(
-                Bounds::new(point(pt.x - px(d * 0.5), pt.y - px(d * 0.5)), size(px(d), px(d))),
+                Bounds::new(
+                    point(pt.x - px(d * 0.5), pt.y - px(d * 0.5)),
+                    size(px(d), px(d)),
+                ),
                 eye_color.opacity(0.82),
             )
             .corner_radii(px(d * 0.5)),
@@ -2590,7 +2888,14 @@ fn paint_3d_mustache(
             if let Ok(path) = m.build() {
                 window.paint_path(path, col);
             }
-            paint_3d_sphere(cam, Vec3::new(0.0, my + 1.95, z + 0.08), 1.05, col, dark, window);
+            paint_3d_sphere(
+                cam,
+                Vec3::new(0.0, my + 1.95, z + 0.08),
+                1.05,
+                col,
+                dark,
+                window,
+            );
         }
     }
 }
@@ -2618,25 +2923,43 @@ fn paint_3d_einstein_hair_back(
 
     for side in [-1.0_f32, 1.0_f32] {
         // Back extruded shadow wing bursting wildly outward & upward from the temple!
-        for (z_off, scale_out, col) in [
-            (-hz * 0.55, 1.06, silver_back),
-            (-0.4, 1.0, silver_mid),
-        ] {
+        for (z_off, scale_out, col) in [(-hz * 0.55, 1.06, silver_back), (-0.4, 1.0, silver_mid)] {
             let mut pb = PathBuilder::fill();
             let pts = [
                 // Root along upper temple & crown edge
                 (side * (hx - 2.6), -hy - 0.1),
                 // High wild wispy flare #1 (shooting diagonally up-out)
-                (side * (hx + 0.9 * scale_out) + lag_x, -hy - 2.65 * scale_out + lag_y),
-                (side * (hx + 0.6 * scale_out) + lag_x * 0.7, -hy - 0.85 + lag_y * 0.6),
+                (
+                    side * (hx + 0.9 * scale_out) + lag_x,
+                    -hy - 2.65 * scale_out + lag_y,
+                ),
+                (
+                    side * (hx + 0.6 * scale_out) + lag_x * 0.7,
+                    -hy - 0.85 + lag_y * 0.6,
+                ),
                 // Dramatic horizontal Einstein wing #2 (widest wild burst!)
-                (side * (hx + 4.05 * scale_out) + lag_x * 1.15, -hy - 1.35 * scale_out + lag_y * 0.85),
-                (side * (hx + 2.15 * scale_out) + lag_x * 0.85, -hy + 0.65 + lag_y * 0.5),
+                (
+                    side * (hx + 4.05 * scale_out) + lag_x * 1.15,
+                    -hy - 1.35 * scale_out + lag_y * 0.85,
+                ),
+                (
+                    side * (hx + 2.15 * scale_out) + lag_x * 0.85,
+                    -hy + 0.65 + lag_y * 0.5,
+                ),
                 // Swept mid-temple wing #3
-                (side * (hx + 4.35 * scale_out) + lag_x * 1.1, -hy + 1.45 + lag_y * 0.65),
-                (side * (hx + 2.05 * scale_out) + lag_x * 0.75, -hy + 2.65 + lag_y * 0.4),
+                (
+                    side * (hx + 4.35 * scale_out) + lag_x * 1.1,
+                    -hy + 1.45 + lag_y * 0.65,
+                ),
+                (
+                    side * (hx + 2.05 * scale_out) + lag_x * 0.75,
+                    -hy + 2.65 + lag_y * 0.4,
+                ),
                 // Lower fluffy cheek tuft #4 (flaring out around the ear)
-                (side * (hx + 3.45 * scale_out) + lag_x * 0.95, -hy + 4.05 + lag_y * 0.45),
+                (
+                    side * (hx + 3.45 * scale_out) + lag_x * 0.95,
+                    -hy + 4.05 + lag_y * 0.45,
+                ),
                 (side * (hx + 0.65), -hy + 4.95),
                 // Tuck back behind the side wall
                 (side * (hx - 1.2), -hy + 4.2),
@@ -2711,7 +3034,11 @@ fn paint_3d_hair_front(
             // Depth-sort left & right temple wings so yaw turns render cleanly!
             let lz = cam.xform(Vec3::new(-hx - 1.2, -hy + 1.5, 1.4)).z;
             let rz = cam.xform(Vec3::new(hx + 1.2, -hy + 1.5, 1.4)).z;
-            let sides = if lz < rz { [-1.0_f32, 1.0_f32] } else { [1.0_f32, -1.0_f32] };
+            let sides = if lz < rz {
+                [-1.0_f32, 1.0_f32]
+            } else {
+                [1.0_f32, -1.0_f32]
+            };
 
             for side in sides {
                 let z_front = 1.65;
@@ -2756,7 +3083,11 @@ fn paint_3d_hair_front(
             let mut wisp1 = PathBuilder::stroke(px((0.46 * cam.scale).max(0.85)));
             wisp1.move_to(cam.pt(Vec3::new(-1.8, -hy + 0.1, 1.2)));
             wisp1.line_to(cam.pt(Vec3::new(-2.4 + lag_x * 0.9, -hy - 1.45 + lag_y, 1.3)));
-            wisp1.line_to(cam.pt(Vec3::new(-3.2 + lag_x * 1.2, -hy - 2.15 + lag_y * 1.1, 1.35)));
+            wisp1.line_to(cam.pt(Vec3::new(
+                -3.2 + lag_x * 1.2,
+                -hy - 2.15 + lag_y * 1.1,
+                1.35,
+            )));
             if let Ok(path) = wisp1.build() {
                 window.paint_path(path, white);
             }
@@ -2912,7 +3243,12 @@ fn paint_3d_hair_front(
     }
 }
 
-fn paint_four_point_star(center: Point<Pixels>, radius: f32, color: Hsla, window: &mut dyn PaintSink) {
+fn paint_four_point_star(
+    center: Point<Pixels>,
+    radius: f32,
+    color: Hsla,
+    window: &mut dyn PaintSink,
+) {
     let r = radius;
     let inner = radius * 0.32;
     let mut pb = PathBuilder::fill();
@@ -2982,6 +3318,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bot_bubble_outline_keeps_the_tail_inside_the_stage_gap() {
+        for width in [BOT_DM_MODEL, 240.] {
+            let bounds = Bounds::new(
+                point(px(100.), px(75.)),
+                size(zpx(width), zpx(BOT_DM_BUBBLE)),
+            );
+            for mut builder in [PathBuilder::fill(), PathBuilder::stroke(zpx(1.))] {
+                bot_bubble_outline(&mut builder, bounds);
+                let path = builder.build().expect("valid bubble silhouette");
+                assert!(path.bounds.bottom() > bounds.bottom());
+                assert!(path.bounds.bottom() <= bounds.bottom() + zpx(BOT_DM_GAP));
+                assert!(path.bounds.left() >= bounds.left() - px(0.01));
+                assert!(path.bounds.right() <= bounds.right() + px(0.01));
+            }
+        }
+    }
+
+    #[test]
     fn squash_and_stretch_preserves_volume() {
         for stretch in [-0.15, -0.07, 0.0, 0.07, 0.14] {
             let (sx, sy) = squash_stretch(stretch);
@@ -2990,32 +3344,100 @@ mod tests {
     }
 
     #[test]
+    fn reduced_motion_freezes_the_working_pose() {
+        for is_creator in [false, true] {
+            for time in [0., 1., 1.5, 2.5] {
+                let pose = evaluate_bot_pose(
+                    is_creator,
+                    BotSize::Medium,
+                    BotMood::Working,
+                    time,
+                    None,
+                    false,
+                );
+                assert_eq!(
+                    (pose.bob_y, pose.roll, pose.sx, pose.sy, pose.fx),
+                    (0., 0., 1., 1., 0.)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dr_keelee_working_cycle_hits_anticipation_eureka_and_settle() {
-        let crouch = evaluate_bot_pose(true, BotSize::Medium, BotMood::Working, 2.7 * 0.40, None, true);
+        let crouch = evaluate_bot_pose(
+            true,
+            BotSize::Medium,
+            BotMood::Working,
+            2.7 * 0.40,
+            None,
+            true,
+        );
         assert!(crouch.sy < 0.95, "expected anticipation crouch squash");
-        let eureka = evaluate_bot_pose(true, BotSize::Medium, BotMood::Working, 2.7 * 0.55, None, true);
+        let eureka = evaluate_bot_pose(
+            true,
+            BotSize::Medium,
+            BotMood::Working,
+            2.7 * 0.55,
+            None,
+            true,
+        );
         assert!(eureka.bob_y < -0.8, "expected upward eureka arc hop");
         assert!(eureka.fx > 0.5, "expected eureka star burst");
     }
 
     #[test]
     fn created_bot_working_cycle_hits_anticipation_arc_and_smooth_fx() {
-        let crouch = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 2.6 * 0.45, None, true);
+        let crouch = evaluate_bot_pose(
+            false,
+            BotSize::Medium,
+            BotMood::Working,
+            2.6 * 0.45,
+            None,
+            true,
+        );
         assert!(crouch.sy < 0.94, "expected anticipation crouch squash");
-        let hop = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 2.6 * 0.59, None, true);
+        let hop = evaluate_bot_pose(
+            false,
+            BotSize::Medium,
+            BotMood::Working,
+            2.6 * 0.59,
+            None,
+            true,
+        );
         assert!(hop.bob_y < -0.8, "expected buoyant arc hop");
         assert!(hop.fx > 0.5, "expected smooth bell-shaped secondary spark");
-        let seam_start = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 0.0, None, true);
-        let seam_end = evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 2.599, None, true);
-        assert!((seam_start.fx - seam_end.fx).abs() < 0.05, "fx should settle continuously across cycle seam");
+        let seam_start =
+            evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 0.0, None, true);
+        let seam_end =
+            evaluate_bot_pose(false, BotSize::Medium, BotMood::Working, 2.599, None, true);
+        assert!(
+            (seam_start.fx - seam_end.fx).abs() < 0.05,
+            "fx should settle continuously across cycle seam"
+        );
     }
 
     #[test]
     fn created_bot_idle_leads_glance_with_eyes() {
         // Right after Beat 1 begins (`u ≈ 0.284`, `k ≈ 0.067`), eyes dart ahead before the head turns (`head_k == 0`).
-        let lead = evaluate_bot_pose(false, BotSize::Medium, BotMood::Idle, 10.4 * 0.142, None, true);
-        assert!(lead.gaze_x.abs() > 0.15, "expected eye-lead gaze ({})", lead.gaze_x);
-        assert!((lead.yaw + 0.15).abs() < 0.04, "head should still lag behind eye dart ({})", lead.yaw);
+        let lead = evaluate_bot_pose(
+            false,
+            BotSize::Medium,
+            BotMood::Idle,
+            10.4 * 0.142,
+            None,
+            true,
+        );
+        assert!(
+            lead.gaze_x.abs() > 0.15,
+            "expected eye-lead gaze ({})",
+            lead.gaze_x
+        );
+        assert!(
+            (lead.yaw + 0.15).abs() < 0.04,
+            "head should still lag behind eye dart ({})",
+            lead.yaw
+        );
     }
 
     #[test]

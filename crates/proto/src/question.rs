@@ -41,12 +41,28 @@ impl OptionRole {
     /// From an option's id and label, for servers that send no kind.
     pub fn guess(id: &str, label: &str) -> Self {
         let text = format!("{id} {label}").to_lowercase();
-        let has = |words: &[&str]| words.iter().any(|w| text.split(|c: char| !c.is_alphanumeric()).any(|t| t == *w));
+        let has = |words: &[&str]| {
+            words
+                .iter()
+                .any(|w| text.split(|c: char| !c.is_alphanumeric()).any(|t| t == *w))
+        };
         let always = has(&["always", "session", "forever", "all"]);
-        if has(&["allow", "approve", "approved", "accept", "yes", "proceed", "allowed"]) {
-            if always { Self::AllowAlways } else { Self::AllowOnce }
-        } else if has(&["deny", "reject", "decline", "denied", "no", "abort", "cancel"]) {
-            if always { Self::RejectAlways } else { Self::RejectOnce }
+        if has(&[
+            "allow", "approve", "approved", "accept", "yes", "proceed", "allowed",
+        ]) {
+            if always {
+                Self::AllowAlways
+            } else {
+                Self::AllowOnce
+            }
+        } else if has(&[
+            "deny", "reject", "decline", "denied", "no", "abort", "cancel",
+        ]) {
+            if always {
+                Self::RejectAlways
+            } else {
+                Self::RejectOnce
+            }
         } else {
             Self::Choice
         }
@@ -78,7 +94,12 @@ pub struct QuestionOption {
 
 impl QuestionOption {
     pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self { id: id.into(), label: label.into(), role: OptionRole::Choice, detail: None }
+        Self {
+            id: id.into(),
+            label: label.into(),
+            role: OptionRole::Choice,
+            detail: None,
+        }
     }
 
     pub fn with_role(mut self, role: OptionRole) -> Self {
@@ -113,7 +134,12 @@ impl ToolAsk {
     /// `navigate (keel-browser MCP Server)`, `Bash`) and JSON input.
     pub fn from_input(raw_name: &str, source: Option<&str>, input: &serde_json::Value) -> Self {
         let (name, parsed) = Self::split_name(raw_name);
-        Self { name, source: source.map(str::to_string).or(parsed), description: None, args: flatten_args(input) }
+        Self {
+            name,
+            source: source.map(str::to_string).or(parsed),
+            description: None,
+            args: flatten_args(input),
+        }
     }
 
     /// Tool name and server, from the forms harnesses use.
@@ -126,7 +152,10 @@ impl ToolAsk {
         }
         if let Some((tool, tail)) = raw.split_once(" (") {
             if let Some(server) = tail.strip_suffix(')') {
-                let server = server.trim_end_matches(" MCP Server").trim_end_matches(" MCP").trim();
+                let server = server
+                    .trim_end_matches(" MCP Server")
+                    .trim_end_matches(" MCP")
+                    .trim();
                 if !tool.contains(char::is_whitespace) && !server.is_empty() {
                     return (tool.to_string(), Some(server.to_string()));
                 }
@@ -191,8 +220,23 @@ pub struct UserInputQuestion {
 }
 
 impl UserInputQuestion {
-    pub fn new(id: impl Into<String>, kind: QuestionKind, prompt: impl Into<String>, options: Vec<QuestionOption>, required: bool) -> Self {
-        Self { id: id.into(), kind, prompt: prompt.into(), options, required, tool: None, multi: false, other: false }
+    pub fn new(
+        id: impl Into<String>,
+        kind: QuestionKind,
+        prompt: impl Into<String>,
+        options: Vec<QuestionOption>,
+        required: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+            prompt: prompt.into(),
+            options,
+            required,
+            tool: None,
+            multi: false,
+            other: false,
+        }
     }
 
     /// A request to let a tool call through, rather than a question.
@@ -275,7 +319,13 @@ impl Receipt {
         let labels: Vec<String> = answer
             .value
             .lines()
-            .map(|id| question.options.iter().find(|o| o.id == id).map_or_else(|| id.trim().to_string(), |o| o.label.clone()))
+            .map(|id| {
+                question
+                    .options
+                    .iter()
+                    .find(|o| o.id == id)
+                    .map_or_else(|| id.trim().to_string(), |o| o.label.clone())
+            })
             .filter(|label| !label.is_empty())
             .collect();
         receipt.answer = Some(labels.join("\n"));
@@ -285,7 +335,13 @@ impl Receipt {
     /// A question that ends without an answer (stopped, canceled), or a
     /// blank receipt to fill in.
     pub fn ended(question: &UserInputQuestion, decision: Decision) -> Self {
-        Self { decision, tool: question.tool.clone(), prompt: question.prompt.clone(), answer: None, choice: None }
+        Self {
+            decision,
+            tool: question.tool.clone(),
+            prompt: question.prompt.clone(),
+            answer: None,
+            choice: None,
+        }
     }
 
     /// One line of JSON, kept under 12k chars by shortening long args.
@@ -298,7 +354,11 @@ impl Receipt {
         if let Some(tool) = short.tool.as_mut() {
             for (_, value) in tool.args.iter_mut() {
                 if value.chars().count() > 300 {
-                    *value = value.chars().take(300).chain(std::iter::once('…')).collect();
+                    *value = value
+                        .chars()
+                        .take(300)
+                        .chain(std::iter::once('…'))
+                        .collect();
                 }
             }
             tool.args.truncate(20);
@@ -329,52 +389,116 @@ mod tests {
             ],
             true,
         );
-        q.tool = Some(ToolAsk { name: "navigate".into(), source: Some("keel-browser".into()), description: None, args: vec![("url".into(), "https://example.com".into())] });
+        q.tool = Some(ToolAsk {
+            name: "navigate".into(),
+            source: Some("keel-browser".into()),
+            description: None,
+            args: vec![("url".into(), "https://example.com".into())],
+        });
         q
     }
 
     fn answer(value: &str) -> UserInputAnswer {
-        UserInputAnswer { question_id: "q".into(), kind: QuestionKind::Select, value: value.into() }
+        UserInputAnswer {
+            question_id: "q".into(),
+            kind: QuestionKind::Select,
+            value: value.into(),
+        }
     }
 
     #[test]
     fn roles_from_acp_and_guessed() {
-        assert_eq!(OptionRole::from_acp_kind("allow_always"), OptionRole::AllowAlways);
+        assert_eq!(
+            OptionRole::from_acp_kind("allow_always"),
+            OptionRole::AllowAlways
+        );
         assert_eq!(OptionRole::from_acp_kind("weird"), OptionRole::Choice);
         assert_eq!(OptionRole::guess("approved", "Yes"), OptionRole::AllowOnce);
-        assert_eq!(OptionRole::guess("approved_for_session", "Yes, for this session"), OptionRole::AllowAlways);
-        assert_eq!(OptionRole::guess("abort", "No, and tell Codex what to do"), OptionRole::RejectOnce);
+        assert_eq!(
+            OptionRole::guess("approved_for_session", "Yes, for this session"),
+            OptionRole::AllowAlways
+        );
+        assert_eq!(
+            OptionRole::guess("abort", "No, and tell Codex what to do"),
+            OptionRole::RejectOnce
+        );
         assert_eq!(OptionRole::guess("opt_a", "Blue"), OptionRole::Choice);
     }
 
     #[test]
     fn receipts_follow_the_role_not_the_position() {
         let q = permission();
-        assert_eq!(Receipt::for_answer(&q, &answer("a2")).decision, Decision::AlwaysAllowed);
-        assert_eq!(Receipt::for_answer(&q, &answer("a1")).decision, Decision::Allowed);
-        assert_eq!(Receipt::for_answer(&q, &answer("r1")).decision, Decision::Denied);
-        assert_eq!(Receipt::for_answer(&q, &answer("")).decision, Decision::Canceled);
+        assert_eq!(
+            Receipt::for_answer(&q, &answer("a2")).decision,
+            Decision::AlwaysAllowed
+        );
+        assert_eq!(
+            Receipt::for_answer(&q, &answer("a1")).decision,
+            Decision::Allowed
+        );
+        assert_eq!(
+            Receipt::for_answer(&q, &answer("r1")).decision,
+            Decision::Denied
+        );
+        assert_eq!(
+            Receipt::for_answer(&q, &answer("")).decision,
+            Decision::Canceled
+        );
         let r = Receipt::for_answer(&q, &answer("a1"));
         assert_eq!(Receipt::from_summary(&r.to_summary()), Some(r));
     }
 
     #[test]
     fn question_receipts_carry_labels() {
-        let q = UserInputQuestion::new("q", QuestionKind::Select, "Color?", vec![QuestionOption::new("b", "Blue"), QuestionOption::new("g", "Green")], false);
+        let q = UserInputQuestion::new(
+            "q",
+            QuestionKind::Select,
+            "Color?",
+            vec![
+                QuestionOption::new("b", "Blue"),
+                QuestionOption::new("g", "Green"),
+            ],
+            false,
+        );
         let r = Receipt::for_answer(&q, &answer("b\ng"));
-        assert_eq!((r.decision, r.answer.as_deref()), (Decision::Answered, Some("Blue\nGreen")));
-        assert_eq!(Receipt::for_answer(&q, &answer("")).decision, Decision::Skipped);
-        assert_eq!(Receipt::for_answer(&q, &answer("purple")).answer.as_deref(), Some("purple"));
+        assert_eq!(
+            (r.decision, r.answer.as_deref()),
+            (Decision::Answered, Some("Blue\nGreen"))
+        );
+        assert_eq!(
+            Receipt::for_answer(&q, &answer("")).decision,
+            Decision::Skipped
+        );
+        assert_eq!(
+            Receipt::for_answer(&q, &answer("purple")).answer.as_deref(),
+            Some("purple")
+        );
         assert!(!q.is_permission());
     }
 
     #[test]
     fn tool_names_split_out_their_server() {
-        assert_eq!(ToolAsk::split_name("mcp__keel-browser__navigate"), ("navigate".into(), Some("keel-browser".into())));
-        assert_eq!(ToolAsk::split_name("navigate (keel-browser MCP Server)"), ("navigate".into(), Some("keel-browser".into())));
+        assert_eq!(
+            ToolAsk::split_name("mcp__keel-browser__navigate"),
+            ("navigate".into(), Some("keel-browser".into()))
+        );
+        assert_eq!(
+            ToolAsk::split_name("navigate (keel-browser MCP Server)"),
+            ("navigate".into(), Some("keel-browser".into()))
+        );
         assert_eq!(ToolAsk::split_name("Bash"), ("Bash".into(), None));
-        let t = ToolAsk::from_input("Bash", None, &serde_json::json!({"command": "ls", "timeout": 5, "x": null}));
-        assert_eq!(t.args, vec![("command".into(), "ls".into()), ("timeout".into(), "5".into())]);
+        let t = ToolAsk::from_input(
+            "Bash",
+            None,
+            &serde_json::json!({"command": "ls", "timeout": 5, "x": null}),
+        );
+        assert_eq!(
+            t.args,
+            vec![
+                ("command".into(), "ls".into()),
+                ("timeout".into(), "5".into())
+            ]
+        );
     }
 
     #[test]

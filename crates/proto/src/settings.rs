@@ -228,17 +228,27 @@ mod tests {
         let settings: UiSettings = serde_json::from_str(old).unwrap();
         assert_eq!(settings.open_tabs, vec!["a"]);
         assert_eq!(settings.notifications, NotifySettings::default());
-        assert_eq!((settings.background.as_deref(), settings.background_dim), (None, None));
+        assert_eq!(
+            (settings.background.as_deref(), settings.background_dim),
+            (None, None)
+        );
         // Untouched defaults are not written back.
         let written = serde_json::to_string(&settings).unwrap();
-        assert!(!written.contains("notifications") && !written.contains("background"), "{written}");
+        assert!(
+            !written.contains("notifications") && !written.contains("background"),
+            "{written}"
+        );
     }
 
     #[test]
     fn partial_notification_settings_fill_in_the_rest() {
-        let settings: UiSettings = serde_json::from_str(r#"{"notifications":{"badge":"dot","on_error":false}}"#).unwrap();
+        let settings: UiSettings =
+            serde_json::from_str(r#"{"notifications":{"badge":"dot","on_error":false}}"#).unwrap();
         let n = &settings.notifications;
-        assert_eq!((n.badge, n.on_error, n.on_finished, n.sound.clone()), (BadgeStyle::Dot, false, true, SoundChoice::Default));
+        assert_eq!(
+            (n.badge, n.on_error, n.on_finished, n.sound.clone()),
+            (BadgeStyle::Dot, false, true, SoundChoice::Default)
+        );
     }
 
     #[test]
@@ -263,7 +273,11 @@ mod tests {
         };
         let text = serde_json::to_string(&settings).unwrap();
         assert_eq!(serde_json::from_str::<UiSettings>(&text).unwrap(), settings);
-        for sound in [SoundChoice::None, SoundChoice::System("Ping".into()), SoundChoice::Default] {
+        for sound in [
+            SoundChoice::None,
+            SoundChoice::System("Ping".into()),
+            SoundChoice::Default,
+        ] {
             let text = serde_json::to_string(&sound).unwrap();
             assert_eq!(serde_json::from_str::<SoundChoice>(&text).unwrap(), sound);
         }
@@ -277,7 +291,12 @@ mod tests {
         let off: UiSettings = serde_json::from_str(r#"{"auto_update":false}"#).unwrap();
         assert_eq!(off.auto_update, Some(false));
         let text = serde_json::to_string(&off).unwrap();
-        assert_eq!(serde_json::from_str::<UiSettings>(&text).unwrap().auto_update, Some(false));
+        assert_eq!(
+            serde_json::from_str::<UiSettings>(&text)
+                .unwrap()
+                .auto_update,
+            Some(false)
+        );
     }
 
     #[test]
@@ -287,7 +306,9 @@ mod tests {
         assert!(!serde_json::to_string(&old).unwrap().contains("shortcuts"));
 
         let mut settings = UiSettings::default();
-        settings.shortcuts.insert("new_chat".into(), "cmd-shift-n".into());
+        settings
+            .shortcuts
+            .insert("new_chat".into(), "cmd-shift-n".into());
         settings.shortcuts.insert("stop_run".into(), String::new());
         let text = serde_json::to_string(&settings).unwrap();
         assert_eq!(serde_json::from_str::<UiSettings>(&text).unwrap(), settings);

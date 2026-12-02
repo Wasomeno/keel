@@ -143,12 +143,6 @@ pub fn inline_fit((w, h): (f32, f32), col: f32) -> (f32, f32) {
     (w * s, (h * s).min(MAX_INLINE_H))
 }
 
-/// Whether the diagram is taller than `MAX_INLINE_H` when rendered inline.
-pub fn is_cropped((w, h): (f32, f32), col: f32) -> bool {
-    let s = inline_scale((w, h), col);
-    h * s > MAX_INLINE_H
-}
-
 /// Kept for backward compatibility with callers of `fit`.
 pub fn fit((w, h): (f32, f32), col: f32) -> (f32, f32) {
     inline_fit((w, h), col)
@@ -238,9 +232,16 @@ pub fn to_sentence_case(s: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let is_all_caps = trimmed.len() > 3 && trimmed.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+    let is_all_caps = trimmed.len() > 3
+        && trimmed
+            .chars()
+            .all(|c| !c.is_alphabetic() || c.is_uppercase());
     let rest: String = if is_all_caps {
-        trimmed.chars().skip(1).flat_map(|c| c.to_lowercase()).collect()
+        trimmed
+            .chars()
+            .skip(1)
+            .flat_map(|c| c.to_lowercase())
+            .collect()
     } else {
         trimmed.chars().skip(1).collect()
     };
@@ -285,7 +286,11 @@ pub fn diagram_title(source: &str) -> String {
                     }
                 }
             }
-            let name = rest.split_whitespace().next().unwrap_or("").trim_matches('"');
+            let name = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('"');
             if !name.is_empty() {
                 return to_sentence_case(name);
             }
@@ -348,7 +353,11 @@ pub fn parse_error(source: &str) -> Option<(usize, String)> {
         pipeline: Some(SvgPipeline::resvg_safe()),
         ..SvgRequest::default()
     };
-    match renderer.render(RenderRequest::svg(&source_prep, OperationControl::new(), request)) {
+    match renderer.render(RenderRequest::svg(
+        &source_prep,
+        OperationControl::new(),
+        request,
+    )) {
         Ok(_) => None,
         Err(err) => {
             let msg = err.to_string();
@@ -609,8 +618,8 @@ pub fn png_job(
             ch(8),
             255,
         ));
-        let transform = resvg::tiny_skia::Transform::from_scale(scale, scale)
-            .pre_translate(pad, pad);
+        let transform =
+            resvg::tiny_skia::Transform::from_scale(scale, scale).pre_translate(pad, pad);
         resvg::render(&doc.tree, transform, &mut pixmap.as_mut());
         let rgba = image::RgbaImage::from_raw(pw, ph, pixmap.take())?;
         let mut png = std::io::Cursor::new(Vec::new());
@@ -695,7 +704,8 @@ fn convert_decision_nodes(s: &str) -> String {
                 let inner = &rest[open + 1..close_idx];
                 if !inner.contains('\n') && !inner.trim().is_empty() {
                     let trimmed_inner = inner.trim();
-                    let (quoted, inner_clean) = if (trimmed_inner.starts_with('"') && trimmed_inner.ends_with('"'))
+                    let (quoted, inner_clean) = if (trimmed_inner.starts_with('"')
+                        && trimmed_inner.ends_with('"'))
                         || (trimmed_inner.starts_with('\'') && trimmed_inner.ends_with('\''))
                     {
                         (true, &trimmed_inner[1..trimmed_inner.len() - 1])
@@ -931,8 +941,14 @@ fn post_process_svg(svg: String, t: Option<&Tokens>, source: &str) -> String {
         svg = svg.replace("</style>", &format!("{precision_css}</style>"));
         svg = svg.replace("fill=\"#1f1f22\"", &format!("fill=\"{card_bg}\""));
         svg = svg.replace("fill=\"#e4ddd2\"", &format!("fill=\"{card_bg}\""));
-        svg = svg.replace("markerWidth=\"10.5\" markerHeight=\"14\"", "markerWidth=\"7.5\" markerHeight=\"10\"");
-        svg = svg.replace("markerWidth=\"8\" markerHeight=\"8\"", "markerWidth=\"6\" markerHeight=\"6\"");
+        svg = svg.replace(
+            "markerWidth=\"10.5\" markerHeight=\"14\"",
+            "markerWidth=\"7.5\" markerHeight=\"10\"",
+        );
+        svg = svg.replace(
+            "markerWidth=\"8\" markerHeight=\"8\"",
+            "markerWidth=\"6\" markerHeight=\"6\"",
+        );
     }
 
     round_rects(&svg)
@@ -994,8 +1010,12 @@ fn align_cluster_labels(svg: &mut String) {
         });
 
         if let (Some(rx), Some(ry)) = (rect_x, rect_y) {
-            if let Some(label_pos) = cluster_block.find("<g class=\"cluster-label\" transform=\"translate(") {
-                let trans_start = abs_c_pos + label_pos + "<g class=\"cluster-label\" transform=\"translate(".len();
+            if let Some(label_pos) =
+                cluster_block.find("<g class=\"cluster-label\" transform=\"translate(")
+            {
+                let trans_start = abs_c_pos
+                    + label_pos
+                    + "<g class=\"cluster-label\" transform=\"translate(".len();
                 if let Some(trans_end) = svg[trans_start..].find(')') {
                     let new_trans = format!("{:.1},{:.1}", rx + 12.0, ry + 10.0);
                     svg.replace_range(trans_start..trans_start + trans_end, &new_trans);
@@ -1011,7 +1031,11 @@ fn strip_rx_ry(tag: &str) -> String {
     while let Some(pos) = s.find("rx=\"") {
         if let Some(end) = s[pos + 4..].find('"') {
             let full_end = (pos + 4 + end + 1).min(s.len());
-            let trim_end = if s[full_end..].starts_with(' ') { full_end + 1 } else { full_end };
+            let trim_end = if s[full_end..].starts_with(' ') {
+                full_end + 1
+            } else {
+                full_end
+            };
             s.replace_range(pos..trim_end, "");
         } else {
             break;
@@ -1020,7 +1044,11 @@ fn strip_rx_ry(tag: &str) -> String {
     while let Some(pos) = s.find("ry=\"") {
         if let Some(end) = s[pos + 4..].find('"') {
             let full_end = (pos + 4 + end + 1).min(s.len());
-            let trim_end = if s[full_end..].starts_with(' ') { full_end + 1 } else { full_end };
+            let trim_end = if s[full_end..].starts_with(' ') {
+                full_end + 1
+            } else {
+                full_end
+            };
             s.replace_range(pos..trim_end, "");
         } else {
             break;
@@ -1068,14 +1096,20 @@ fn round_rects(svg: &str) -> String {
                 let stripped = strip_rx_ry(tag);
                 out.push_str("<rect rx=\"10\" ry=\"10\" ");
                 out.push_str(&stripped[6..]);
-            } else if tag.contains("label-container") || (!tag.contains("fill=\"none\"") && !tag.contains("class=\"text\"")) {
+            } else if tag.contains("label-container")
+                || (!tag.contains("fill=\"none\"") && !tag.contains("class=\"text\""))
+            {
                 let is_pill = tag.contains("rx=\"") && {
                     if let Some(pos) = tag.find("rx=\"") {
                         let rest = &tag[pos + 4..];
                         if let Some(end) = rest.find('"') {
                             rest[..end].parse::<f32>().ok().is_some_and(|r| r > 15.)
-                        } else { false }
-                    } else { false }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
                 };
                 if is_pill {
                     out.push_str(tag);
@@ -1150,10 +1184,7 @@ mod tests {
             !svg.contains("foreignObject"),
             "HTML labels would draw blank"
         );
-        for label in [
-            "UI Layer",
-            "Sessions",
-        ] {
+        for label in ["UI Layer", "Sessions"] {
             assert!(svg.contains(label), "missing {label}");
         }
         let (w, h) = view_box(&svg).unwrap();
@@ -1390,10 +1421,19 @@ mod tests {
         assert!(swapped.contains("flowchart LR"));
 
         assert_eq!(diagram_title(CHART), "Frontend (React 19 + TanStack Start)");
-        assert_eq!(diagram_title("--- \ntitle: My Architecture\n---\nflowchart LR\nA --> B"), "My Architecture");
+        assert_eq!(
+            diagram_title("--- \ntitle: My Architecture\n---\nflowchart LR\nA --> B"),
+            "My Architecture"
+        );
         assert_eq!(diagram_title("flowchart TD\nA --> B"), "Diagram");
-        assert_eq!(diagram_title("flowchart TD\n  A[User request] --> B{Valid}"), "User request");
-        assert_eq!(diagram_title("flowchart TD\n  req[USER REQUEST] --> B{Valid}"), "User request");
+        assert_eq!(
+            diagram_title("flowchart TD\n  A[User request] --> B{Valid}"),
+            "User request"
+        );
+        assert_eq!(
+            diagram_title("flowchart TD\n  req[USER REQUEST] --> B{Valid}"),
+            "User request"
+        );
 
         let prep = prepare_source("flowchart TD\n  A[User request] --> B{Valid}");
         assert!(prep.contains("B([Valid ?])"));
@@ -1404,6 +1444,9 @@ mod tests {
         let chart = "flowchart TD\n  Start --> Done";
         let t = Tokens::dark();
         let svg = render_svg(chart, Some(&t)).expect("renders");
-        assert!(svg.contains("node-accent"), "terminal node gets node-accent class");
+        assert!(
+            svg.contains("node-accent"),
+            "terminal node gets node-accent class"
+        );
     }
 }

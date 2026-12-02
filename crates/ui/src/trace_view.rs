@@ -221,7 +221,7 @@ fn lerp_color(a: gpui::Hsla, b: gpui::Hsla, t: f32) -> gpui::Hsla {
 /// `text` as styled text whose glyphs brighten toward `peak` where the
 /// highlight passes. `offset` and `total` place it within the whole title
 /// (the verb and the subject share one sweep).
-fn shimmer_text(
+pub(crate) fn shimmer_text(
     text: String,
     offset: usize,
     total: usize,
@@ -571,36 +571,42 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
     let label_swap = rc.tool_from.get(&step.id);
     let title = if label_swap.is_some() && lc.title.is_none() {
         fading_content(&head, label_swap, rc, |text| {
-            title_row(text.to_string(), String::new(), lc.shimmer, head_color, subject_color)
+            title_row(
+                text.to_string(),
+                String::new(),
+                lc.shimmer,
+                head_color,
+                subject_color,
+            )
         })
     } else {
         div()
-        .relative()
-        .min_w_0()
-        .flex_shrink_1()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis()
-        .t_small()
-        .child(
-            title_row(head, subject_text, lc.shimmer, head_color, subject_color)
-                .when(fading, |d| d.opacity(settle)),
-        )
-        .children(was_title.map(|(old_head, old_subject)| {
-            // The running look it had: muted, and its shimmer fading with it.
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .opacity(1. - settle)
-                .child(title_row(
-                    old_head,
-                    shown_subject(&old_subject),
-                    true,
-                    t.text_muted,
-                    t.text_muted,
-                ))
-        }))
+            .relative()
+            .min_w_0()
+            .flex_shrink_1()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .t_small()
+            .child(
+                title_row(head, subject_text, lc.shimmer, head_color, subject_color)
+                    .when(fading, |d| d.opacity(settle)),
+            )
+            .children(was_title.map(|(old_head, old_subject)| {
+                // The running look it had: muted, and its shimmer fading with it.
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .opacity(1. - settle)
+                    .child(title_row(
+                        old_head,
+                        shown_subject(&old_subject),
+                        true,
+                        t.text_muted,
+                        t.text_muted,
+                    ))
+            }))
             .into_any_element()
     };
 
@@ -789,13 +795,10 @@ fn body_height(step: &TraceStep) -> f32 {
         step.children.len() as f32 * LINE_H
     };
     let main_h = match &step.body {
-        StepBody::Output { tail, .. } if !tail.trim().is_empty() => (tail.lines().count().max(1)
-            as f32
-            * 16.
-            + 16.
-            + 2.
-            + 16.)
-            .min(code_block::COMPACT_CAP + 2.),
+        StepBody::Output { tail, .. } if !tail.trim().is_empty() => {
+            (tail.lines().count().max(1) as f32 * 16. + 16. + 2. + 16.)
+                .min(code_block::COMPACT_CAP + 2.)
+        }
         StepBody::Diff { new, old, .. } => {
             let n = new.lines().count() + old.as_deref().map_or(0, |o| o.lines().count());
             (n.max(1) as f32 * 16. + 18.).min(code_block::COMPACT_CAP + 2.)
@@ -817,7 +820,11 @@ fn body_height(step: &TraceStep) -> f32 {
             }
         }
     };
-    let gap = if children_h > 0. && main_h > 0. { 4. } else { 0. };
+    let gap = if children_h > 0. && main_h > 0. {
+        4.
+    } else {
+        0.
+    };
     children_h + gap + main_h + pad
 }
 
@@ -948,14 +955,9 @@ fn render_step_body_only(step: &TraceStep, lc: &LineCtx, rc: &RowContext) -> Opt
             let (content, variants) = code_block::join_diff(&lines);
             Some(compact(rc, &id, content, Some(variants), false, None))
         }
-        StepBody::Text(text) if !text.trim().is_empty() => Some(
-            div()
-                .t_small()
-                .text_color(c(t.text_muted))
-                .whitespace_normal()
-                .child(text.clone())
-                .into_any_element(),
-        ),
+        StepBody::Text(text) if !text.trim().is_empty() => {
+            Some(render_thought_markdown(text, t, !rc.plain_thinking))
+        }
         StepBody::Plan(entries) => Some(plan_entries(entries, &lc.line_id, rc)),
         StepBody::Browser(b) => Some(browser_body(b, &lc.line_id, rc)),
         // Sources a web search or read used: the site, then the address.
@@ -992,6 +994,145 @@ fn render_step_body_only(step: &TraceStep, lc: &LineCtx, rc: &RowContext) -> Opt
         ),
         _ => None,
     }
+}
+
+/// True for OpenAI GPT-6 family models (e.g. `gpt-6-luna`, `openai/gpt-6.2-astra`).
+pub(crate) fn is_openai_6_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let id = lower.rsplit('/').next().unwrap_or(&lower);
+    id == "gpt-6" || id.starts_with("gpt-6-") || id.starts_with("gpt-6.")
+}
+
+fn thought_highlight_style(
+    span: &crate::markdown::InlineSpan,
+    t: keel_theme::Tokens,
+    allow_bold: bool,
+) -> Option<gpui::HighlightStyle> {
+    let mut style = gpui::HighlightStyle::default();
+    let mut styled = false;
+    if allow_bold && span.style.bold {
+        style.font_weight = Some(gpui::FontWeight::SEMIBOLD);
+        style.color = Some(c(t.text));
+        styled = true;
+    }
+    if span.style.italic {
+        style.font_style = Some(gpui::FontStyle::Italic);
+        styled = true;
+    }
+    if span.style.strike {
+        style.strikethrough = Some(gpui::StrikethroughStyle {
+            thickness: zpx(1.),
+            color: Some(c(t.text_faint)),
+        });
+        styled = true;
+    }
+    if span.style.code {
+        style.color = Some(c(t.text));
+        style.background_color = Some(c(t.input));
+        styled = true;
+    }
+    if span.link.is_some() {
+        style.color = Some(c(t.accent));
+        styled = true;
+    }
+    styled.then_some(style)
+}
+
+fn thought_styled_text(
+    text: &str,
+    spans: &[crate::markdown::InlineSpan],
+    t: keel_theme::Tokens,
+    allow_bold: bool,
+) -> gpui::StyledText {
+    let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
+    for span in spans {
+        if span.range.start >= span.range.end || span.range.end > text.len() {
+            continue;
+        }
+        if let Some(style) = thought_highlight_style(span, t, allow_bold) {
+            highlights.push((span.range.clone(), style));
+        }
+    }
+    gpui::StyledText::new(text.to_string()).with_highlights(highlights)
+}
+
+fn render_thought_markdown(text: &str, t: keel_theme::Tokens, allow_bold: bool) -> AnyElement {
+    use crate::markdown::TranscriptBlock;
+    let blocks = crate::markdown::parse_markdown_blocks("think", text);
+    if blocks.is_empty() {
+        return div()
+            .t_small()
+            .text_color(c(t.text_muted))
+            .whitespace_normal()
+            .child(text.to_string())
+            .into_any_element();
+    }
+    let children = blocks.into_iter().map(|block| match block {
+        TranscriptBlock::Paragraph { content, spans, .. }
+        | TranscriptBlock::Quote { content, spans, .. } => div()
+            .t_small()
+            .text_color(c(t.text_muted))
+            .whitespace_normal()
+            .child(thought_styled_text(&content, &spans, t, allow_bold))
+            .into_any_element(),
+        TranscriptBlock::Heading { content, spans, .. } => {
+            let el = div()
+                .t_small()
+                .whitespace_normal()
+                .child(thought_styled_text(&content, &spans, t, allow_bold));
+            if allow_bold {
+                el.font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+            } else {
+                el.text_color(c(t.text_muted))
+            }
+            .into_any_element()
+        }
+        TranscriptBlock::List { items, .. } => div()
+            .flex()
+            .flex_col()
+            .gap(zpx(2.))
+            .children(items.into_iter().map(|item| {
+                div()
+                    .pl(zpx(item.depth as f32 * 12.))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(zpx(6.))
+                    .t_small()
+                    .text_color(c(t.text_muted))
+                    .child(div().flex_none().child(item.marker))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .whitespace_normal()
+                            .child(thought_styled_text(&item.text, &item.spans, t, allow_bold)),
+                    )
+            }))
+            .into_any_element(),
+        TranscriptBlock::Code { content, .. } => div()
+            .px(zpx(6.))
+            .py(zpx(4.))
+            .rounded(RADIUS_MD)
+            .bg(c(t.input))
+            .font_family(MONO)
+            .text_size(zpx(11.5))
+            .text_color(c(t.text_muted))
+            .whitespace_normal()
+            .child(content)
+            .into_any_element(),
+        TranscriptBlock::Rule { .. } => {
+            div().h(zpx(1.)).w_full().bg(c(t.border)).into_any_element()
+        }
+        _ => div().into_any_element(),
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap(zpx(6.))
+        .children(children)
+        .into_any_element()
 }
 
 /// One label/value row of a browser body.
@@ -1301,7 +1442,7 @@ pub fn render_tool_group(
                 let b = next_burst(step.started_ms);
                 let command = (step.kind == StepKind::Execute
                     && tool.is_some_and(|t| t.name != "script"))
-                    .then(|| tool.map(|t| t.detail.clone()).unwrap_or_default());
+                .then(|| tool.map(|t| t.detail.clone()).unwrap_or_default());
                 let mut lc = LineCtx::new(line_id.clone(), tool.map_or("", |t| t.name.as_str()));
                 lc.over = over(&line_id);
                 lc.shimmer = shimmer;
@@ -1439,17 +1580,27 @@ pub fn live_status_chrome(
         .font_weight(gpui::FontWeight::NORMAL)
         .text_color(c(t.text_muted))
         .child(
-            div().flex_none().size(zpx(14.)).flex().items_center().justify_center()
-                .child(crate::motion::dot_grid(c(t.text_muted), "live-status-dots", reduced)),
+            div()
+                .flex_none()
+                .size(zpx(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::motion::dot_grid(
+                    c(t.text_muted),
+                    "live-status-dots",
+                    reduced,
+                )),
         )
         .child(div().min_w_0().overflow_hidden().child(label))
         .children(chevron.map(|ch| {
-            div().flex_none().text_color(c(t.text_faint))
-                .child(Icon::ChevronDown.el(zpx(9.5)).with_transformation(
-                    gpui::Transformation::rotate(gpui::radians(
+            div().flex_none().text_color(c(t.text_faint)).child(
+                Icon::ChevronDown
+                    .el(zpx(9.5))
+                    .with_transformation(gpui::Transformation::rotate(gpui::radians(
                         -std::f32::consts::FRAC_PI_2 * (1. - ch),
-                    )),
-                ))
+                    ))),
+            )
         }))
 }
 
@@ -1476,28 +1627,24 @@ pub fn render_turn_summary(
             div().whitespace_nowrap().child(text.to_string())
         });
         return div().w_full().h(zpx(LINE_H)).flex().items_center().child(
-            live_status_chrome(
-                words,
-                Some(fold.chevron),
-                t,
-                rc.reduced,
-            )
-            .id(ElementId::Name(group.clone()))
-            .group(group)
-            .rounded(crate::style::RADIUS_SM)
-            .cursor_pointer()
-            .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(0.75))
-            .on_click(move |_, _, cx| {
-                on_action(RowAction::Toggle { row_id: row_id.clone() }, cx)
-            }),
+            live_status_chrome(words, Some(fold.chevron), t, rc.reduced)
+                .id(ElementId::Name(group.clone()))
+                .group(group)
+                .rounded(crate::style::RADIUS_SM)
+                .cursor_pointer()
+                .hover_fade(c(t.hover), None)
+                .active(|s| s.opacity(0.75))
+                .on_click(move |_, _, cx| {
+                    on_action(
+                        RowAction::Toggle {
+                            row_id: row_id.clone(),
+                        },
+                        cx,
+                    )
+                }),
         );
     }
-    let label_color = if expanded {
-        t.text
-    } else {
-        t.text_muted
-    };
+    let label_color = if expanded { t.text } else { t.text_muted };
     let mark = div()
         .flex_none()
         .text_color(c(t.success))
@@ -1541,12 +1688,13 @@ pub fn render_turn_summary(
                         .justify_center()
                         .child(mark),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(fading_label(label, label_color, &group, live.then_some(rc.step_from.as_ref()).flatten(), rc)),
-                )
+                .child(div().min_w_0().overflow_hidden().child(fading_label(
+                    label,
+                    label_color,
+                    &group,
+                    live.then_some(rc.step_from.as_ref()).flatten(),
+                    rc,
+                )))
                 .child(
                     div()
                         .flex_none()
@@ -1660,13 +1808,20 @@ impl StepSwap {
             (Some(a), None) => Some(a),
             (_, b) => b,
         };
-        (self.enter_alpha + (1. - self.enter_alpha) * tin, self.enter_lift * (1. - tin), width)
+        (
+            self.enter_alpha + (1. - self.enter_alpha) * tin,
+            self.enter_lift * (1. - tin),
+            width,
+        )
     }
 }
 
 /// Waiting titles retain their words while room opens for the first title.
 pub fn is_placeholder_label(text: &str) -> bool {
-    matches!(keel_proto::trim_progress_label(text), "Thinking" | "Working")
+    matches!(
+        keel_proto::trim_progress_label(text),
+        "Thinking" | "Working"
+    )
 }
 
 /// The step name, swapping per [`StepSwap`]. The row masks the move, which
@@ -1710,7 +1865,11 @@ fn fading_content(
     let rise = if rc.reduced { 0. } else { STEP_RISE };
     let (in_alpha, lift, _) = swap.arrival_at(rc.now);
     let in_lift = if rc.reduced { 0. } else { lift };
-    let out_lift = if rc.reduced { 0. } else { swap.lift + rise * tout };
+    let out_lift = if rc.reduced {
+        0.
+    } else {
+        swap.lift + rise * tout
+    };
     let out_alpha = swap.alpha * (1. - tout);
     let width = if rc.reduced {
         match (swap.from_w, swap.to_w) {
@@ -2184,8 +2343,56 @@ mod tests {
         assert_eq!(parent.children.len(), 2);
         assert_eq!(parent.children[0].id, "call_1/script/1");
         assert_eq!(parent.children[1].id, "call_1/script/2");
-        assert_eq!(parent.description.as_deref(), Some("2 calls · 1 failed · 150ms"));
+        assert_eq!(
+            parent.description.as_deref(),
+            Some("2 calls · 1 failed · 150ms")
+        );
         assert!(has_body(parent));
         assert_eq!(steps[1].0.id, "orphan/script/1");
+    }
+
+    #[test]
+    fn openai_6_model_detection_matches_gpt6_family_only() {
+        assert!(is_openai_6_model("gpt-6-luna"));
+        assert!(is_openai_6_model("openai/gpt-6-luna"));
+        assert!(is_openai_6_model("openai/gpt-6.2-astra"));
+        assert!(is_openai_6_model("openai-codex/gpt-6.1-terra"));
+        assert!(is_openai_6_model("GPT-6-Sol"));
+        assert!(!is_openai_6_model("openai/gpt-5.6-luna"));
+        assert!(!is_openai_6_model("openai/gpt-5"));
+        assert!(!is_openai_6_model("anthropic/claude-opus-4-6"));
+        assert!(!is_openai_6_model(""));
+    }
+
+    #[test]
+    fn thought_highlight_style_skips_bold_when_disallowed() {
+        let span = crate::markdown::InlineSpan {
+            range: 0..8,
+            style: crate::markdown::InlineStyle {
+                bold: true,
+                italic: false,
+                strike: false,
+                code: false,
+            },
+            link: None,
+        };
+        let t = keel_theme::Tokens::dark();
+        let bold = thought_highlight_style(&span, t, true).expect("bold highlight");
+        assert_eq!(bold.font_weight, Some(gpui::FontWeight::SEMIBOLD));
+        assert!(thought_highlight_style(&span, t, false).is_none());
+
+        let bold_italic = crate::markdown::InlineSpan {
+            range: 0..8,
+            style: crate::markdown::InlineStyle {
+                bold: true,
+                italic: true,
+                strike: false,
+                code: false,
+            },
+            link: None,
+        };
+        let plain_italic = thought_highlight_style(&bold_italic, t, false).expect("italic remains");
+        assert_eq!(plain_italic.font_weight, None);
+        assert_eq!(plain_italic.font_style, Some(gpui::FontStyle::Italic));
     }
 }

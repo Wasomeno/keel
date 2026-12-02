@@ -37,7 +37,8 @@ mod tests {
 
     #[test]
     fn due_when_missing_garbled_or_a_day_old() {
-        let dir = std::env::temp_dir().join(format!("keel-update-test-check-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("keel-update-test-check-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(check_due(&dir, 1_000_000));

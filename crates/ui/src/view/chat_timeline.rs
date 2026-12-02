@@ -84,10 +84,8 @@ impl ChatTimelineView {
             running_since: None,
             t,
             reduced,
-            presence: crate::motion::Presence::hidden().with_durations(
-                Duration::from_millis(180),
-                Duration::from_millis(140),
-            ),
+            presence: crate::motion::Presence::hidden()
+                .with_durations(Duration::from_millis(180), Duration::from_millis(140)),
             list_state,
             stick_flag,
             dock_h,
@@ -457,13 +455,11 @@ impl Element for ChatTimelineRail {
         cx: &mut gpui::App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let total_items = self.points.len() + 1;
-        let state = window.with_element_state(
-            id.unwrap(),
-            |s: Option<Rc<RefCell<TimelineState>>>, _| {
+        let state =
+            window.with_element_state(id.unwrap(), |s: Option<Rc<RefCell<TimelineState>>>, _| {
                 let s = s.unwrap_or_default();
                 (s.clone(), s)
-            },
-        );
+            });
         let now = Instant::now();
         let leaving = self.leaving;
         let scroll_active =
@@ -564,7 +560,11 @@ impl Element for ChatTimelineRail {
             let hover_w = 19.0 + active_t;
             let press_nudge = if is_pressed { 1.5 } else { 0.0 };
             let line_w = (rest_w + (hover_w - rest_w) * focus_t - press_nudge).max(7.0);
-            let line_h = if active_t > 0.5 || tick_t > 0.5 { 2.0 } else { 1.5 };
+            let line_h = if active_t > 0.5 || tick_t > 0.5 {
+                2.0
+            } else {
+                1.5
+            };
 
             let base_alpha = 0.40 + 0.24 * wake + 0.24 * rail_t + 0.14 * neighbor_t;
             let active_alpha = 0.78 + 0.18 * wake;
@@ -870,12 +870,11 @@ impl ChatTimelineRail {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .t_caption()
-                            .text_color(c(t.text_faint))
-                            .child(format!("{} / {}", ix + 1, total)),
-                    )
+                    .child(div().t_caption().text_color(c(t.text_faint)).child(format!(
+                        "{} / {}",
+                        ix + 1,
+                        total
+                    )))
                     .when(is_active && !self.at_bottom, |d| {
                         d.child(
                             div()

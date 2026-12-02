@@ -1239,7 +1239,8 @@ mod tests {
 
     #[test]
     fn scratch_path_guards_enforce_containment() {
-        let root = std::env::temp_dir().join(format!("keel-scratch-guard-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("keel-scratch-guard-{}", uuid::Uuid::new_v4()));
         let scratch = scratch_root(&root);
         let chat = scratch.join("chat-1");
         let sibling = root.join("scratch-evil").join("chat-1");

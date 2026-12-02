@@ -224,9 +224,19 @@ impl KeelWindow {
                 if let Some(item) = self.transcript.items.iter().find(|i| i.row_id() == row_id) {
                     if let crate::markdown::TranscriptBlock::Code { content, .. } = &item.block {
                         let col = f32::from(crate::style::TRANSCRIPT_MAX_WIDTH);
-                        let swapped = crate::mermaid::maybe_swap_direction(content, col).into_owned();
-                        let view = std::rc::Rc::new(std::cell::RefCell::new(crate::mermaid_viewer::Viewport::default()));
-                        self.open_lightbox(super::Lightbox::Diagram { row_id: row_id.clone(), source: swapped, view }, cx);
+                        let swapped =
+                            crate::mermaid::maybe_swap_direction(content, col).into_owned();
+                        let view = std::rc::Rc::new(std::cell::RefCell::new(
+                            crate::mermaid_viewer::Viewport::default(),
+                        ));
+                        self.open_lightbox(
+                            super::Lightbox::Diagram {
+                                row_id: row_id.clone(),
+                                source: swapped,
+                                view,
+                            },
+                            cx,
+                        );
                         "ok"
                     } else {
                         "error: not a code block"
@@ -240,12 +250,16 @@ impl KeelWindow {
                 "ok"
             }
             "open_shots" => {
-                if let Some((ix, paths)) = self.transcript.items.iter().find_map(|i| match &i.block {
-                    crate::markdown::TranscriptBlock::Shots { paths, .. } if !paths.is_empty() => {
-                        Some((0usize, paths.clone()))
-                    }
-                    _ => None,
-                }) {
+                if let Some((ix, paths)) =
+                    self.transcript.items.iter().find_map(|i| match &i.block {
+                        crate::markdown::TranscriptBlock::Shots { paths, .. }
+                            if !paths.is_empty() =>
+                        {
+                            Some((0usize, paths.clone()))
+                        }
+                        _ => None,
+                    })
+                {
                     let resolved = paths.iter().map(|p| self.resolve_image_path(p)).collect();
                     self.open_image_gallery(resolved, ix, cx);
                     "ok"
@@ -255,13 +269,21 @@ impl KeelWindow {
             }
             "diagram_menu" => {
                 let row_id = if arg.is_empty() {
-                    self.transcript.items.iter().find_map(|i| {
-                        if matches!(&i.block, crate::markdown::TranscriptBlock::Chart { .. } | crate::markdown::TranscriptBlock::Code { .. }) {
-                            Some(i.row_id().to_string())
-                        } else {
-                            None
-                        }
-                    }).unwrap_or_default()
+                    self.transcript
+                        .items
+                        .iter()
+                        .find_map(|i| {
+                            if matches!(
+                                &i.block,
+                                crate::markdown::TranscriptBlock::Chart { .. }
+                                    | crate::markdown::TranscriptBlock::Code { .. }
+                            ) {
+                                Some(i.row_id().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
                 } else {
                     arg.to_string()
                 };
@@ -286,7 +308,10 @@ impl KeelWindow {
                     _ => crate::chart::Kind::Bar,
                 };
                 let items = std::rc::Rc::make_mut(&mut self.transcript.items);
-                if let Some((idx, item)) = items.iter_mut().enumerate().find(|(_, i)| matches!(&i.block, crate::markdown::TranscriptBlock::Chart { .. }) && (row_id.is_empty() || i.row_id() == row_id)) {
+                if let Some((idx, item)) = items.iter_mut().enumerate().find(|(_, i)| {
+                    matches!(&i.block, crate::markdown::TranscriptBlock::Chart { .. })
+                        && (row_id.is_empty() || i.row_id() == row_id)
+                }) {
                     if let crate::markdown::TranscriptBlock::Chart { chart, .. } = &mut item.block {
                         chart.kind = kind;
                     }
@@ -299,7 +324,11 @@ impl KeelWindow {
             "chart_hover" => {
                 let mut parts = arg.split_whitespace();
                 let first = parts.next().unwrap_or("");
-                let (row_id, group_str) = if first == "none" || first == "rest" || first == "reset" || first.chars().all(|c| c.is_ascii_digit()) {
+                let (row_id, group_str) = if first == "none"
+                    || first == "rest"
+                    || first == "reset"
+                    || first.chars().all(|c| c.is_ascii_digit())
+                {
                     ("", Some(first))
                 } else {
                     (first, parts.next())
@@ -310,18 +339,27 @@ impl KeelWindow {
                     Some(s) => s.parse::<usize>().ok().map(Some),
                 };
                 let target_row = if row_id.is_empty() {
-                    self.transcript.items.iter().find_map(|i| {
-                        if matches!(&i.block, crate::markdown::TranscriptBlock::Chart { .. }) {
-                            Some(i.row_id().to_string())
-                        } else {
-                            None
-                        }
-                    }).unwrap_or_default()
+                    self.transcript
+                        .items
+                        .iter()
+                        .find_map(|i| {
+                            if matches!(&i.block, crate::markdown::TranscriptBlock::Chart { .. }) {
+                                Some(i.row_id().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
                 } else {
                     row_id.to_string()
                 };
                 crate::transcript::dev_set_chart_hover(&target_row, group);
-                if let Some(idx) = self.transcript.items.iter().position(|i| i.row_id() == target_row) {
+                if let Some(idx) = self
+                    .transcript
+                    .items
+                    .iter()
+                    .position(|i| i.row_id() == target_row)
+                {
                     self.transcript.list_state.remeasure_items(idx..idx + 1);
                 }
                 cx.notify();
@@ -336,21 +374,34 @@ impl KeelWindow {
                     (first, parts.next().unwrap_or("0"))
                 };
                 let target_row = if row_id.is_empty() {
-                    self.transcript.items.iter().find_map(|i| {
-                        if matches!(&i.block, crate::markdown::TranscriptBlock::Chart { .. }) {
-                            Some(i.row_id().to_string())
-                        } else {
-                            None
-                        }
-                    }).unwrap_or_default()
+                    self.transcript
+                        .items
+                        .iter()
+                        .find_map(|i| {
+                            if matches!(&i.block, crate::markdown::TranscriptBlock::Chart { .. }) {
+                                Some(i.row_id().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default()
                 } else {
                     row_id.to_string()
                 };
                 let base = format!("{target_row}~hide-series-{ix}");
                 let is_hidden = self.expanded_tools.contains(&format!("{base}=1"));
-                let next = if is_hidden { format!("{base}=0") } else { format!("{base}=1") };
+                let next = if is_hidden {
+                    format!("{base}=0")
+                } else {
+                    format!("{base}=1")
+                };
                 self.toggle_row(&next, cx);
-                if let Some(idx) = self.transcript.items.iter().position(|i| i.row_id() == target_row) {
+                if let Some(idx) = self
+                    .transcript
+                    .items
+                    .iter()
+                    .position(|i| i.row_id() == target_row)
+                {
                     self.transcript.list_state.remeasure_items(idx..idx + 1);
                 }
                 "ok"
@@ -390,10 +441,18 @@ impl KeelWindow {
                 match arg {
                     "" => self.toggle_right_panel(window, cx),
                     "launcher" => self.right_new_tab(window, cx),
-                    "changes" => self.right_launch(super::right_panel::LauncherAction::Changes, window, cx),
-                    "file" | "files" => self.right_launch(super::right_panel::LauncherAction::File, window, cx),
-                    "browser" => self.right_launch(super::right_panel::LauncherAction::Browser, window, cx),
-                    "terminal" => self.right_launch(super::right_panel::LauncherAction::Terminal, window, cx),
+                    "changes" => {
+                        self.right_launch(super::right_panel::LauncherAction::Changes, window, cx)
+                    }
+                    "file" | "files" => {
+                        self.right_launch(super::right_panel::LauncherAction::File, window, cx)
+                    }
+                    "browser" => {
+                        self.right_launch(super::right_panel::LauncherAction::Browser, window, cx)
+                    }
+                    "terminal" => {
+                        self.right_launch(super::right_panel::LauncherAction::Terminal, window, cx)
+                    }
                     _ => return "err: unknown right_panel arg".into(),
                 }
                 "ok"
@@ -690,6 +749,7 @@ impl KeelWindow {
                         super::right_panel::RightTabKind::Changes => "changes",
                         super::right_panel::RightTabKind::File => "file",
                         super::right_panel::RightTabKind::Subagents => "subagents",
+                        super::right_panel::RightTabKind::Sidechat(_) => "sidechat",
                         super::right_panel::RightTabKind::Browser(_) => "browser",
                         super::right_panel::RightTabKind::Terminal(_) => "terminal",
                     }),
@@ -706,7 +766,12 @@ impl KeelWindow {
                 .to_string();
             }
             "scroll_row" => {
-                let Some(index) = self.transcript.items.iter().position(|item| item.row_id() == arg) else {
+                let Some(index) = self
+                    .transcript
+                    .items
+                    .iter()
+                    .position(|item| item.row_id() == arg)
+                else {
                     return "error: no such row".into();
                 };
                 self.transcript.scroll_to_row(index);
@@ -720,8 +785,9 @@ impl KeelWindow {
                 // The list moves first: `on_wheel` reads the post-scroll position.
                 self.transcript.list_state.scroll_by(gpui::px(-dy));
                 if dy.abs() > 0.5 {
-                    self.timeline_scroll_until
-                        .set(Some(std::time::Instant::now() + std::time::Duration::from_millis(420)));
+                    self.timeline_scroll_until.set(Some(
+                        std::time::Instant::now() + std::time::Duration::from_millis(420),
+                    ));
                     gpui::App::notify(&mut **cx, self.timeline_view.entity_id());
                 }
                 self.transcript.on_wheel(gpui::px(dy));
@@ -803,6 +869,15 @@ impl KeelWindow {
                 self.kick_motion(cx);
                 "ok"
             }
+            "live_reply" => {
+                // Reveal the saved reply while the simulated turn is still running.
+                self.dev_step = None;
+                if let Some(last) = self.msg_order.last().cloned() {
+                    self.publish_rows(&last);
+                }
+                self.kick_motion(cx);
+                "ok"
+            }
             "label_motion" => {
                 let now = std::time::Instant::now();
                 let state = |line: &super::StepLine| {
@@ -823,7 +898,11 @@ impl KeelWindow {
                 self.publish_rows(&id);
                 self.mark_dirty(id, cx);
                 self.composer.update(cx, |s, cx| {
-                    s.set_value("Can you check the latest database migration for employees?", window, cx);
+                    s.set_value(
+                        "Can you check the latest database migration for employees?",
+                        window,
+                        cx,
+                    );
                 });
                 "ok"
             }
@@ -940,7 +1019,12 @@ impl KeelWindow {
     }
 
     /// Show one plan-card state, or read and set the Plan toggle. No model turn.
-    pub(super) fn dev_plan(&mut self, arg: &str, window: &mut Window, cx: &mut Context<Self>) -> String {
+    pub(super) fn dev_plan(
+        &mut self,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         let arg = arg.trim();
         cx.spawn(async move |_, cx| {
             for _ in 0..30 {
@@ -1074,8 +1158,6 @@ impl KeelWindow {
             id: "task_steps".into(),
             steps,
         }];
-        self.todo_state.dismissed_source = None;
-        self.todo_state.dismiss_at = None;
         self.kick_motion(cx);
         cx.notify();
         "ok"

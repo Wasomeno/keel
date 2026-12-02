@@ -16,7 +16,12 @@ pub fn migrate_effort(level: &str, levels: &[String]) -> String {
     levels
         .iter()
         .find(|l| *l == "high")
-        .or_else(|| levels.iter().rev().find(|l| !matches!(l.as_str(), "off" | "none" | RETIRED_POTETO)))
+        .or_else(|| {
+            levels
+                .iter()
+                .rev()
+                .find(|l| !matches!(l.as_str(), "off" | "none" | RETIRED_POTETO))
+        })
         .cloned()
         .unwrap_or_default()
 }
@@ -31,8 +36,14 @@ mod tests {
 
     #[test]
     fn saved_poteto_lands_on_high_then_the_top_then_default() {
-        assert_eq!(migrate_effort("poteto", &levels(&["low", "medium", "high", "xhigh"])), "high");
-        assert_eq!(migrate_effort("poteto", &levels(&["minimal", "low", "medium"])), "medium");
+        assert_eq!(
+            migrate_effort("poteto", &levels(&["low", "medium", "high", "xhigh"])),
+            "high"
+        );
+        assert_eq!(
+            migrate_effort("poteto", &levels(&["minimal", "low", "medium"])),
+            "medium"
+        );
         assert_eq!(migrate_effort("poteto", &levels(&["off"])), "");
         assert_eq!(migrate_effort("poteto", &[]), "");
         assert_eq!(migrate_effort("low", &levels(&["low", "high"])), "low");

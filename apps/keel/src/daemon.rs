@@ -399,7 +399,10 @@ mod tests {
         let other = PathBuf::from("/usr/local/bin/keel");
         assert!(!keel_update::daemon_runs(&xml, &other));
         let odd = PathBuf::from("/Users/k&r/Keel.app/Contents/MacOS/keel");
-        assert!(keel_update::daemon_runs(&render_plist(&odd, &data, "/bin"), &odd));
+        assert!(keel_update::daemon_runs(
+            &render_plist(&odd, &data, "/bin"),
+            &odd
+        ));
     }
 
     #[cfg(target_os = "macos")]

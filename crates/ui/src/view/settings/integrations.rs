@@ -60,12 +60,7 @@ impl KeelWindow {
                             .flex()
                             .flex_col()
                             .gap(zpx(2.))
-                            .child(
-                                div()
-                                    .t_body()
-                                    .text_color(c(t.text))
-                                    .child("Allowed sites"),
-                            )
+                            .child(div().t_body().text_color(c(t.text)).child("Allowed sites"))
                             .child(
                                 div()
                                     .t_small()

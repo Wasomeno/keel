@@ -78,11 +78,6 @@ pub enum Step {
     Diagram { id: String, flow: crate::flow::Flow },
     /// An approvable plan card (a `ui` part with `component: "plan"`).
     PlanCard { id: String, plan: crate::plan::Plan },
-    /// Evidence & source citations (a `ui` part with `component: "citations"`).
-    Citations {
-        id: String,
-        citations: crate::citations::Citations,
-    },
     /// Inline image gallery the engine's generative UI added (a `ui` part with `component: "images"`).
     Images { id: String, paths: Vec<String> },
     /// The agent's plan (a `plan` part); one per message, replaced whole.
@@ -142,12 +137,14 @@ pub enum DocStep {
         id: String,
         flow: crate::flow::Flow,
     },
-    PlanCard { id: String, plan: crate::plan::Plan },
-    Citations {
+    PlanCard {
         id: String,
-        citations: crate::citations::Citations,
+        plan: crate::plan::Plan,
     },
-    Images { id: String, paths: Vec<String> },
+    Images {
+        id: String,
+        paths: Vec<String>,
+    },
     Plan(Vec<crate::trace::PlanItem>),
 }
 
@@ -365,11 +362,6 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
                     out.push(DocStep::Diagram { id: s("id"), flow });
                 } else if let Some(plan) = crate::plan::Plan::from_spec(spec) {
                     out.push(DocStep::PlanCard { id: s("id"), plan });
-                } else if let Some(citations) = crate::citations::Citations::from_spec(spec) {
-                    out.push(DocStep::Citations {
-                        id: s("id"),
-                        citations,
-                    });
                 } else if let Some(paths) = parse_images_spec(spec) {
                     out.push(DocStep::Images { id: s("id"), paths });
                 }
@@ -423,8 +415,7 @@ fn kind(step: &Step) -> u8 {
         Step::Compare { .. } => 14,
         Step::Diagram { .. } => 15,
         Step::PlanCard { .. } => 16,
-        Step::Citations { .. } => 17,
-        Step::Images { .. } => 18,
+        Step::Images { .. } => 17,
     }
 }
 
@@ -437,7 +428,7 @@ fn text_count(steps: &[Step]) -> usize {
 /// ordinal. Live steps past the doc's (it lags the stream) stay at the end.
 pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Step> {
     // Old steps by kind, in order.
-    let mut by_kind: [std::collections::VecDeque<Step>; 19] = Default::default();
+    let mut by_kind: [std::collections::VecDeque<Step>; 18] = Default::default();
     for step in old {
         by_kind[kind(&step) as usize].push_back(step);
     }
@@ -533,18 +524,33 @@ pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Ste
                 by_kind[16].pop_front();
                 Step::PlanCard { id, plan }
             }
-            DocStep::Citations { id, citations } => {
-                by_kind[17].pop_front();
-                Step::Citations { id, citations }
-            }
             DocStep::Images { id, paths } => {
-                by_kind[18].pop_front();
+                by_kind[17].pop_front();
                 Step::Images { id, paths }
             }
         });
     }
     // Live-only text and thinking (tools, subagents and charts only ever come from the doc).
-    let [texts, reasonings, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _] = by_kind;
+    let [
+        texts,
+        reasonings,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ] = by_kind;
     for step in reasonings.into_iter().chain(texts) {
         // A live step the doc already holds (a driver that glued it onto an
         // earlier part) is not shown twice.
@@ -831,19 +837,6 @@ pub fn push_rows(
                     plan: plan.clone(),
                 });
             }
-            Step::Citations { id, citations } => {
-                let row_id = format!("{message_id}#ui-{id}");
-                let rows = crate::citations::group_citation_rows(&citations.items).len();
-                out.push(TranscriptBlock::Citations {
-                    id: row_id.clone(),
-                    citations: citations.clone(),
-                    expanded: crate::citations::sources_expanded(
-                        rows,
-                        expanded(&format!("{row_id}=1")),
-                        expanded(&format!("{row_id}=0")),
-                    ),
-                });
-            }
             // Placed where its table was; one whose table isn't found goes last.
             Step::Chart { id, chart } => {
                 if !placed.contains(&id) {
@@ -1109,7 +1102,7 @@ mod tests {
         let rows_for = |text: &str, callout: &str| {
             let view = serde_json::json!({"parts": [
                 {"kind": "text", "id": "t0", "body": text},
-                {"kind": "ui", "id": "note", "spec": {"component": "callout", "kind": "result", "text": callout}},
+                {"kind": "ui", "id": "note", "spec": {"component": "callout", "kind": "note", "text": callout}},
             ]});
             let mut rows = Vec::new();
             push_rows(
@@ -1151,7 +1144,7 @@ mod tests {
         let view = serde_json::json!({"parts": [
             {"kind": "ui", "id": "steps", "spec": {"component": "steps", "items": ["Read", "Close"], "current": 1, "kind": "guide"}},
             {"kind": "ui", "id": "task_steps", "spec": {"component": "steps", "items": ["Task 1", "Task 2"], "current": 0, "kind": "task"}},
-            {"kind": "ui", "id": "note", "spec": {"component": "callout", "kind": "result", "text": "The watcher was the leak."}},
+            {"kind": "ui", "id": "note", "spec": {"component": "callout", "kind": "note", "text": "The watcher was the leak."}},
             {"kind": "ui", "id": "cmp", "spec": {"component": "compare", "columns": [
                 {"title": "Redis", "points": ["Survives"], "recommended": true},
                 {"title": "Memory", "points": ["Nothing to run"]}
@@ -1511,44 +1504,6 @@ mod tests {
             kinds(&rows),
             ["Looking it up.Here is what I found.", "tools1"]
         );
-    }
-
-    #[test]
-    fn citation_lists_start_closed_after_four_rows_until_the_user_chooses() {
-        use crate::citations::{CitationItem, CitationKind, Citations};
-        let item = |id: usize, path: &str| CitationItem {
-            id,
-            kind: CitationKind::File,
-            label: path.into(),
-            excerpt: "x".into(),
-            path: Some(path.into()),
-            lines: Some((1, 2)),
-            url: None,
-            command: None,
-        };
-        let citations = |n: usize| Citations {
-            items: (1..=n).map(|id| item(id, &format!("f{id}.rs"))).collect(),
-        };
-        let step = |n: usize| Step::Citations {
-            id: "c".into(),
-            citations: citations(n),
-        };
-        let open = |rows: &[TranscriptBlock]| match &rows[0] {
-            TranscriptBlock::Citations { expanded, .. } => *expanded,
-            _ => panic!("citations row"),
-        };
-        let mut rows = Vec::new();
-        push_rows("m", &[step(4)], &|_| false, &mut rows);
-        assert!(open(&rows), "four grouped rows start open");
-        rows.clear();
-        push_rows("m", &[step(5)], &|_| false, &mut rows);
-        assert!(!open(&rows), "five grouped rows start closed");
-        rows.clear();
-        push_rows("m", &[step(5)], &|id| id.ends_with("#ui-c=1"), &mut rows);
-        assert!(open(&rows), "a saved open choice wins");
-        rows.clear();
-        push_rows("m", &[step(1)], &|id| id.ends_with("#ui-c=0"), &mut rows);
-        assert!(!open(&rows), "a saved close choice wins");
     }
 
     #[test]

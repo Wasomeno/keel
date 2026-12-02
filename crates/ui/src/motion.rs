@@ -3,7 +3,9 @@
 //! (sidebar width, the new-chat composer drop, and the wide right-side
 //! panels). Reduced motion turns every transition into an instant cut.
 
-pub use crate::hover_fade::{HOVER_IN, HOVER_OUT, HoverFadeExt, reveal_on_hover, reveal_on_hover_curved};
+pub use crate::hover_fade::{
+    HOVER_IN, HOVER_OUT, HoverFadeExt, reveal_on_hover, reveal_on_hover_curved,
+};
 use crate::style::zpx;
 use std::time::Duration;
 
@@ -280,7 +282,11 @@ impl Presence {
             self.at = None;
             return;
         }
-        let full = if shown { self.in_duration } else { self.out_duration };
+        let full = if shown {
+            self.in_duration
+        } else {
+            self.out_duration
+        };
         let left = (self.target().opacity - from.opacity).abs().clamp(0., 1.);
         self.from = from;
         self.duration = full.mul_f32(left).max(Duration::from_millis(1));
@@ -496,12 +502,7 @@ pub fn right_panel_trigger_vis(k: f32) -> f32 {
 /// Interpolates between the settled closed and open widths so the composer
 /// never hits the left gutter mid-slide and squeezes only its right edge at
 /// the end of the motion.
-pub fn composer_slide_max_w(
-    available_closed: f32,
-    available_open: f32,
-    cap: f32,
-    k: f32,
-) -> f32 {
+pub fn composer_slide_max_w(available_closed: f32, available_open: f32, cap: f32, k: f32) -> f32 {
     let closed = available_closed.max(1.).min(cap);
     let open = available_open.max(1.).min(cap);
     closed + (open - closed) * unit(k)
@@ -1308,7 +1309,10 @@ mod tests {
             .step_by(10)
             .map(|ms| at(ms).check_scale)
             .fold(0.0, f32::max);
-        assert!(peak > 1.03 && peak < 1.07, "subtle spring overshoot: {peak}");
+        assert!(
+            peak > 1.03 && peak < 1.07,
+            "subtle spring overshoot: {peak}"
+        );
 
         let held = at(320);
         assert_eq!(held.copy_opacity, 0.);

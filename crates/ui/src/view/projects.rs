@@ -479,7 +479,6 @@ impl Projects {
         };
         folder_changes_text(status.changes, status.repo, status.exists)
     }
-
 }
 
 /// One project folder's chip wording: the project name for the primary
@@ -2086,7 +2085,9 @@ impl KeelWindow {
             .unwrap_or(keel_proto::DisplayStatus::Idle);
         let show_mark = super::sidebar::header_shows_status(
             urgent,
-            self.visible_project_chats(&id).into_iter().map(|(_, status)| status),
+            self.visible_project_chats(&id)
+                .into_iter()
+                .map(|(_, status)| status),
         );
         let collapsed = !open;
         let turn = chevron_turn_radians;
@@ -2178,16 +2179,16 @@ impl KeelWindow {
                             d.children(status_dot(urgent, &format!("project-{id}"), t, reduced))
                         })
                         .when(collapsed && total > 0, |d| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .px_1()
-                                        .t_caption()
-                                        .font_family(crate::style::MONO)
-                                        .text_color(c(t.text_faint))
-                                        .child(total.to_string()),
-                                )
-                            })
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px_1()
+                                    .t_caption()
+                                    .font_family(crate::style::MONO)
+                                    .text_color(c(t.text_faint))
+                                    .child(total.to_string()),
+                            )
+                        })
                         .child(reveal_on_hover(
                             "project-home-reveal",
                             group,
@@ -3328,10 +3329,7 @@ mod tests {
         assert_eq!(projects.scope_project_id(None, Some("/r/web")), None);
         assert_eq!(projects.link_plan("/r/web"), None);
         assert_eq!(projects.mention_label(None, Some("/r/web")), None);
-        assert_eq!(
-            projects.folder_chip(Some("/r/web"), "web".into()),
-            "web"
-        );
+        assert_eq!(projects.folder_chip(Some("/r/web"), "web".into()), "web");
 
         // Existing unlinked chat in that same folder stays a singular folder.
         assert_eq!(
@@ -3350,10 +3348,7 @@ mod tests {
             projects.mention_label(None, Some("/r/web")).as_deref(),
             Some("Files across Resona")
         );
-        assert_eq!(
-            projects.folder_chip(Some("/r/web"), "web".into()),
-            "Resona"
-        );
+        assert_eq!(projects.folder_chip(Some("/r/web"), "web".into()), "Resona");
 
         // Even with a project picked, an existing unlinked chat stays singular.
         assert_eq!(
@@ -3362,7 +3357,9 @@ mod tests {
         );
         // Existing linked chat keeps its project scope.
         assert_eq!(
-            projects.scope_project_id(Some("linked"), Some("/r/web")).as_deref(),
+            projects
+                .scope_project_id(Some("linked"), Some("/r/web"))
+                .as_deref(),
             Some("p")
         );
     }

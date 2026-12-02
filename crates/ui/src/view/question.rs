@@ -11,8 +11,8 @@ use crate::hover_fade::HoverFadeExt;
 use std::time::Instant;
 
 use gpui::{
-    AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, ElementId, FontWeight, Hsla,
-    IntoElement, Window, canvas, div, point, prelude::*, px,
+    AnyElement, BoxShadow, ClickEvent, Context, ElementId, FontWeight, Hsla, IntoElement, Window,
+    canvas, div, point, prelude::*, px,
 };
 use keel_proto::{QuestionKind, Receipt, UserInputQuestion};
 use keel_theme::Tokens;
@@ -81,26 +81,6 @@ fn ink(t: Tokens, alpha: f32) -> Hsla {
     c(t.text).opacity(alpha)
 }
 
-fn card_shadow(t: Tokens, alpha: f32) -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: c(t.shadow).opacity(alpha),
-            offset: point(px(0.), zpx(8.)),
-            blur_radius: zpx(24.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-        // Top inner highlight.
-        BoxShadow {
-            color: ink(t, 0.06 * alpha),
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(0.),
-            spread_radius: px(0.),
-            inset: true,
-        },
-    ]
-}
-
 fn glyph_icon(g: Glyph) -> Icon {
     match g {
         Glyph::Browser | Glyph::Web => Icon::Globe,
@@ -113,15 +93,17 @@ fn glyph_icon(g: Glyph) -> Icon {
 fn key_chip(label: impl IntoElement, bg: Hsla, fg: Hsla) -> gpui::Div {
     div()
         .flex_none()
-        .size(zpx(18.))
-        .ml(zpx(6.))
+        .min_w(zpx(18.))
+        .h(zpx(18.))
+        .px(zpx(4.))
+        .ml(zpx(7.))
         .rounded(zpx(4.))
         .flex()
         .items_center()
         .justify_center()
         .bg(bg)
         .font_family(MONO)
-        .text_size(zpx(11.))
+        .text_size(zpx(10.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(label)
@@ -187,23 +169,31 @@ pub(crate) fn receipt_content(line: &ReceiptLine, t: Tokens, alpha: f32) -> gpui
         }))
 }
 
-/// Read-only arguments: keys mono 11.5 at 40%, values mono 12.5 at 85%,
+/// Read-only arguments: keys mono 11.5 at 40%, values mono 12.5 at 92%,
 /// commands led by a faint `$`.
 pub(crate) fn args_block(args: &[(String, String)], t: Tokens, clamp: Option<usize>) -> gpui::Div {
+    args_block_with(args, t, clamp, false)
+}
+
+fn args_block_with(
+    args: &[(String, String)],
+    t: Tokens,
+    clamp: Option<usize>,
+    omit_sole_key: bool,
+) -> gpui::Div {
     let ordered = approval::ordered_args(args);
+    let hide_keys = omit_sole_key && ordered.len() == 1;
     div()
         .w_full()
-        .rounded(zpx(8.))
+        .rounded(zpx(10.))
         .px(zpx(12.))
         .py(zpx(10.))
-        .bg(c(t.code).opacity(0.6))
-        .border_1()
-        .border_color(ink(t, 0.05))
+        .bg(c(t.code).opacity(0.75))
         .flex()
         .flex_col()
-        .gap(zpx(2.))
+        .gap(zpx(3.))
         .when_some(clamp, |d, lines| {
-            d.max_h(zpx(20. * lines as f32 + 20.)).overflow_hidden()
+            d.max_h(zpx(20. * lines as f32 + 18.)).overflow_hidden()
         })
         .children(ordered.into_iter().map(|(key, value)| {
             let command = approval::is_command_key(&key);
@@ -213,22 +203,24 @@ pub(crate) fn args_block(args: &[(String, String)], t: Tokens, clamp: Option<usi
                 .items_start()
                 .gap(zpx(12.))
                 .font_family(MONO)
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(zpx(56.))
-                        .text_size(zpx(11.5))
-                        .line_height(zpx(20.))
-                        .text_color(ink(t, 0.4))
-                        .child(key),
-                )
+                .when(!hide_keys, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .min_w(zpx(56.))
+                            .text_size(zpx(11.5))
+                            .line_height(zpx(20.))
+                            .text_color(ink(t, 0.42))
+                            .child(key),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .text_size(zpx(12.5))
                         .line_height(zpx(20.))
-                        .text_color(ink(t, 0.85))
+                        .text_color(ink(t, 0.92))
                         .whitespace_normal()
                         .when_some(clamp, |d, lines| d.line_clamp(lines))
                         .child(if command {
@@ -236,7 +228,7 @@ pub(crate) fn args_block(args: &[(String, String)], t: Tokens, clamp: Option<usi
                                 .with_highlights([(
                                     0..1,
                                     gpui::HighlightStyle {
-                                        color: Some(ink(t, 0.35)),
+                                        color: Some(ink(t, 0.42)),
                                         ..Default::default()
                                     },
                                 )])
@@ -337,20 +329,19 @@ impl KeelWindow {
             .relative()
             .w_full()
             .max_w(self.column_max())
-            .rounded(zpx(12.))
-            .bg(ink(t, 0.04))
+            .rounded(zpx(18.))
+            .bg(c(t.floating))
             .border_1()
-            .border_color(ink(t, 0.09))
-            .shadow(card_shadow(t, 1.))
+            .border_color(c(t.border))
     }
 
     fn card_padding(el: gpui::Div) -> gpui::Div {
         el.pt(zpx(14.))
             .px(zpx(16.))
-            .pb(zpx(12.))
+            .pb(zpx(14.))
             .flex()
             .flex_col()
-            .gap(zpx(10.))
+            .gap(zpx(12.))
     }
 
     /// Waiting with no question this window saw (it was asked earlier).
@@ -358,11 +349,19 @@ impl KeelWindow {
         self.card_shell(t, "question-orphan")
             .child(
                 Self::card_padding(div())
-                    .child(self.status_row(t, false, None, Mode::Live { ms: 1e6 }, 0))
+                    .child(self.card_header(
+                        t,
+                        None,
+                        "Waiting for input".to_string(),
+                        1,
+                        false,
+                        None,
+                    ))
                     .child(
                         div()
                             .text_size(zpx(13.))
-                            .text_color(ink(t, 0.6))
+                            .line_height(zpx(18.))
+                            .text_color(ink(t, 0.65))
                             .child("This chat is waiting for input, but the question was asked before this window saw it. Stop the run to continue."),
                     )
                     .child(div().flex().flex_row().child(div().flex_1()).child(self.stop_button(t, 0, true, cx))),
@@ -370,76 +369,52 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    fn status_row(
+    fn card_header(
         &self,
         t: Tokens,
+        icon: Option<Icon>,
+        title: String,
+        max_lines: usize,
         question: bool,
         tag: Option<String>,
-        mode: Mode,
-        epoch: u64,
     ) -> gpui::Div {
         let color = if question { t.accent } else { t.warning };
-        let dot = div().flex_none().size(zpx(6.)).rounded_full().bg(c(color));
-        let reduced = self.reduced();
-        let dot = if mode.live() && !reduced {
-            dot.with_animation(
-                ElementId::Name(format!("approval-dot-{epoch}").into()),
-                gpui::Animation::new(std::time::Duration::from_millis(1800))
-                    .repeat()
-                    .with_easing(gpui::pulsating_between(0.45, 1.0)),
-                |el, delta| el.opacity(delta),
-            )
-            .into_any_element()
-        } else {
-            dot.into_any_element()
-        };
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(zpx(8.))
-            .child(dot)
-            .child(
-                div()
-                    .text_size(zpx(12.))
-                    .line_height(zpx(16.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(color).opacity(0.9))
-                    .child(if question {
-                        "Question"
-                    } else {
-                        "Needs approval"
-                    }),
-            )
-            .child(div().flex_1())
-            .children(tag.map(|tag| {
-                div()
-                    .flex_none()
-                    .font_family(MONO)
-                    .text_size(zpx(11.))
-                    .text_color(ink(t, 0.4))
-                    .child(tag)
-            }))
-    }
-
-    fn title_row(t: Tokens, icon: Option<Icon>, title: String, max_lines: usize) -> gpui::Div {
         let tile = div()
             .flex_none()
-            .size(zpx(24.))
-            .rounded(zpx(6.))
+            .size(zpx(26.))
+            .rounded(zpx(7.))
             .bg(ink(t, 0.06))
             .flex()
             .items_center()
             .justify_center()
-            .text_color(ink(t, 0.75))
+            .text_color(ink(t, 0.86))
             .child(match icon {
                 Some(icon) => icon.el(zpx(14.)).into_any_element(),
                 None => div()
                     .text_size(zpx(13.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("?")
+                    .child(if question { "?" } else { "!" })
                     .into_any_element(),
             });
+        let status = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(zpx(6.))
+            .child(div().flex_none().size(zpx(5.)).rounded_full().bg(c(color)))
+            .child(
+                div()
+                    .text_size(zpx(12.))
+                    .line_height(zpx(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink(t, 0.58))
+                    .child(if question {
+                        "Question"
+                    } else {
+                        "Needs approval"
+                    }),
+            );
         div()
             .flex()
             .flex_row()
@@ -450,13 +425,31 @@ impl KeelWindow {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .pt(zpx(2.))
-                    .text_size(zpx(15.))
+                    .pt(zpx(3.))
+                    .text_size(zpx(14.5))
                     .line_height(zpx(20.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink(t, 0.94))
                     .line_clamp(max_lines)
                     .child(title),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .pt(zpx(5.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(8.))
+                    .children(tag.map(|tag| {
+                        div()
+                            .flex_none()
+                            .font_family(MONO)
+                            .text_size(zpx(11.))
+                            .text_color(ink(t, 0.45))
+                            .child(tag)
+                    }))
+                    .child(status),
             )
     }
 
@@ -470,24 +463,17 @@ impl KeelWindow {
         div()
             .id(ElementId::Name(format!("approval-stop-{epoch}").into()))
             .flex_none()
-            .h(zpx(28.))
-            .px(zpx(8.))
-            .rounded(zpx(6.))
+            .h(zpx(32.))
+            .px(zpx(10.))
+            .rounded(zpx(9.))
             .flex()
             .flex_row()
             .items_center()
             .gap(zpx(6.))
             .text_size(zpx(12.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(ink(t, 0.4))
-            .child(
-                div()
-                    .size(zpx(10.))
-                    .rounded(zpx(2.))
-                    .bg(gpui::transparent_black())
-                    .border_1()
-                    .border_color(ink(t, 0.4)),
-            )
+            .text_color(ink(t, 0.52))
+            .child(div().size(zpx(8.)).rounded(zpx(2.)).bg(ink(t, 0.48)))
             .child("Stop run")
             .when_some(
                 crate::keys::display_for_id(
@@ -500,7 +486,7 @@ impl KeelWindow {
                         div()
                             .font_family(MONO)
                             .text_size(zpx(11.))
-                            .text_color(ink(t, 0.25))
+                            .text_color(ink(t, 0.34))
                             .child(key),
                     )
                 },
@@ -508,7 +494,7 @@ impl KeelWindow {
             .when(live, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.text_color(c(t.danger)))
-                    .hover_fade(c(t.danger).opacity(0.08), None)
+                    .hover_fade(c(t.danger).opacity(0.09), Some(c(t.danger).opacity(0.16)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.handle_interrupt(cx)))
             })
     }
@@ -569,7 +555,7 @@ impl KeelWindow {
         let f = approval::exit_frame(ms, exit.exit);
         let small = f32::from(zpx(approval::RECEIPT_H));
         let h = exit.height + (small - exit.height) * f.collapse;
-        let radius = 12. + (6. - 12.) * f.collapse;
+        let radius = 18. + (6. - 18.) * f.collapse;
         let rows = self.card_rows(
             &exit.panel,
             t,
@@ -590,10 +576,9 @@ impl KeelWindow {
             .h(px(h))
             .overflow_hidden()
             .rounded(zpx(radius))
-            .bg(ink(t, 0.04 * f.chrome))
+            .bg(c(t.floating).opacity(f.chrome))
             .border_1()
-            .border_color(ink(t, 0.09 * f.chrome))
-            .shadow(card_shadow(t, f.chrome))
+            .border_color(c(t.border).opacity(f.chrome))
             .child(Self::card_padding(div()).children(rows))
             .child(
                 div()
@@ -645,17 +630,14 @@ impl KeelWindow {
         let head = mode.part(0., reduced);
         let mut rows: Vec<AnyElement> = vec![
             place(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(10.))
-                    .child(self.status_row(t, false, tool.source.clone(), mode, epoch))
-                    .child(Self::title_row(
-                        t,
-                        Some(glyph_icon(approval::glyph(&tool))),
-                        title,
-                        2,
-                    )),
+                self.card_header(
+                    t,
+                    Some(glyph_icon(approval::glyph(&tool))),
+                    title.clone(),
+                    2,
+                    false,
+                    tool.source.clone(),
+                ),
                 head,
             )
             .into_any_element(),
@@ -666,7 +648,7 @@ impl KeelWindow {
                     div()
                         .text_size(zpx(13.))
                         .line_height(zpx(18.))
-                        .text_color(ink(t, 0.6))
+                        .text_color(ink(t, 0.65))
                         .line_clamp(3)
                         .child(description),
                     head,
@@ -677,20 +659,22 @@ impl KeelWindow {
         if !tool.args.is_empty() {
             let long = approval::arg_lines(&tool.args, 72) > approval::ARG_LINES;
             let clamp = (long && !panel.show_all).then_some(approval::ARG_LINES);
+            let omit_sole_key =
+                tool.args.len() == 1 && approval::omit_sole_arg_key(&title, &tool.args[0].0);
             let block = div()
                 .flex()
                 .flex_col()
-                .gap(zpx(4.))
-                .child(args_block(&tool.args, t, clamp))
+                .gap(zpx(5.))
+                .child(args_block_with(&tool.args, t, clamp, omit_sole_key))
                 .when(long && live, |d| {
                     d.child(
                         div()
                             .id(ElementId::Name(format!("approval-showall-{epoch}").into()))
-                            .text_size(zpx(12.))
+                            .text_size(zpx(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(t, 0.55))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(ink(t, 0.8)))
+                            .hover(|s| s.text_color(ink(t, 0.85)))
                             .child(if panel.show_all {
                                 "Show less"
                             } else {
@@ -702,14 +686,14 @@ impl KeelWindow {
                             })),
                     )
                 });
-            rows.push(place(block, mode.part(40., reduced)).into_any_element());
+            rows.push(place(block, mode.part(20., reduced)).into_any_element());
         }
         let buttons = approval::permission_buttons(q);
         let mut actions = div().flex().flex_row().items_center().gap(zpx(8.));
         for (ix, button) in buttons.iter().enumerate() {
             let look = match mode {
                 Mode::Live { ms } => {
-                    approval::part_enter(ms, 40. + 20. * ix.min(4) as f32, reduced)
+                    approval::part_enter(ms, 35. + 12. * ix.min(3) as f32, reduced)
                 }
                 Mode::Exit { frame, chosen } if chosen == Some(ix) => Look {
                     opacity: frame.chosen,
@@ -728,7 +712,7 @@ impl KeelWindow {
                 look,
             ));
         }
-        let stop_look = mode.part(40. + 20. * buttons.len().min(4) as f32, reduced);
+        let stop_look = mode.part(35. + 12. * buttons.len().min(3) as f32, reduced);
         actions = actions
             .child(div().flex_1())
             .child(place(self.stop_button(t, epoch, live, cx), stop_look));
@@ -748,28 +732,15 @@ impl KeelWindow {
         focused: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (bg, border, fg, chip_bg, chip_fg) = match button.style {
+        let (bg, fg, chip_bg, chip_fg) = match button.style {
             ButtonStyle::Primary => (
-                ink(t, 0.92),
-                None,
-                c(t.window).opacity(0.9),
-                c(t.window).opacity(0.12),
-                c(t.window).opacity(0.6),
+                ink(t, 0.94),
+                c(t.window).opacity(0.95),
+                c(t.window).opacity(0.10),
+                c(t.window).opacity(0.65),
             ),
-            ButtonStyle::Secondary => (
-                ink(t, 0.07),
-                Some(ink(t, 0.10)),
-                ink(t, 0.85),
-                ink(t, 0.08),
-                ink(t, 0.5),
-            ),
-            ButtonStyle::Ghost => (
-                gpui::transparent_black(),
-                None,
-                ink(t, 0.65),
-                ink(t, 0.06),
-                ink(t, 0.45),
-            ),
+            ButtonStyle::Secondary => (ink(t, 0.07), ink(t, 0.88), ink(t, 0.06), ink(t, 0.54)),
+            ButtonStyle::Ghost => (ink(t, 0.04), ink(t, 0.74), ink(t, 0.05), ink(t, 0.50)),
         };
         let danger = c(t.danger);
         let style = button.style;
@@ -780,23 +751,27 @@ impl KeelWindow {
         } else {
             div().into_any_element()
         };
+        let (hover_tint, press_tint) = match style {
+            ButtonStyle::Primary => (ink(t, 0.06), c(t.window).opacity(0.14)),
+            ButtonStyle::Secondary => (ink(t, 0.05), ink(t, 0.11)),
+            ButtonStyle::Ghost => (danger.opacity(0.12), danger.opacity(0.20)),
+        };
         let pick = button.option;
         div()
             .id(ElementId::Name(format!("approval-btn-{epoch}-{ix}").into()))
             .flex_none()
             .h(zpx(32.))
-            .pl(zpx(12.))
+            .pl(zpx(13.))
             .pr(zpx(if button.key.is_some() || chosen {
-                8.
+                9.
             } else {
-                12.
+                13.
             }))
-            .rounded(zpx(8.))
+            .rounded(zpx(9.))
             .flex()
             .flex_row()
             .items_center()
             .bg(bg)
-            .when_some(border, |d, b| d.border_1().border_color(b))
             .text_size(zpx(13.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
@@ -809,18 +784,11 @@ impl KeelWindow {
             .when(live, |d| {
                 d.cursor_pointer()
                     .hover(move |s| match style {
-                        ButtonStyle::Primary => s.bg(ink(t, 1.0)),
-                        ButtonStyle::Secondary => s.bg(ink(t, 0.11)),
-                        ButtonStyle::Ghost => {
-                            s.bg(danger.opacity(0.12)).text_color(danger.opacity(0.95))
-                        }
+                        ButtonStyle::Ghost => s.text_color(danger.opacity(0.95)),
+                        ButtonStyle::Primary => s.text_color(c(t.window)),
+                        ButtonStyle::Secondary => s.text_color(ink(t, 0.96)),
                     })
-                    // No scale transform on divs in gpui: pressing darkens instead.
-                    .active(move |s| match style {
-                        ButtonStyle::Primary => s.bg(ink(t, 0.8)),
-                        ButtonStyle::Secondary => s.bg(ink(t, 0.14)),
-                        ButtonStyle::Ghost => s.bg(danger.opacity(0.18)),
-                    })
+                    .hover_fade(hover_tint, Some(press_tint))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.answer_option(pick, Some(ix), cx)
                     }))
@@ -848,18 +816,8 @@ impl KeelWindow {
         let total = panel.questions.len();
         let page = (total > 1).then(|| format!("{} of {total}", panel.current_page + 1));
         let head = mode.part(0., reduced);
-        let mut rows: Vec<AnyElement> = vec![
-            place(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(10.))
-                    .child(self.status_row(t, true, page, mode, epoch))
-                    .child(Self::title_row(t, None, title, 4)),
-                head,
-            )
-            .into_any_element(),
-        ];
+        let mut rows: Vec<AnyElement> =
+            vec![place(self.card_header(t, None, title, 4, true, page), head).into_any_element()];
         if let Some(context) = context {
             rows.push(
                 place(
@@ -907,10 +865,8 @@ impl KeelWindow {
                 .min_h(zpx(40.))
                 .px(zpx(12.))
                 .py(zpx(10.))
-                .rounded(zpx(8.))
-                .bg(ink(t, if checked || picked { 0.07 } else { 0.03 }))
-                .border_1()
-                .border_color(ink(t, if checked { 0.14 } else { 0.06 }))
+                .rounded(zpx(9.))
+                .bg(ink(t, if checked || picked { 0.08 } else { 0.035 }))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -943,7 +899,7 @@ impl KeelWindow {
                     } else {
                         k.into_any_element()
                     };
-                    key_chip(chip, ink(t, 0.08), ink(t, 0.5)).ml_0()
+                    key_chip(chip, ink(t, 0.06), ink(t, 0.54)).ml_0()
                 }))
                 .child(
                     div()
@@ -1017,17 +973,15 @@ impl KeelWindow {
                     .min_h(zpx(40.))
                     .px(zpx(12.))
                     .py(zpx(10.))
-                    .rounded(zpx(8.))
-                    .bg(ink(t, 0.03))
-                    .border_1()
-                    .border_color(ink(t, 0.06))
+                    .rounded(zpx(9.))
+                    .bg(ink(t, 0.035))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(zpx(10.))
                     .when(focused, |d| d.shadow(focus_ring(t)))
                     .when(live, |d| d.hover_fade(ink(t, 0.06), None))
-                    .child(key_chip("O", ink(t, 0.08), ink(t, 0.5)).ml_0())
+                    .child(key_chip("O", ink(t, 0.06), ink(t, 0.54)).ml_0())
                     .child(
                         div()
                             .text_size(zpx(13.5))
@@ -1099,11 +1053,11 @@ impl KeelWindow {
                 .child("Submit")
                 .child(key_chip(
                     "⏎",
-                    c(t.window).opacity(if enabled { 0.12 } else { 0.0 }),
+                    c(t.window).opacity(if enabled { 0.10 } else { 0.0 }),
                     if enabled {
-                        c(t.window).opacity(0.6)
+                        c(t.window).opacity(0.65)
                     } else {
-                        ink(t, 0.3)
+                        ink(t, 0.34)
                     },
                 ))
                 .when(live && enabled, |d| {

@@ -429,7 +429,8 @@ impl Chart {
 
         // Y-axis grid and ticks
         let mut tick = lo;
-        let y_of = |v: f64| plot_t + plot_h * (1. - ((v - lo) / (hi - lo).max(f64::EPSILON)) as f32);
+        let y_of =
+            |v: f64| plot_t + plot_h * (1. - ((v - lo) / (hi - lo).max(f64::EPSILON)) as f32);
         while tick <= hi + step * 0.1 {
             let y = y_of(tick);
             let is_zero = tick.abs() < 1e-5;
@@ -548,10 +549,7 @@ impl Chart {
     }
 
     /// Background PNG export job for "Copy as image" at 2x resolution.
-    pub fn png_job(
-        &self,
-        t: &Tokens,
-    ) -> Option<impl FnOnce() -> Option<Vec<u8>> + Send + 'static> {
+    pub fn png_job(&self, t: &Tokens) -> Option<impl FnOnce() -> Option<Vec<u8>> + Send + 'static> {
         let svg = self.to_svg(t);
         let options = resvg::usvg::Options {
             fontdb: crate::mermaid::FONTS.clone(),
@@ -679,7 +677,10 @@ fn lower_word(s: &str) -> String {
         return String::new();
     }
     // If all characters are uppercase (e.g. CPU, API, URL, ID, KB), keep uppercase
-    if trimmed.chars().all(|c| !c.is_alphabetic() || c.is_uppercase()) {
+    if trimmed
+        .chars()
+        .all(|c| !c.is_alphabetic() || c.is_uppercase())
+    {
         return trimmed.to_string();
     }
     let mut chars = trimmed.chars();
@@ -717,7 +718,11 @@ pub fn monotone_spline(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
         let deltay = pts[i + 1].1 - pts[i].1;
         dx.push(deltax);
         dy.push(deltay);
-        m.push(if deltax.abs() < 1e-5 { 0. } else { deltay / deltax });
+        m.push(if deltax.abs() < 1e-5 {
+            0.
+        } else {
+            deltay / deltax
+        });
     }
 
     let mut d = Vec::with_capacity(n);
@@ -1107,12 +1112,17 @@ mod tests {
         let tokens = Tokens::dark();
         let svg = chart.to_svg(&tokens);
         assert!(svg.contains("#1c1c1e"), "expected dark card bg, got: {svg}");
-        assert!(!svg.contains("#1c1eff"), "must not shift alpha byte into RGB");
+        assert!(
+            !svg.contains("#1c1eff"),
+            "must not shift alpha byte into RGB"
+        );
         assert!(svg.contains("Build &amp; Lint Time"));
         assert!(svg.contains("Fastest package"));
 
         let png_bytes = chart.png_job(&tokens).expect("job")().expect("png");
-        let img = image::load_from_memory(&png_bytes).expect("decode png").to_rgba8();
+        let img = image::load_from_memory(&png_bytes)
+            .expect("decode png")
+            .to_rgba8();
         // Top-center padding pixel is pure card background (#1c1c1e), not blue!
         let px = img.get_pixel(img.width() / 2, 10);
         assert_eq!(px.0, [0x1c, 0x1c, 0x1e, 0xff]);

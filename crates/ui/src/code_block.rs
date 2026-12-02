@@ -1146,7 +1146,9 @@ impl Element for VirtualFullBody {
             .overflow_hidden()
             .child(
                 div()
-                    .id(ElementId::Name(format!("code-body-{}", self.props.id).into()))
+                    .id(ElementId::Name(
+                        format!("code-body-{}", self.props.id).into(),
+                    ))
                     .w_full()
                     .min_w_0()
                     .max_h(zpx(self.metrics.cap))

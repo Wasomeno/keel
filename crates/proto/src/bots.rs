@@ -527,10 +527,7 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
     let mut line_start = true;
     while i < text.len() {
         if line_start {
-            let line_end = text[i..]
-                .find('\n')
-                .map(|n| i + n)
-                .unwrap_or(text.len());
+            let line_end = text[i..].find('\n').map(|n| i + n).unwrap_or(text.len());
             let trimmed = text[i..line_end].trim_start();
             if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                 let marker = &trimmed[..3];
@@ -540,10 +537,7 @@ fn code_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
                 }
                 let mut end = text.len();
                 while j < text.len() {
-                    let next = text[j..]
-                        .find('\n')
-                        .map(|n| j + n)
-                        .unwrap_or(text.len());
+                    let next = text[j..].find('\n').map(|n| j + n).unwrap_or(text.len());
                     if text[j..next].trim_start().starts_with(marker) {
                         end = next;
                         break;

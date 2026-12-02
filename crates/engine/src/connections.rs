@@ -120,8 +120,9 @@ fn resolve_gitlab_token(data_dir: &Path, host: &str) -> Result<String, String> {
         .iter()
         .any(|c| c.kind == "gitlab" && c.host == host)
     {
-        return load_token(data_dir, &account("gitlab", host))
-            .ok_or_else(|| "the token for this host is missing; reconnect in Settings".to_string());
+        return load_token(data_dir, &account("gitlab", host)).ok_or_else(|| {
+            "the token for this host is missing; reconnect in Settings".to_string()
+        });
     }
     if let Some((_, token)) = load_glab_hosts().into_iter().find(|(h, _)| h == host) {
         return Ok(token);
@@ -360,7 +361,9 @@ fn gitlab_mr_diff_stats(
         let Ok(rows) = gitlab_get(
             data_dir,
             host,
-            &format!("projects/{encoded_project}/merge_requests/{iid}/diffs?per_page={PER_PAGE}&page={page}"),
+            &format!(
+                "projects/{encoded_project}/merge_requests/{iid}/diffs?per_page={PER_PAGE}&page={page}"
+            ),
         ) else {
             break;
         };

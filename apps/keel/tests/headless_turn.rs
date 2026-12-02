@@ -220,7 +220,10 @@ async fn headless_completes_a_mock_turn_and_a_keel_turn() {
         .arg(&data)
         .env("KEEL_IPC_PORT", port.to_string())
         .env("KEEL_MOCK_HARNESS", "1")
-        .env("KEEL_OPENAI_BASE_URL", format!("http://127.0.0.1:{llm_port}/v1"))
+        .env(
+            "KEEL_OPENAI_BASE_URL",
+            format!("http://127.0.0.1:{llm_port}/v1"),
+        )
         .env("OPENAI_API_KEY", "sk-test-fixture")
         .env_remove("KEEL_DEV_BEARER")
         .env_remove("KEEL_DATA_DIR")
@@ -439,7 +442,10 @@ async fn headless_completes_a_mock_turn_and_a_keel_turn() {
 
     let reqs = captured_llm.lock().expect("reqs");
     assert_eq!(reqs.len(), 1, "{reqs:?}");
-    assert!(reqs[0].0.starts_with("POST /v1/chat/completions"), "{reqs:?}");
+    assert!(
+        reqs[0].0.starts_with("POST /v1/chat/completions"),
+        "{reqs:?}"
+    );
     assert!(reqs[0].1.contains("\"model\":\"gpt-4.1\""), "{}", reqs[0].1);
     assert!(reqs[0].1.contains("hello"), "{}", reqs[0].1);
 

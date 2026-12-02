@@ -19,9 +19,7 @@ pub use check_file::{check_due, mark_checked};
 pub use fetch::{download, fetch_manifest, public_key_usable, verify_signature};
 pub use gate::{Gate, GateError, bundle_id_of, gate, gate_exe};
 pub use install::{Daemon, Installed, daemon_runs, install, spawn_waiter};
-pub use manifest::{
-    Asset, Check, MAX_ARCHIVE, Offer, allowed_url, evaluate, manifest_url,
-};
+pub use manifest::{Asset, Check, MAX_ARCHIVE, Offer, allowed_url, evaluate, manifest_url};
 pub use stage::{Ready, cleanup_stale, codesign_ok, find_ready, new_work_dir, stage};
 pub use tar::{check_link, check_names};
 
@@ -39,11 +37,20 @@ pub enum Status {
     Idle,
     Checking,
     UpToDate,
-    Available { version: String },
-    Downloading { version: String, fraction: Option<f32> },
-    Ready { version: String },
+    Available {
+        version: String,
+    },
+    Downloading {
+        version: String,
+        fraction: Option<f32>,
+    },
+    Ready {
+        version: String,
+    },
     Installing,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
 }
 
 /// The short messages the UI shows. One place, so copy stays consistent.
@@ -55,8 +62,10 @@ pub mod msg {
     pub const NOT_INSTALLED: &str = "Updates are available in the installed Keel app.";
     pub const MOVE_APP: &str = "Move Keel to the Applications folder to install updates.";
     pub const BAD_ARCHIVE: &str = "The update archive is not valid.";
-    pub const BAD_APP_SIGNATURE: &str = "The downloaded Keel did not pass its code signature check.";
-    pub const REDOWNLOAD: &str = "Keel could not be replaced. Download the release again from GitHub.";
+    pub const BAD_APP_SIGNATURE: &str =
+        "The downloaded Keel did not pass its code signature check.";
+    pub const REDOWNLOAD: &str =
+        "Keel could not be replaced. Download the release again from GitHub.";
 }
 
 /// Set once at startup by the app (`apps/keel`), which owns these facts.
@@ -90,7 +99,10 @@ pub struct UpdateError {
 
 impl UpdateError {
     pub fn new(message: &str, detail: impl Into<String>) -> Self {
-        Self { message: message.to_string(), detail: detail.into() }
+        Self {
+            message: message.to_string(),
+            detail: detail.into(),
+        }
     }
 }
 

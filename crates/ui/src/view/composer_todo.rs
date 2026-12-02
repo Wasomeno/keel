@@ -1,6 +1,6 @@
 //! Docked todo tray attached to the top of the main chat composer.
 //!
-//! Reads the latest turn's `Plan` (`todowrite` / harness `plan`) or
+//! While a turn is active, reads its latest `Plan` (`todowrite` / harness `plan`) or
 //! `StepKind::Task` (`task_steps`) items, defaulting to a single collapsed row
 //! showing the currently running item with a spinner, and expands smoothly to
 //! reveal completed checkmarks and remaining items.
@@ -17,7 +17,7 @@ use keel_theme::Tokens;
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
 use crate::steps::StepKind as UiStepKind;
-use crate::style::{RADIUS_SM, c, zpx};
+use crate::style::{c, zpx};
 use crate::trace::PlanItem;
 use crate::trace_view::Fold;
 use crate::turn::Step;
@@ -28,7 +28,6 @@ const HEAD_H: f32 = 34.;
 const ROW_H: f32 = 28.;
 const BODY_PAD_Y: f32 = 4.;
 const MAX_VISIBLE_ROWS: usize = 7;
-const DISMISS_MS: f32 = 140.;
 const SWAP_MS: f32 = 150.;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +110,8 @@ pub(super) struct TodoTrayState {
     pub toggle_at: Option<Instant>,
     pub last_source: Option<String>,
     pub appear_gen: u64,
-    pub dismissed_source: Option<String>,
-    pub dismiss_at: Option<(String, Instant)>,
+    /// First eligible message after a terminal event or a hidden send.
+    pub turn_start: usize,
     pub last_active: Option<(String, String)>,
     pub swap: Option<(String, Instant)>,
 }
@@ -122,8 +121,7 @@ impl TodoTrayState {
         self.expanded = false;
         self.toggle_at = None;
         self.last_source = None;
-        self.dismissed_source = None;
-        self.dismiss_at = None;
+        self.turn_start = 0;
         self.last_active = None;
         self.swap = None;
     }
@@ -133,17 +131,6 @@ impl TodoTrayState {
         self.toggle_at = Some(now);
     }
 
-    pub fn dismiss(&mut self, source_id: String, now: Instant, reduced: bool) {
-        self.dismissed_source = Some(source_id.clone());
-        if reduced {
-            self.dismiss_at = None;
-            self.expanded = false;
-            self.toggle_at = None;
-        } else {
-            self.dismiss_at = Some((source_id, now));
-        }
-    }
-
     pub fn animating(&self, now: Instant, reduced: bool) -> bool {
         if reduced {
             return false;
@@ -151,15 +138,11 @@ impl TodoTrayState {
         let folding = self
             .toggle_at
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(260));
-        let dismissing = self
-            .dismiss_at
-            .as_ref()
-            .is_some_and(|(_, at)| now.saturating_duration_since(*at) < Duration::from_millis(180));
         let swapping = self
             .swap
             .as_ref()
             .is_some_and(|(_, at)| now.saturating_duration_since(*at) < Duration::from_millis(180));
-        folding || dismissing || swapping
+        folding || swapping
     }
 }
 
@@ -210,6 +193,9 @@ pub(super) fn extract_latest(
         let Some(entry) = messages.get(msg_id) else {
             continue;
         };
+        if entry.role == "user" {
+            break;
+        }
         if entry.role != "assistant" {
             continue;
         }
@@ -263,57 +249,50 @@ fn body_natural_height(len: usize) -> f32 {
     visible * ROW_H + BODY_PAD_Y * 2. + 1.
 }
 
-impl KeelWindow {
-    fn is_todo_turn_running(&self) -> bool {
-        self.active_status() == Some(ChatStatus::Running) || self.dev_live
-    }
+fn todo_turn_active(status: Option<ChatStatus>, dev_live: bool) -> bool {
+    dev_live
+        || matches!(
+            status,
+            Some(ChatStatus::Running | ChatStatus::AwaitingInput)
+        )
+}
 
-    /// Sync todo tray lifecycle state when sources appear, advance, or finish dismissing.
-    pub(super) fn sync_composer_todo(
+impl TodoTrayState {
+    fn sync(
         &mut self,
-        turn_running: bool,
+        turn_active: bool,
+        msg_order: &[String],
+        messages: &std::collections::HashMap<String, MsgEntry>,
         now: Instant,
     ) -> Option<ComposerTodo> {
-        let todo = extract_latest(&self.msg_order, &self.messages)?;
-        if self.todo_state.last_source.as_deref() != Some(todo.source_id.as_str()) {
-            self.todo_state.last_source = Some(todo.source_id.clone());
-            self.todo_state.appear_gen = self.todo_state.appear_gen.wrapping_add(1);
-            self.todo_state.expanded = false;
-            self.todo_state.toggle_at = None;
-            self.todo_state.dismiss_at = None;
-            self.todo_state.last_active = None;
-            self.todo_state.swap = None;
+        if !turn_active {
+            return None;
         }
-        if turn_running
-            && todo.has_running()
-            && self.todo_state.dismissed_source.as_deref() == Some(todo.source_id.as_str())
-        {
-            self.todo_state.dismissed_source = None;
-            self.todo_state.dismiss_at = None;
+        let todo = extract_latest(msg_order.get(self.turn_start..)?, messages)?;
+        if self.last_source.as_deref() != Some(todo.source_id.as_str()) {
+            self.last_source = Some(todo.source_id.clone());
+            self.appear_gen = self.appear_gen.wrapping_add(1);
+            self.expanded = false;
+            self.toggle_at = None;
+            self.last_active = None;
+            self.swap = None;
         }
         let next_label = todo.collapsed_label();
-        match &self.todo_state.last_active {
+        match &self.last_active {
             Some((src, prev)) if src == &todo.source_id && prev != &next_label => {
-                self.todo_state.swap = Some((prev.clone(), now));
-                self.todo_state.last_active = Some((todo.source_id.clone(), next_label));
+                self.swap = Some((prev.clone(), now));
+                self.last_active = Some((todo.source_id.clone(), next_label));
             }
             None => {
-                self.todo_state.last_active = Some((todo.source_id.clone(), next_label));
+                self.last_active = Some((todo.source_id.clone(), next_label));
             }
             _ => {}
         }
-        if let Some((src, at)) = &self.todo_state.dismiss_at {
-            let elapsed_ms = now.saturating_duration_since(*at).as_secs_f32() * 1000.;
-            if src != &todo.source_id || elapsed_ms >= DISMISS_MS {
-                self.todo_state.dismiss_at = None;
-                return None;
-            }
-        } else if self.todo_state.dismissed_source.as_deref() == Some(todo.source_id.as_str()) {
-            return None;
-        }
         Some(todo)
     }
+}
 
+impl KeelWindow {
     pub(super) fn render_composer_todo(
         &mut self,
         t: Tokens,
@@ -322,19 +301,15 @@ impl KeelWindow {
     ) -> Option<(AnyElement, f32)> {
         let now = Instant::now();
         let reduced = self.reduced();
-        let turn_running = self.is_todo_turn_running();
-        let todo = self.sync_composer_todo(turn_running, now)?;
+        let status = self.active_status();
+        let turn_running = status == Some(ChatStatus::Running) || self.dev_live;
+        let todo = self.todo_state.sync(
+            todo_turn_active(status, self.dev_live),
+            &self.msg_order,
+            &self.messages,
+            now,
+        )?;
         let has_running = turn_running && todo.has_running();
-        let can_dismiss = !has_running && !turn_running;
-
-        let dismiss_factor = if let Some((_, at)) = &self.todo_state.dismiss_at {
-            let ms = now.saturating_duration_since(*at).as_secs_f32() * 1000.;
-            let p = (ms / DISMISS_MS).clamp(0., 1.);
-            window.request_animation_frame();
-            1. - crate::motion::ease_out(p)
-        } else {
-            1.
-        };
 
         let toggled_ms = self
             .todo_state
@@ -444,95 +419,62 @@ impl KeelWindow {
                 .into_any_element(),
         };
 
-        let dismiss_btn = can_dismiss.then(|| {
-            let source_id = todo.source_id.clone();
+        let header =
             div()
-                .id("composer-todo-dismiss")
-                .flex_none()
-                .size(zpx(20.))
+                .id("composer-todo-header")
+                .w_full()
+                .h(zpx(HEAD_H))
+                .px(zpx(14.))
                 .flex()
                 .items_center()
-                .justify_center()
-                .rounded(RADIUS_SM)
-                .text_color(c(t.text_faint))
+                .justify_between()
+                .gap(zpx(8.))
                 .cursor_pointer()
-                .hover(|s| s.text_color(c(t.text)))
                 .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(0.75))
-                .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    let reduced = this.reduced();
-                    this.todo_state
-                        .dismiss(source_id.clone(), Instant::now(), reduced);
+                .active(|s| s.opacity(0.85))
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                    this.todo_state.toggle(Instant::now());
                     this.kick_motion(cx);
                     cx.notify();
                 }))
-                .child(Icon::Close.el(zpx(10.5)))
-        });
-
-        let header = div()
-            .id("composer-todo-header")
-            .w_full()
-            .h(zpx(HEAD_H))
-            .px(zpx(14.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(zpx(8.))
-            .cursor_pointer()
-            .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(0.85))
-            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
-                this.todo_state.toggle(Instant::now());
-                this.kick_motion(cx);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(zpx(8.))
-                    .when_some(head_icon, |d, icon| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .size(zpx(16.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(zpx(8.))
+                        .when_some(head_icon, |d, icon| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .size(zpx(16.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon),
+                            )
+                        })
+                        .child(title_el),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(zpx(8.))
+                        .child(
+                            tnum(div().text_size(zpx(11.5)).text_color(c(t.text_faint)))
+                                .child(format!("{}/{}", todo.done_count(), todo.items.len())),
                         )
-                    })
-                    .child(title_el),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(zpx(8.))
-                    .child(
-                        tnum(
-                            div()
-                                .text_size(zpx(11.5))
-                                .text_color(c(t.text_faint)),
-                        )
-                        .child(format!("{}/{}", todo.done_count(), todo.items.len())),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(c(t.text_faint))
-                            .child(Icon::ChevronDown.el(zpx(11.)).with_transformation(
+                        .child(div().flex_none().text_color(c(t.text_faint)).child(
+                            Icon::ChevronDown.el(zpx(11.)).with_transformation(
                                 Transformation::rotate(gpui::radians(
                                     -std::f32::consts::FRAC_PI_2 * (1. - fold.chevron),
                                 )),
-                            )),
-                    )
-                    .children(dismiss_btn),
-            );
+                            ),
+                        )),
+                );
 
         let natural_body_h = body_natural_height(todo.items.len());
         let scrollable = todo.items.len() > MAX_VISIBLE_ROWS;
@@ -622,7 +564,6 @@ impl KeelWindow {
         } else {
             0.
         };
-        let total_natural_h = HEAD_H + expand_h;
         let tray = div()
             .w_full()
             .rounded_t(zpx(17.))
@@ -630,10 +571,6 @@ impl KeelWindow {
             .bg(c(t.surface).opacity(0.42))
             .border_b_1()
             .border_color(c(t.border).opacity(0.6))
-            .when(dismiss_factor < 1., |d| {
-                d.h(zpx(total_natural_h * dismiss_factor))
-                    .opacity(dismiss_factor)
-            })
             .child(header)
             .children(body);
 
@@ -646,7 +583,7 @@ impl KeelWindow {
                 reduced,
             )
             .into_any_element(),
-            expand_h * dismiss_factor,
+            expand_h,
         ))
     }
 }
@@ -751,6 +688,77 @@ mod tests {
         };
         assert!(todo.all_done());
         assert_eq!(todo.collapsed_label(), "All 2 tasks completed");
+    }
+
+    #[test]
+    fn tray_follows_the_turn_not_checklist_completion() {
+        let mut state = TodoTrayState::default();
+        let order = vec!["m1".into()];
+        let now = Instant::now();
+        for item_status in ["in_progress", "completed"] {
+            let messages = HashMap::from([(
+                "m1".into(),
+                assistant_entry(vec![Step::Plan(vec![PlanItem {
+                    content: "Check results".into(),
+                    status: item_status.into(),
+                    priority: None,
+                }])]),
+            )]);
+            for status in [ChatStatus::Running, ChatStatus::AwaitingInput] {
+                let todo = state
+                    .sync(
+                        todo_turn_active(Some(status), false),
+                        &order,
+                        &messages,
+                        now,
+                    )
+                    .expect("active turn keeps its tasks");
+                assert_eq!(todo.all_done(), item_status == "completed");
+            }
+            state.toggle(now);
+            for status in [Some(ChatStatus::Idle), Some(ChatStatus::Aborted), None] {
+                assert!(
+                    state
+                        .sync(todo_turn_active(status, false), &order, &messages, now)
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn later_turn_does_not_reuse_old_tasks() {
+        let mut state = TodoTrayState::default();
+        let now = Instant::now();
+        let items = || {
+            vec![Step::Plan(vec![PlanItem {
+                content: "Check results".into(),
+                status: "in_progress".into(),
+                priority: None,
+            }])]
+        };
+        let mut order = vec!["m1".into()];
+        let mut messages = HashMap::from([("m1".into(), assistant_entry(items()))]);
+        assert!(state.sync(true, &order, &messages, now).is_some());
+        state.toggle(now);
+
+        // A queued follow-up may start without an idle render or visible user message.
+        state.turn_start = order.len();
+        assert!(state.sync(true, &order, &messages, now).is_none());
+        order.push("m2".into());
+        messages.insert("m2".into(), assistant_entry(items()));
+        let todo = state.sync(true, &order, &messages, now).unwrap();
+        assert_eq!(todo.source_id, "m2#plan");
+        assert!(!state.expanded);
+
+        // Reopening an active chat replays messages, but not prior Done events.
+        state.reset();
+        order.extend(["u3".into(), "m3".into()]);
+        let mut user = assistant_entry(vec![]);
+        user.role = "user".into();
+        messages.insert("u3".into(), user);
+        messages.insert("m3".into(), assistant_entry(vec![]));
+        assert!(state.sync(true, &order, &messages, now).is_none());
     }
 
     #[test]

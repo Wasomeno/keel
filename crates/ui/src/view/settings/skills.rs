@@ -8,7 +8,9 @@ use gpui::{
 use keel_theme::Tokens;
 
 use super::super::KeelWindow;
-use super::controls::{ButtonKind, button, icon_button, open_browser_url, reveal_in_finder, toggle};
+use super::controls::{
+    ButtonKind, button, icon_button, open_browser_url, reveal_in_finder, toggle,
+};
 use super::{
     CatalogSkillRow, MemoryTab, SkillConfirm, SkillRow, SkillStatusFilter, SkillsViewMode,
 };
@@ -530,13 +532,37 @@ impl KeelWindow {
         let mode = self.skills.view_mode;
         let tab_animating = self.recent_skill_tab_nav();
         let tab_gen = self.skills.tab_nav_gen;
-        let tab_sign = if self.skills.tab_nav_forward { 1.0 } else { -1.0 };
+        let tab_sign = if self.skills.tab_nav_forward {
+            1.0
+        } else {
+            -1.0
+        };
         body = body.child(self.render_skills_top_bar(t, missing, cx));
 
         let tab_content = if mode == SkillsViewMode::Discover {
-            self.render_discover_body(div().flex_1().min_h_0().w_full().flex().flex_col().gap(zpx(12.)), t, cx)
+            self.render_discover_body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(12.)),
+                t,
+                cx,
+            )
         } else {
-            self.render_installed_body(div().flex_1().min_h_0().w_full().flex().flex_col().gap(zpx(12.)), t, cx)
+            self.render_installed_body(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(12.)),
+                t,
+                cx,
+            )
         };
 
         // Emil directional crossfade on Installed ↔ Discover switch (160ms ease-out-strong, 10px hint).
@@ -952,11 +978,7 @@ impl KeelWindow {
                             div()
                                 .t_small()
                                 .line_clamp(3)
-                                .text_color(c(if enabled {
-                                    t.text_muted
-                                } else {
-                                    t.text_faint
-                                }))
+                                .text_color(c(if enabled { t.text_muted } else { t.text_faint }))
                                 .child(description),
                         );
 
@@ -987,7 +1009,11 @@ impl KeelWindow {
 
         let filter_epoch = self.skills.filter_epoch as usize;
         let filter_anim = self.recent_skill_filter_nav();
-        let filter_sign = if self.skills.filter_forward { 1.0 } else { -1.0 };
+        let filter_sign = if self.skills.filter_forward {
+            1.0
+        } else {
+            -1.0
+        };
         let scroll_list = div()
             .id("skills-installed-scroll")
             .track_scroll(&self.skills.installed_scroll)
@@ -1041,59 +1067,60 @@ impl KeelWindow {
             .and_then(|r| r.as_ref().ok())
             .map(|rows| rows.len());
 
-        let right_actions = match mode {
-            SkillsViewMode::Installed => div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(8.))
-                .when(!missing, |d| {
-                    d.child(
-                        button(
-                            "skills-add-btn",
-                            "+ Add skill…",
-                            ButtonKind::Secondary,
-                            true,
-                            t,
-                        )
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.choose_skill_folder(cx)),
-                        ),
-                    )
-                }),
-            SkillsViewMode::Discover => {
-                let refreshing = self.skills.catalog_refreshing;
-                div()
+        let right_actions =
+            match mode {
+                SkillsViewMode::Installed => div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(zpx(6.))
-                    .when(refreshing, |d| {
+                    .gap(zpx(8.))
+                    .when(!missing, |d| {
                         d.child(
-                            div()
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .child("Refreshing…"),
+                            button(
+                                "skills-add-btn",
+                                "+ Add skill…",
+                                ButtonKind::Secondary,
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| this.choose_skill_folder(cx),
+                            )),
                         )
-                    })
-                    .child(
-                        icon_button("skills-catalog-refresh", Icon::Reload, t)
-                            .when(refreshing, |d| d.opacity(0.45))
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| {
-                                    crate::view::dotify_ui::Tip::new("Refresh skills.json", t)
+                    }),
+                SkillsViewMode::Discover => {
+                    let refreshing = self.skills.catalog_refreshing;
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(6.))
+                        .when(refreshing, |d| {
+                            d.child(
+                                div()
+                                    .t_caption()
+                                    .text_color(c(t.text_faint))
+                                    .child("Refreshing…"),
+                            )
+                        })
+                        .child(
+                            icon_button("skills-catalog-refresh", Icon::Reload, t)
+                                .when(refreshing, |d| d.opacity(0.45))
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| {
+                                        crate::view::dotify_ui::Tip::new("Refresh skills.json", t)
+                                    })
+                                    .into()
                                 })
-                                .into()
-                            })
-                            .tooltip_show_delay(crate::view::tooltip::delay())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                if !this.skills.catalog_refreshing {
-                                    this.load_catalog(true, cx);
-                                }
-                            })),
-                    )
-            }
-        };
+                                .tooltip_show_delay(crate::view::tooltip::delay())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if !this.skills.catalog_refreshing {
+                                        this.load_catalog(true, cx);
+                                    }
+                                })),
+                        )
+                }
+            };
 
         const TAB_W: f32 = 104.0;
         const TAB_GAP: f32 = 12.0;
@@ -1419,26 +1446,31 @@ impl KeelWindow {
                                     .text_color(c(t.text_muted))
                                     .child("No catalog skills match your search."),
                             )
-                            .when(category_filter.is_some() || catalog_author_filter.is_some(), |d| {
-                                d.child(
-                                    button(
-                                        "skills-discover-reset-filters",
-                                        "Reset filters",
-                                        ButtonKind::Ghost,
-                                        true,
-                                        t,
+                            .when(
+                                category_filter.is_some() || catalog_author_filter.is_some(),
+                                |d| {
+                                    d.child(
+                                        button(
+                                            "skills-discover-reset-filters",
+                                            "Reset filters",
+                                            ButtonKind::Ghost,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.skills.category_filter = None;
+                                                this.skills.catalog_author_filter = None;
+                                                this.skills.catalog_scroll.set_offset(gpui::point(
+                                                    gpui::px(0.),
+                                                    gpui::px(0.),
+                                                ));
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.skills.category_filter = None;
-                                        this.skills.catalog_author_filter = None;
-                                        this.skills.catalog_scroll.set_offset(gpui::point(
-                                            gpui::px(0.),
-                                            gpui::px(0.),
-                                        ));
-                                        cx.notify();
-                                    })),
-                                )
-                            }),
+                                },
+                            ),
                     ),
             );
         }
@@ -1542,8 +1574,10 @@ impl KeelWindow {
                 let lead_for_modal = lead.clone();
 
                 let lead_cat_color = category_color(&lead.category, t);
-                let lead_tint_bg = gpui::hsla(lead_cat_color.h, lead_cat_color.s, lead_cat_color.l, 0.12);
-                let lead_tint_border = gpui::hsla(lead_cat_color.h, lead_cat_color.s, lead_cat_color.l, 0.30);
+                let lead_tint_bg =
+                    gpui::hsla(lead_cat_color.h, lead_cat_color.s, lead_cat_color.l, 0.12);
+                let lead_tint_border =
+                    gpui::hsla(lead_cat_color.h, lead_cat_color.s, lead_cat_color.l, 0.30);
                 let lead_cmd = format!("/{}", lead.name);
                 let lead_avatar = render_creator_avatar(&lead.author, &lead.repo, &avatars, 18.0);
 
@@ -1742,12 +1776,7 @@ impl KeelWindow {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .t_small()
-                                    .text_color(c(t.text_muted))
-                                    .child(lead_desc),
-                            )
+                            .child(div().t_small().text_color(c(t.text_muted)).child(lead_desc))
                             .child(mini_graphic),
                     )
                     .child(
@@ -1787,7 +1816,8 @@ impl KeelWindow {
                         (true, true) => String::new(),
                     };
                     let desc = skill.description.clone();
-                    let stack_avatar = render_creator_avatar(&skill.author, &skill.repo, &avatars, 16.0);
+                    let stack_avatar =
+                        render_creator_avatar(&skill.author, &skill.repo, &avatars, 16.0);
                     let weak_item = weak.clone();
                     let skill_for_modal = skill.clone();
 
@@ -1984,15 +2014,17 @@ impl KeelWindow {
                                                             .truncate()
                                                             .t_caption()
                                                             .text_color(c(t.text_faint))
-                                                            .child(if !author.is_empty()
-                                                                && !repo.is_empty()
-                                                            {
-                                                                format!("{author} · {repo}")
-                                                            } else if !author.is_empty() {
-                                                                author
-                                                            } else {
-                                                                repo
-                                                            }),
+                                                            .child(
+                                                                if !author.is_empty()
+                                                                    && !repo.is_empty()
+                                                                {
+                                                                    format!("{author} · {repo}")
+                                                                } else if !author.is_empty() {
+                                                                    author
+                                                                } else {
+                                                                    repo
+                                                                },
+                                                            ),
                                                     ),
                                             )
                                         }),
@@ -2054,7 +2086,11 @@ impl KeelWindow {
 
         let filter_epoch = self.skills.filter_epoch as usize;
         let filter_anim = self.recent_skill_filter_nav();
-        let filter_sign = if self.skills.filter_forward { 1.0 } else { -1.0 };
+        let filter_sign = if self.skills.filter_forward {
+            1.0
+        } else {
+            -1.0
+        };
         let scroll_list = div()
             .id("skills-catalog-scroll")
             .track_scroll(&self.skills.catalog_scroll)
@@ -2166,42 +2202,37 @@ impl KeelWindow {
                 .map(|col| gpui::hsla(col.h, col.s, col.l, 0.38))
                 .unwrap_or_else(|| c(t.border));
 
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .child(
-                    div()
-                        .relative()
-                        .with_spring(
-                            "discover-cat-pill-x",
-                            SpringAnimation::new(super::controls::PILL_SPRING).to(tx),
-                            |el, x| el.left(x),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .with_spring(
-                                    "discover-cat-pill-y",
-                                    SpringAnimation::new(super::controls::PILL_SPRING).to(ty),
-                                    |el, y| el.top(y),
-                                )
-                                .child(
-                                    div()
-                                        .h(th)
-                                        .rounded_full()
-                                        .bg(fill)
-                                        .border_1()
-                                        .border_color(edge)
-                                        .with_spring(
-                                            "discover-cat-pill-w",
-                                            SpringAnimation::new(super::controls::PILL_SPRING)
-                                                .to(tw),
-                                            |el, w| el.w(w),
-                                        ),
-                                ),
-                        ),
-                )
+            div().absolute().top_0().left_0().child(
+                div()
+                    .relative()
+                    .with_spring(
+                        "discover-cat-pill-x",
+                        SpringAnimation::new(super::controls::PILL_SPRING).to(tx),
+                        |el, x| el.left(x),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .with_spring(
+                                "discover-cat-pill-y",
+                                SpringAnimation::new(super::controls::PILL_SPRING).to(ty),
+                                |el, y| el.top(y),
+                            )
+                            .child(
+                                div()
+                                    .h(th)
+                                    .rounded_full()
+                                    .bg(fill)
+                                    .border_1()
+                                    .border_color(edge)
+                                    .with_spring(
+                                        "discover-cat-pill-w",
+                                        SpringAnimation::new(super::controls::PILL_SPRING).to(tw),
+                                        |el, w| el.w(w),
+                                    ),
+                            ),
+                    ),
+            )
         });
 
         // Tactile category filter pills: generous 32px height, 13px tinted icons, and counts.
@@ -2261,7 +2292,9 @@ impl KeelWindow {
                 .child(
                     gpui::canvas(
                         move |bounds, _, _| {
-                            bounds_ref.borrow_mut().insert(key_for_measure.clone(), bounds);
+                            bounds_ref
+                                .borrow_mut()
+                                .insert(key_for_measure.clone(), bounds);
                         },
                         |_, _, _, _| {},
                     )
@@ -2401,23 +2434,18 @@ impl KeelWindow {
                     .text_color(c(t.text_faint))
                     .child("Creator")
                     .into_any_element(),
-                super::super::menu_item(
-                    "discover-creator-all",
-                    t,
-                    true,
-                    author_filter.is_none(),
-                )
-                .child(div().flex_1().child("All creators"))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(c(t.text_faint))
-                        .child(total.to_string()),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    pick_author(this, None, cx)
-                }))
-                .into_any_element(),
+                super::super::menu_item("discover-creator-all", t, true, author_filter.is_none())
+                    .child(div().flex_1().child("All creators"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(c(t.text_faint))
+                            .child(total.to_string()),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| pick_author(this, None, cx)),
+                    )
+                    .into_any_element(),
             ];
 
             items.extend(authors.iter().map(|(author, count)| {
@@ -2469,9 +2497,12 @@ impl KeelWindow {
             .relative()
             .flex_none()
             .child(
-                gpui::canvas(move |bounds, _, _| bounds_cell.set(Some(bounds)), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
+                gpui::canvas(
+                    move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             )
             .children(menu)
             .child(
@@ -2642,9 +2673,11 @@ impl KeelWindow {
                                 true,
                                 t,
                             )
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
-                                open_browser_url(&url);
-                            })),
+                            .on_click(cx.listener(
+                                move |_, _: &ClickEvent, _, _| {
+                                    open_browser_url(&url);
+                                },
+                            )),
                         )
                     })
                     .child(primary_action),
@@ -2677,7 +2710,10 @@ impl KeelWindow {
             t,
         );
 
-        let instructions_open = self.skills.detail_instructions_open.unwrap_or(!has_overview);
+        let instructions_open = self
+            .skills
+            .detail_instructions_open
+            .unwrap_or(!has_overview);
         let instructions_anim = self.recent_skill_instructions_toggle();
         let instructions_gen = self.skills.detail_instructions_gen;
         let reduced = self.reduced();
@@ -2710,10 +2746,12 @@ impl KeelWindow {
                             true,
                             t,
                         )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.skills.catalog_readmes.remove(&skill_retry.id);
-                            this.fetch_catalog_readme(&skill_retry, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.skills.catalog_readmes.remove(&skill_retry.id);
+                                this.fetch_catalog_readme(&skill_retry, cx);
+                            },
+                        )),
                     )
                     .into_any_element();
                 (None, el)
@@ -2825,9 +2863,8 @@ impl KeelWindow {
         let active_key = active_usage
             .clone()
             .unwrap_or_else(|| "__all__".to_string());
-        let active_tint: Option<gpui::Hsla> = active_usage
-            .as_deref()
-            .map(|cat| category_color(cat, t));
+        let active_tint: Option<gpui::Hsla> =
+            active_usage.as_deref().map(|cat| category_color(cat, t));
 
         let strip_origin = self.skills.installed_strip_origin.clone();
         let chip_bounds_map = self.skills.installed_chip_bounds.clone();
@@ -2851,42 +2888,37 @@ impl KeelWindow {
                 .map(|col| gpui::hsla(col.h, col.s, col.l, 0.38))
                 .unwrap_or_else(|| c(t.border));
 
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .child(
-                    div()
-                        .relative()
-                        .with_spring(
-                            "installed-cat-pill-x",
-                            SpringAnimation::new(super::controls::PILL_SPRING).to(tx),
-                            |el, x| el.left(x),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .with_spring(
-                                    "installed-cat-pill-y",
-                                    SpringAnimation::new(super::controls::PILL_SPRING).to(ty),
-                                    |el, y| el.top(y),
-                                )
-                                .child(
-                                    div()
-                                        .h(th)
-                                        .rounded_full()
-                                        .bg(fill)
-                                        .border_1()
-                                        .border_color(edge)
-                                        .with_spring(
-                                            "installed-cat-pill-w",
-                                            SpringAnimation::new(super::controls::PILL_SPRING)
-                                                .to(tw),
-                                            |el, w| el.w(w),
-                                        ),
-                                ),
-                        ),
-                )
+            div().absolute().top_0().left_0().child(
+                div()
+                    .relative()
+                    .with_spring(
+                        "installed-cat-pill-x",
+                        SpringAnimation::new(super::controls::PILL_SPRING).to(tx),
+                        |el, x| el.left(x),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .with_spring(
+                                "installed-cat-pill-y",
+                                SpringAnimation::new(super::controls::PILL_SPRING).to(ty),
+                                |el, y| el.top(y),
+                            )
+                            .child(
+                                div()
+                                    .h(th)
+                                    .rounded_full()
+                                    .bg(fill)
+                                    .border_1()
+                                    .border_color(edge)
+                                    .with_spring(
+                                        "installed-cat-pill-w",
+                                        SpringAnimation::new(super::controls::PILL_SPRING).to(tw),
+                                        |el, w| el.w(w),
+                                    ),
+                            ),
+                    ),
+            )
         });
 
         let make_chip = |id: String,
@@ -2945,7 +2977,9 @@ impl KeelWindow {
                 .child(
                     gpui::canvas(
                         move |bounds, _, _| {
-                            bounds_ref.borrow_mut().insert(key_for_measure.clone(), bounds);
+                            bounds_ref
+                                .borrow_mut()
+                                .insert(key_for_measure.clone(), bounds);
                         },
                         |_, _, _, _| {},
                     )
@@ -3063,13 +3097,14 @@ impl KeelWindow {
 
         let menu = open.then(|| {
             let total: usize = authors.iter().map(|(_, n)| n).sum();
-            let pick_status = |this: &mut Self, value: SkillStatusFilter, cx: &mut Context<Self>| {
-                this.skills.status_filter = value;
-                this.skills.creator_menu_open = false;
-                this.skills.filter_epoch = this.skills.filter_epoch.wrapping_add(1);
-                this.skills.filter_at = Some(std::time::Instant::now());
-                cx.notify();
-            };
+            let pick_status =
+                |this: &mut Self, value: SkillStatusFilter, cx: &mut Context<Self>| {
+                    this.skills.status_filter = value;
+                    this.skills.creator_menu_open = false;
+                    this.skills.filter_epoch = this.skills.filter_epoch.wrapping_add(1);
+                    this.skills.filter_at = Some(std::time::Instant::now());
+                    cx.notify();
+                };
             let pick_author = |this: &mut Self, value: Option<String>, cx: &mut Context<Self>| {
                 this.skills.author_filter = value;
                 this.skills.creator_menu_open = false;
@@ -3201,9 +3236,12 @@ impl KeelWindow {
             .relative()
             .flex_none()
             .child(
-                gpui::canvas(move |bounds, _, _| bounds_cell.set(Some(bounds)), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
+                gpui::canvas(
+                    move |bounds, _, _| bounds_cell.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             )
             .children(menu)
             .child(
@@ -3332,9 +3370,11 @@ impl KeelWindow {
                             true,
                             t,
                         )
-                        .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
-                            reveal_in_finder(&path_finder);
-                        }))
+                        .on_click(cx.listener(
+                            move |_, _: &ClickEvent, _, _| {
+                                reveal_in_finder(&path_finder);
+                            },
+                        ))
                     })
                     .when(!source_url.is_empty(), |d| {
                         let url = source_url.clone();
@@ -3346,32 +3386,28 @@ impl KeelWindow {
                                 true,
                                 t,
                             )
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
-                                open_browser_url(&url);
-                            })),
+                            .on_click(cx.listener(
+                                move |_, _: &ClickEvent, _, _| {
+                                    open_browser_url(&url);
+                                },
+                            )),
                         )
                     })
                     .when(removable, |d| {
                         let path_remove = path_finder.clone();
                         let name_remove = name.clone();
                         d.child(
-                            button(
-                                "skill-detail-remove",
-                                "Remove",
-                                ButtonKind::Danger,
-                                true,
-                                t,
-                            )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.dismiss_skill_modal(cx);
-                                this.skills.confirm_gen += 1;
-                                this.skills.confirm_leaving = None;
-                                this.skills.confirm = Some(SkillConfirm::Remove {
-                                    path: path_remove.clone(),
-                                    name: name_remove.clone(),
-                                });
-                                cx.notify();
-                            })),
+                            button("skill-detail-remove", "Remove", ButtonKind::Danger, true, t)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.dismiss_skill_modal(cx);
+                                    this.skills.confirm_gen += 1;
+                                    this.skills.confirm_leaving = None;
+                                    this.skills.confirm = Some(SkillConfirm::Remove {
+                                        path: path_remove.clone(),
+                                        name: name_remove.clone(),
+                                    });
+                                    cx.notify();
+                                })),
                         )
                     })
                     .when(!packaged, |d| {
@@ -3414,7 +3450,10 @@ impl KeelWindow {
             t,
         );
 
-        let instructions_open = self.skills.detail_instructions_open.unwrap_or(!has_overview);
+        let instructions_open = self
+            .skills
+            .detail_instructions_open
+            .unwrap_or(!has_overview);
         let instructions_anim = self.recent_skill_instructions_toggle();
         let instructions_gen = self.skills.detail_instructions_gen;
         let reduced = self.reduced();
@@ -4061,16 +4100,11 @@ fn render_skill_detail_hero(
         .items_center()
         .gap(zpx(6.))
         .when(status_dot, |d| {
-            d.child(
-                div()
-                    .size(zpx(6.))
-                    .rounded_full()
-                    .bg(c(if status_active {
-                        t.accent
-                    } else {
-                        t.text_faint
-                    })),
-            )
+            d.child(div().size(zpx(6.)).rounded_full().bg(c(if status_active {
+                t.accent
+            } else {
+                t.text_faint
+            })))
         })
         .child(
             div()

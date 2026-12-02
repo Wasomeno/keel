@@ -5,6 +5,18 @@ use serde_json::Value;
 
 use crate::event::AgentEvent;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidechatSource {
+    pub parent_chat_id: String,
+    pub message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedSidechat {
+    pub chat_id: String,
+    pub source: SidechatSource,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
     pub id: String,
@@ -51,6 +63,13 @@ pub const FILE_CHANGED: &str = "the file changed on disk";
 pub enum DocKind {
     Session,
     Registry,
+}
+
+/// Session mirror at `queued_sends`. Only the first few messages need previews.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSends {
+    pub count: usize,
+    pub previews: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

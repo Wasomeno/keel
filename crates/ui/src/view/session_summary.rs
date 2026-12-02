@@ -155,8 +155,9 @@ impl ChatSummary {
             git,
             touched_files: Vec::new(),
             checks: None,
-            model: model_display
-                .or_else(|| (!chat.model.is_empty()).then(|| crate::model_menu::format_name(&chat.model))),
+            model: model_display.or_else(|| {
+                (!chat.model.is_empty()).then(|| crate::model_menu::format_name(&chat.model))
+            }),
             token_usage,
             context_percent,
             updated_at: if chat.last_message_at > 0 {
@@ -890,8 +891,9 @@ impl super::KeelWindow {
             git,
             touched_files,
             checks,
-            model: model_display
-                .or_else(|| (!chat.model.is_empty()).then(|| crate::model_menu::format_name(&chat.model))),
+            model: model_display.or_else(|| {
+                (!chat.model.is_empty()).then(|| crate::model_menu::format_name(&chat.model))
+            }),
             token_usage,
             context_percent,
             updated_at: if chat.last_message_at > 0 {
@@ -1098,6 +1100,7 @@ mod tests {
     fn chat_summary_fallback_generation() {
         let chat = ChatItem {
             id: "chat-1".into(),
+            sidechat_source: None,
             space_id: "space-1".into(),
             title: "Yooo".into(),
             status: ChatStatus::AwaitingInput,
@@ -1161,6 +1164,7 @@ mod tests {
     fn chat_summary_clean_working_tree() {
         let chat = ChatItem {
             id: "chat-2".into(),
+            sidechat_source: None,
             space_id: "space-1".into(),
             title: "".into(),
             status: ChatStatus::Idle,

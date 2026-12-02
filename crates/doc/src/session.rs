@@ -50,6 +50,8 @@ pub struct SessionMeta {
     pub model: String,
     pub reasoning: String,
     pub native_session: String,
+    pub sidechat_context: String,
+    pub sidechat_project: Option<keel_proto::projects::ChatScope>,
     /// Per-bot harness sessions used by `@Bot` turns in this chat, so a bot
     /// reply never overwrites the chat's own `native_session`.
     pub bot_sessions: BTreeMap<String, String>,
@@ -139,9 +141,15 @@ pub struct SubagentView {
 /// One part of a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartView {
-    Text { id: String, body: String },
+    Text {
+        id: String,
+        body: String,
+    },
     /// The model's thinking. Kept out of `MessageView::text`.
-    Reasoning { id: String, body: String },
+    Reasoning {
+        id: String,
+        body: String,
+    },
     Tool(ToolRow),
     /// "Spawned subagent X": the transcript indicator. The subagent's
     /// own transcript lives under `subagents.{subagent_id}`.
@@ -154,9 +162,14 @@ pub enum PartView {
     },
     /// Generative UI the host chose for this message (a chart, ...), as
     /// one JSON spec string. Readers that don't know a component skip it.
-    Ui { id: String, spec: String },
+    Ui {
+        id: String,
+        spec: String,
+    },
     /// The turn's plan, replaced whole on each update. One part per message.
-    Plan { entries: Vec<PlanEntryView> },
+    Plan {
+        entries: Vec<PlanEntryView>,
+    },
 }
 
 /// One transcript row. `text` is the text parts concatenated in order.
@@ -389,7 +402,11 @@ impl SessionDoc {
     }
 
     /// Record the images a user message carries.
-    pub fn set_attachments(&self, message_id: &str, attachments: &[Attachment]) -> Result<(), DocError> {
+    pub fn set_attachments(
+        &self,
+        message_id: &str,
+        attachments: &[Attachment],
+    ) -> Result<(), DocError> {
         if attachments.is_empty() {
             return Ok(());
         }
@@ -445,11 +462,22 @@ impl SessionDoc {
     }
 
     /// Like [`Self::append_text`], into a `reasoning` part.
-    pub fn append_reasoning(&self, message_id: &str, part_id: &str, delta: &str) -> Result<(), DocError> {
+    pub fn append_reasoning(
+        &self,
+        message_id: &str,
+        part_id: &str,
+        delta: &str,
+    ) -> Result<(), DocError> {
         self.append_body(REASONING, message_id, part_id, delta)
     }
 
-    fn append_body(&self, kind: &str, message_id: &str, part_id: &str, delta: &str) -> Result<(), DocError> {
+    fn append_body(
+        &self,
+        kind: &str,
+        message_id: &str,
+        part_id: &str,
+        delta: &str,
+    ) -> Result<(), DocError> {
         if delta.is_empty() {
             return Ok(());
         }
@@ -574,16 +602,32 @@ impl SessionDoc {
     }
 
     /// Append text to a subagent's transcript, split like message text.
-    pub fn append_sub_text(&self, subagent_id: &str, part_id: &str, delta: &str) -> Result<(), DocError> {
+    pub fn append_sub_text(
+        &self,
+        subagent_id: &str,
+        part_id: &str,
+        delta: &str,
+    ) -> Result<(), DocError> {
         self.append_sub_body(TEXT, subagent_id, part_id, delta)
     }
 
     /// Like [`Self::append_sub_text`], into a `reasoning` part.
-    pub fn append_sub_reasoning(&self, subagent_id: &str, part_id: &str, delta: &str) -> Result<(), DocError> {
+    pub fn append_sub_reasoning(
+        &self,
+        subagent_id: &str,
+        part_id: &str,
+        delta: &str,
+    ) -> Result<(), DocError> {
         self.append_sub_body(REASONING, subagent_id, part_id, delta)
     }
 
-    fn append_sub_body(&self, kind: &str, subagent_id: &str, part_id: &str, delta: &str) -> Result<(), DocError> {
+    fn append_sub_body(
+        &self,
+        kind: &str,
+        subagent_id: &str,
+        part_id: &str,
+        delta: &str,
+    ) -> Result<(), DocError> {
         if delta.is_empty() {
             return Ok(());
         }
@@ -646,14 +690,20 @@ impl SessionDoc {
         let mut messages = Vec::new();
         let mut subs = Vec::new();
         for id in message_ids {
-            let Ok(index) = require_message(doc, id) else { continue };
-            let Ok(parts) = parts_of(doc, index) else { continue };
+            let Ok(index) = require_message(doc, id) else {
+                continue;
+            };
+            let Ok(parts) = parts_of(doc, index) else {
+                continue;
+            };
             if cancel_running_in(&parts, ended_ms)? {
                 messages.push(id.clone());
             }
         }
         for id in subagent_ids {
-            let Ok(parts) = require_sub_parts(doc, id) else { continue };
+            let Ok(parts) = require_sub_parts(doc, id) else {
+                continue;
+            };
             if cancel_running_in(&parts, ended_ms)? {
                 subs.push(id.clone());
             }
@@ -672,7 +722,11 @@ impl SessionDoc {
     }
 
     /// The parent transcript's indicator row for a spawned subagent.
-    pub fn upsert_subagent_part(&self, message_id: &str, row: &SubagentRow) -> Result<(), DocError> {
+    pub fn upsert_subagent_part(
+        &self,
+        message_id: &str,
+        row: &SubagentRow,
+    ) -> Result<(), DocError> {
         let doc = &self.inner.doc;
         let index = require_message(doc, message_id)?;
         let parts = parts_of(doc, index)?;
@@ -714,7 +768,12 @@ impl SessionDoc {
 
     /// Update every indicator row of `subagent_id` (one, in practice) with
     /// the subagent's final state. Returns whether a row was found.
-    pub fn set_subagent_part(&self, subagent_id: &str, state: &str, summary: &str) -> Result<bool, DocError> {
+    pub fn set_subagent_part(
+        &self,
+        subagent_id: &str,
+        state: &str,
+        summary: &str,
+    ) -> Result<bool, DocError> {
         let doc = &self.inner.doc;
         let list = doc.get_list("messages");
         let mut changed = false;
@@ -806,6 +865,24 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// Seeds a new sidechat with its one-time snapshot of the parent.
+    pub fn seed_sidechat_context(
+        &self,
+        context: &str,
+        project: Option<&keel_proto::projects::ChatScope>,
+    ) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let meta = doc.get_map("meta");
+        if let Some(project) = project {
+            let json =
+                serde_json::to_string(project).map_err(|err| DocError::Encode(err.to_string()))?;
+            meta.insert("sidechat_project", json.as_str())?;
+        }
+        meta.insert("sidechat_context", context)?;
+        doc.commit();
+        Ok(())
+    }
+
     /// Writes `meta.native_session`. The profile store keeps the file path beside it.
     pub fn set_native_session(&self, native_session: &str) -> Result<(), DocError> {
         let doc = &self.inner.doc;
@@ -818,7 +895,11 @@ impl SessionDoc {
     /// Writes one bot's harness session for `@Bot` turns in this chat. The
     /// map rides inside `meta` as one JSON string, so the mirror's meta
     /// refresh sees it.
-    pub fn set_bot_native_session(&self, bot_id: &str, native_session: &str) -> Result<(), DocError> {
+    pub fn set_bot_native_session(
+        &self,
+        bot_id: &str,
+        native_session: &str,
+    ) -> Result<(), DocError> {
         let doc = &self.inner.doc;
         let mut sessions = read_meta(doc).bot_sessions;
         sessions.insert(bot_id.to_string(), native_session.to_string());
@@ -1097,6 +1178,8 @@ fn read_meta(doc: &LoroDoc) -> SessionMeta {
         model: map_str(&meta, "model"),
         reasoning: map_str(&meta, "reasoning"),
         native_session: map_str(&meta, "native_session"),
+        sidechat_context: map_str(&meta, "sidechat_context"),
+        sidechat_project: serde_json::from_str(&map_str(&meta, "sidechat_project")).ok(),
         bot_sessions: decode_string_map(&map_str(&meta, "bot_sessions")),
         seen: decode_seen(&map_str(&meta, "seen")),
         created_at: map_i64(&meta, "created_at"),
@@ -1184,8 +1267,7 @@ fn read_commands(doc: &LoroDoc) -> Vec<CommandView> {
             question_id: map_str(&entry, "question_id"),
             answers: map_str(&entry, "answers"),
             attachments: decode_attachments(&map_str(&entry, "attachments")),
-            target_bot: map_opt_str(&entry, "target_bot")
-                .filter(|id| !id.trim().is_empty()),
+            target_bot: map_opt_str(&entry, "target_bot").filter(|id| !id.trim().is_empty()),
             outcome: map_opt_str(&entry, "outcome"),
             shown: match entry.get("shown") {
                 Some(loro::ValueOrContainer::Value(loro::LoroValue::Bool(value))) => value,
@@ -1442,7 +1524,9 @@ fn read_parts(parts: &LoroList) -> Vec<PartView> {
                 diff: map_str(&part, "diff"),
                 output_tail: map_str(&part, "output_tail"),
             })),
-            "plan" => out.push(PartView::Plan { entries: parse_plan_entries(&map_str(&part, "entries")) }),
+            "plan" => out.push(PartView::Plan {
+                entries: parse_plan_entries(&map_str(&part, "entries")),
+            }),
             "subagent" => out.push(PartView::Subagent {
                 id: map_str(&part, "id"),
                 subagent_id: map_str(&part, "subagent_id"),
@@ -1450,7 +1534,10 @@ fn read_parts(parts: &LoroList) -> Vec<PartView> {
                 state: map_str(&part, "state"),
                 summary: map_str(&part, "summary"),
             }),
-            "ui" => out.push(PartView::Ui { id: map_str(&part, "id"), spec: map_str(&part, "spec") }),
+            "ui" => out.push(PartView::Ui {
+                id: map_str(&part, "id"),
+                spec: map_str(&part, "spec"),
+            }),
             _ => {}
         }
     }
@@ -1506,11 +1593,17 @@ fn parse_plan_entries(raw: &str) -> Vec<PlanEntryView> {
         .into_iter()
         .flatten()
         .filter_map(|item| {
-            let content = item["content"].as_str().filter(|text| !text.is_empty())?.to_string();
+            let content = item["content"]
+                .as_str()
+                .filter(|text| !text.is_empty())?
+                .to_string();
             Some(PlanEntryView {
                 content,
                 status: item["status"].as_str().unwrap_or("pending").to_string(),
-                priority: item["priority"].as_str().filter(|p| !p.is_empty()).map(str::to_string),
+                priority: item["priority"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
             })
         })
         .collect()
@@ -1534,7 +1627,9 @@ fn write_plan(parts: &LoroList, entries_json: &str) -> Result<(), DocError> {
 fn cancel_running_in(parts: &LoroList, ended_ms: i64) -> Result<bool, DocError> {
     let mut changed = false;
     for index in 0..parts.len() {
-        let Some(part) = parts.get(index).and_then(as_map) else { continue };
+        let Some(part) = parts.get(index).and_then(as_map) else {
+            continue;
+        };
         if map_str(&part, "kind") != "tool" || map_str(&part, "state") != "running" {
             continue;
         }
@@ -1551,7 +1646,6 @@ fn command_id_of(command: &UserCommand) -> Uuid {
         | UserCommand::Steer { command_id, .. }
         | UserCommand::Interrupt { command_id }
         | UserCommand::Answer { command_id, .. } => *command_id,
-
     }
 }
 
@@ -1694,8 +1788,16 @@ mod tests {
     #[test]
     fn attachments_round_trip_on_command_and_message_and_bad_ids_drop() {
         let doc = session();
-        let good = Attachment { id: "a".repeat(64), name: "shot.png".into(), mime: "image/png".into() };
-        let bad = Attachment { id: "../etc/passwd".into(), name: "x".into(), mime: "image/png".into() };
+        let good = Attachment {
+            id: "a".repeat(64),
+            name: "shot.png".into(),
+            mime: "image/png".into(),
+        };
+        let bad = Attachment {
+            id: "../etc/passwd".into(),
+            name: "x".into(),
+            mime: "image/png".into(),
+        };
         let command = UserCommand::Send {
             command_id: Uuid::from_u128(77),
             message_id: "m77".into(),
@@ -1704,14 +1806,26 @@ mod tests {
             shown: true,
             target_bot: Some("scout".into()),
         };
-        doc.append_command("phone", "phone", &command, 5).expect("append");
-        let stored = doc.view().commands.into_iter().find(|c| c.message_id == "m77").expect("command");
+        doc.append_command("phone", "phone", &command, 5)
+            .expect("append");
+        let stored = doc
+            .view()
+            .commands
+            .into_iter()
+            .find(|c| c.message_id == "m77")
+            .expect("command");
         assert_eq!(stored.attachments, vec![good.clone()]);
         assert_eq!(stored.target_bot.as_deref(), Some("scout"));
 
         doc.append_message("m77", "user", 5).expect("message");
-        doc.set_attachments("m77", &[good.clone(), bad]).expect("attach");
-        let message = doc.view().messages.into_iter().find(|m| m.id == "m77").expect("message view");
+        doc.set_attachments("m77", &[good.clone(), bad])
+            .expect("attach");
+        let message = doc
+            .view()
+            .messages
+            .into_iter()
+            .find(|m| m.id == "m77")
+            .expect("message view");
         assert_eq!(message.attachments, vec![good]);
     }
 
@@ -1780,14 +1894,21 @@ mod tests {
         let PartView::Tool(tool) = &view.messages[0].parts[0] else {
             panic!("tool part");
         };
-        assert_eq!(tool.images, vec!["/tmp/a b.png".to_string(), "/tmp/c.png".to_string()]);
+        assert_eq!(
+            tool.images,
+            vec!["/tmp/a b.png".to_string(), "/tmp/c.png".to_string()]
+        );
         assert_eq!(tool.summary, "x".repeat(160));
         assert_eq!(tool.input_bytes, 12);
         assert_eq!(tool.output_bytes, 4000);
         let json = doc.deep_json().to_string();
         assert!(!json.contains(&"x".repeat(161)));
         assert!(!json.contains("second-line"));
-        assert!(!json.contains("tool_kind") && !json.contains("output_tail") && !json.contains("started_ms"));
+        assert!(
+            !json.contains("tool_kind")
+                && !json.contains("output_tail")
+                && !json.contains("started_ms")
+        );
     }
 
     /// New tool fields round-trip. A later upsert that omits them leaves them.
@@ -1826,9 +1947,15 @@ mod tests {
         )
         .unwrap();
         doc.upsert_plan("m", r#"[{"content":"read","status":"completed"},{"content":"edit","status":"in_progress","priority":"high"}]"#).unwrap();
-        doc.upsert_plan("m", r#"[{"content":"read","status":"completed"},{"content":"edit","status":"completed"}]"#).unwrap();
+        doc.upsert_plan(
+            "m",
+            r#"[{"content":"read","status":"completed"},{"content":"edit","status":"completed"}]"#,
+        )
+        .unwrap();
         let view = doc.view();
-        let PartView::Tool(tool) = &view.messages[0].parts[0] else { panic!("tool") };
+        let PartView::Tool(tool) = &view.messages[0].parts[0] else {
+            panic!("tool")
+        };
         assert_eq!(tool.state, "done");
         assert_eq!(tool.summary, "ok");
         assert_eq!(tool.kind, "execute");
@@ -1837,41 +1964,79 @@ mod tests {
         assert_eq!(tool.diff, r#"{"path":"a.rs","new_text":"+hi"}"#);
         assert_eq!(tool.output_tail, "hi\n");
         assert_eq!(tool.input_bytes, 0);
-        let PartView::Plan { entries } = &view.messages[0].parts[1] else { panic!("{:?}", view.messages[0].parts) };
+        let PartView::Plan { entries } = &view.messages[0].parts[1] else {
+            panic!("{:?}", view.messages[0].parts)
+        };
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].status, "completed");
-        assert!(view.messages[0].parts.iter().filter(|p| matches!(p, PartView::Plan { .. })).count() == 1);
+        assert!(
+            view.messages[0]
+                .parts
+                .iter()
+                .filter(|p| matches!(p, PartView::Plan { .. }))
+                .count()
+                == 1
+        );
 
         doc.upsert_tool(
             "m",
-            &ToolRow { tool_id: "old".into(), name: "read".into(), state: "done".into(), summary: "f".into(), ..ToolRow::default() },
+            &ToolRow {
+                tool_id: "old".into(),
+                name: "read".into(),
+                state: "done".into(),
+                summary: "f".into(),
+                ..ToolRow::default()
+            },
         )
         .unwrap();
-        let tool = doc.view().messages[0].parts.iter().find_map(|p| match p {
-            PartView::Tool(row) if row.tool_id == "old" => Some(row.clone()),
-            _ => None,
-        }).unwrap();
-        assert!(tool.kind.is_empty() && tool.started_ms.is_none() && tool.ended_ms.is_none() && tool.diff.is_empty());
+        let tool = doc.view().messages[0]
+            .parts
+            .iter()
+            .find_map(|p| match p {
+                PartView::Tool(row) if row.tool_id == "old" => Some(row.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            tool.kind.is_empty()
+                && tool.started_ms.is_none()
+                && tool.ended_ms.is_none()
+                && tool.diff.is_empty()
+        );
 
         doc.upsert_tool(
             "m",
-            &ToolRow { tool_id: "run".into(), name: "bash".into(), state: "running".into(), summary: "still".into(), ..ToolRow::default() },
+            &ToolRow {
+                tool_id: "run".into(),
+                name: "bash".into(),
+                state: "running".into(),
+                summary: "still".into(),
+                ..ToolRow::default()
+            },
         )
         .unwrap();
         let (messages, subs) = doc.cancel_running_tools(&["m".into()], &[], 90).unwrap();
         assert_eq!(messages, vec!["m".to_string()]);
         assert!(subs.is_empty());
-        let tool = doc.view().messages[0].parts.iter().find_map(|p| match p {
-            PartView::Tool(row) if row.tool_id == "run" => Some(row.clone()),
-            _ => None,
-        }).unwrap();
+        let tool = doc.view().messages[0]
+            .parts
+            .iter()
+            .find_map(|p| match p {
+                PartView::Tool(row) if row.tool_id == "run" => Some(row.clone()),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(tool.state, "cancelled");
         assert_eq!(tool.ended_ms, Some(90));
         assert_eq!(tool.summary, "still");
-        let done = doc.view().messages[0].parts.iter().find_map(|p| match p {
-            PartView::Tool(row) if row.tool_id == "t" => Some(row.state.clone()),
-            _ => None,
-        }).unwrap();
+        let done = doc.view().messages[0]
+            .parts
+            .iter()
+            .find_map(|p| match p {
+                PartView::Tool(row) if row.tool_id == "t" => Some(row.state.clone()),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(done, "done");
     }
 
@@ -1912,7 +2077,10 @@ mod tests {
         assert_eq!(view.messages[0].text, "hi");
         assert_eq!(
             view.messages[0].parts[0],
-            PartView::Reasoning { id: "p".to_string(), body: "hmm ok".to_string() }
+            PartView::Reasoning {
+                id: "p".to_string(),
+                body: "hmm ok".to_string()
+            }
         );
     }
 
@@ -1986,8 +2154,10 @@ mod tests {
         let host = session();
         let a = SessionDoc::from_import(&host.export_snapshot().unwrap()).unwrap();
         let b = SessionDoc::from_import(&host.export_snapshot().unwrap()).unwrap();
-        a.append_command("phone", "phone", &send(7, "one"), 1).unwrap();
-        b.append_command("phone", "phone", &send(7, "one"), 1).unwrap();
+        a.append_command("phone", "phone", &send(7, "one"), 1)
+            .unwrap();
+        b.append_command("phone", "phone", &send(7, "one"), 1)
+            .unwrap();
         host.import_bytes(&a.export_snapshot().unwrap()).unwrap();
         host.import_bytes(&b.export_snapshot().unwrap()).unwrap();
         assert_eq!(host.view().commands.len(), 2);

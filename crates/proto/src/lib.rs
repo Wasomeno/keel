@@ -16,25 +16,29 @@ pub mod view;
 pub use command::{Attachment, UserCommand};
 pub use effort::{RETIRED_POTETO, migrate_effort};
 pub use event::{
-    AgentEvent, HarnessId, OUTPUT_TAIL, PermissionMode, PlanEntry, TokenUsage, ToolDiff, TurnStatus, output_tail,
+    AgentEvent, HarnessId, OUTPUT_TAIL, PermissionMode, PlanEntry, TokenUsage, ToolDiff,
+    TurnStatus, output_tail,
 };
-pub use subagent::{SubagentCaps, SubagentRef, SubagentVisibility};
 pub use question::{
-    Decision, OptionRole, QuestionKind, QuestionOption, RECEIPT_TOOL, Receipt, ToolAsk, flatten_args, UserInputAnswer, UserInputQuestion,
+    Decision, OptionRole, QuestionKind, QuestionOption, RECEIPT_TOOL, Receipt, ToolAsk,
+    UserInputAnswer, UserInputQuestion, flatten_args,
 };
 pub use rpc::{
-    DocKind, FILE_CHANGED, RpcErrorBody, RpcErrorCode, RpcFailure, RpcRequest, RpcStreamItem, SubscribeEvent,
+    DocKind, FILE_CHANGED, RpcErrorBody, RpcErrorCode, RpcFailure, RpcRequest, RpcStreamItem,
+    SubscribeEvent,
 };
 pub use settings::{
-    BadgeStyle, DEFAULT_SOUND, HarnessPrefs, MAX_BACKGROUND_DIM, NotifySettings, SoundChoice, ThemeChoice, UiSettings,
+    BadgeStyle, DEFAULT_SOUND, HarnessPrefs, MAX_BACKGROUND_DIM, NotifySettings, SoundChoice,
+    ThemeChoice, UiSettings,
 };
+pub use subagent::{SubagentCaps, SubagentRef, SubagentVisibility};
 pub use view::{
     AttentionChat, ChatStatus, DisplayStatus, STALE_AFTER_MS, SpaceGroup, attention_sort,
     display_status, group_by_space,
 };
 
 /// Tools the `keel-ui` MCP server advertises. A harness may prefix the name.
-pub const UI_TOOLS: [&str; 15] = [
+pub const UI_TOOLS: [&str; 14] = [
     "show_chart",
     "show_choices",
     "show_stats",
@@ -49,7 +53,6 @@ pub const UI_TOOLS: [&str; 15] = [
     "show_diagram",
     "show_tests",
     "show_plan",
-    "show_citations",
 ];
 
 /// Trims trailing dots and ellipses (`.`, `…`) from progress labels, keeping meaningful internal punctuation.
@@ -79,11 +82,29 @@ mod tests {
         assert_eq!(trim_progress_label("Thinking."), "Thinking");
         assert_eq!(trim_progress_label("Working…"), "Working");
         assert_eq!(trim_progress_label("Working..."), "Working");
-        assert_eq!(trim_progress_label("Reading the on/off cycle logic..."), "Reading the on/off cycle logic");
-        assert_eq!(trim_progress_label("Reading the on/off cycle logic…"), "Reading the on/off cycle logic");
-        assert_eq!(trim_progress_label("Reading the on/off cycle logic."), "Reading the on/off cycle logic");
-        assert_eq!(trim_progress_label("Checking v1.2 config"), "Checking v1.2 config");
-        assert_eq!(trim_progress_label("Checking v1.2 config..."), "Checking v1.2 config");
-        assert_eq!(trim_progress_label("Running checks (0/4)..."), "Running checks (0/4)");
+        assert_eq!(
+            trim_progress_label("Reading the on/off cycle logic..."),
+            "Reading the on/off cycle logic"
+        );
+        assert_eq!(
+            trim_progress_label("Reading the on/off cycle logic…"),
+            "Reading the on/off cycle logic"
+        );
+        assert_eq!(
+            trim_progress_label("Reading the on/off cycle logic."),
+            "Reading the on/off cycle logic"
+        );
+        assert_eq!(
+            trim_progress_label("Checking v1.2 config"),
+            "Checking v1.2 config"
+        );
+        assert_eq!(
+            trim_progress_label("Checking v1.2 config..."),
+            "Checking v1.2 config"
+        );
+        assert_eq!(
+            trim_progress_label("Running checks (0/4)..."),
+            "Running checks (0/4)"
+        );
     }
 }

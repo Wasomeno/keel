@@ -119,7 +119,9 @@ impl ShortcutCategory {
             Self::App => None,
             Self::Chat => None,
             Self::Navigation => None,
-            Self::BrowserAndFiles => Some("Active when the side panel, browser, or file editor has focus."),
+            Self::BrowserAndFiles => {
+                Some("Active when the side panel, browser, or file editor has focus.")
+            }
             Self::Timer => None,
         }
     }
@@ -169,13 +171,8 @@ impl ShortcutScope {
                 Self::RightPanel,
                 Self::RightPanel | Self::Browser | Self::BrowserViewport | Self::Files,
             )
-            | (
-                Self::Browser | Self::BrowserViewport | Self::Files,
-                Self::RightPanel,
-            ) => true,
-            (Self::Browser | Self::BrowserViewport, Self::Browser | Self::BrowserViewport) => {
-                true
-            }
+            | (Self::Browser | Self::BrowserViewport | Self::Files, Self::RightPanel) => true,
+            (Self::Browser | Self::BrowserViewport, Self::Browser | Self::BrowserViewport) => true,
             (Self::Files, Self::Files) => true,
             _ => false,
         }
@@ -713,11 +710,7 @@ pub fn effective_binding(
         .unwrap_or_default()
 }
 
-pub fn is_customized(
-    overrides: &BTreeMap<String, String>,
-    id: &str,
-    os: OperatingSystem,
-) -> bool {
+pub fn is_customized(overrides: &BTreeMap<String, String>, id: &str, os: OperatingSystem) -> bool {
     let Some(spec) = shortcut_by_id(id) else {
         return false;
     };
@@ -788,8 +781,17 @@ pub fn canonicalize_keystroke(ks: &Keystroke, os: OperatingSystem) -> String {
 fn is_modifier_only_key(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
-        "shift" | "control" | "ctrl" | "alt" | "platform" | "cmd" | "super" | "win" | "function"
-            | "fn" | "capslock"
+        "shift"
+            | "control"
+            | "ctrl"
+            | "alt"
+            | "platform"
+            | "cmd"
+            | "super"
+            | "win"
+            | "function"
+            | "fn"
+            | "capslock"
     )
 }
 
@@ -892,10 +894,7 @@ pub fn validate_candidate(
         if let Some(other_norm) = parse_norm(&other_raw, os)
             && other_norm == norm
         {
-            return CandidateOutcome::Reject(format!(
-                "{label} is already used by {}",
-                other.name
-            ));
+            return CandidateOutcome::Reject(format!("{label} is already used by {}", other.name));
         }
     }
 
@@ -920,10 +919,25 @@ fn format_key_name(key: &str, os: OperatingSystem) -> String {
     match key.to_ascii_lowercase().as_str() {
         "escape" => "Esc".into(),
         "space" => "Space".into(),
-        "enter" => if os == OperatingSystem::Mac { "↵" } else { "Enter" }.into(),
+        "enter" => if os == OperatingSystem::Mac {
+            "↵"
+        } else {
+            "Enter"
+        }
+        .into(),
         "tab" => "Tab".into(),
-        "backspace" => if os == OperatingSystem::Mac { "⌫" } else { "Backspace" }.into(),
-        "delete" => if os == OperatingSystem::Mac { "⌦" } else { "Del" }.into(),
+        "backspace" => if os == OperatingSystem::Mac {
+            "⌫"
+        } else {
+            "Backspace"
+        }
+        .into(),
+        "delete" => if os == OperatingSystem::Mac {
+            "⌦"
+        } else {
+            "Del"
+        }
+        .into(),
         "up" => "↑".into(),
         "down" => "↓".into(),
         "left" => "←".into(),
@@ -972,11 +986,13 @@ pub fn modifier_tokens(m: Modifiers, os: OperatingSystem) -> Vec<String> {
             out.push("Shift".into());
         }
         if m.platform {
-            out.push(match os {
-                OperatingSystem::Windows => "Win",
-                _ => "Super",
-            }
-            .into());
+            out.push(
+                match os {
+                    OperatingSystem::Windows => "Win",
+                    _ => "Super",
+                }
+                .into(),
+            );
         }
     }
     if m.function {
@@ -1167,7 +1183,9 @@ fn dynamic_bindings(cx: &App, overrides: &BTreeMap<String, String>) -> Vec<KeyBi
             .map(std::rc::Rc::new);
         match KeyBinding::load(&key, (spec.build_action)(), ctx, false, None, cx) {
             Ok(binding) => out.push(binding),
-            Err(err) => tracing::warn!(id = spec.id, key = %key, "ignoring invalid shortcut: {err}"),
+            Err(err) => {
+                tracing::warn!(id = spec.id, key = %key, "ignoring invalid shortcut: {err}")
+            }
         }
     }
     out.extend(internal_bindings(overrides, os));
@@ -1436,9 +1454,6 @@ mod tests {
             display_tokens("ctrl-tab", OperatingSystem::Mac),
             vec!["⌃", "Tab"]
         );
-        assert_eq!(
-            display_compact("cmd-enter", OperatingSystem::Mac),
-            "⌘↵"
-        );
+        assert_eq!(display_compact("cmd-enter", OperatingSystem::Mac), "⌘↵");
     }
 }

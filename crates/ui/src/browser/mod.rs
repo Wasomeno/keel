@@ -172,8 +172,26 @@ mod tests {
     #[test]
     fn editing_keys_stay_with_the_page() {
         for k in [
-            "c", "v", "x", "a", "z", "y", "f", "g", "backspace", "delete", "left", "right", "up",
-            "down", "arrowleft", "arrowright", "arrowup", "arrowdown", "home", "end",
+            "c",
+            "v",
+            "x",
+            "a",
+            "z",
+            "y",
+            "f",
+            "g",
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "up",
+            "down",
+            "arrowleft",
+            "arrowright",
+            "arrowup",
+            "arrowdown",
+            "home",
+            "end",
         ] {
             assert!(!forwarded_key(true, false, k), "{k} should stay with page");
         }
