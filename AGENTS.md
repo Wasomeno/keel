@@ -9,6 +9,11 @@ Applies to every agent and workstream that works in this repository. Ask the hum
 - Use the shared aliases: `cargo t` for tests and `cargo app` to run Keel. Avoid bare `cargo check`, `--workspace`, and single-crate `test -p` runs that pull in gpui. `.cargo/config.toml` notes that each of these rebuilds gpui under new hashes, gigabytes each time.
 - Prefer the smallest check that covers the change. Reuse `target/debug/pi` and `target/debug/pi-packages`. Run `scripts/fetch-pi.sh target/debug` only when they are missing.
 
+### Target storage budget
+
+- The entire shared `target/`, including the debug app bundle and bundled runtimes, has a maximum storage budget of **8 GiB**. Measure it with `du -sk /Users/kevinananda/Codes/keel/target` before and after any command that can grow it (8 GiB = 8,388,608 KiB). A missing target counts as zero.
+- Do not start a command that would grow an at-budget or over-budget target, or that you expect to exceed the budget. If a command crosses the budget, stop further build and test runs. Report the measured size and ask the human to authorize a cleanup or a one-time exception. Do not delete artifacts or use another target directory to work around the budget.
+
 ## Manual validation
 
 - The only app bundle for manual validation is `target/KeelDebug.app`. Build it and refresh it in place with `scripts/dev-app.sh`, run from the main checkout. Do not create a second `.app`.

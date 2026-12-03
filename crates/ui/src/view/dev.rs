@@ -167,7 +167,8 @@ impl KeelWindow {
                         self.selected_harness
                     );
                 }
-                self.select_model(arg.to_string(), cx);
+                self.select_model(arg.to_string(), None, cx);
+                self.set_picker(None, cx);
                 "ok"
             }
             "picker" => {
@@ -725,8 +726,7 @@ impl KeelWindow {
                 return format!("timeline:{pts}");
             }
             "effort" => {
-                self.show_effort_menu = !self.show_effort_menu;
-                cx.notify();
+                self.open_picker_with_search(Picker::Model, window, cx);
                 "ok"
             }
             "permission" => {

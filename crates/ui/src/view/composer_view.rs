@@ -127,11 +127,6 @@ impl KeelWindow {
         }
     }
 
-    fn close_effort_menu(&mut self, cx: &mut Context<Self>) {
-        self.show_effort_menu = false;
-        cx.notify();
-    }
-
     fn close_permission_menu(&mut self, cx: &mut Context<Self>) {
         self.show_permission_menu = false;
         cx.notify();
@@ -156,7 +151,6 @@ impl KeelWindow {
         if picker != Some(Picker::Folder) || opening_folder {
             self.projects.close_sheet();
         }
-        self.show_effort_menu = false;
         self.show_permission_menu = false;
         if picker == Some(Picker::Model) && !self.show_model_picker {
             self.model_menu_opened();
@@ -361,6 +355,67 @@ impl KeelWindow {
         self.load_branches(cx);
     }
 
+    fn model_effort_chip(
+        &mut self,
+        id: &'static str,
+        cap: Option<f32>,
+        t: Tokens,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> (gpui::Div, Option<AnyElement>) {
+        let open = self.open_picker() == Some(Picker::Model);
+        let menu = self
+            .menu_phase(Picker::Model.menu_id(), open, cx)
+            .map(|leaving| self.render_picker_menu(Picker::Model, leaving, true, t, cx));
+        let (roll_id, effort_roll_id) = if id == "bot-model-picker-btn" {
+            ("bot-model-chip-roll", "bot-effort-chip-roll")
+        } else {
+            ("model-chip-roll", "effort-chip-roll")
+        };
+        let label = self.model_roll_label(roll_id, window, cap, t);
+        let effort = self
+            .model_has_effort(&self.selected_model)
+            .then(|| self.effort_roll_label(effort_roll_id, window, t));
+        let bounds = self.model_chip_bounds.clone();
+        let chip = div()
+            .relative()
+            .flex_none()
+            .child(
+                gpui::canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .h(zpx(26.))
+                    .px_1p5()
+                    .flex()
+                    .items_center()
+                    .gap(zpx(4.))
+                    .rounded(RADIUS_MD)
+                    .t_small()
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(c(t.selected)))
+                    .hover_fade(c(t.hover), None)
+                    .active(|d| d.bg(c(t.selected)))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(t.text))
+                            .child(label),
+                    )
+                    .when_some(effort, |d, effort| {
+                        d.child(div().text_color(c(t.text_faint)).child("·"))
+                            .child(effort)
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_picker_with_search(Picker::Model, window, cx);
+                    })),
+            );
+        (chip, menu)
+    }
+
     /// The composer. On the new-chat screen (`hero`) the input sits above its
     /// controls, with folder, branch and machine above the panel; in a chat it
     /// is one row: attach, input, model, send.
@@ -379,7 +434,6 @@ impl KeelWindow {
         let text = self.composer.read(cx).value().to_string();
         let has_content = !text.trim().is_empty() || !self.pending_images.is_empty();
         let action = compute_button_action(running, has_content);
-        let open = self.open_picker();
         let accent = c(bot.appearance.color.accent_rgba());
 
         let attach = icon_chip("bot-attach-btn", Icon::Paperclip, t).on_click(cx.listener(
@@ -389,139 +443,8 @@ impl KeelWindow {
             },
         ));
 
-        let model_effort = {
-            let model_open = open == Some(Picker::Model);
-            let model_menu = self
-                .menu_phase(Picker::Model.menu_id(), model_open, cx)
-                .map(|leaving| self.render_picker_menu(Picker::Model, leaving, true, t, cx));
-            let model_label = self.model_roll_label("bot-model-chip-roll", window, None, t);
-
-            let has_effort = self.effort_stops().len() > 1;
-            let effort_open = self.show_effort_menu;
-            let effort_menu = has_effort
-                .then(|| {
-                    self.menu_phase(EFFORT_MENU_ID, effort_open, cx)
-                        .map(|leaving| self.render_effort_menu(leaving, t, cx))
-                })
-                .flatten();
-
-            let model_chip_bounds = self.model_chip_bounds.clone();
-            let model_chip = div()
-                .relative()
-                .flex_none()
-                .child(
-                    gpui::canvas(
-                        move |bounds, _, _| {
-                            model_chip_bounds.set(Some(bounds));
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .children(model_menu)
-                .child(
-                    div()
-                        .id("bot-model-picker-btn")
-                        .relative()
-                        .flex_none()
-                        .h(zpx(26.))
-                        .px_1p5()
-                        .flex()
-                        .items_center()
-                        .rounded(RADIUS_MD)
-                        .t_small()
-                        .cursor_pointer()
-                        .when(model_open, |s| s.bg(c(t.selected)))
-                        .hover(|s| s.text_color(c(t.text)))
-                        .hover_fade(c(t.hover), None)
-                        .child(
-                            div()
-                                .text_color(c(t.text))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(model_label),
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_picker_with_search(Picker::Model, window, cx);
-                        })),
-                );
-
-            let effort_w = f32::from(zpx(EFFORT_CHIP_LABEL_W)).max(measure_label(
-                window,
-                &effort_label(&self.selected_effort),
-                gpui::FontWeight::NORMAL,
-            ));
-            let effort_chip_bounds = self.effort_chip_bounds.clone();
-            let effort_chip = has_effort.then(|| {
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, _| {
-                                effort_chip_bounds.set(Some(bounds));
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .children(effort_menu)
-                    .child(
-                        div()
-                            .id("bot-effort-picker-btn")
-                            .relative()
-                            .flex_none()
-                            .h(zpx(26.))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .rounded(RADIUS_MD)
-                            .t_small()
-                            .cursor_pointer()
-                            .when(effort_open, |s| s.bg(c(t.selected)))
-                            .hover(|s| s.text_color(c(t.text)))
-                            .hover_fade(c(t.hover), None)
-                            .child(
-                                div()
-                                    .w(px(effort_w))
-                                    .text_color(c(t.text_muted))
-                                    .child(self.effort_roll("bot-effort-chip-roll", false)),
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if this.menu_just_dismissed(EFFORT_MENU_ID) {
-                                    return;
-                                }
-                                let open = !this.show_effort_menu;
-                                this.set_picker(None, cx);
-                                this.show_permission_menu = false;
-                                this.show_effort_menu = open;
-                                cx.notify();
-                            })),
-                    )
-            });
-
-            div()
-                .id("bot-model-effort-chip")
-                .relative()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_0p5()
-                .child(model_chip)
-                .when_some(effort_chip, |d, effort| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px_0p5()
-                            .text_color(c(t.text_faint))
-                            .t_small()
-                            .child("·"),
-                    )
-                    .child(effort)
-                })
-        };
+        let (model_effort, model_menu) =
+            self.model_effort_chip("bot-model-picker-btn", None, t, window, cx);
 
         let primary = {
             let chat_ready = !self.bots.page_open
@@ -636,6 +559,7 @@ impl KeelWindow {
         div()
             .flex_none()
             .w_full()
+            .children(model_menu)
             .px_4()
             .pb(zpx(16.))
             .pt(zpx(16.))
@@ -686,140 +610,9 @@ impl KeelWindow {
             },
         ));
 
-        let model_effort = {
-            let model_open = open == Some(Picker::Model);
-            let model_menu = self
-                .menu_phase(Picker::Model.menu_id(), model_open, cx)
-                .map(|leaving| self.render_picker_menu(Picker::Model, leaving, true, t, cx));
-            let model_cap = (!hero && fit.compact >= 2).then(|| f32::from(zpx(88.)));
-            let model_label = self.model_roll_label("model-chip-roll", window, model_cap, t);
-
-            let has_effort = self.effort_stops().len() > 1;
-            let effort_open = self.show_effort_menu;
-            let effort_menu = has_effort
-                .then(|| {
-                    self.menu_phase(EFFORT_MENU_ID, effort_open, cx)
-                        .map(|leaving| self.render_effort_menu(leaving, t, cx))
-                })
-                .flatten();
-
-            let model_chip_bounds = self.model_chip_bounds.clone();
-            let model_chip = div()
-                .relative()
-                .flex_none()
-                .child(
-                    gpui::canvas(
-                        move |bounds, _, _| {
-                            model_chip_bounds.set(Some(bounds));
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .children(model_menu)
-                .child(
-                    div()
-                        .id("model-picker-btn")
-                        .relative()
-                        .flex_none()
-                        .h(zpx(26.))
-                        .px_1p5()
-                        .flex()
-                        .items_center()
-                        .rounded(RADIUS_MD)
-                        .t_small()
-                        .cursor_pointer()
-                        .when(model_open, |s| s.bg(c(t.selected)))
-                        .hover(|s| s.text_color(c(t.text)))
-                        .hover_fade(c(t.hover), None)
-                        .child(
-                            div()
-                                .text_color(c(t.text))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(model_label),
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.open_picker_with_search(Picker::Model, window, cx);
-                        })),
-                );
-
-            let effort_w = f32::from(zpx(EFFORT_CHIP_LABEL_W)).max(measure_label(
-                window,
-                &effort_label(&self.selected_effort),
-                gpui::FontWeight::NORMAL,
-            ));
-            let effort_chip_bounds = self.effort_chip_bounds.clone();
-            let effort_chip = has_effort.then(|| {
-                div()
-                    .relative()
-                    .flex_none()
-                    .child(
-                        gpui::canvas(
-                            move |bounds, _, _| {
-                                effort_chip_bounds.set(Some(bounds));
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .children(effort_menu)
-                    .child(
-                        div()
-                            .id("effort-picker-btn")
-                            .relative()
-                            .flex_none()
-                            .h(zpx(26.))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .rounded(RADIUS_MD)
-                            .t_small()
-                            .cursor_pointer()
-                            .when(effort_open, |s| s.bg(c(t.selected)))
-                            .hover(|s| s.text_color(c(t.text)))
-                            .hover_fade(c(t.hover), None)
-                            .child(
-                                div()
-                                    .w(px(effort_w))
-                                    .text_color(c(t.text_muted))
-                                    .child(self.effort_roll("effort-chip-roll", false)),
-                            )
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if this.menu_just_dismissed(EFFORT_MENU_ID) {
-                                    return;
-                                }
-                                let open = !this.show_effort_menu;
-                                this.set_picker(None, cx);
-                                this.show_permission_menu = false;
-                                this.show_effort_menu = open;
-                                cx.notify();
-                            })),
-                    )
-            });
-
-            div()
-                .id("model-effort-chip")
-                .relative()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_0p5()
-                .child(model_chip)
-                .when_some(effort_chip, |d, effort| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px_0p5()
-                            .text_color(c(t.text_faint))
-                            .t_small()
-                            .child("·"),
-                    )
-                    .child(effort)
-                })
-        };
+        let model_cap = (!hero && fit.compact >= 2).then(|| f32::from(zpx(88.)));
+        let (model_effort, model_menu) =
+            self.model_effort_chip("model-picker-btn", model_cap, t, window, cx);
 
         // Permission mode: unified chip in bottom row for both hero and docked modes.
         let permission_chip_bounds = self.permission_chip_bounds.clone();
@@ -877,7 +670,6 @@ impl KeelWindow {
                             }
                             let open = !this.show_permission_menu;
                             this.set_picker(None, cx);
-                            this.show_effort_menu = false;
                             this.show_permission_menu = open;
                             cx.notify();
                         })),
@@ -1265,6 +1057,7 @@ impl KeelWindow {
         div()
             .flex_none()
             .w_full()
+            .children(model_menu)
             .px_4() // Room between the last message and the docked input.
             // Symmetric, so the hero drop can land on the slot's center.
             .when(!hero, |d| d.pb(zpx(16.)).pt(zpx(16.)))
@@ -2700,78 +2493,6 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    /// The effort levels the slider snaps to: the harness default first,
-    /// then the model's levels, lowest to highest.
-    pub(super) fn effort_stops(&self) -> Vec<String> {
-        std::iter::once(String::new())
-            .chain(self.effort_levels())
-            .collect()
-    }
-
-    /// Where the selected level sits on the slider, 0..1.
-    pub(super) fn effort_fraction(&self) -> f32 {
-        let stops = self.effort_stops();
-        stop_fraction(
-            stops
-                .iter()
-                .position(|s| *s == self.selected_effort)
-                .unwrap_or(0),
-            stops.len(),
-        )
-    }
-
-    /// The thinking-effort dropdown: one row per level, highest on top and
-    /// the current one checked. Enters and leaves as one surface, exactly
-    /// like the model picker (`floating_menu_at`'s motion): no row cascade.
-    fn render_effort_menu(
-        &mut self,
-        leaving: Option<u64>,
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let reduced = self.reduced();
-        let stops = self.effort_stops();
-        let mut items = vec![menu_label("Thinking effort", t).into_any_element()];
-        // `i` is the level's rank, 0 the lowest.
-        items.extend(stops.into_iter().enumerate().rev().map(|(i, level)| {
-            menu_item(
-                format!("effort-{i}"),
-                t,
-                true,
-                level == self.selected_effort,
-            )
-            .child(effort_label(&level))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.select_effort(level.clone(), cx);
-                this.close_effort_menu(cx);
-            }))
-            .into_any_element()
-        }));
-        let dismiss = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-            this.note_menu_dismissed(EFFORT_MENU_ID);
-            this.close_effort_menu(cx);
-        });
-        let (anchor, at) = match self.effort_chip_bounds.get() {
-            Some(b) => (
-                gpui::Anchor::BottomLeft,
-                Some(gpui::point(b.left(), b.top())),
-            ),
-            None => (gpui::Anchor::BottomLeft, None),
-        };
-        super::floating_menu_positioned(
-            EFFORT_MENU_ID,
-            t,
-            180.,
-            anchor,
-            at,
-            true,
-            leaving,
-            reduced,
-            dismiss,
-            items,
-        )
-    }
-
     fn render_permission_menu(
         &mut self,
         leaving: Option<u64>,
@@ -2844,53 +2565,8 @@ impl KeelWindow {
         )
     }
 
-    /// The selected level's name, rolling when it changes: the old name slides
-    /// out and fades as the new one slides in, upward for a higher level,
-    /// downward for a lower one. Same clock as the knob's glide.
-    fn effort_roll(&self, id: &'static str, right: bool) -> AnyElement {
-        use gpui::AnimationExt as _;
-        let current = effort_label(&self.selected_effort);
-        let line = |text: String| {
-            let d = div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(text);
-            if right { d.justify_end() } else { d }
-        };
-        let frame = div().relative().w_full().h(zpx(ROLL_H)).overflow_hidden();
-        if self.effort_glide == 0 || self.reduced() {
-            return frame.child(line(current)).into_any_element();
-        }
-        let up = self.effort_fraction() >= self.effort_from;
-        // Up: new comes from below (+), old leaves upward (-). Down: mirrored.
-        let travel = if up { ROLL_TRAVEL } else { -ROLL_TRAVEL };
-        let n = self.effort_glide as usize;
-        let roll =
-            || gpui::Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease_out);
-        frame
-            .child(line(effort_label(&self.effort_prev)).with_animation(
-                (id, n * 2),
-                roll(),
-                move |el, d| {
-                    // Gone by two thirds of the way, so the two names never pile up.
-                    el.top(zpx(-travel * d)).opacity((1. - d * 1.5).max(0.))
-                },
-            ))
-            .child(
-                line(current).with_animation((id, n * 2 + 1), roll(), move |el, d| {
-                    el.top(zpx(travel * (1. - d))).opacity(d)
-                }),
-            )
-            .into_any_element()
-    }
-
-    /// The model chip's label, rolling when the model changes, like the
-    /// effort name: the old label slides out and fades as the new one slides
+    /// The model chip's label rolls when the model changes. The old label
+    /// slides out and fades as the new one slides
     /// in, upward for a model later in the list, downward for an earlier one.
     /// The chip's width eases to the new label's full width (see
     /// [`ChipWidth`]); only a row out of room squeezes it.
@@ -3011,6 +2687,38 @@ impl KeelWindow {
         )
     }
 
+    /// The effort chip's label rolls directionally when the selected effort changes.
+    fn effort_roll_label(
+        &mut self,
+        id: &'static str,
+        window: &gpui::Window,
+        t: Tokens,
+    ) -> AnyElement {
+        let current = effort_label(&self.selected_effort);
+        let target = measure_label(window, &current, gpui::FontWeight::NORMAL);
+        let prev = self.effort_prev.clone();
+        let (roll, up) = (self.effort_roll, self.effort_roll_up);
+        let line = move |text: String| {
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .text_color(c(t.text_muted))
+                .child(text)
+        };
+        self.chip_label(
+            ChipLabel::Effort,
+            id,
+            &current,
+            target,
+            roll,
+            up,
+            line(current.clone()),
+            line(prev),
+        )
+    }
+
     /// A chip label whose width eases on an empty spacer while the labels
     /// roll over it as absolute layers, like the branch chip: gpui keys an
     /// animation's children under its id, so labels inside the width
@@ -3032,6 +2740,7 @@ impl KeelWindow {
         let now = std::time::Instant::now();
         let slot = match which {
             ChipLabel::Model => &mut self.model_chip_w,
+            ChipLabel::Effort => &mut self.effort_chip_w,
             ChipLabel::Permission => &mut self.permission_chip_w,
         };
         slot.update(text, target, now, !reduced);
@@ -3470,11 +3179,16 @@ impl KeelWindow {
             this.set_picker(None, cx);
         });
         if picker == Picker::Model {
-            let (anchor, at) = match self.model_chip_bounds.get() {
-                Some(b) => (
-                    gpui::Anchor::BottomLeft,
-                    Some(gpui::point(b.left(), b.top())),
-                ),
+            // Keep the popover's anchor pinned for its open + exit lifetime so
+            // picking a different model or effort never shifts the open modal.
+            if self.model_menu.anchor_at.is_none() {
+                self.model_menu.anchor_at = self
+                    .model_chip_bounds
+                    .get()
+                    .map(|b| gpui::point(b.left().round(), (b.top() - zpx(5.)).round()));
+            }
+            let (anchor, at) = match self.model_menu.anchor_at {
+                Some(at) => (gpui::Anchor::BottomLeft, Some(at)),
                 None => (
                     if up {
                         gpui::Anchor::BottomLeft
@@ -3556,7 +3270,6 @@ const CHIP_GAP: f32 = 6.;
 const MENU_ROWS: usize = 6;
 const MENU_SEARCH_ROWS: usize = 8;
 
-const EFFORT_MENU_ID: &str = "effort-picker-panel";
 const PERMISSION_MENU_ID: &str = "permission-picker-panel";
 const PERMISSION_ICON: f32 = 13.;
 const PERMISSION_GAP: f32 = 4.;
@@ -3564,6 +3277,7 @@ const PERMISSION_GAP: f32 = 4.;
 #[derive(Clone, Copy)]
 enum ChipLabel {
     Model,
+    Effort,
     Permission,
 }
 
@@ -3571,6 +3285,7 @@ impl ChipLabel {
     fn width_id(self) -> &'static str {
         match self {
             ChipLabel::Model => "model-chip-w",
+            ChipLabel::Effort => "effort-chip-w",
             ChipLabel::Permission => "permission-chip-w",
         }
     }
@@ -3752,9 +3467,6 @@ pub(super) fn measure_label(window: &gpui::Window, text: &str, weight: gpui::Fon
 const ROLL_H: f32 = 16.;
 const ROLL_TRAVEL: f32 = 9.;
 
-/// The effort chip's label width: fits "Default", "Minimal", "Medium".
-const EFFORT_CHIP_LABEL_W: f32 = 50.;
-
 /// An effort level as shown: "" is the harness default.
 pub(super) fn effort_label(level: &str) -> String {
     match level {
@@ -3762,11 +3474,6 @@ pub(super) fn effort_label(level: &str) -> String {
         "xhigh" => "Extra high".into(),
         _ => capitalize(level),
     }
-}
-
-/// Stop `i` of `n` along a 0..1 track; a lone stop sits at the start.
-fn stop_fraction(i: usize, n: usize) -> f32 {
-    if n < 2 { 0. } else { i as f32 / (n - 1) as f32 }
 }
 
 /// Record the composer slot's inner width (inside its px_4) from the slot's
@@ -4392,15 +4099,7 @@ mod slider_tests {
     }
 
     #[test]
-    fn effort_stops_and_labels() {
-        assert_eq!(
-            (
-                stop_fraction(0, 4),
-                stop_fraction(3, 4),
-                stop_fraction(0, 1)
-            ),
-            (0., 1., 0.)
-        );
+    fn effort_labels() {
         assert_eq!(effort_label(""), "Default");
         assert_eq!(effort_label("xhigh"), "Extra high");
         assert_eq!(effort_label("max"), "Max");

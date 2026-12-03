@@ -189,7 +189,6 @@ impl KeelWindow {
                     && this.bots.card_menu_bot.is_none()
                     && !this.bots.show_header_menu
                     && !this.show_model_picker
-                    && !this.show_effort_menu
                     && key == "escape"
                     && !m.modified()
                 {
@@ -380,7 +379,6 @@ impl KeelWindow {
             || self.show_harness_picker
             || self.show_model_picker
             || self.show_effort_picker
-            || self.show_effort_menu
             || self.show_permission_menu
             || self.show_chat_menu
             || self.show_sound_menu
@@ -432,7 +430,6 @@ impl KeelWindow {
         self.show_harness_picker = false;
         self.show_model_picker = false;
         self.show_effort_picker = false;
-        self.show_effort_menu = false;
         self.show_permission_menu = false;
         self.show_chat_menu = false;
         self.show_sound_menu = false;

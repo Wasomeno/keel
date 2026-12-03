@@ -296,18 +296,11 @@ pub struct KeelWindow {
     permission_prev: keel_proto::PermissionMode,
     permission_roll: u64,
     model_chip_w: composer_view::ChipWidth,
+    effort_chip_w: composer_view::ChipWidth,
     permission_chip_w: composer_view::ChipWidth,
     show_harness_picker: bool,
     show_model_picker: bool,
     show_effort_picker: bool,
-    /// The thinking-effort dropdown is open, and where the last change came
-    /// from (a 0..1 fraction of the levels, for the roll's direction) on the
-    /// change numbered `effort_glide`.
-    show_effort_menu: bool,
-    effort_from: f32,
-    effort_glide: u64,
-    /// The level before the latest change, for the name's roll.
-    effort_prev: String,
     /// The model chip's label roll: the provider and label before the latest
     /// change, the roll's number, and whether it rolls up (later in the list)
     /// or down.
@@ -315,6 +308,10 @@ pub struct KeelWindow {
     model_prev: String,
     model_roll: u64,
     model_roll_up: bool,
+    /// The effort chip's label roll: previous label, roll generation, and direction.
+    effort_prev: String,
+    effort_roll: u64,
+    effort_roll_up: bool,
     /// The hero branch chip's label width, easing between labels.
     branch_chip_w: Option<crate::motion::WidthTween>,
     /// The composer input's height, easing as lines come and go; its
@@ -453,7 +450,6 @@ pub struct KeelWindow {
     /// when the hero went away (the drop starts exactly there).
     hero_panel: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     model_chip_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
-    effort_chip_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     permission_chip_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// The docked composer's height: it floats over the transcript's foot.
     dock_h: std::rc::Rc<std::cell::Cell<f32>>,
@@ -1437,18 +1433,18 @@ impl KeelWindow {
             permission_prev: Default::default(),
             permission_roll: 0,
             model_chip_w: Default::default(),
+            effort_chip_w: Default::default(),
             permission_chip_w: Default::default(),
             show_harness_picker: false,
             show_model_picker: false,
             show_effort_picker: false,
-            show_effort_menu: false,
-            effort_from: 0.,
-            effort_glide: 0,
-            effort_prev: String::new(),
             model_prev_provider: None,
             model_prev: String::new(),
             model_roll: 0,
             model_roll_up: true,
+            effort_prev: String::new(),
+            effort_roll: 0,
+            effort_roll_up: true,
             branch_chip_w: None,
             composer_h: None,
             composer_natural: Default::default(),
@@ -1528,7 +1524,6 @@ impl KeelWindow {
             hero_gen: 0,
             hero_panel: Default::default(),
             model_chip_bounds: Default::default(),
-            effort_chip_bounds: Default::default(),
             permission_chip_bounds: Default::default(),
             dock_h,
             tail_dock_h: 0.,
@@ -6303,8 +6298,10 @@ impl KeelWindow {
         cx.notify();
     }
 
-    fn select_model(&mut self, model: String, cx: &mut Context<Self>) {
+    fn select_model(&mut self, model: String, effort: Option<String>, cx: &mut Context<Self>) {
         let before = self.model_chip_parts();
+        let before_effort = self.selected_effort.clone();
+        let before_has_effort = self.model_has_effort(&self.selected_model);
         let up = self
             .models
             .get(&self.selected_harness)
@@ -6313,27 +6310,43 @@ impl KeelWindow {
                 at(&model) >= at(&self.selected_model)
             })
             .unwrap_or(true);
-        self.selected_effort = self
+        let next_effort = self
             .models
             .get(&self.selected_harness)
-            .map(|l| l.coerce_effort(&model, &self.selected_effort))
+            .map(|l| l.coerce_effort(&model, effort.as_deref().unwrap_or(&self.selected_effort)))
             .unwrap_or_default();
+        let effort_up = self
+            .models
+            .get(&self.selected_harness)
+            .map(|l| {
+                let levels = l.levels(&model);
+                let rank = |raw: &str| {
+                    if raw.is_empty() {
+                        0
+                    } else {
+                        levels
+                            .iter()
+                            .position(|lv| lv == raw)
+                            .map_or(0, |i| i + 1)
+                    }
+                };
+                rank(&next_effort) >= rank(&before_effort)
+            })
+            .unwrap_or(true);
+        self.selected_effort = next_effort;
         self.selected_model = model;
-        self.show_model_picker = false;
         self.start_model_roll(before, up);
-        self.remember_harness_prefs();
-        self.push_chat_options(cx);
-        cx.notify();
-    }
-
-    fn select_effort(&mut self, effort: String, cx: &mut Context<Self>) {
-        if effort == self.selected_effort {
-            return;
+        if before_has_effort && self.model_has_effort(&self.selected_model) {
+            let old_label = composer_view::effort_label(&before_effort);
+            let new_label = composer_view::effort_label(&self.selected_effort);
+            if old_label != new_label {
+                self.effort_prev = old_label;
+                self.effort_roll += 1;
+                self.effort_roll_up = effort_up;
+            }
+        } else {
+            self.effort_roll = 0;
         }
-        // The knob glides from where it was to the new stop.
-        self.effort_from = self.effort_fraction();
-        self.effort_glide += 1;
-        self.effort_prev = std::mem::replace(&mut self.selected_effort, effort);
         self.remember_harness_prefs();
         self.push_chat_options(cx);
         cx.notify();
@@ -6387,7 +6400,7 @@ impl KeelWindow {
     }
 
     /// Rolls the model chip's label from `before` to the current label, if
-    /// it changed: same motion as the effort name's roll.
+    /// it changed.
     fn start_model_roll(&mut self, before: (Option<String>, String), up: bool) {
         if before != self.model_chip_parts() {
             self.model_prev_provider = before.0;
@@ -6471,11 +6484,10 @@ impl KeelWindow {
             })
     }
 
-    fn effort_levels(&self) -> Vec<String> {
+    fn model_has_effort(&self, model: &str) -> bool {
         self.models
             .get(&self.selected_harness)
-            .map(|l| l.levels(&self.selected_model).to_vec())
-            .unwrap_or_default()
+            .is_some_and(|list| !list.levels(model).is_empty())
     }
 }
 
