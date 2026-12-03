@@ -620,6 +620,7 @@ impl KeelWindow {
             self.render_fold_chevron("sec:projects", "sec-chevron-projects", collapsed, t);
         div()
             .id("projects-header-group")
+            .flex_none()
             .hover_probe("projects-header")
             .group("projects-header")
             .h(zpx(SECTION_HEADER_HEIGHT))
@@ -1735,6 +1736,7 @@ impl KeelWindow {
         let chat_id = chat.id.clone();
         div()
             .id(ElementId::Name(group.clone().into()))
+            .flex_none()
             .hover_probe(group.clone())
             .group(group.clone())
             .when(!selecting, |d| {
