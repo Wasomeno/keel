@@ -85,7 +85,6 @@ pub fn run(
         }
     });
     app.run(move |cx: &mut App| {
-        crate::browser::cef::ensure_cef_initialized();
         // The new-chat headline's face (see `view::main_pane`).
         let _ = cx
             .text_system()

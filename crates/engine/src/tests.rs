@@ -1012,6 +1012,73 @@ async fn question_then_answer_reaches_the_mock() {
     );
 }
 
+#[test]
+fn obsolete_chat_streams_do_not_accumulate() {
+    let tmp = Tmp::new("obsolete-chat-streams");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::echo());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let first = chat(&engine);
+    let second = chat(&engine);
+    let (viewer, _viewer_rx) = Outbound::pair();
+    let (other, other_rx) = Outbound::pair();
+    let call = |method: &str, params, outbound: &Outbound| -> Value {
+        let response = engine
+            .handle(
+                &RpcRequest {
+                    id: "call".into(),
+                    method: method.into(),
+                    params,
+                },
+                outbound,
+            )
+            .expect("handled RPC");
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+        response["result"].clone()
+    };
+    let subscribe = |id: &str, outbound: &Outbound| {
+        call("subscribe_chat", json!({ "chat_id": id }), outbound)["stream"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let unsubscribe = |stream: &str, outbound: &Outbound| {
+        call("unsubscribe_chat", json!({ "stream": stream }), outbound);
+    };
+
+    let registry = call("subscribe_registry", json!({}), &viewer)["stream"].clone();
+    let unrelated = subscribe(&first, &other);
+    let parallel = subscribe(&first, &viewer);
+    let mut active = subscribe(&first, &viewer);
+    unsubscribe(&unrelated, &viewer);
+    for i in 0..32 {
+        let previous = std::mem::replace(
+            &mut active,
+            subscribe(if i % 2 == 0 { &second } else { &first }, &viewer),
+        );
+        unsubscribe(&previous, &viewer);
+        unsubscribe(&previous, &viewer);
+        let state = engine.lock();
+        assert_eq!(state.subs.len(), 4);
+        assert!(state.subs.iter().any(|s| s.stream == active));
+    }
+    unsubscribe(registry.as_str().unwrap(), &viewer);
+    unsubscribe(&active, &viewer);
+    {
+        let state = engine.lock();
+        assert_eq!(state.subs.len(), 3);
+        assert!(state.subs.iter().any(|s| s.stream == unrelated));
+        assert!(state.subs.iter().any(|s| s.stream == parallel));
+        assert!(
+            state.subs.iter().any(|s| Some(s.stream.as_str()) == registry.as_str())
+        );
+    }
+    drop(other_rx);
+    engine.tick();
+    assert_eq!(engine.lock().subs.len(), 2);
+}
+
 #[tokio::test]
 async fn subscribe_chat_replays_unanswered_questions() {
     let question = UserInputQuestion {

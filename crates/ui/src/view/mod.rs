@@ -2252,7 +2252,12 @@ impl KeelWindow {
             .and_then(|id| self.state.chats.get(id))
             .is_some_and(|chat| chat.last_message_at != 0)
             .then_some(None);
-        self.chat_stream = None;
+        if let (Some(stream), Some(client)) = (self.chat_stream.take(), self.client.clone()) {
+            cx.spawn(async move |_, _| {
+                let _ = client.unsubscribe_chat(&stream).await;
+            })
+            .detach();
+        }
         self.pending_events.clear();
         self.messages.clear();
         self.submitted_sends.clear();
@@ -2476,23 +2481,27 @@ impl KeelWindow {
         let generation = self.chat_gen;
         cx.spawn(async move |this, cx| {
             let res = client.subscribe_chat(&chat_id).await;
-            let _ = this.update(cx, |this, cx| {
+            let adopted = this.update(cx, |this, cx| {
                 if this.chat_gen != generation {
-                    return; // switched away meanwhile; that stream stays ignored
+                    return false;
                 }
-                match res {
+                match &res {
                     Ok(stream) => {
-                        let buffered = this.pending_events.remove(&stream).unwrap_or_default();
+                        let buffered = this.pending_events.remove(stream).unwrap_or_default();
                         this.pending_events.clear();
-                        this.chat_stream = Some(stream);
+                        this.chat_stream = Some(stream.clone());
                         for event in buffered {
                             this.apply_chat_event(event, cx);
                         }
                     }
-                    Err(err) => this.report("subscribe_chat failed", err),
+                    Err(err) => this.report("subscribe_chat failed", err.clone()),
                 }
                 cx.notify();
+                true
             });
+            if !matches!(adopted, Ok(true)) && let Ok(stream) = res {
+                let _ = client.unsubscribe_chat(&stream).await;
+            }
         })
         .detach();
     }

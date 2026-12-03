@@ -2619,6 +2619,7 @@ impl Engine {
     }
 
     fn tick_locked(&self, state: &mut State, now: i64) -> Vec<Start> {
+        state.subs.retain(|sub| !sub.outbound.is_closed());
         self.flush_due_folds(state, now);
         let mut starts = Vec::new();
         let chat_ids: Vec<String> = state.live.keys().cloned().collect();
@@ -6776,6 +6777,17 @@ impl EngineHost for Engine {
             "subagent_caps" => self.rpc_subagent_caps(&request.id, &request.params),
             "suggest_prompt" => self.rpc_suggest_prompt(&request.id, &request.params, outbound),
             "subscribe_chat" => self.rpc_subscribe_chat(&request.id, &request.params, outbound),
+            "unsubscribe_chat" => {
+                let Some(stream) = request.params.get("stream").and_then(Value::as_str) else {
+                    return Some(failure(&request.id, RpcErrorCode::BadParams, "bad params"));
+                };
+                self.lock().subs.retain(|sub| {
+                    sub.chat.is_none()
+                        || sub.stream != stream
+                        || !sub.outbound.same_connection(outbound)
+                });
+                success(&request.id, serde_json::json!({}))
+            }
             "subscribe_registry" => self.rpc_subscribe_registry(&request.id, outbound),
             "set_archived" => self.rpc_set_archived(&request.id, &request.params),
             "delete_space" => self.rpc_delete_space(&request.id, &request.params),

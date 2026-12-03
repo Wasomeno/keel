@@ -354,6 +354,12 @@ impl RpcClient {
         Ok(stream)
     }
 
+    pub async fn unsubscribe_chat(&self, stream: &str) -> Result<(), String> {
+        self.call("unsubscribe_chat", serde_json::json!({ "stream": stream }))
+            .await?;
+        Ok(())
+    }
+
     pub async fn subscribe_browser(&self) -> Result<String, String> {
         let res = self
             .call("subscribe_browser", serde_json::json!({}))

@@ -129,10 +129,10 @@ static CEF_READY: AtomicBool = AtomicBool::new(false);
 static LIBRARY_LOADER: std::sync::OnceLock<library_loader::LibraryLoader> =
     std::sync::OnceLock::new();
 
-/// Set up CEF once at app start. Returns whether CEF is usable. A failed
-/// `initialize` is not retried: a second `CefInitialize` in one process is a
-/// Chromium CHECK, not an error code.
-pub fn ensure_cef_initialized() -> bool {
+/// Load and initialize Chromium on the first browser page, not in chat-only
+/// windows. A failed `initialize` is not retried: a second `CefInitialize`
+/// in one process is a Chromium CHECK, not an error code.
+fn ensure_cef_initialized() -> bool {
     CEF_INIT.call_once(|| {
         CEF_READY.store(init_cef(), Ordering::SeqCst);
     });

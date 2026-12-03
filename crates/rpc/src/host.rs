@@ -26,6 +26,10 @@ impl Outbound {
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
+
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
 }
 
 /// Methods the engine owns. `hello` stays in the RPC crate.
