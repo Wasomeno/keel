@@ -9074,7 +9074,8 @@ impl gpui::Element for Selectable {
         handle.register(
             gpui_base::TextSelectionRegistration::new(hitbox.clone(), bounds)
                 .with_document_order(self.order)
-                .with_text_bounds(vec![bounds]),
+                .with_text_bounds(vec![bounds])
+                .with_rendered_element(&handle, window, cx),
             window,
             cx,
         );
@@ -9297,7 +9298,8 @@ impl gpui::Element for SelectableFlow {
         handle.register(
             gpui_base::TextSelectionRegistration::new(hitbox.clone(), bounds)
                 .with_document_order(self.order)
-                .with_text_bounds(vec![bounds]),
+                .with_text_bounds(vec![bounds])
+                .with_rendered_element(&handle, window, cx),
             window,
             cx,
         );
