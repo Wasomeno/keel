@@ -509,6 +509,11 @@ pub struct KeelWindow {
     account_confirm_gen: u64,
     account_state_seq: HashMap<String, u64>,
     account_busy: Option<String>,
+    /// Settings → Accounts: the custom endpoint card and its three fields.
+    custom: settings::CustomEndpointUi,
+    custom_name_input: Entity<InputState>,
+    custom_url_input: Entity<InputState>,
+    custom_key_input: Entity<InputState>,
     /// Settings → Browser: the allowed-sites list, and whether it has been
     /// filled from the saved list since Settings opened.
     browser_sites: Entity<InputState>,
@@ -864,6 +869,15 @@ impl KeelWindow {
                 .placeholder("Enter API key")
                 .masked(true)
         });
+        let custom_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. LM Studio"));
+        let custom_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://localhost:11434/v1"));
+        let custom_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .masked(true)
+        });
         let dotify_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects"));
         let dotify_desc = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1040,6 +1054,35 @@ impl KeelWindow {
                         }
                     }
                     _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &custom_url_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.check_custom_endpoint(cx),
+                    InputEvent::Change => this.custom_inputs_changed(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &custom_key_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.check_custom_endpoint(cx),
+                    InputEvent::Change => this.custom_inputs_changed(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &custom_name_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    // Save is enabled by the name, so every edit repaints.
+                    if let InputEvent::Change = event {
+                        this.custom.save_error = None;
+                        cx.notify();
+                    }
                 },
             ),
             // Coming back to Keel reads the chat on screen (and syncs Dotify).
@@ -1558,6 +1601,10 @@ impl KeelWindow {
             account_confirm_gen: 0,
             account_state_seq: HashMap::new(),
             account_busy: None,
+            custom: Default::default(),
+            custom_name_input,
+            custom_url_input,
+            custom_key_input,
             browser_sites,
             browser_sites_synced: false,
             dotify: Default::default(),
@@ -5431,6 +5478,9 @@ impl KeelWindow {
         self.api_key_edit = None;
         self.api_key_closing = None;
         self.account_confirm = None;
+        self.custom.form = None;
+        self.custom.closing = None;
+        self.custom.leaving = None;
         if self.reduced() {
             self.settings_leaving = None;
             return;
@@ -6419,8 +6469,17 @@ impl KeelWindow {
         let name = self
             .model_name(harness, model)
             .unwrap_or_else(|| crate::model_menu::format_name(model));
-        let provider = crate::model_menu::display_provider(model, &name);
+        let provider = self.model_provider(harness, model, &name);
         (provider, name)
+    }
+
+    /// The group label for `model`: the harness's own for a listed one (a
+    /// custom endpoint by its name), else read from the id.
+    fn model_provider(&self, harness: &str, model: &str, name: &str) -> Option<String> {
+        match self.models.get(harness).and_then(|l| l.get(model)) {
+            Some(listed) => crate::model_menu::display_provider_of(listed),
+            None => crate::model_menu::display_provider(model, name),
+        }
     }
 
     fn model_chip_parts(&self) -> (Option<String>, String) {

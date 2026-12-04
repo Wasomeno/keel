@@ -55,6 +55,113 @@ pub struct AuthAccount {
     pub from_env: bool,
 }
 
+/// Which wire standard a custom endpoint speaks. Maps to the catalog's
+/// `openai-chat` and `anthropic-messages` protocols.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CustomProtocol {
+    #[default]
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "anthropic")]
+    Anthropic,
+}
+
+impl CustomProtocol {
+    /// `None` or empty is the default (OpenAI); anything unknown is an error.
+    pub fn parse(text: Option<&str>) -> Result<Self, String> {
+        match text.map(str::trim).filter(|t| !t.is_empty()) {
+            None | Some("openai") => Ok(Self::OpenAi),
+            Some("anthropic") => Ok(Self::Anthropic),
+            Some(other) => Err(format!("unknown protocol `{other}`")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// One of the user's own OpenAI- or Anthropic-compatible endpoints, saved
+/// from Settings → Accounts. Each becomes its own catalog provider, `id`,
+/// whose models are `<id>/<model>`. Holds no secret: the key, when there is
+/// one, lives in the credential store under `id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CustomEndpoint {
+    /// Stable `custom-<slug>` id, made from the name when the endpoint is
+    /// created and kept through renames. Empty only in the legacy
+    /// single-endpoint file, which is migrated on load.
+    #[serde(default)]
+    pub id: String,
+    /// Normalized base the route appends `/chat/completions` (OpenAI) or
+    /// `/messages` (Anthropic) to.
+    pub base_url: String,
+    /// The wire standard. Files saved before this field existed are OpenAI.
+    #[serde(default)]
+    pub protocol: CustomProtocol,
+    /// What Settings and the model picker call it. Required (and unique) for
+    /// saved endpoints; the legacy file may lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Model ids the endpoint listed when it was saved.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+/// A saved custom endpoint as Settings lists it: never the key, only
+/// whether one is stored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SavedCustomEndpoint {
+    #[serde(flatten)]
+    pub endpoint: CustomEndpoint,
+    pub has_key: bool,
+}
+
+/// The model picker label for `model_id` when it belongs to one of
+/// `endpoints` (`<endpoint-id>/<model>`): that endpoint's label.
+pub fn custom_model_label(model_id: &str, endpoints: &[CustomEndpoint]) -> Option<String> {
+    let (prefix, _) = model_id.split_once('/')?;
+    endpoints
+        .iter()
+        .find(|e| !e.id.is_empty() && e.id == prefix)
+        .map(CustomEndpoint::label)
+}
+
+impl CustomEndpoint {
+    /// What the model picker lists this endpoint's models under: the saved
+    /// name, else the base URL's host, else "Custom".
+    pub fn label(&self) -> String {
+        if let Some(name) = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            return name.to_string();
+        }
+        let rest = self.base_url.split_once("://").map_or("", |(_, rest)| rest);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = match authority.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => host,
+            _ => authority,
+        };
+        if host.is_empty() {
+            "Custom".to_string()
+        } else {
+            host.to_string()
+        }
+    }
+}
+
+/// What `GET {base}/models` answered: the base that worked and its model ids.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProbedModels {
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
 /// A step of a [`Harness::sign_in`] the user has to see or act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInEvent {
@@ -1348,6 +1455,52 @@ pub trait Harness: Send + Sync {
     async fn remove_credential(&self, _provider: &str) -> Result<(), HarnessError> {
         Err(HarnessError::Failed(format!(
             "{} does not support disconnecting accounts",
+            self.display_name()
+        )))
+    }
+
+    /// The saved custom endpoints, in the order they were added.
+    async fn custom_endpoints(&self) -> Result<Vec<SavedCustomEndpoint>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    /// Create (`id` `None`) or update the endpoint `id`, returning it as
+    /// saved (with its id). `api_key` `Some` replaces its stored key; `None`
+    /// keeps it. Names must be non-empty, unique, and not a built-in
+    /// provider's.
+    async fn save_custom_endpoint(
+        &self,
+        _id: Option<&str>,
+        _endpoint: &CustomEndpoint,
+        _api_key: Option<&str>,
+    ) -> Result<CustomEndpoint, HarnessError> {
+        Err(HarnessError::Failed(format!(
+            "{} does not support custom endpoints",
+            self.display_name()
+        )))
+    }
+
+    /// Delete the endpoint `id` and its stored key.
+    async fn remove_custom_endpoint(&self, _id: &str) -> Result<(), HarnessError> {
+        Err(HarnessError::Failed(format!(
+            "{} does not support custom endpoints",
+            self.display_name()
+        )))
+    }
+
+    /// Ask an OpenAI- or Anthropic-compatible endpoint for its models.
+    /// `api_key` `None` falls back to the saved endpoint `endpoint_id`'s key,
+    /// only when `base_url` is on the host it was saved with. Never echoes
+    /// the key.
+    async fn probe_custom_models(
+        &self,
+        _base_url: &str,
+        _api_key: Option<&str>,
+        _protocol: CustomProtocol,
+        _endpoint_id: Option<&str>,
+    ) -> Result<ProbedModels, HarnessError> {
+        Err(HarnessError::Failed(format!(
+            "{} does not support custom endpoints",
             self.display_name()
         )))
     }

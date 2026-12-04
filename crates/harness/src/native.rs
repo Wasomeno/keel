@@ -47,8 +47,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::keel::{KEEL_SYSTEM_PROMPT, KeelProfile, PiProfile};
 use crate::{
-    AuthAccount, BotSessionSpec, ControlMsg, Harness, HarnessError, Model, ModelId,
-    NativeSessionId, ReasoningLevel, RunControls, SessionSpec, SignInEvent,
+    AuthAccount, BotSessionSpec, ControlMsg, CustomEndpoint, CustomProtocol, Harness, HarnessError,
+    Model, ModelId, NativeSessionId, ProbedModels, ReasoningLevel, RunControls,
+    SavedCustomEndpoint, SessionSpec, SignInEvent,
 };
 
 /// Concise one-line description injected into tool schemas. The rule and
@@ -352,6 +353,58 @@ impl Harness for PiHarness {
             HarnessError::Failed("cannot locate keel credential store".to_string())
         })?;
         remove_credential_with(&store, crate::pi_agent_dir(), provider)
+    }
+
+    async fn custom_endpoints(&self) -> Result<Vec<SavedCustomEndpoint>, HarnessError> {
+        let Some(store) = credential_store() else {
+            return Ok(Vec::new());
+        };
+        Ok(load_custom_endpoints(&store)
+            .into_iter()
+            .map(|endpoint| SavedCustomEndpoint {
+                has_key: stored_key(&store, &endpoint.id).is_some(),
+                endpoint,
+            })
+            .collect())
+    }
+
+    async fn save_custom_endpoint(
+        &self,
+        id: Option<&str>,
+        endpoint: &CustomEndpoint,
+        api_key: Option<&str>,
+    ) -> Result<CustomEndpoint, HarnessError> {
+        let store = credential_store().ok_or_else(|| {
+            HarnessError::Failed("cannot locate keel credential store".to_string())
+        })?;
+        let catalog = load_catalog().catalog;
+        upsert_custom_endpoint(&store, &catalog, id, endpoint, api_key)
+    }
+
+    async fn remove_custom_endpoint(&self, id: &str) -> Result<(), HarnessError> {
+        let store = credential_store().ok_or_else(|| {
+            HarnessError::Failed("cannot locate keel credential store".to_string())
+        })?;
+        delete_custom_endpoint(&store, id)
+    }
+
+    async fn probe_custom_models(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+        protocol: CustomProtocol,
+        endpoint_id: Option<&str>,
+    ) -> Result<ProbedModels, HarnessError> {
+        let base = normalize_custom_base(base_url).map_err(HarnessError::Failed)?;
+        let typed = api_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string);
+        let key = typed.or_else(|| {
+            let store = credential_store()?;
+            saved_custom_key_for(&store, endpoint_id?, &base)
+        });
+        probe_custom_models_with(&base, key.as_deref(), protocol).await
     }
 
     async fn one_shot(&self, model: &ModelId, prompt: &str) -> Result<String, HarnessError> {
@@ -2907,7 +2960,7 @@ fn resolve_model(
             }
         }
         for (provider, model) in catalog.models() {
-            if provider.id == "custom" && provider.resolved_base_url().is_none() {
+            if is_custom_provider(&provider.id) && provider.resolved_base_url().is_none() {
                 continue;
             }
             if keel_llm_protocol::for_protocol(model.protocol, model.compat()).is_none() {
@@ -2931,6 +2984,15 @@ fn resolve_model(
     if let Some((raw_provider, model_id)) = trimmed.split_once('/') {
         let provider_id = canonical_provider_id(raw_provider);
         if let Some((provider, model)) = catalog.find(provider_id, model_id) {
+            return Ok((provider.clone(), model.clone()));
+        }
+        // Chats picked a v1 endpoint's model as `custom/<model>`; it now
+        // lives under the migrated endpoint's id.
+        if provider_id == CUSTOM_PROVIDER
+            && let Some((provider, model)) = catalog
+                .models()
+                .find(|(p, m)| p.id.starts_with("custom-") && m.id == model_id)
+        {
             return Ok((provider.clone(), model.clone()));
         }
         // Some model IDs themselves contain `/` (e.g. `neuralwatt/Qwen/Qwen3.5...`).
@@ -2989,6 +3051,9 @@ fn load_catalog() -> LoadedCatalog {
         catalog = merged;
         warnings.extend(extra_warnings);
     }
+    if let Some(store) = credential_store() {
+        apply_custom_endpoints(&mut catalog, &load_custom_endpoints(&store));
+    }
     reorder_catalog(&mut catalog);
     LoadedCatalog {
         catalog,
@@ -3015,7 +3080,7 @@ fn provider_display_rank(id: &str) -> usize {
         "commandcode" => 4,
         "minimax" => 5,
         "neuralwatt" => 6,
-        "custom" => usize::MAX,
+        id if is_custom_provider(id) => usize::MAX,
         _ => 100,
     }
 }
@@ -3140,7 +3205,7 @@ fn provider_is_connected_with_disabled(
     disabled_env: &HashSet<String>,
     env_get: &dyn Fn(&str) -> Option<String>,
 ) -> bool {
-    if provider.id == "custom" {
+    if is_custom_provider(&provider.id) {
         return provider.resolved_base_url().is_some();
     }
     if matches!(provider.auth, AuthSpec::None) {
@@ -3581,6 +3646,587 @@ fn build_auth_rows(catalog: &Catalog, store: Option<&CredentialStore>) -> Vec<Au
             }
         })
         .collect()
+}
+
+/// The catalog's template for custom endpoints. On its own it stays the
+/// env-only legacy endpoint (`KEEL_CUSTOM_BASE_URL`, `KEEL_CUSTOM_API_KEY`);
+/// each saved endpoint is a clone of it under its own id.
+const CUSTOM_PROVIDER: &str = "custom";
+const CUSTOM_ENDPOINTS_FILE: &str = "custom-endpoints.json";
+/// The single-endpoint file v1 wrote; migrated into the list on load.
+const LEGACY_CUSTOM_ENDPOINT_FILE: &str = "custom-endpoint.json";
+/// Per request; the probe tries at most two URLs.
+const CUSTOM_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Picker group names a custom endpoint may not take, on top of the
+/// catalog's own provider names and ids.
+const RESERVED_CUSTOM_NAMES: [&str; 4] = ["xAI", "Grok", "Custom", "Other"];
+/// Serializes read-modify-write of the endpoints file and its keys.
+static CUSTOM_ENDPOINTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The legacy `custom` template or a saved `custom-<slug>` endpoint.
+fn is_custom_provider(id: &str) -> bool {
+    id == CUSTOM_PROVIDER || id.starts_with("custom-")
+}
+
+/// `localhost:11434/v1/` is not accepted (no scheme); `HTTP://Host:8000/v1/`
+/// becomes `http://host:8000/v1`, and a pasted `/models` or
+/// `/chat/completions` tail is dropped.
+fn normalize_custom_base(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Enter the endpoint's base URL".into());
+    }
+    let bad_scheme = || "The URL must start with http:// or https://".to_string();
+    let (scheme, rest) = input.split_once("://").ok_or_else(bad_scheme)?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(bad_scheme());
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty()
+        || authority.contains(char::is_whitespace)
+        || authority.contains('@')
+        || authority.starts_with(':')
+    {
+        return Err("That doesn't look like a host".into());
+    }
+    let mut path = rest[authority.len()..].trim_end_matches('/');
+    for tail in ["/chat/completions", "/models"] {
+        if let Some(head) = path.strip_suffix(tail) {
+            path = head.trim_end_matches('/');
+            break;
+        }
+    }
+    if path.contains(char::is_whitespace) {
+        return Err("The URL can't contain spaces".into());
+    }
+    Ok(format!(
+        "{scheme}://{}{path}",
+        authority.to_ascii_lowercase()
+    ))
+}
+
+/// `scheme://host[:port]` of a normalized base.
+fn custom_origin(base: &str) -> &str {
+    let after = base.find("://").map_or(0, |i| i + 3);
+    match base[after..].find('/') {
+        Some(slash) => &base[..after + slash],
+        None => base,
+    }
+}
+
+/// Bases to ask `/models` of, in order. OpenAI: as typed, then with `/v1`.
+/// Anthropic: `{base}/v1/models` first, then `{base}/models`; a base that
+/// already ends in `/v1` is asked once.
+fn custom_probe_bases(base: &str, protocol: CustomProtocol) -> Vec<String> {
+    if base.ends_with("/v1") {
+        return vec![base.to_string()];
+    }
+    match protocol {
+        CustomProtocol::OpenAi => vec![base.to_string(), format!("{base}/v1")],
+        CustomProtocol::Anthropic => vec![format!("{base}/v1"), base.to_string()],
+    }
+}
+
+/// The models URL for one candidate base. Anthropic pages 20 at a time by
+/// default, so ask for the most it allows.
+fn custom_models_url(candidate: &str, protocol: CustomProtocol) -> String {
+    match protocol {
+        CustomProtocol::OpenAi => format!("{candidate}/models"),
+        CustomProtocol::Anthropic => format!("{candidate}/models?limit=1000"),
+    }
+}
+
+/// Headers a models request carries: Accept, plus the key the way the
+/// standard sends it (`Authorization: Bearer` for OpenAI; `x-api-key` and
+/// `anthropic-version` for Anthropic).
+fn custom_probe_headers(protocol: CustomProtocol, api_key: Option<&str>) -> Vec<(String, String)> {
+    let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
+    match protocol {
+        CustomProtocol::OpenAi => {
+            if let Some(key) = api_key {
+                headers.push(("Authorization".into(), format!("Bearer {key}")));
+            }
+        }
+        CustomProtocol::Anthropic => {
+            headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            if let Some(key) = api_key {
+                headers.push(("x-api-key".into(), key.to_string()));
+            }
+        }
+    }
+    headers
+}
+
+/// Model ids from a models answer: OpenAI's `{"data":[{"id":..}]}`, plus
+/// `{"models":[..]}` and a bare array, each item an object with `id` (or
+/// `name`) or a string. Order kept, duplicates dropped.
+fn parse_custom_model_ids(body: &str) -> Result<Vec<String>, String> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| "The endpoint didn't answer with JSON".to_string())?;
+    let list = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("models").and_then(Value::as_array))
+        .or_else(|| value.as_array())
+        .ok_or_else(|| "The answer isn't a model list".to_string())?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for item in list {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .or_else(|| item.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if let Some(id) = id
+            && seen.insert(id.to_string())
+        {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Err("The endpoint listed no models".into());
+    }
+    Ok(ids)
+}
+
+fn stored_key(store: &CredentialStore, id: &str) -> Option<String> {
+    store
+        .get(id)
+        .ok()
+        .flatten()
+        .filter(|k| !k.trim().is_empty())
+}
+
+/// The saved endpoint `id`'s key, only for the host it was saved with, so
+/// checking a new host never sends it the old one's key.
+fn saved_custom_key_for(store: &CredentialStore, id: &str, base: &str) -> Option<String> {
+    let saved = load_custom_endpoints(store)
+        .into_iter()
+        .find(|e| e.id == id)?;
+    if custom_origin(&saved.base_url) != custom_origin(base) {
+        return None;
+    }
+    stored_key(store, id)
+}
+
+async fn probe_custom_models_with(
+    base: &str,
+    api_key: Option<&str>,
+    protocol: CustomProtocol,
+) -> Result<ProbedModels, HarnessError> {
+    let http = default_http_client().map_err(failed)?;
+    let mut last = String::from("The endpoint didn't answer");
+    for candidate in custom_probe_bases(base, protocol) {
+        let url = custom_models_url(&candidate, protocol);
+        let mut request = http.get(&url).timeout(CUSTOM_PROBE_TIMEOUT);
+        for (name, value) in custom_probe_headers(protocol, api_key) {
+            request = request.header(name, value);
+        }
+        match request.send().await {
+            Ok(response) => {
+                let code = response.status().as_u16();
+                if matches!(code, 401 | 403) {
+                    return Err(HarnessError::Failed(format!(
+                        "The endpoint rejected the key ({code})"
+                    )));
+                }
+                if !(200..300).contains(&code) {
+                    last = format!("{url} answered {code}");
+                    continue;
+                }
+                let Ok(body) = response.text().await else {
+                    last = "The endpoint's answer couldn't be read".into();
+                    continue;
+                };
+                match parse_custom_model_ids(&body) {
+                    Ok(models) => {
+                        return Ok(ProbedModels {
+                            base_url: candidate,
+                            models,
+                        });
+                    }
+                    Err(why) => last = why,
+                }
+            }
+            Err(err) => {
+                last = if err.is_timeout() {
+                    format!("{candidate} didn't answer in time")
+                } else {
+                    format!("Couldn't reach {}", custom_origin(&candidate))
+                };
+            }
+        }
+    }
+    Err(HarnessError::Failed(last))
+}
+
+/// Trimmed and normalized, models deduplicated; an empty name is no name.
+fn clean_custom_endpoint(endpoint: &CustomEndpoint) -> Result<CustomEndpoint, String> {
+    let base_url = normalize_custom_base(&endpoint.base_url)?;
+    let name = endpoint
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string);
+    let mut seen = HashSet::new();
+    let models = endpoint
+        .models
+        .iter()
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty() && seen.insert(m.to_string()))
+        .map(str::to_string)
+        .collect();
+    Ok(CustomEndpoint {
+        id: endpoint.id.trim().to_string(),
+        base_url,
+        protocol: endpoint.protocol,
+        name,
+        models,
+    })
+}
+
+/// `custom-endpoints.json`: the saved endpoints, in the order they were
+/// added. Never holds a key.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct CustomEndpointsFile {
+    #[serde(default)]
+    endpoints: Vec<CustomEndpoint>,
+}
+
+fn custom_endpoints_lock() -> std::sync::MutexGuard<'static, ()> {
+    CUSTOM_ENDPOINTS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn custom_endpoints_path(store: &CredentialStore) -> PathBuf {
+    store.path().with_file_name(CUSTOM_ENDPOINTS_FILE)
+}
+
+fn legacy_custom_endpoint_path(store: &CredentialStore) -> PathBuf {
+    store.path().with_file_name(LEGACY_CUSTOM_ENDPOINT_FILE)
+}
+
+/// `custom-` then lowercase ASCII letters, digits and single dashes.
+fn valid_custom_id(id: &str) -> bool {
+    id.strip_prefix("custom-").is_some_and(|slug| {
+        !slug.is_empty()
+            && !slug.starts_with('-')
+            && !slug.ends_with('-')
+            && !slug.contains("--")
+            && slug
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    })
+}
+
+/// `LM Studio` → `custom-lm-studio`; a name with no ASCII letters or digits
+/// → `custom-endpoint`; then `-2`, `-3`… until it is not `taken`.
+fn custom_endpoint_id(name: &str, taken: &[&str]) -> String {
+    let mut slug = String::new();
+    for c in name.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_end_matches('-').chars().take(32).collect();
+    let slug = slug.trim_end_matches('-');
+    let base = format!("custom-{}", if slug.is_empty() { "endpoint" } else { slug });
+    if !taken.contains(&base.as_str()) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| !taken.contains(&id.as_str()))
+        .unwrap_or(base)
+}
+
+/// The saved endpoints; an unreadable file reads as none.
+fn load_custom_endpoints(store: &CredentialStore) -> Vec<CustomEndpoint> {
+    let _guard = custom_endpoints_lock();
+    read_custom_endpoints(store).unwrap_or_default()
+}
+
+/// Caller holds [`custom_endpoints_lock`]. A missing list migrates the v1
+/// single-endpoint file, if there is one; a malformed list is an error so a
+/// save never overwrites it.
+fn read_custom_endpoints(store: &CredentialStore) -> std::io::Result<Vec<CustomEndpoint>> {
+    match fs::read_to_string(custom_endpoints_path(store)) {
+        Ok(raw) => parse_custom_endpoints(&raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(migrate_legacy_custom_endpoint(store))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_custom_endpoints(raw: &str) -> std::io::Result<Vec<CustomEndpoint>> {
+    let file: CustomEndpointsFile = serde_json::from_str(raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut seen = HashSet::new();
+    Ok(file
+        .endpoints
+        .into_iter()
+        .filter(|e| {
+            valid_custom_id(&e.id) && !e.base_url.trim().is_empty() && seen.insert(e.id.clone())
+        })
+        .collect())
+}
+
+/// v1 kept one endpoint in `custom-endpoint.json` and its key under
+/// `custom`. It becomes the list's first entry, named as the picker showed
+/// it (its name, else its host), with the key moved to the new id. The key
+/// is copied before the list is written, so a failed write still routes; the
+/// old key and file go only once the list is on disk.
+fn migrate_legacy_custom_endpoint(store: &CredentialStore) -> Vec<CustomEndpoint> {
+    let legacy_path = legacy_custom_endpoint_path(store);
+    let Ok(raw) = fs::read_to_string(&legacy_path) else {
+        return Vec::new();
+    };
+    let Some(old) = serde_json::from_str::<CustomEndpoint>(&raw)
+        .ok()
+        .and_then(|e| clean_custom_endpoint(&e).ok())
+    else {
+        return Vec::new();
+    };
+    let name = old.label();
+    let id = custom_endpoint_id(&name, &[]);
+    let endpoint = CustomEndpoint {
+        id: id.clone(),
+        name: Some(name),
+        ..old
+    };
+    let endpoints = vec![endpoint];
+    if stored_key(store, &id).is_none()
+        && let Some(key) = stored_key(store, CUSTOM_PROVIDER)
+        && store.set(&id, &key).is_err()
+    {
+        return endpoints;
+    }
+    if write_custom_endpoints(store, &endpoints).is_err() {
+        return endpoints;
+    }
+    let _ = store.remove(CUSTOM_PROVIDER);
+    let _ = fs::remove_file(&legacy_path);
+    endpoints
+}
+
+/// 0600, written to a temp file and renamed into place.
+fn write_custom_endpoints(
+    store: &CredentialStore,
+    endpoints: &[CustomEndpoint],
+) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = custom_endpoints_path(store);
+    let file = CustomEndpointsFile {
+        endpoints: endpoints.to_vec(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&file)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    bytes.push(b'\n');
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{CUSTOM_ENDPOINTS_FILE}.tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        use std::io::Write as _;
+        let mut f = opts.open(&tmp)?;
+        if let Err(err) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Non-empty, at most 40 characters, not a built-in provider's name or id
+/// (its models would merge into that group in the picker), and unique among
+/// `others`, ignoring case.
+fn validate_custom_name(
+    name: &str,
+    catalog: &Catalog,
+    others: &[CustomEndpoint],
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the endpoint a name".to_string());
+    }
+    if name.chars().count() > 40 {
+        return Err("Keep the name to 40 characters".to_string());
+    }
+    let lower = name.to_lowercase();
+    let built_in = catalog
+        .providers
+        .iter()
+        .filter(|p| !is_custom_provider(&p.id))
+        .flat_map(|p| [p.id.as_str(), p.name.as_str()])
+        .chain(SETTINGS_PROVIDERS.iter().map(|(_, n, _, _)| *n))
+        .chain(RESERVED_CUSTOM_NAMES)
+        .any(|reserved| reserved.to_lowercase() == lower);
+    if built_in {
+        return Err(format!("{name} is a built-in provider; pick another name"));
+    }
+    if others.iter().any(|e| e.label().to_lowercase() == lower) {
+        return Err(format!("An endpoint named {name} already exists"));
+    }
+    Ok(name.to_string())
+}
+
+/// Create (`id` `None`) or update `id`. A new key replaces the stored one;
+/// none keeps it, unless the base URL moved to another host, which drops it
+/// so the old host's key is never sent to the new one.
+fn upsert_custom_endpoint(
+    store: &CredentialStore,
+    catalog: &Catalog,
+    id: Option<&str>,
+    endpoint: &CustomEndpoint,
+    api_key: Option<&str>,
+) -> Result<CustomEndpoint, HarnessError> {
+    let cleaned = clean_custom_endpoint(endpoint).map_err(HarnessError::Failed)?;
+    let _guard = custom_endpoints_lock();
+    let mut endpoints = read_custom_endpoints(store).map_err(failed)?;
+    let index = match id.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(id) => Some(
+            endpoints
+                .iter()
+                .position(|e| e.id == id)
+                .ok_or_else(|| HarnessError::Failed(format!("no custom endpoint `{id}`")))?,
+        ),
+        None => None,
+    };
+    let others: Vec<CustomEndpoint> = endpoints
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != index)
+        .map(|(_, e)| e.clone())
+        .collect();
+    let name = validate_custom_name(cleaned.name.as_deref().unwrap_or(""), catalog, &others)
+        .map_err(HarnessError::Failed)?;
+    let id = match index {
+        Some(i) => endpoints[i].id.clone(),
+        None => {
+            let taken: Vec<&str> = endpoints.iter().map(|e| e.id.as_str()).collect();
+            custom_endpoint_id(&name, &taken)
+        }
+    };
+    let moved_host = index
+        .is_some_and(|i| custom_origin(&endpoints[i].base_url) != custom_origin(&cleaned.base_url));
+    let saved = CustomEndpoint {
+        id: id.clone(),
+        name: Some(name),
+        ..cleaned
+    };
+    match api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => store.set(&id, key).map_err(failed)?,
+        None if moved_host => {
+            store.remove(&id).map_err(failed)?;
+        }
+        None => {}
+    }
+    match index {
+        Some(i) => endpoints[i] = saved.clone(),
+        None => endpoints.push(saved.clone()),
+    }
+    write_custom_endpoints(store, &endpoints).map_err(failed)?;
+    Ok(saved)
+}
+
+/// Drop the endpoint `id` from the list, then its key.
+fn delete_custom_endpoint(store: &CredentialStore, id: &str) -> Result<(), HarnessError> {
+    let _guard = custom_endpoints_lock();
+    let mut endpoints = read_custom_endpoints(store).map_err(failed)?;
+    let before = endpoints.len();
+    endpoints.retain(|e| e.id != id);
+    if endpoints.len() == before {
+        return Err(HarnessError::Failed(format!("no custom endpoint `{id}`")));
+    }
+    write_custom_endpoints(store, &endpoints).map_err(failed)?;
+    store.remove(id).map_err(failed)?;
+    Ok(())
+}
+
+/// One catalog provider per saved endpoint, cloned from the `custom`
+/// template (which stays as the env-only legacy endpoint).
+fn apply_custom_endpoints(catalog: &mut Catalog, endpoints: &[CustomEndpoint]) {
+    let Some(template) = catalog.provider(CUSTOM_PROVIDER).cloned() else {
+        return;
+    };
+    for endpoint in endpoints {
+        if catalog.provider(&endpoint.id).is_none() {
+            catalog
+                .providers
+                .push(custom_endpoint_provider(&template, endpoint));
+        }
+    }
+}
+
+/// The endpoint as a provider: its id (the credential store key), its name,
+/// its base URL with no env override, its wire protocol and the key header
+/// that goes with it, and its listed models in place of the placeholder
+/// `default` (each keeps the placeholder's capabilities). OpenAI sends an
+/// optional bearer; Anthropic sends `x-api-key` (the route adds
+/// `anthropic-version`).
+fn custom_endpoint_provider(template: &Provider, endpoint: &CustomEndpoint) -> Provider {
+    let (auth, protocol) = match endpoint.protocol {
+        CustomProtocol::OpenAi => (
+            AuthSpec::OptionalBearer { env: Vec::new() },
+            ProtocolId::OpenAiChat,
+        ),
+        CustomProtocol::Anthropic => (
+            AuthSpec::Header {
+                name: "x-api-key".to_string(),
+                env: Vec::new(),
+            },
+            ProtocolId::AnthropicMessages,
+        ),
+    };
+    let mut models = template.models.clone();
+    if let Some(placeholder) = template.models.first()
+        && !endpoint.models.is_empty()
+    {
+        models = endpoint
+            .models
+            .iter()
+            .map(|id| ModelSpec {
+                id: id.clone(),
+                name: id.clone(),
+                ..placeholder.clone()
+            })
+            .collect();
+    }
+    for model in &mut models {
+        model.protocol = protocol;
+    }
+    Provider {
+        id: endpoint.id.clone(),
+        name: endpoint.label(),
+        base_url: endpoint.base_url.clone(),
+        base_url_env: None,
+        auth,
+        notes: None,
+        models,
+    }
 }
 
 fn apply_grok_oauth_env(config: &mut OAuthProviderConfig) -> Result<(), HarnessError> {
@@ -6348,6 +6994,620 @@ mod tests {
         let text = fetch_memory_prompt(dir.path(), dir.path()).await;
         assert_eq!(text, "Keel notes");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn custom_base_url_normalizes_scheme_host_and_tails() {
+        assert_eq!(
+            normalize_custom_base("  HTTP://LocalHost:11434/v1/ ").unwrap(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            normalize_custom_base("https://api.example.com/v1/models").unwrap(),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(
+            normalize_custom_base("https://api.example.com/openai/v1/chat/completions?x=1")
+                .unwrap(),
+            "https://api.example.com/openai/v1"
+        );
+        assert_eq!(
+            normalize_custom_base("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        for bad in [
+            "",
+            "localhost:11434",
+            "ftp://host",
+            "https://",
+            "https://user:pw@host/v1",
+            "https://ho st/v1",
+        ] {
+            assert!(
+                normalize_custom_base(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_probe_tries_v1_only_when_missing() {
+        let openai = CustomProtocol::OpenAi;
+        assert_eq!(
+            custom_probe_bases("http://localhost:1234", openai),
+            vec![
+                "http://localhost:1234".to_string(),
+                "http://localhost:1234/v1".to_string()
+            ]
+        );
+        assert_eq!(
+            custom_probe_bases("http://localhost:1234/v1", openai),
+            vec!["http://localhost:1234/v1".to_string()]
+        );
+        assert_eq!(
+            custom_origin("https://api.example.com/openai/v1"),
+            "https://api.example.com"
+        );
+        assert_eq!(custom_origin("http://h:1"), "http://h:1");
+    }
+
+    #[test]
+    fn anthropic_probe_asks_v1_models_with_x_api_key() {
+        let anthropic = CustomProtocol::Anthropic;
+        assert_eq!(
+            custom_probe_bases("https://gw.example.com", anthropic),
+            vec![
+                "https://gw.example.com/v1".to_string(),
+                "https://gw.example.com".to_string()
+            ]
+        );
+        assert_eq!(
+            custom_probe_bases("https://api.anthropic.com/v1", anthropic),
+            vec!["https://api.anthropic.com/v1".to_string()]
+        );
+        assert_eq!(
+            custom_models_url("https://api.anthropic.com/v1", anthropic),
+            "https://api.anthropic.com/v1/models?limit=1000"
+        );
+        assert_eq!(
+            custom_models_url("http://localhost:1234/v1", CustomProtocol::OpenAi),
+            "http://localhost:1234/v1/models"
+        );
+
+        let header = |headers: &[(String, String)], name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let a = custom_probe_headers(anthropic, Some("sk-ant-test"));
+        assert_eq!(header(&a, "x-api-key").as_deref(), Some("sk-ant-test"));
+        assert_eq!(
+            header(&a, "anthropic-version").as_deref(),
+            Some("2023-06-01")
+        );
+        assert!(header(&a, "authorization").is_none());
+        let a = custom_probe_headers(anthropic, None);
+        assert!(header(&a, "x-api-key").is_none());
+        assert_eq!(
+            header(&a, "anthropic-version").as_deref(),
+            Some("2023-06-01")
+        );
+
+        let o = custom_probe_headers(CustomProtocol::OpenAi, Some("sk-test"));
+        assert_eq!(
+            header(&o, "authorization").as_deref(),
+            Some("Bearer sk-test")
+        );
+        assert!(header(&o, "x-api-key").is_none());
+        assert!(header(&o, "anthropic-version").is_none());
+
+        // Anthropic's list shape is OpenAI's `data[].id`, plus display names
+        // and paging fields that are ignored.
+        let body = r#"{"data":[
+            {"type":"model","id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5"},
+            {"type":"model","id":"claude-haiku-4-5","display_name":"Claude Haiku 4.5"}
+        ],"has_more":false,"first_id":"claude-sonnet-4-5","last_id":"claude-haiku-4-5"}"#;
+        assert_eq!(
+            parse_custom_model_ids(body).unwrap(),
+            vec![
+                "claude-sonnet-4-5".to_string(),
+                "claude-haiku-4-5".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_protocol_parses_defaults_and_old_files_stay_openai() {
+        assert_eq!(CustomProtocol::parse(None), Ok(CustomProtocol::OpenAi));
+        assert_eq!(CustomProtocol::parse(Some(" ")), Ok(CustomProtocol::OpenAi));
+        assert_eq!(
+            CustomProtocol::parse(Some("openai")),
+            Ok(CustomProtocol::OpenAi)
+        );
+        assert_eq!(
+            CustomProtocol::parse(Some("anthropic")),
+            Ok(CustomProtocol::Anthropic)
+        );
+        assert!(CustomProtocol::parse(Some("gemini")).is_err());
+        assert_eq!(CustomProtocol::Anthropic.as_str(), "anthropic");
+
+        // A v1 custom-endpoint.json written before `protocol` existed.
+        let old = r#"{"base_url":"http://localhost:1234/v1","name":"LM Studio","models":["qwen"]}"#;
+        let loaded: CustomEndpoint = serde_json::from_str(old).unwrap();
+        assert_eq!(loaded.protocol, CustomProtocol::OpenAi);
+        let again = serde_json::to_string(&loaded).unwrap();
+        assert!(again.contains(r#""protocol":"openai""#));
+    }
+
+    #[test]
+    fn custom_endpoint_label_is_name_then_host_then_custom() {
+        let endpoint = |base: &str, name: Option<&str>| CustomEndpoint {
+            base_url: base.into(),
+            name: name.map(String::from),
+            ..Default::default()
+        };
+        assert_eq!(
+            endpoint("http://localhost:1234/v1", Some(" LM Studio ")).label(),
+            "LM Studio"
+        );
+        assert_eq!(
+            endpoint("http://localhost:1234/v1", None).label(),
+            "localhost"
+        );
+        assert_eq!(
+            endpoint("https://api.example.com/openai/v1", Some("  ")).label(),
+            "api.example.com"
+        );
+        assert_eq!(endpoint("", None).label(), "Custom");
+        assert_eq!(endpoint("not a url", None).label(), "Custom");
+    }
+
+    #[test]
+    fn custom_probe_reads_openai_model_lists() {
+        let body = r#"{"object":"list","data":[
+            {"id":"llama-3.1-8b","object":"model"},
+            {"id":"qwen2.5-coder"},
+            {"id":"llama-3.1-8b"},
+            {"id":"  "}
+        ]}"#;
+        assert_eq!(
+            parse_custom_model_ids(body).unwrap(),
+            vec!["llama-3.1-8b".to_string(), "qwen2.5-coder".to_string()]
+        );
+        assert_eq!(
+            parse_custom_model_ids(r#"{"models":[{"name":"mistral"}]}"#).unwrap(),
+            vec!["mistral".to_string()]
+        );
+        assert_eq!(
+            parse_custom_model_ids(r#"["a","b"]"#).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(parse_custom_model_ids(r#"{"data":[]}"#).is_err());
+        assert!(parse_custom_model_ids("<html>not json</html>").is_err());
+        assert!(parse_custom_model_ids(r#"{"error":"nope"}"#).is_err());
+    }
+
+    fn saved_endpoint(
+        name: &str,
+        base: &str,
+        protocol: CustomProtocol,
+        models: &[&str],
+    ) -> CustomEndpoint {
+        CustomEndpoint {
+            name: Some(name.into()),
+            base_url: base.into(),
+            protocol,
+            models: models.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_endpoint_ids_are_unique_slugs_of_the_name() {
+        assert_eq!(custom_endpoint_id("  LM Studio ", &[]), "custom-lm-studio");
+        assert_eq!(
+            custom_endpoint_id("Ollama (box) v2!", &[]),
+            "custom-ollama-box-v2"
+        );
+        assert_eq!(custom_endpoint_id("日本", &[]), "custom-endpoint");
+        assert_eq!(
+            custom_endpoint_id("LM Studio", &["custom-lm-studio"]),
+            "custom-lm-studio-2"
+        );
+        assert_eq!(
+            custom_endpoint_id("LM Studio", &["custom-lm-studio", "custom-lm-studio-2"]),
+            "custom-lm-studio-3"
+        );
+        assert!(custom_endpoint_id(&"x".repeat(80), &[]).len() <= "custom-".len() + 32);
+        assert!(valid_custom_id("custom-lm-studio-2"));
+        for bad in [
+            "custom",
+            "custom-",
+            "custom--x",
+            "custom-X",
+            "openai",
+            "custom-a/b",
+        ] {
+            assert!(!valid_custom_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_single_v1_endpoint_migrates_into_the_list_with_its_key() {
+        let dir = TmpDir::new("custom-migrate");
+        let store = CredentialStore::at(dir.path().join("credentials.json"));
+        assert!(load_custom_endpoints(&store).is_empty());
+
+        // What v1 wrote: one endpoint, no id, its key under `custom`.
+        fs::write(
+            legacy_custom_endpoint_path(&store),
+            r#"{"base_url":"http://localhost:1234/v1","name":"LM Studio","models":["qwen"]}"#,
+        )
+        .unwrap();
+        store.set("custom", "sk-local").unwrap();
+
+        let endpoints = load_custom_endpoints(&store);
+        assert_eq!(endpoints.len(), 1);
+        let ep = &endpoints[0];
+        assert_eq!(ep.id, "custom-lm-studio");
+        assert_eq!(ep.name.as_deref(), Some("LM Studio"));
+        assert_eq!(ep.protocol, CustomProtocol::OpenAi);
+        assert_eq!(ep.models, vec!["qwen".to_string()]);
+        assert_eq!(
+            stored_key(&store, "custom-lm-studio").as_deref(),
+            Some("sk-local")
+        );
+        assert!(stored_key(&store, "custom").is_none());
+        assert!(!legacy_custom_endpoint_path(&store).exists());
+        let raw = fs::read_to_string(custom_endpoints_path(&store)).unwrap();
+        assert!(!raw.contains("sk-local"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(custom_endpoints_path(&store))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Loading again reads the list; nothing migrates twice.
+        assert_eq!(load_custom_endpoints(&store), endpoints);
+
+        // A v1 file with no name is named for its host.
+        let dir = TmpDir::new("custom-migrate-host");
+        let store = CredentialStore::at(dir.path().join("credentials.json"));
+        fs::write(
+            legacy_custom_endpoint_path(&store),
+            r#"{"base_url":"https://gw.example.com/v1","protocol":"anthropic"}"#,
+        )
+        .unwrap();
+        let endpoints = load_custom_endpoints(&store);
+        assert_eq!(endpoints[0].id, "custom-gw-example-com");
+        assert_eq!(endpoints[0].name.as_deref(), Some("gw.example.com"));
+        assert_eq!(endpoints[0].protocol, CustomProtocol::Anthropic);
+    }
+
+    #[test]
+    fn custom_endpoints_route_with_their_own_keys_and_protocols() {
+        let dir = TmpDir::new("custom-multi");
+        let store = CredentialStore::at(dir.path().join("credentials.json"));
+        let catalog = Catalog::builtin().clone();
+        let lm = upsert_custom_endpoint(
+            &store,
+            &catalog,
+            None,
+            &saved_endpoint(
+                " LM Studio ",
+                "HTTP://LocalHost:1234/v1/",
+                CustomProtocol::OpenAi,
+                &["qwen", " qwen ", "llama", ""],
+            ),
+            None,
+        )
+        .unwrap();
+        let gw = upsert_custom_endpoint(
+            &store,
+            &catalog,
+            None,
+            &saved_endpoint(
+                "Team gateway",
+                "https://gw.example.com/v1",
+                CustomProtocol::Anthropic,
+                &["claude-sonnet-4-5"],
+            ),
+            Some("sk-ant-team"),
+        )
+        .unwrap();
+        assert_eq!(lm.id, "custom-lm-studio");
+        assert_eq!(lm.name.as_deref(), Some("LM Studio"));
+        assert_eq!(lm.base_url, "http://localhost:1234/v1");
+        assert_eq!(lm.models, vec!["qwen".to_string(), "llama".to_string()]);
+        assert_eq!(gw.id, "custom-team-gateway");
+
+        let endpoints = load_custom_endpoints(&store);
+        assert_eq!(endpoints, vec![lm.clone(), gw.clone()]);
+        let mut catalog = catalog;
+        apply_custom_endpoints(&mut catalog, &endpoints);
+        // The env-only template stays as it was.
+        assert!(catalog.provider("custom").unwrap().base_url.is_empty());
+
+        let (provider, model) = catalog.find("custom-lm-studio", "qwen").unwrap();
+        assert_eq!(provider.name, "LM Studio");
+        assert_eq!(provider.base_url_env, None);
+        assert_eq!(model.protocol, ProtocolId::OpenAiChat);
+        let route = build_route(provider, model).unwrap();
+        assert_eq!(route.endpoint, "http://localhost:1234/v1/chat/completions");
+        let resolver = KeelSecretResolver::new(store.clone());
+        let resolved = route.auth.apply(&resolver).unwrap();
+        assert!(!resolved.headers.iter().any(|(k, _)| k == "authorization"));
+
+        let (provider, model) = catalog
+            .find("custom-team-gateway", "claude-sonnet-4-5")
+            .unwrap();
+        assert_eq!(model.protocol, ProtocolId::AnthropicMessages);
+        let route = build_route(provider, model).unwrap();
+        assert_eq!(route.endpoint, "https://gw.example.com/v1/messages");
+        let resolved = route.auth.apply(&resolver).unwrap();
+        assert!(
+            resolved
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-api-key" && v == "sk-ant-team")
+        );
+
+        // A key for the first endpoint goes to it alone.
+        store.set("custom-lm-studio", "sk-lm").unwrap();
+        let resolver = KeelSecretResolver::new(store.clone());
+        let (provider, model) = catalog.find("custom-lm-studio", "qwen").unwrap();
+        let resolved = build_route(provider, model)
+            .unwrap()
+            .auth
+            .apply(&resolver)
+            .unwrap();
+        assert!(
+            resolved
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "Bearer sk-lm")
+        );
+
+        // Both list (no key needed), each under its own id, no placeholder.
+        let models = list_models_for_with(&catalog, Some(&store), &|_| None);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.0.as_str()).collect();
+        for id in [
+            "custom-lm-studio/qwen",
+            "custom-lm-studio/llama",
+            "custom-team-gateway/claude-sonnet-4-5",
+        ] {
+            assert!(ids.contains(&id), "{id} missing from {ids:?}");
+        }
+        assert!(!ids.iter().any(|id| id.ends_with("/default")));
+
+        // A chat's v1 pick, `custom/<model>`, finds the migrated endpoint.
+        let (provider, _) =
+            resolve_model(&catalog, &resolver, Some(&store), "custom/qwen").unwrap();
+        assert_eq!(provider.id, "custom-lm-studio");
+
+        // The picker label for each comes from its own endpoint.
+        assert_eq!(
+            crate::custom_model_label("custom-lm-studio/qwen", &endpoints).as_deref(),
+            Some("LM Studio")
+        );
+        assert_eq!(
+            crate::custom_model_label("custom-team-gateway/claude-sonnet-4-5", &endpoints)
+                .as_deref(),
+            Some("Team gateway")
+        );
+        assert_eq!(
+            crate::custom_model_label("openai/gpt-5.5", &endpoints),
+            None
+        );
+        assert_eq!(
+            crate::custom_model_label("custom/default", &endpoints),
+            None
+        );
+    }
+
+    #[test]
+    fn custom_endpoint_names_are_unique_and_not_built_in() {
+        let dir = TmpDir::new("custom-names");
+        let store = CredentialStore::at(dir.path().join("credentials.json"));
+        let catalog = Catalog::builtin().clone();
+        let save = |name: &str| {
+            upsert_custom_endpoint(
+                &store,
+                &catalog,
+                None,
+                &saved_endpoint(
+                    name,
+                    "http://localhost:1234/v1",
+                    CustomProtocol::OpenAi,
+                    &["m"],
+                ),
+                None,
+            )
+        };
+        let first = save("LM Studio").unwrap();
+        for bad in [
+            "",
+            "   ",
+            "lm studio",
+            "OpenAI",
+            "anthropic",
+            "xAI",
+            "OpenCode",
+            "Custom",
+        ] {
+            assert!(save(bad).is_err(), "{bad:?} should be rejected");
+        }
+        assert!(save(&"n".repeat(41)).is_err());
+        assert!(save("Ollama").is_ok());
+        assert_eq!(load_custom_endpoints(&store).len(), 2);
+
+        // Renaming keeps the id; the old name is free again; a clash is not.
+        let renamed = upsert_custom_endpoint(
+            &store,
+            &catalog,
+            Some(&first.id),
+            &saved_endpoint(
+                "Studio",
+                "http://localhost:1234/v1",
+                CustomProtocol::OpenAi,
+                &["m"],
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(renamed.id, "custom-lm-studio");
+        assert!(
+            upsert_custom_endpoint(
+                &store,
+                &catalog,
+                Some(&first.id),
+                &saved_endpoint(
+                    "ollama",
+                    "http://localhost:1234/v1",
+                    CustomProtocol::OpenAi,
+                    &["m"]
+                ),
+                None,
+            )
+            .is_err()
+        );
+        // Saving under its own current name is fine.
+        assert!(
+            upsert_custom_endpoint(
+                &store,
+                &catalog,
+                Some(&first.id),
+                &saved_endpoint(
+                    "Studio",
+                    "http://localhost:1234/v1",
+                    CustomProtocol::OpenAi,
+                    &["m"]
+                ),
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            upsert_custom_endpoint(
+                &store,
+                &catalog,
+                Some("custom-nope"),
+                &saved_endpoint(
+                    "Nope",
+                    "http://localhost:1234/v1",
+                    CustomProtocol::OpenAi,
+                    &["m"]
+                ),
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn custom_endpoint_keys_follow_their_host_and_go_with_the_endpoint() {
+        let dir = TmpDir::new("custom-remove");
+        let store = CredentialStore::at(dir.path().join("credentials.json"));
+        let catalog = Catalog::builtin().clone();
+        let a = upsert_custom_endpoint(
+            &store,
+            &catalog,
+            None,
+            &saved_endpoint(
+                "A",
+                "https://a.example.com/v1",
+                CustomProtocol::OpenAi,
+                &["m"],
+            ),
+            Some("sk-a"),
+        )
+        .unwrap();
+        let b = upsert_custom_endpoint(
+            &store,
+            &catalog,
+            None,
+            &saved_endpoint(
+                "B",
+                "https://b.example.com/v1",
+                CustomProtocol::OpenAi,
+                &["m"],
+            ),
+            Some("sk-b"),
+        )
+        .unwrap();
+
+        // The saved key is reused for its own host only.
+        assert_eq!(
+            saved_custom_key_for(&store, &a.id, "https://a.example.com/openai/v1").as_deref(),
+            Some("sk-a")
+        );
+        assert!(saved_custom_key_for(&store, &a.id, "https://evil.example.com/v1").is_none());
+        assert!(saved_custom_key_for(&store, "custom-nope", "https://a.example.com/v1").is_none());
+
+        // Same host, no new key: kept. Another host, no new key: dropped.
+        upsert_custom_endpoint(
+            &store,
+            &catalog,
+            Some(&a.id),
+            &saved_endpoint(
+                "A",
+                "https://a.example.com/v2",
+                CustomProtocol::OpenAi,
+                &["m"],
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(stored_key(&store, &a.id).as_deref(), Some("sk-a"));
+        upsert_custom_endpoint(
+            &store,
+            &catalog,
+            Some(&a.id),
+            &saved_endpoint(
+                "A",
+                "https://elsewhere.example.com/v1",
+                CustomProtocol::OpenAi,
+                &["m"],
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(stored_key(&store, &a.id).is_none());
+
+        delete_custom_endpoint(&store, &b.id).unwrap();
+        assert!(stored_key(&store, &b.id).is_none());
+        let left: Vec<String> = load_custom_endpoints(&store)
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(left, vec![a.id.clone()]);
+        assert!(delete_custom_endpoint(&store, &b.id).is_err());
+    }
+
+    #[test]
+    fn a_malformed_endpoints_file_is_never_overwritten() {
+        let dir = TmpDir::new("custom-bad");
+        let store = CredentialStore::at(dir.path().join("credentials.json"));
+        fs::write(custom_endpoints_path(&store), "{ not json").unwrap();
+        assert!(load_custom_endpoints(&store).is_empty());
+        assert!(
+            upsert_custom_endpoint(
+                &store,
+                &Catalog::builtin().clone(),
+                None,
+                &saved_endpoint("A", "http://localhost:1/v1", CustomProtocol::OpenAi, &["m"]),
+                None,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(custom_endpoints_path(&store)).unwrap(),
+            "{ not json"
+        );
     }
 
     #[test]

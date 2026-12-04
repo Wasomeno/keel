@@ -171,6 +171,164 @@ pub(super) struct ApiKeyEditState {
     pub seq: u64,
 }
 
+/// Settings → Accounts: the "Custom endpoints" section.
+#[derive(Clone, Debug, Default)]
+pub(in crate::view) struct CustomEndpointUi {
+    /// What the engine has saved (`custom_endpoints`), never a key.
+    pub saved: Vec<SavedEndpoint>,
+    /// The one open form; `seq` names its entrance, `closing` its exit.
+    pub form: Option<CustomFormTarget>,
+    pub seq: u64,
+    pub closing: Option<(CustomFormTarget, u64)>,
+    /// A removed endpoint's row, kept for its FAST exit.
+    pub leaving: Option<String>,
+    /// The endpoint that just saved and the generation of its entrance.
+    pub landed: Option<(String, u64)>,
+    pub check: CustomCheck,
+    /// Names the model list's fade-in; bumped by each finished check.
+    pub check_seq: u64,
+    /// The URL and key text the current `check` answered for.
+    pub checked_input: Option<(String, String)>,
+    pub saving: bool,
+    pub save_error: Option<String>,
+    pub revealed: bool,
+    /// Which standard the form is set to.
+    pub protocol: CustomProtocolUi,
+}
+
+/// What the custom endpoint form is for: a new endpoint (under the Add
+/// button) or a saved one (inline under its row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::view) enum CustomFormTarget {
+    New,
+    Edit(String),
+}
+
+impl CustomFormTarget {
+    pub(crate) fn id(&self) -> Option<&str> {
+        match self {
+            Self::New => None,
+            Self::Edit(id) => Some(id.as_str()),
+        }
+    }
+}
+
+/// The wire standard a custom endpoint speaks, as the engine names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::view) enum CustomProtocolUi {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
+impl CustomProtocolUi {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    /// Anything but `anthropic` (including a missing field) is OpenAI.
+    pub(crate) fn parse(text: Option<&str>) -> Self {
+        match text {
+            Some("anthropic") => Self::Anthropic,
+            _ => Self::OpenAi,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(in crate::view) enum CustomCheck {
+    #[default]
+    Idle,
+    Checking,
+    Ok {
+        base_url: String,
+        models: Vec<String>,
+    },
+    Error(String),
+}
+
+/// One saved custom endpoint as `custom_endpoints` lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::view) struct SavedEndpoint {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub protocol: CustomProtocolUi,
+    pub models: Vec<String>,
+    pub has_key: bool,
+}
+
+impl SavedEndpoint {
+    /// Needs an id and a base URL; a missing name reads as the host.
+    pub(crate) fn parse(v: &serde_json::Value) -> Option<Self> {
+        let id = v["id"].as_str()?.trim().to_string();
+        let base_url = v["base_url"].as_str()?.trim().to_string();
+        if id.is_empty() || base_url.is_empty() {
+            return None;
+        }
+        let name = v["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map_or_else(|| authority(&base_url).to_string(), str::to_string);
+        Some(Self {
+            id,
+            name,
+            protocol: CustomProtocolUi::parse(v["protocol"].as_str()),
+            models: v["models"]
+                .as_array()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|id| id.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            has_key: v["has_key"].as_bool().unwrap_or(false),
+            base_url,
+        })
+    }
+
+    /// `{ "endpoints": [...] }`, skipping entries that don't parse.
+    pub(crate) fn parse_list(v: &serde_json::Value) -> Vec<Self> {
+        v["endpoints"]
+            .as_array()
+            .map(|items| items.iter().filter_map(Self::parse).collect())
+            .unwrap_or_default()
+    }
+
+    /// `localhost:1234 · OpenAI · 3 models`.
+    pub(crate) fn subline(&self) -> String {
+        let mut parts = vec![
+            authority(&self.base_url).to_string(),
+            self.protocol.label().to_string(),
+        ];
+        match self.models.len() {
+            0 => {}
+            1 => parts.push("1 model".to_string()),
+            n => parts.push(format!("{n} models")),
+        }
+        parts.join(" · ")
+    }
+}
+
+/// `https://api.example.com:8443/v1` → `api.example.com:8443`.
+fn authority(base_url: &str) -> &str {
+    let rest = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
 impl Account {
     pub(crate) fn credential(&self) -> String {
         match self.detail.as_str() {

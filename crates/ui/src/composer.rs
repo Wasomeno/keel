@@ -252,6 +252,9 @@ pub struct ModelOption {
     pub reasoning_levels: Vec<String>,
     /// Context size in tokens, when the harness reports it.
     pub context_window: Option<u64>,
+    /// The group label the harness gives this model (the user's own endpoint
+    /// by its name); `None`: read it from the id, as for every built-in.
+    pub provider: Option<String>,
 }
 
 /// Parsed `list_models` result.
@@ -291,6 +294,12 @@ impl ModelList {
                                 .iter()
                                 .find_map(|k| m.get(*k)?.as_u64())
                                 .filter(|w| *w > 0),
+                            provider: m
+                                .get("provider")
+                                .and_then(|p| p.as_str())
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .map(String::from),
                             id,
                         })
                     })

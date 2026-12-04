@@ -391,6 +391,22 @@ pub fn provider(id: &str, name: &str) -> String {
         .to_string()
 }
 
+/// The provider a listed model sits under: the label its harness gave it
+/// (a custom endpoint's own name), else [`provider`] from its id.
+pub fn provider_of(m: &ModelOption) -> String {
+    m.provider
+        .clone()
+        .unwrap_or_else(|| provider(&m.id, &m.name))
+}
+
+/// [`display_provider`] for a listed model, honouring its harness label.
+pub fn display_provider_of(m: &ModelOption) -> Option<String> {
+    match &m.provider {
+        Some(label) => Some(label.clone()),
+        None => display_provider(&m.id, &m.name),
+    }
+}
+
 /// The account provider label for `id`/`name`, or `None` when unknown (`Other`)
 /// or when no model is selected.
 pub fn display_provider(id: &str, name: &str) -> Option<String> {
@@ -602,7 +618,7 @@ fn provider_order(of: &[String]) -> Vec<String> {
 
 /// The list as provider sections.
 pub fn sections(models: &[ModelOption]) -> Vec<Section> {
-    let of: Vec<String> = models.iter().map(|m| provider(&m.id, &m.name)).collect();
+    let of: Vec<String> = models.iter().map(provider_of).collect();
     provider_order(&of)
         .into_iter()
         .map(|p| {
@@ -653,7 +669,7 @@ pub fn open_providers(
 pub fn search_by_provider(models: &[ModelOption], query: &str) -> Vec<(String, Vec<usize>)> {
     let mut out: Vec<(String, Vec<usize>)> = Vec::new();
     for i in search(models, query) {
-        let p = provider(&models[i].id, &models[i].name);
+        let p = provider_of(&models[i]);
         match out.iter_mut().find(|(q, _)| *q == p) {
             Some((_, hits)) => hits.push(i),
             None => out.push((p, vec![i])),
@@ -733,7 +749,57 @@ mod tests {
             name: name.into(),
             reasoning_levels: Vec::new(),
             context_window: None,
+            provider: None,
         }
+    }
+
+    #[test]
+    fn a_custom_endpoint_is_listed_under_its_own_name_not_custom() {
+        let custom = |id: &str, label: Option<&str>| ModelOption {
+            provider: label.map(String::from),
+            ..m(id, id)
+        };
+        let models = vec![
+            m("openai/gpt-5.5", "GPT-5.5"),
+            custom("custom-lm-studio/qwen2.5-coder", Some("LM Studio")),
+            custom("custom-lm-studio/llama-3.1", Some("LM Studio")),
+        ];
+        let sections = sections(&models);
+        let names: Vec<&str> = sections.iter().map(|s| s.provider.as_str()).collect();
+        assert!(names.contains(&"LM Studio"));
+        assert!(!names.contains(&"Custom"));
+        let lm = sections.iter().find(|s| s.provider == "LM Studio").unwrap();
+        assert!(lm.contains(1) && lm.contains(2) && !lm.contains(0));
+        assert_eq!(
+            display_provider_of(&models[1]).as_deref(),
+            Some("LM Studio")
+        );
+        assert_eq!(display_provider_of(&models[0]).as_deref(), Some("OpenAI"));
+        let hits = search_by_provider(&models, "qwen");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "LM Studio");
+
+        // Two endpoints, two groups, each under its own name.
+        let two = vec![
+            custom("custom-lm-studio/qwen", Some("LM Studio")),
+            custom("custom-team/claude-sonnet-4-5", Some("Team gateway")),
+            custom("custom-lm-studio/llama", Some("LM Studio")),
+        ];
+        let groups = super::sections(&two);
+        let lm = groups.iter().find(|s| s.provider == "LM Studio").unwrap();
+        let team = groups
+            .iter()
+            .find(|s| s.provider == "Team gateway")
+            .unwrap();
+        assert!(lm.contains(0) && lm.contains(2) && !lm.contains(1));
+        assert!(team.contains(1) && !team.contains(0));
+        assert!(!groups.iter().any(|s| s.provider.starts_with("Custom")));
+
+        // No label from the harness: the id's prefix, as before.
+        assert_eq!(
+            provider_of(&custom("custom/default", None)),
+            "Custom".to_string()
+        );
     }
 
     #[test]
