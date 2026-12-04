@@ -1,16 +1,20 @@
 #!/bin/sh
-# Install the latest Keel release on macOS without browser quarantine prompts.
+# Install the newest Keel release (betas included) on macOS without browser quarantine prompts.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/Wasomeno/keel/main/install.sh | sh
 #
 # Environment overrides:
 #   KEEL_INSTALL_DIR   Destination folder (default: /Applications)
-#   KEEL_MANIFEST_URL  Custom latest.json URL (for testing)
+#   KEEL_MANIFEST_URL  Custom latest.json URL (for testing; skips the newest-release lookup)
 
 set -eu
 
-MANIFEST_URL="${KEEL_MANIFEST_URL:-https://github.com/Wasomeno/keel/releases/latest/download/latest.json}"
+# By default the newest release is installed, prereleases and betas included:
+# the first entry of the releases API, then that tag's latest.json. When the
+# API is unavailable (rate limit, offline), GitHub's `latest` release is used.
+RELEASES_API_URL="https://api.github.com/repos/Wasomeno/keel/releases?per_page=1"
+FALLBACK_MANIFEST_URL="https://github.com/Wasomeno/keel/releases/latest/download/latest.json"
 INSTALL_DIR="${KEEL_INSTALL_DIR:-/Applications}"
 APP_NAME="Keel.app"
 
@@ -38,9 +42,32 @@ json_get() {
   /usr/bin/plutil -extract "$1" raw -o - "$2" 2>/dev/null
 }
 
+# Prints the newest release's tag, or nothing. The first "tag_name" in the
+# list is the newest release; only plain tag characters are accepted.
+newest_tag() {
+  curl -fsSL -H "Accept: application/vnd.github+json" "$RELEASES_API_URL" 2>/dev/null |
+    tr ',' '\n' |
+    sed -n 's/^.*"tag_name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._+-]*\)".*$/\1/p' |
+    head -n 1
+}
+
 printf 'Checking latest Keel release...\n'
 MANIFEST="$TMP_DIR/latest.json"
-curl -fsSL "$MANIFEST_URL" -o "$MANIFEST" || fail "Could not fetch $MANIFEST_URL"
+if [ -n "${KEEL_MANIFEST_URL:-}" ]; then
+  MANIFEST_URL="$KEEL_MANIFEST_URL"
+  curl -fsSL "$MANIFEST_URL" -o "$MANIFEST" || fail "Could not fetch $MANIFEST_URL"
+else
+  TAG="$(newest_tag || true)"
+  FETCHED=""
+  if [ -n "$TAG" ]; then
+    MANIFEST_URL="https://github.com/Wasomeno/keel/releases/download/$TAG/latest.json"
+    curl -fsSL "$MANIFEST_URL" -o "$MANIFEST" 2>/dev/null && FETCHED=1
+  fi
+  if [ -z "$FETCHED" ]; then
+    MANIFEST_URL="$FALLBACK_MANIFEST_URL"
+    curl -fsSL "$MANIFEST_URL" -o "$MANIFEST" || fail "Could not fetch $MANIFEST_URL"
+  fi
+fi
 
 VERSION="$(json_get "version" "$MANIFEST")" || fail "Invalid manifest: missing version"
 

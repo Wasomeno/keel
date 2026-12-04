@@ -19,11 +19,16 @@ pub use check_file::{check_due, mark_checked};
 pub use fetch::{download, fetch_manifest, public_key_usable, verify_signature};
 pub use gate::{Gate, GateError, bundle_id_of, gate, gate_exe};
 pub use install::{Daemon, Installed, daemon_runs, install, spawn_waiter};
-pub use manifest::{Asset, Check, MAX_ARCHIVE, Offer, allowed_url, evaluate, manifest_url};
+pub use manifest::{
+    Asset, Check, MAX_ARCHIVE, Offer, RELEASES_API_URL, allowed_url, evaluate, manifest_url,
+    newest_release_tag, tag_manifest_url,
+};
 pub use stage::{Ready, cleanup_stale, codesign_ok, find_ready, new_work_dir, stage};
 pub use tar::{check_link, check_names};
 
-/// Feed for releases. `KEEL_UPDATE_URL` overrides it (tests only).
+/// Fallback feed: GitHub's `latest` release, which skips prereleases. The
+/// default check asks for the newest release first (`fetch_manifest`).
+/// `KEEL_UPDATE_URL` overrides both (tests only).
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/Wasomeno/keel/releases/latest/download/latest.json";
 
