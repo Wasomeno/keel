@@ -237,6 +237,11 @@ pub(super) fn set_reduced(on: bool) {
     REDUCED.with(|r| r.set(on));
 }
 
+/// Whether motion is reduced, as of the window's last frame.
+pub(crate) fn reduced() -> bool {
+    REDUCED.with(Cell::get)
+}
+
 fn tips_warm(now: Instant) -> bool {
     ALIVE.with(Cell::get) > 0
         || GONE_AT
@@ -272,12 +277,23 @@ impl Entrance {
 
     /// (opacity, y offset) now, and whether it's still moving.
     pub(crate) fn look(&self, now: Instant) -> (f32, f32, bool) {
-        let x = now.saturating_duration_since(self.born).as_secs_f32() * 1000. / TIP_IN;
+        self.look_with(now, TIP_IN, TIP_RISE, crate::motion::ease_out)
+    }
+
+    /// [`Self::look`] for a bigger card: its own `ms`, `rise` (px) and `curve`.
+    pub(crate) fn look_with(
+        &self,
+        now: Instant,
+        ms: f32,
+        rise: f32,
+        curve: fn(f32) -> f32,
+    ) -> (f32, f32, bool) {
+        let x = now.saturating_duration_since(self.born).as_secs_f32() * 1000. / ms;
         if !self.animate || x >= 1. {
             return (1., 0., false);
         }
-        let p = crate::motion::ease_out(x);
-        (p, -TIP_RISE * (1. - p), true)
+        let p = curve(x);
+        (p, -rise * (1. - p), true)
     }
 }
 

@@ -142,6 +142,9 @@ pub struct CodeBlockProps {
     pub runnable: bool,
     /// Header slot: Open in viewer. Ignored on compact.
     pub open_viewer: bool,
+    /// Inside an accent user bubble: body text uses `text_on_accent` instead
+    /// of the syntax plain colour (chrome already comes from remapped tokens).
+    pub on_accent: bool,
 }
 
 impl CodeBlockProps {
@@ -172,6 +175,7 @@ impl CodeBlockProps {
             reduced: false,
             runnable: false,
             open_viewer: false,
+            on_accent: false,
         }
     }
 }
@@ -597,7 +601,9 @@ pub fn render(
     let first = props.start_line.filter(|n| *n > 0).unwrap_or(1);
     let bg = surface(tokens, props.variant);
     let border = border_of(tokens, props.variant);
-    let plain = if props.variant == CodeVariant::Destructive {
+    let plain = if props.on_accent {
+        c(tokens.text_on_accent)
+    } else if props.variant == CodeVariant::Destructive {
         c(tokens.text)
     } else {
         c(syntax.plain << 8 | 0xFF)

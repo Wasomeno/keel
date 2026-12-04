@@ -9,6 +9,15 @@ use gpui::{
 use keel_proto::ChatStatus;
 use keel_theme::{SyntaxPaintMap, Tokens, resolve_syntax_theme};
 
+fn image_toolbar_bottom(
+    stage_height: gpui::Pixels,
+    image_bottom: gpui::Pixels,
+    toolbar_height: gpui::Pixels,
+    inset: gpui::Pixels,
+) -> gpui::Pixels {
+    (stage_height - image_bottom + inset).min((stage_height - toolbar_height).max(px(0.)))
+}
+
 /// Snapshot of every input that [`super::transcript_list::TranscriptListView`] and
 /// [`crate::transcript::RowContext`] depend on. When the transcript is idle and
 /// nothing in this key changed, [`KeelWindow`] skips rebuilding `RowContext` and
@@ -522,6 +531,8 @@ impl Render for KeelWindow {
             ))
             .children(self.render_sidebar_peek(t, cx))
             .children(self.render_zoom_toast(t))
+            // A link tooltip fading out (gpui drops the real one at once).
+            .children(crate::transcript::url_tip_ghosts(window))
             .children(self.render_notice(t, cx))
             .children(self.render_update_line(t, cx))
             .children(self.render_timer_menu(t, cx))
@@ -1978,7 +1989,7 @@ impl KeelWindow {
                 let viewport_h = f32::from(window.viewport_size().height);
                 let prose_max_w = content_w.min(crate::transcript::prose_max_w());
                 let column_w = content_w;
-                let bubble_max_w = wrap_hold.map(|w| 0.85 * w);
+                let bubble_max_w = wrap_hold.map(|w| crate::transcript::BUBBLE_MAX_FRAC * w);
                 let column = self.column_max();
                 let open_lines = self.open_lines_rc();
                 let bot_theme = self.active_bot().map(|bot| self.bot_chat_theme(bot));
@@ -2793,7 +2804,7 @@ impl KeelWindow {
                 index,
                 nav_gen,
                 nav_dir,
-            } => self.render_images_lightbox(t, &items, index, nav_gen, nav_dir, cx),
+            } => self.render_images_lightbox(t, &items, index, nav_gen, nav_dir, window, cx),
             super::Lightbox::Diagram {
                 row_id,
                 source,
@@ -2855,8 +2866,8 @@ impl KeelWindow {
         )
     }
 
-    /// Full-window image viewer modal with filename header, actions (Copy / Open / Close),
-    /// left/right arrow navigation, and a clickable bottom thumbnail strip.
+    /// Full-window image viewer with a bottom image toolbar, arrow navigation,
+    /// and a clickable thumbnail strip.
     fn render_images_lightbox(
         &self,
         t: Tokens,
@@ -2864,6 +2875,7 @@ impl KeelWindow {
         index: usize,
         nav_gen: u64,
         nav_dir: i8,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         use gpui::AnimationExt as _;
@@ -2877,7 +2889,17 @@ impl KeelWindow {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| current.to_string_lossy().into_owned());
         let reduced = self.reduced();
-        let copied = self.copied.as_ref().map(|(row, _)| row.as_str()) == Some("lightbox-image");
+        let copied_at = self
+            .copied
+            .as_ref()
+            .filter(|(row, _)| row.as_str() == "lightbox-image")
+            .map(|(_, at)| *at);
+        let copied = copied_at.is_some();
+        let copy_look =
+            crate::motion::copy_pill_look(copied, copied_at, std::time::Instant::now(), reduced);
+        if copy_look.animating {
+            window.request_animation_frame();
+        }
         let can_prev = current_ix > 0;
         let can_next = current_ix + 1 < total;
 
@@ -2889,23 +2911,21 @@ impl KeelWindow {
             inset: false,
         }];
 
-        let title_pill = div()
+        let full_name = name.clone();
+        let title = div()
             .id("lightbox-image-title")
-            .occlude()
+            .min_w_0()
             .max_w(zpx(480.))
-            .h(zpx(34.))
-            .px_3()
-            .rounded_full()
-            .bg(crate::style::c(t.floating))
-            .border_1()
-            .border_color(crate::style::c(t.border).opacity(0.25))
-            .shadow(pill_shadow.clone())
+            .pl_2()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(move |_, cx| {
+                cx.new(|_| crate::view::Tip::new(full_name.clone(), t))
+                    .into()
+            })
+            .tooltip_show_delay(crate::view::tooltip::delay())
             .child(
                 div()
                     .flex_none()
@@ -2924,52 +2944,152 @@ impl KeelWindow {
                     .child(name.clone()),
             )
             .when(total > 1, |d| {
-                d.child(div().h(zpx(13.)).w_px().bg(crate::style::c(t.border)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(zpx(11.5))
-                            .font_family(crate::style::MONO)
-                            .text_color(crate::style::c(t.text_muted))
-                            .child(format!("{} / {}", current_ix + 1, total)),
-                    )
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(zpx(11.5))
+                        .font_family(crate::style::MONO)
+                        .text_color(crate::style::c(t.text_muted))
+                        .child(format!("{} / {}", current_ix + 1, total)),
+                )
             });
 
         let copy_path = current.clone();
+        let measure_caption = |text: &'static str| -> f32 {
+            let run = gpui::TextRun {
+                len: text.len(),
+                font: gpui::font(crate::style::SANS),
+                color: gpui::black(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let w = f32::from(
+                window
+                    .text_system()
+                    .shape_line(
+                        gpui::SharedString::from(text),
+                        zpx(crate::style::CAPTION.size),
+                        &[run],
+                        None,
+                    )
+                    .width,
+            );
+            w.ceil() + 1.
+        };
+        let copy_w = measure_caption("Copy");
+        let copied_w = measure_caption("Copied");
+        // Keep the centered toolbar still while the label rolls to “Copied”.
+        let label_w = copy_w.max(copied_w);
+        let label_h = crate::style::CAPTION.line;
+
+        let icon_layer = |icon: Icon, opacity: f32, scale: f32| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(opacity)
+                .child(
+                    icon.el(zpx(12.))
+                        .with_transformation(gpui::Transformation::scale(gpui::size(scale, scale))),
+                )
+        };
+        let mut copy_icon = div().relative().flex_none().size(zpx(12.));
+        if copy_look.icon.copy_opacity > 0. {
+            copy_icon = copy_icon.child(icon_layer(
+                Icon::Copy,
+                copy_look.icon.copy_opacity,
+                copy_look.icon.copy_scale,
+            ));
+        }
+        if copy_look.icon.check_opacity > 0. {
+            copy_icon = copy_icon.child(
+                icon_layer(
+                    Icon::Check,
+                    copy_look.icon.check_opacity,
+                    copy_look.icon.check_scale,
+                )
+                .text_color(crate::style::c(t.success)),
+            );
+        }
+
+        let label_layer = |text: &'static str, opacity: f32, dy: f32| {
+            div()
+                .absolute()
+                .left_0()
+                .top(zpx(dy))
+                .h(zpx(label_h))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .opacity(opacity)
+                .child(text)
+        };
+        let mut copy_label = div()
+            .relative()
+            .flex_none()
+            .h(zpx(label_h))
+            .w(px(label_w))
+            .overflow_hidden();
+        if copy_look.copy_label_opacity > 0. {
+            copy_label = copy_label.child(label_layer(
+                "Copy",
+                copy_look.copy_label_opacity,
+                copy_look.copy_label_dy,
+            ));
+        }
+        if copy_look.copied_label_opacity > 0. {
+            copy_label = copy_label.child(
+                label_layer(
+                    "Copied",
+                    copy_look.copied_label_opacity,
+                    copy_look.copied_label_dy,
+                )
+                .text_color(crate::style::c(t.success)),
+            );
+        }
+
+        let success_fg = crate::style::c(t.success);
+        let copy_fg = crate::style::c(t.text_muted).blend(success_fg.opacity(copy_look.progress));
+        let copy_hover_fg = crate::style::c(t.text).blend(success_fg.opacity(copy_look.progress));
+        let copy_bg = success_fg.opacity(0.11 * copy_look.progress);
+        let copy_tip = if copy_look.progress > 0.5 {
+            "Copied"
+        } else {
+            "Copy image"
+        };
+
         let copy_btn = div()
             .id("lightbox-image-copy")
+            .flex_none()
             .h(zpx(26.))
             .px_2p5()
             .rounded_full()
+            .bg(copy_bg)
             .flex()
             .flex_row()
             .items_center()
             .gap_1p5()
             .cursor_pointer()
-            .text_color(crate::style::c(if copied {
-                t.success
-            } else {
-                t.text_muted
-            }))
+            .text_color(copy_fg)
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
-            .hover(move |s| s.text_color(crate::style::c(if copied { t.success } else { t.text })))
+            .hover(move |s| s.text_color(copy_hover_fg))
             .active(|s| s.opacity(0.85))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.copy_local_image_file("lightbox-image".into(), copy_path.clone(), cx);
                 cx.stop_propagation();
             }))
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Copy image", t)).into())
+            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(copy_tip, t)).into())
             .tooltip_show_delay(crate::view::tooltip::delay())
-            .child(if copied {
-                Icon::Check.el(zpx(12.))
-            } else {
-                Icon::Copy.el(zpx(12.))
-            })
-            .child(if copied { "Copied" } else { "Copy" });
+            .child(copy_icon)
+            .child(copy_label);
 
         let open_path = current.clone();
         let open_btn = div()
             .id("lightbox-image-open")
+            .flex_none()
             .h(zpx(26.))
             .px_2p5()
             .rounded_full()
@@ -2994,8 +3114,13 @@ impl KeelWindow {
 
         let close_btn = div()
             .id("lightbox-image-close")
-            .size(zpx(26.))
+            .occlude()
+            .size(zpx(34.))
             .rounded_full()
+            .bg(crate::style::c(t.floating))
+            .border_1()
+            .border_color(crate::style::c(t.border).opacity(0.25))
+            .shadow(pill_shadow.clone())
             .flex()
             .items_center()
             .justify_center()
@@ -3004,6 +3129,7 @@ impl KeelWindow {
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             .hover(move |s| s.text_color(crate::style::c(t.text)))
             .active(|s| s.opacity(0.85))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_lightbox(cx);
                 cx.stop_propagation();
@@ -3012,13 +3138,15 @@ impl KeelWindow {
             .tooltip_show_delay(crate::view::tooltip::delay())
             .child(Icon::Close.el(zpx(13.)));
 
-        let actions_pill = div()
+        let toolbar_height = zpx(36.);
+        let toolbar = div()
             .id("lightbox-image-actions")
             .occlude()
+            .h(toolbar_height)
             .flex()
             .flex_row()
             .items_center()
-            .gap_1()
+            .gap_2()
             .p_1()
             .rounded_full()
             .bg(crate::style::c(t.floating))
@@ -3028,10 +3156,16 @@ impl KeelWindow {
             .t_caption()
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(title)
+            .child(
+                div()
+                    .flex_none()
+                    .h(zpx(14.))
+                    .w_px()
+                    .bg(crate::style::c(t.border)),
+            )
             .child(copy_btn)
-            .child(open_btn)
-            .child(div().h(zpx(14.)).w_px().bg(crate::style::c(t.border)))
-            .child(close_btn);
+            .child(open_btn);
 
         let header = div()
             .w_full()
@@ -3039,10 +3173,8 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap_3()
-            .child(title_pill)
-            .child(actions_pill);
+            .justify_end()
+            .child(close_btn);
 
         let nav_button =
             |id: &'static str, enabled: bool, turn: f32, tip: &'static str, delta: isize| {
@@ -3082,7 +3214,15 @@ impl KeelWindow {
                 }
             };
 
-        let img_el = gpui::img(current.clone())
+        let img_source: gpui::ImageSource = if matches!(
+            crate::files::FileKind::of(&current),
+            crate::files::FileKind::Svg
+        ) {
+            crate::thumbs::source(current.clone(), 1600., 1200., false)
+        } else {
+            current.clone().into()
+        };
+        let img_el = gpui::img(img_source.clone())
             .size_full()
             .object_fit(gpui::ObjectFit::Contain)
             .with_fallback(move || {
@@ -3104,21 +3244,17 @@ impl KeelWindow {
                     .into_any_element()
             });
 
-        let stage_image = div()
+        let image = div()
             .id("lightbox-image-frame")
             .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+            .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(img_el);
 
-        let stage_image = if nav_gen > 0 {
-            stage_image
+        let image = if nav_gen > 0 {
+            image
                 .with_animation(
                     ElementId::Name(format!("lightbox-img-swap-{nav_gen}").into()),
                     gpui::Animation::new(std::time::Duration::from_millis(140))
@@ -3134,8 +3270,67 @@ impl KeelWindow {
                 )
                 .into_any_element()
         } else {
-            stage_image.into_any_element()
+            image.into_any_element()
         };
+
+        // Use the same fitted bounds as the image. The surrounding stage can
+        // be taller than a wide image, so its bottom is not the image's edge.
+        let toolbar = gpui::container_query(move |size, window, cx| {
+            let inset = zpx(12.);
+            let container = div().size_full().relative();
+            if size.width <= inset * 2. || size.height < toolbar_height {
+                return container;
+            }
+            let stage = gpui::Bounds {
+                origin: gpui::point(px(0.), px(0.)),
+                size,
+            };
+            let data = match &img_source {
+                gpui::ImageSource::Resource(resource) => {
+                    window.get_asset::<gpui::ImgResourceLoader>(resource, cx)
+                }
+                gpui::ImageSource::Custom(load) => load(window, cx),
+                _ => None,
+            };
+            let image = match data {
+                // Don't show the toolbar at a temporary position while loading.
+                None => return container,
+                Some(Ok(image)) if image.frame_count() > 0 => {
+                    gpui::ObjectFit::Contain.get_bounds(stage, image.size(0))
+                }
+                // Keep the actions available if the preview can't load.
+                Some(_) => stage,
+            };
+            // Give narrow portraits enough room for the actions without
+            // changing the center line or covering the gallery arrows.
+            let max_width = image.size.width.max(zpx(280.)).min(size.width) - inset * 2.;
+            let bottom = image_toolbar_bottom(size.height, image.bottom(), toolbar_height, inset);
+            container.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(bottom)
+                    .flex()
+                    .justify_center()
+                    .child(toolbar.max_w(max_width)),
+            )
+        })
+        .absolute()
+        .inset_0();
+
+        let stage_image = div()
+            .id("lightbox-image-stage")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(image)
+            .child(toolbar);
 
         let stage = div()
             .flex_1()
@@ -3239,6 +3434,7 @@ impl KeelWindow {
 
         div()
             .size_full()
+            .pb_2()
             .flex()
             .flex_col()
             .gap_3()
@@ -3773,53 +3969,116 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    fn render_queued_sends(&self, t: Tokens) -> Option<impl IntoElement> {
+    /// The queued-message card above the composer. It matches the composer's
+    /// width and sits [`QUEUE_GAP`] above it. It rises in over `BASE` and, once
+    /// the engine picks the message up, falls out over `FAST` from retained
+    /// content (the live queue is already empty by then).
+    fn render_queued_sends(&mut self, t: Tokens) -> Option<gpui::AnyElement> {
         use crate::style::{KeelStyled, c};
 
-        let queue = &self.queued_sends;
-        if queue.count == 0 {
-            return None;
-        }
+        let now = std::time::Instant::now();
+        let reduced = self.reduced();
+        let (queue, v, moving) = self.queue_card.frame(&self.queued_sends, now, reduced)?;
         let count = queue.count;
-        let title = if count == 1 {
-            "1 message queued".into()
+        let shown = queue.previews.len().min(QUEUE_VISIBLE);
+        let hidden = count.saturating_sub(shown);
+        let label = if count == 1 {
+            "Queued".to_string()
         } else {
-            format!("{count} messages queued")
+            format!("{count} queued")
         };
-        let remaining = count.saturating_sub(queue.previews.len());
+        let preview = |text: &String| -> String {
+            if text.is_empty() {
+                "Message".into()
+            } else {
+                text.clone()
+            }
+        };
+        let dy = if reduced { 0. } else { QUEUE_RISE * (1. - v) };
+        let max = self.composer_max.get();
+        let max_w = if max > 1. { px(max) } else { zpx(560.) };
+        let first = queue.previews.first().map(preview).unwrap_or_default();
         Some(
             div()
+                .id("queued-sends")
                 .w_full()
                 .flex()
                 .justify_center()
-                .px(zpx(16.))
-                .pb(zpx(6.))
+                .px_4()
+                // The composer's own `pt(16)` follows: net gap is QUEUE_GAP.
+                .mb(zpx(QUEUE_GAP - 16.))
+                .relative()
+                .top(zpx(dy))
+                .opacity(v)
                 .child(
                     div()
-                        .id("queued-sends")
                         .w_full()
-                        .max_w(zpx(560.))
-                        .max_h(zpx(112.))
-                        .overflow_y_scroll()
-                        .rounded_md()
+                        .max_w(max_w)
+                        .rounded(zpx(10.))
+                        .border_1()
+                        .border_color(c(t.border))
                         .bg(c(t.surface))
                         .px(zpx(12.))
-                        .py(zpx(6.))
-                        .child(div().t_caption().text_color(c(t.text_muted)).child(title))
-                        .children(queue.previews.iter().map(|preview| {
+                        .py(zpx(7.))
+                        .flex()
+                        .flex_col()
+                        .gap(zpx(3.))
+                        .child(
                             div()
-                                .t_caption()
-                                .text_color(c(t.text))
-                                .truncate()
-                                .child(preview.clone())
-                        }))
-                        .children((remaining > 0).then(|| {
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(zpx(8.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(c(t.text_faint))
+                                        .child(crate::icons::Icon::List.el(zpx(12.))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .t_small()
+                                        .text_color(c(t.text))
+                                        .truncate()
+                                        .child(first),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .t_caption()
+                                        .text_color(c(t.text_faint))
+                                        .child(label),
+                                ),
+                        )
+                        .children(queue.previews.iter().take(shown).skip(1).map(|text| {
                             div()
-                                .t_caption()
+                                .pl(zpx(20.))
+                                .t_small()
                                 .text_color(c(t.text_muted))
-                                .child(format!("+{remaining} more"))
+                                .truncate()
+                                .child(preview(text))
+                        }))
+                        .children((hidden > 0 && count > 1).then(|| {
+                            div()
+                                .pl(zpx(20.))
+                                .t_caption()
+                                .text_color(c(t.text_faint))
+                                .child(format!("+{hidden} more"))
                         })),
-                ),
+                )
+                .when(moving, |d| {
+                    d.child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            |_, _, window, _| window.request_animation_frame(),
+                        )
+                        .absolute()
+                        .size(px(0.)),
+                    )
+                })
+                .into_any_element(),
         )
     }
 
@@ -4042,6 +4301,63 @@ impl KeelWindow {
             dismiss,
             items,
         ))
+    }
+}
+
+/// Queued-message card: how many previews it lists, how far it rises, and
+/// the gap above the composer (design px).
+const QUEUE_VISIBLE: usize = 3;
+const QUEUE_RISE: f32 = 6.;
+const QUEUE_GAP: f32 = 6.;
+
+/// The queued card's presence. The engine empties the queue the moment it
+/// takes the message, so the last non-empty queue is kept to draw the exit.
+pub(super) struct QueueCard {
+    fade: crate::hover_fade::Fade,
+    last: keel_proto::rpc::QueuedSends,
+}
+
+impl QueueCard {
+    pub(super) fn new() -> Self {
+        Self {
+            // In over BASE, out over FAST; ease_out_strong both ways.
+            fade: crate::hover_fade::Fade::new_with(
+                false,
+                crate::motion::BASE,
+                crate::motion::FAST,
+                true,
+            ),
+            last: Default::default(),
+        }
+    }
+
+    /// Drop it at once (chat switch): no exit across chats.
+    pub(super) fn cut(&mut self) {
+        *self = Self::new();
+    }
+
+    /// What to draw now, its eased 0..1 value, and whether it is still moving.
+    /// `None` when it is hidden: idle chats do no work here.
+    fn frame(
+        &mut self,
+        live: &keel_proto::rpc::QueuedSends,
+        now: std::time::Instant,
+        reduced: bool,
+    ) -> Option<(keel_proto::rpc::QueuedSends, f32, bool)> {
+        if live.count > 0 {
+            if self.last != *live {
+                self.last = live.clone();
+            }
+        } else if self.last.count == 0 {
+            return None;
+        }
+        self.fade.set(live.count > 0, now, reduced);
+        let (v, moving) = self.fade.value(now);
+        if live.count == 0 && !moving && v <= 0.001 {
+            self.last = Default::default();
+            return None;
+        }
+        Some((self.last.clone(), v, moving))
     }
 }
 
@@ -4327,6 +4643,19 @@ mod tests {
     use super::{bot_bubble_label, bot_loader_look, first_bot_dm_reply, tool_verbs};
 
     #[test]
+    fn image_toolbar_tracks_the_fitted_bottom_edge() {
+        use super::image_toolbar_bottom;
+        use gpui::px;
+
+        let bottom = |stage, image_bottom| {
+            image_toolbar_bottom(px(stage), px(image_bottom), px(36.), px(12.))
+        };
+        assert_eq!(bottom(600., 480.), px(132.)); // Letterboxed landscape.
+        assert_eq!(bottom(600., 600.), px(12.)); // Height-filling portrait.
+        assert_eq!(bottom(40., 20.), px(4.)); // Keep the entire toolbar visible.
+    }
+
+    #[test]
     fn bot_handoff_uses_first_visible_reply_after_the_latest_prompt() {
         use crate::{markdown::TranscriptBlock, transcript::TranscriptRowItem};
         let row = |id: &str, role: &str, trace: bool, leaving: bool| {
@@ -4396,6 +4725,47 @@ mod tests {
         }
         assert_eq!(bot_loader_look(1.).opacity, 1.);
         assert_eq!(bot_loader_look(1.).dy, 0.);
+    }
+
+    #[test]
+    fn queue_card_rises_in_and_keeps_its_content_through_the_exit() {
+        use keel_proto::rpc::QueuedSends;
+        let t0 = std::time::Instant::now();
+        let mut card = super::QueueCard::new();
+        let empty = QueuedSends::default();
+        assert!(card.frame(&empty, t0, false).is_none(), "idle draws nothing");
+
+        let one = QueuedSends {
+            count: 1,
+            previews: vec!["nice".into()],
+        };
+        let (_, v, moving) = card.frame(&one, t0, false).unwrap();
+        assert!(v < 0.05 && moving, "enters from zero");
+        let t1 = t0 + crate::motion::BASE + std::time::Duration::from_millis(5);
+        let (_, v, moving) = card.frame(&one, t1, false).unwrap();
+        assert!((v - 1.).abs() < 1e-6 && !moving, "settles at one");
+
+        // The engine empties the queue: the last content is still drawn.
+        let (kept, v, moving) = card.frame(&empty, t1, false).unwrap();
+        assert_eq!(kept.previews, vec!["nice".to_string()]);
+        assert!(v > 0.9 && moving, "exit starts from where it was");
+        let t2 = t1 + crate::motion::FAST + std::time::Duration::from_millis(5);
+        assert!(card.frame(&empty, t2, false).is_none(), "gone after FAST");
+        assert!(card.frame(&empty, t2, false).is_none(), "and stays gone");
+    }
+
+    #[test]
+    fn queue_card_reduced_motion_cuts_both_ways() {
+        use keel_proto::rpc::QueuedSends;
+        let t0 = std::time::Instant::now();
+        let mut card = super::QueueCard::new();
+        let one = QueuedSends {
+            count: 1,
+            previews: vec!["a".into()],
+        };
+        let (_, v, moving) = card.frame(&one, t0, true).unwrap();
+        assert_eq!((v, moving), (1., false));
+        assert!(card.frame(&QueuedSends::default(), t0, true).is_none());
     }
 
     #[test]

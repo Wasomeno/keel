@@ -408,6 +408,8 @@ pub struct KeelWindow {
     pending_target_bot: HashMap<String, String>,
     submitted_sends: HashMap<String, Option<String>>,
     queued_sends: keel_proto::rpc::QueuedSends,
+    /// The queued-message card's retained content and eased presence.
+    queue_card: main_pane::QueueCard,
     /// Turn heads that were last published with `streaming = true`, so a following
     /// handoff/turn settles any prior turn even if `Running` arrived first.
     streaming_turns: HashSet<String>,
@@ -1507,6 +1509,7 @@ impl KeelWindow {
             pending_target_bot: HashMap::new(),
             submitted_sends: HashMap::new(),
             queued_sends: Default::default(),
+            queue_card: main_pane::QueueCard::new(),
             streaming_turns: HashSet::new(),
             tail_len: 0,
             sidebar_anim: None,
@@ -2257,6 +2260,7 @@ impl KeelWindow {
         self.messages.clear();
         self.submitted_sends.clear();
         self.queued_sends = Default::default();
+        self.queue_card.cut();
         self.todo_state.reset();
         self.step_line = None;
         self.tool_lines.clear();
@@ -2644,12 +2648,16 @@ impl KeelWindow {
                             {
                                 self.on_chat_alert(id.to_string(), event, cx);
                             }
-                            if before == ChatStatus::Running && after != ChatStatus::Running {
+                            let left_running =
+                                before == ChatStatus::Running && after != ChatStatus::Running;
+                            let ended_while_waiting = before == ChatStatus::AwaitingInput
+                                && matches!(after, ChatStatus::Idle | ChatStatus::Aborted);
+                            if left_running || ended_while_waiting {
                                 self.files_on_turn_end(id, cx);
                                 self.invalidate_git_stats();
                                 self.refresh_git_stats(cx);
                                 self.record_chat_summary_on_turn_end(id);
-                                // Its last, held-back block lands now.
+                                // A held-back card can land on completion.
                                 if self.current_chat.as_deref() == Some(id)
                                     && let Some(last) = self.msg_order.last().cloned()
                                 {
@@ -3162,8 +3170,10 @@ impl KeelWindow {
         let mut finished = 0usize;
         // The live turn is still streaming.
         let last_turn = end + 1 == self.msg_order.len();
-        let streaming =
-            last_turn && (self.active_status() == Some(ChatStatus::Running) || self.dev_live);
+        let status = self.active_status();
+        let streaming = last_turn && (status == Some(ChatStatus::Running) || self.dev_live);
+        let show_file_changes =
+            !is_bot_turn && file_changes_ready(last_turn, status, self.dev_live);
         for m in turn {
             let Some(entry) = self.messages.get(m) else {
                 continue;
@@ -3180,6 +3190,9 @@ impl KeelWindow {
                 .sum::<usize>();
             // Thinking, tools and text interleaved, in the order they streamed.
             crate::turn::push_rows(m, &entry.steps, &expanded, &mut rows);
+        }
+        if !streaming {
+            settle_stale_live_rows(&mut rows);
         }
         self.resolve_reply_images(turn, &mut rows);
         #[cfg(debug_assertions)]
@@ -3210,35 +3223,24 @@ impl KeelWindow {
                 }
             }
         }
-        let key = TurnChipKey {
-            finished,
-            turn_gen: self.turn_gen,
-        };
-        let chips = match self.turn_chips.get(&head) {
-            Some((k, chips)) if *k == key => chips.clone(),
-            _ => {
-                let chips = self.scan_turn_chips(turn.to_vec(), &head);
-                self.turn_chips.insert(head.clone(), (key, chips.clone()));
-                chips
-            }
-        };
-        // Extract any FileChanges cards so they stay pinned at the bottom after the reply.
-        let mut file_changes = Vec::new();
-        rows.retain(|row| match row {
-            TranscriptBlock::FileChanges { .. } => {
-                file_changes.push(row.clone());
-                false
-            }
-            _ => true,
-        });
-        for row in &mut file_changes {
-            if let TranscriptBlock::FileChanges { id, expanded, .. } = row {
+        let mut file_changes = take_file_changes(&mut rows, show_file_changes);
+        if show_file_changes && file_changes.is_empty() {
+            let key = TurnChipKey {
+                finished,
+                turn_gen: self.turn_gen,
+            };
+            let mut chip = match self.turn_chips.get(&head) {
+                Some((k, chip)) if *k == key => chip.clone(),
+                _ => {
+                    let chip = self.scan_turn_chips(turn.to_vec(), &head);
+                    self.turn_chips.insert(head.clone(), (key, chip.clone()));
+                    chip
+                }
+            };
+            if let Some(TranscriptBlock::FileChanges { id, expanded, .. }) = &mut chip {
                 *expanded = self.expanded_tools.contains(id.as_str());
             }
-        }
-        let mut chips = chips;
-        if let Some(TranscriptBlock::FileChanges { id, expanded, .. }) = &mut chips {
-            *expanded = self.expanded_tools.contains(id.as_str());
+            file_changes.extend(chip);
         }
         // Steps fold into one line. While the turn runs that line names the
         // current step; afterwards it is the "N steps completed" byline.
@@ -3270,15 +3272,7 @@ impl KeelWindow {
             // step arrives, or the turn ends (republished then).
             rows.retain(|row| !is_trace_text(row));
         }
-        if !streaming {
-            if !file_changes.is_empty() {
-                rows.extend(file_changes);
-            } else {
-                rows.extend(chips);
-            }
-        } else if file_changes.is_empty() {
-            rows.extend(chips);
-        }
+        rows.extend(file_changes);
         if is_bot_turn {
             rows = group_bot_reply_rows(&head, rows);
         }
@@ -3739,6 +3733,12 @@ impl KeelWindow {
                     let bytes = std::fs::read(&path).ok()?;
                     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                         return Some(bytes);
+                    }
+                    if matches!(
+                        crate::files::FileKind::of(&path),
+                        crate::files::FileKind::Svg
+                    ) {
+                        return crate::thumbs::rasterize_svg_png(&bytes, 1600, 1200);
                     }
                     let img = image::load_from_memory(&bytes).ok()?;
                     let mut out = Vec::new();
@@ -7222,6 +7222,26 @@ fn collect_turn_file_changes(
         .collect()
 }
 
+fn file_changes_ready(last_turn: bool, status: Option<ChatStatus>, dev_live: bool) -> bool {
+    !last_turn
+        || (!dev_live
+            && !matches!(
+                status,
+                Some(ChatStatus::Running | ChatStatus::AwaitingInput)
+            ))
+}
+
+/// Pull cards out before folding the turn so they can only land after the reply.
+fn take_file_changes(rows: &mut Vec<TranscriptBlock>, show: bool) -> Vec<TranscriptBlock> {
+    let cards = rows.extract_if(.., |row| matches!(row, TranscriptBlock::FileChanges { .. }));
+    if show {
+        cards.collect()
+    } else {
+        cards.for_each(drop);
+        Vec::new()
+    }
+}
+
 fn turn_span(order: &[String], pos: usize, same: impl Fn(&String) -> bool) -> (usize, usize) {
     let mut start = pos;
     while start > 0 && same(&order[start - 1]) {
@@ -8328,15 +8348,7 @@ mod turn_tests {
             },
         ];
 
-        let mut file_changes = Vec::new();
-        rows.retain(|row| {
-            if matches!(row, TranscriptBlock::FileChanges { .. }) {
-                file_changes.push(row.clone());
-                false
-            } else {
-                true
-            }
-        });
+        let file_changes = super::take_file_changes(&mut rows, true);
 
         let summary = super::worked_summary(&rows, "m#worked".into(), false, false).unwrap();
         rows = super::fold_turn_rows(rows, summary, false, false);
@@ -8348,6 +8360,46 @@ mod turn_tests {
             matches!(&rows[1], TranscriptBlock::Paragraph { content, .. } if content == "Done editing foo.rs.")
         );
         assert!(matches!(&rows[2], TranscriptBlock::FileChanges { expanded, .. } if !expanded));
+    }
+
+    #[test]
+    fn file_changes_wait_for_the_latest_turn_to_finish() {
+        use super::{ChatStatus, TranscriptBlock, file_changes_ready, take_file_changes};
+        let card = crate::file_changes::FileChanges::from_spec(&serde_json::json!({
+            "component": "files",
+            "files": [{"path": "src/foo.rs", "status": "M"}]
+        }))
+        .unwrap();
+        let rows = vec![
+            TranscriptBlock::FileChanges {
+                id: "m#ui-files".into(),
+                card,
+                expanded: false,
+            },
+            TranscriptBlock::Paragraph {
+                id: "m#t1".into(),
+                content: "Edited foo.rs.".into(),
+                spans: Vec::new(),
+            },
+        ];
+        for (last_turn, status, dev_live, expected) in [
+            (true, ChatStatus::Running, false, false),
+            (true, ChatStatus::AwaitingInput, false, false),
+            (true, ChatStatus::Idle, false, true),
+            (true, ChatStatus::Aborted, false, true),
+            (true, ChatStatus::Idle, true, false),
+            (false, ChatStatus::Running, false, true),
+        ] {
+            let show = file_changes_ready(last_turn, Some(status), dev_live);
+            assert_eq!(show, expected, "{status:?}, last turn: {last_turn}");
+            let mut rows = rows.clone();
+            let cards = take_file_changes(&mut rows, show);
+            assert_eq!(cards.len(), usize::from(expected));
+            assert!(matches!(
+                rows.as_slice(),
+                [TranscriptBlock::Paragraph { .. }]
+            ));
+        }
     }
 
     #[test]
@@ -8658,23 +8710,67 @@ impl KeelWindow {
         let roots = self.file_roots();
         let (dir_hints, known_images) = self.chat_image_context(turn);
         let mut shown: HashSet<String> = HashSet::new();
+        let mut turn_written_images: Vec<String> = Vec::new();
+        for id in turn {
+            if let Some(entry) = self.messages.get(id) {
+                for step in &entry.steps {
+                    if let crate::turn::Step::Tools(tools) = step {
+                        for tool in tools {
+                            if let Some(diff) = &tool.diff
+                                && let Some(resolved) = resolve_image_candidate(
+                                    &diff.path,
+                                    &roots,
+                                    &dir_hints,
+                                    &known_images,
+                                )
+                                && std::path::Path::new(&resolved).is_file()
+                                && !turn_written_images.contains(&resolved)
+                            {
+                                turn_written_images.push(resolved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
+        let mut had_deleted_shot = false;
         for row in rows.iter_mut() {
             if let TranscriptBlock::Shots { id, paths } = row
                 && !id.contains("#tools")
             {
                 let mut resolved_paths = Vec::with_capacity(paths.len());
                 for p in paths.iter() {
-                    let resolved = resolve_image_candidate(p, &roots, &dir_hints, &known_images)
-                        .unwrap_or_else(|| p.clone());
+                    let Some(resolved) =
+                        resolve_image_candidate(p, &roots, &dir_hints, &known_images)
+                    else {
+                        had_deleted_shot = true;
+                        continue;
+                    };
+                    if !std::path::Path::new(&resolved).is_file() {
+                        had_deleted_shot = true;
+                        continue;
+                    }
                     if !resolved_paths.contains(&resolved) {
                         shown.insert(resolved.clone());
                         resolved_paths.push(resolved);
                     }
                 }
+                if resolved_paths.is_empty() && had_deleted_shot {
+                    for p in &turn_written_images {
+                        if !resolved_paths.contains(p) {
+                            shown.insert(p.clone());
+                            resolved_paths.push(p.clone());
+                        }
+                    }
+                }
                 *paths = resolved_paths;
             }
         }
+        rows.retain(|row| match row {
+            TranscriptBlock::Shots { id, paths } if !id.contains("#tools") => !paths.is_empty(),
+            _ => true,
+        });
 
         let reply_start = rows.iter().rposition(is_step_row).map_or(0, |ix| ix + 1);
         let mut out: Vec<TranscriptBlock> = Vec::with_capacity(rows.len() + 2);
@@ -8769,6 +8865,24 @@ fn is_any_image_path(path: &std::path::Path) -> bool {
     )
 }
 
+/// Skip synthesizing a separate SVG thumbnail when a raster preview with the
+/// same file stem (e.g. `pelican-bike.png` next to `pelican-bike.svg`) is
+/// already shown in the reply.
+fn has_raster_for_svg(path: &str, shown: &HashSet<String>) -> bool {
+    let p = std::path::Path::new(path);
+    if crate::files::FileKind::of(p) != crate::files::FileKind::Svg {
+        return false;
+    }
+    let Some(stem) = p.file_stem() else {
+        return false;
+    };
+    shown.iter().any(|existing| {
+        let ep = std::path::Path::new(existing);
+        crate::files::FileKind::of(ep) == crate::files::FileKind::Image
+            && ep.file_stem() == Some(stem)
+    })
+}
+
 fn resolve_image_candidate(
     raw: &str,
     roots: &[std::path::PathBuf],
@@ -8860,6 +8974,7 @@ fn extract_block_image_paths(
     let mut out = Vec::new();
     for cand in candidates {
         if let Some(resolved) = resolve_image_candidate(&cand, roots, dir_hints, known_images)
+            && !has_raster_for_svg(&resolved, shown)
             && shown.insert(resolved.clone())
         {
             out.push(resolved);
@@ -9059,6 +9174,28 @@ fn next_step_line(line: Option<StepLine>, label: &str, now: std::time::Instant) 
 }
 
 /// A tool, plan, or subagent is still in progress.
+/// When a turn is no longer running (e.g. after an abrupt app close or restart),
+/// settle any orphaned in-progress tools, plans, or subagents so the transcript
+/// never displays a stuck live loader forever.
+pub(super) fn settle_stale_live_rows(rows: &mut [TranscriptBlock]) {
+    for row in rows {
+        match row {
+            TranscriptBlock::ToolGroup { tools, .. } => {
+                for tool in tools {
+                    if tool.is_live() {
+                        tool.state = "aborted".into();
+                    }
+                }
+            }
+            TranscriptBlock::Plan { live, .. } => *live = false,
+            TranscriptBlock::Subagent { state, .. } if state == "running" => {
+                *state = "stopped".into();
+            }
+            _ => {}
+        }
+    }
+}
+
 fn turn_is_busy(rows: &[TranscriptBlock]) -> bool {
     rows.iter().any(|row| match row {
         TranscriptBlock::ToolGroup { tools, .. } => tools
@@ -9422,8 +9559,19 @@ mod image_gallery_tests {
         let found2 = resolve_image_candidate("list-tax-columns.png", &roots, &hints, &[]).unwrap();
         assert!(found2.ends_with("list-tax-columns.png"));
 
-        // Non-image files are ignored.
+        // Non-image files are ignored, while SVGs resolve cleanly and dedup
+        // against a same-stem raster preview when one is already shown.
+        let svg = sub.join("pelican-bike.svg");
+        let png = sub.join("pelican-bike.png");
+        std::fs::write(&svg, b"<svg/>").unwrap();
+        std::fs::write(&png, b"png").unwrap();
         assert!(resolve_image_candidate("Cargo.toml", &roots, &hints, &[]).is_none());
+        let found_svg = resolve_image_candidate("pelican-bike.svg", &roots, &hints, &[]).unwrap();
+        let found_png = resolve_image_candidate("pelican-bike.png", &roots, &hints, &[]).unwrap();
+        let mut shown = HashSet::new();
+        assert!(!has_raster_for_svg(&found_svg, &shown));
+        shown.insert(found_png);
+        assert!(has_raster_for_svg(&found_svg, &shown));
 
         let _ = std::fs::remove_dir_all(dir);
     }

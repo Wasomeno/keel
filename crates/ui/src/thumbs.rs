@@ -48,22 +48,74 @@ pub fn fit(iw: u32, ih: u32, w: u32, h: u32, cover: bool) -> (u32, u32) {
     )
 }
 
+fn render_svg_pixmap(bytes: &[u8], w: u32, h: u32, cover: bool) -> Option<resvg::tiny_skia::Pixmap> {
+    let svg_str = std::str::from_utf8(bytes).ok()?;
+    if !svg_str.contains("<svg") {
+        return None;
+    }
+    let options = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_str(svg_str, &options).ok()?;
+    let size = tree.size();
+    let iw = size.width().max(1.0);
+    let ih = size.height().max(1.0);
+    let sx = w as f32 / iw;
+    let sy = h as f32 / ih;
+    let scale = if cover { sx.max(sy) } else { sx.min(sy) };
+    let tw = (iw * scale).round().max(1.0) as u32;
+    let th = (ih * scale).round().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(tw, th)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some(pixmap)
+}
+
+fn decode_svg(bytes: &[u8], w: u32, h: u32, cover: bool) -> Option<image::RgbaImage> {
+    let pixmap = render_svg_pixmap(bytes, w, h, cover)?;
+    let (tw, th) = (pixmap.width(), pixmap.height());
+    image::RgbaImage::from_raw(tw, th, pixmap.take())
+}
+
+/// Rasterize an SVG document to PNG bytes (fitted within `max_w`×`max_h`) for clipboard copy.
+pub(crate) fn rasterize_svg_png(bytes: &[u8], max_w: u32, max_h: u32) -> Option<Vec<u8>> {
+    render_svg_pixmap(bytes, max_w, max_h, false)?
+        .encode_png()
+        .ok()
+}
+
 fn decode(source: &ThumbSource) -> Result<Arc<RenderImage>, ImageCacheError> {
     let bytes = std::fs::read(&source.path)?;
-    let image = image::load_from_memory(&bytes)?;
-    let (tw, th) = fit(
-        image.width(),
-        image.height(),
-        source.w,
-        source.h,
-        source.cover,
-    );
-    let image = if (tw, th) == (image.width(), image.height()) {
-        image
+    let mut rgba = if matches!(
+        crate::files::FileKind::of(&source.path),
+        crate::files::FileKind::Svg
+    ) {
+        if let Some(rgba) = decode_svg(&bytes, source.w, source.h, source.cover) {
+            rgba
+        } else {
+            return Err(ImageCacheError::from(image::ImageError::Unsupported(
+                image::error::UnsupportedError::from_format_and_kind(
+                    image::error::ImageFormatHint::Name("svg".into()),
+                    image::error::UnsupportedErrorKind::Format(
+                        image::error::ImageFormatHint::Name("svg".into()),
+                    ),
+                ),
+            )));
+        }
     } else {
-        image.resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        let image = image::load_from_memory(&bytes)?;
+        let (tw, th) = fit(
+            image.width(),
+            image.height(),
+            source.w,
+            source.h,
+            source.cover,
+        );
+        let image = if (tw, th) == (image.width(), image.height()) {
+            image
+        } else {
+            image.resize_exact(tw, th, image::imageops::FilterType::Triangle)
+        };
+        image.into_rgba8()
     };
-    let mut rgba = image.into_rgba8();
     // gpui wants BGRA.
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);

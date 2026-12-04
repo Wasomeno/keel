@@ -901,11 +901,7 @@ impl KeelWindow {
         let chat = self.current_chat.as_deref();
         let vis_after = self.visible_right_indices(chat);
         if vis_after.is_empty() {
-            let launcher = self.right_panel.alloc_tab(RightTabKind::Launcher);
-            self.right_panel.tabs.push(launcher);
-            self.right_panel.active = self.right_panel.tabs.len() - 1;
-            self.sync_active_right_tab_on_enter(Some(window), cx);
-            cx.notify();
+            self.close_right_panel(window, cx);
             return;
         }
 
@@ -955,8 +951,13 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        self.follow_chat_tab(window, cx);
-        self.normalize_right_tabs();
+        // Don't insert a launcher while the last tab's empty panel slides away.
+        // Opening the panel again will normalize the tabs as usual.
+        let closing_empty = !self.right_panel.open && self.right_panel_active_kind().is_none();
+        if !closing_empty {
+            self.follow_chat_tab(window, cx);
+            self.normalize_right_tabs();
+        }
 
         let allowed = self.browser_allowed();
         let open = self.right_panel.open && allowed;
@@ -999,20 +1000,24 @@ impl KeelWindow {
             .right_panel_active_kind()
             .cloned()
             .unwrap_or(RightTabKind::Launcher);
-        let tab = TabPresence {
-            id: self.right_panel.tabs[self.right_panel.active].id,
-            kind: kind.clone(),
-            chat: self.current_chat.clone(),
-        };
         let animate = open && !toggling && !expanding && !self.reduced();
-        let transition = self.right_panel.observe_tab(tab, Instant::now(), animate);
+        let transition = if closing_empty {
+            None
+        } else {
+            let tab = TabPresence {
+                id: self.right_panel.tabs[self.right_panel.active].id,
+                kind: kind.clone(),
+                chat: self.current_chat.clone(),
+            };
+            self.right_panel.observe_tab(tab, Instant::now(), animate)
+        };
         if transition.is_some() {
             window.request_animation_frame();
         }
-        let header = self
-            .render_right_panel_header(current_w, pad_left, transition, t, cx)
-            .pl(px(pad_left))
-            .into_any_element();
+        let header = (!closing_empty).then(|| {
+            self.render_right_panel_header(current_w, pad_left, transition, t, cx)
+                .pl(px(pad_left))
+        });
 
         let outgoing = transition
             .filter(|frame| frame.exit > 0.)
@@ -1058,7 +1063,9 @@ impl KeelWindow {
                         .when_some(transition, |d, frame| {
                             d.relative().left(zpx(frame.enter_x)).opacity(frame.enter)
                         })
-                        .child(self.render_right_tab_body(kind, content_w, t, dark, window, cx)),
+                        .children((!closing_empty).then(|| {
+                            self.render_right_tab_body(kind, content_w, t, dark, window, cx)
+                        })),
                 ),
             );
 
@@ -1073,7 +1080,7 @@ impl KeelWindow {
             } else {
                 c(t.border)
             })
-            .child(header)
+            .children(header)
             .child(body_content)
             .children(self.render_right_tip(t, window));
 
@@ -2575,22 +2582,5 @@ mod tests {
         );
         // Chat scoping hides another chat's agent browser tab (id 11).
         assert_eq!(visible_ids(&tabs, &[10], &["term-1", "term-2"]).len(), 5);
-    }
-
-    #[test]
-    fn closing_last_tab_resets_to_launcher() {
-        let mut tabs = vec![RightTab {
-            id: 2,
-            kind: RightTabKind::Changes,
-        }];
-        tabs.remove(0);
-        if tabs.is_empty() {
-            tabs.push(RightTab {
-                id: 3,
-                kind: RightTabKind::Launcher,
-            });
-        }
-        assert_eq!(tabs.len(), 1);
-        assert_eq!(tabs[0].kind, RightTabKind::Launcher);
     }
 }

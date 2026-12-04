@@ -36,7 +36,7 @@ use crate::files::{FileKind, FileRef};
 use crate::icons::Icon;
 use crate::markdown::TranscriptBlock;
 use crate::markdown::{ColumnAlign, ImageRef, Inline, InlineSpan, ToolEntry};
-use crate::style::{KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, READING, c};
+use crate::style::{COLUMN_PAD, KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, READING, c};
 
 /// Height memo key: row, content length, container width, and the prose measure.
 /// The measure is design pixels (`prose_max_w()`). A narrower reading column wraps
@@ -1147,8 +1147,9 @@ pub struct RowContext {
     /// Uncapped column content width, in the same unit as `prose_max_w`.
     /// Diagrams scale to this so they keep the full column.
     pub column_w: f32,
-    /// Approximate maximum user bubble width in window px (85% of the reading
-    /// column), used to cap inline file chips inside a user bubble.
+    /// Maximum bubble width in window px: [`BUBBLE_MAX_FRAC`] of the reading
+    /// column. Caps user, bot, and generic user bubbles, file chips, and
+    /// mermaid/tables inside a bubble.
     pub bubble_max_w: Option<f32>,
     /// Debug trace: records a code block's or tool row's painted box.
     pub probe: Option<std::rc::Rc<dyn Fn(RowProbe) -> Option<AnyElement>>>,
@@ -1232,14 +1233,13 @@ fn render_mermaid(
     _language: &Option<String>,
     content: &str,
     rc: &RowContext,
+    inside_bubble: bool,
+    on_accent: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let t = rc.tokens;
     let row_id = item.row_id().to_string();
-    let col = rc.column_w;
-    let swapped = crate::mermaid::maybe_swap_direction(content, col);
-    let source = swapped.into_owned();
-    let size = crate::mermaid::size(&source).unwrap_or((1., 1.));
-    let s = crate::mermaid::inline_scale(size, col);
+    let col = bubble_scale_w(rc, inside_bubble);
+    let (source, size, s) = mermaid_inline_layout(content, col, inside_bubble);
     let drawn_h = (size.1 * s).min(crate::mermaid::MAX_INLINE_H);
     let title = crate::mermaid::diagram_title(&source);
     let menu_open = rc.diagram_menu.as_deref() == Some(item.row_id());
@@ -1254,8 +1254,16 @@ fn render_mermaid(
         .my_2()
         .rounded(RADIUS_LG)
         .border_1()
-        .border_color(c(t.border))
-        .bg(c(t.floating))
+        .border_color(if on_accent {
+            c(t.text_on_accent).opacity(0.22)
+        } else {
+            c(t.border)
+        })
+        .bg(if on_accent {
+            c(t.text_on_accent).opacity(0.12)
+        } else {
+            c(t.floating)
+        })
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1281,7 +1289,7 @@ fn render_mermaid(
         .child(
             div()
                 .w_full()
-                .px_4()
+                .px(px(crate::mermaid::PAD))
                 .pt_1()
                 .pb_4()
                 .flex()
@@ -1303,20 +1311,31 @@ fn render_diagram(
     content: &str,
     diagram: &crate::diagram::Diagram,
     rc: &RowContext,
+    inside_bubble: bool,
+    on_accent: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let t = rc.tokens;
     let diagram = diagram.clone();
     let label = language.clone().unwrap_or_else(|| "diagram".into());
     let on_action = rc.on_action.clone();
     let (row_id, text) = (item.row_id().to_string(), content.to_string());
+    let col = bubble_scale_w(rc, inside_bubble).max(120.);
     div()
         .id(ElementId::Name(format!("diagram-{}", item.row_id()).into()))
         .w_full()
         .my_2()
         .rounded(RADIUS_LG)
-        .bg(c(t.floating))
+        .bg(if on_accent {
+            c(t.text_on_accent).opacity(0.12)
+        } else {
+            c(t.floating)
+        })
         .border_1()
-        .border_color(c(t.border))
+        .border_color(if on_accent {
+            c(t.text_on_accent).opacity(0.22)
+        } else {
+            c(t.border)
+        })
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1365,7 +1384,7 @@ fn render_diagram(
                 },
             )
             .w_full()
-            .h(px(crate::diagram::size(&diagram, 520.).1)),
+            .h(px(crate::diagram::size(&diagram, col).1)),
         )
 }
 
@@ -4897,8 +4916,11 @@ pub fn mermaid_canvas(
     // Where the diagram lands in `bounds`: scaled to fit, centered in lightbox, top-anchored inline.
     let fit = move |source: &str, bounds: gpui::Bounds<Pixels>| {
         let (w, h) = crate::mermaid::size(source)?;
+        // Layout already applied column padding and scale. Paint to the
+        // canvas bounds; never overflow them (inline_scale's MIN_TEXT_SCALE
+        // floor would clip node labels inside a narrow bubble).
         let s = if view == "inline" {
-            crate::mermaid::inline_scale((w, h), f32::from(bounds.size.width))
+            (f32::from(bounds.size.width) / w).min(1.)
         } else {
             (f32::from(bounds.size.width) / w).min(f32::from(bounds.size.height) / h)
         };
@@ -5111,7 +5133,9 @@ fn block_markdown(block: &TranscriptBlock) -> Option<String> {
 }
 
 /// The Copy button under a message; computes markdown lazily on click via [`message_text`].
-/// Shown while the message is hovered (and while it says Copied); hidden, it keeps its room.
+/// In the agent transcript it keeps its room while hidden. In a bubble it is
+/// absolutely positioned and takes no layout space; `opacity` is the hover
+/// reveal (already eased by the copy view, including reduced motion).
 pub fn message_copy(
     item: &TranscriptRowItem,
     items: std::rc::Rc<Vec<TranscriptRowItem>>,
@@ -5127,6 +5151,7 @@ pub fn message_copy(
         rc.copied.as_deref(),
         rc.tokens,
         rc.on_action.clone(),
+        if shown { 1. } else { 0. },
     )
 }
 
@@ -5140,6 +5165,7 @@ pub fn message_copy_parts(
     copied_row: Option<&str>,
     tokens: Tokens,
     on_action: OnRowAction,
+    opacity: f32,
 ) -> AnyElement {
     let key = format!("{}#message", item.message_id);
     let copied = copied_row == Some(key.as_str());
@@ -5179,6 +5205,19 @@ pub fn message_copy_parts(
             }
         })
     };
+    let bubble = is_bubble_copy_item(item);
+    if bubble {
+        return div()
+            .absolute()
+            .top_full()
+            .pt(zpx(2.))
+            .when(item.role == "user", |d| d.right(zpx(COLUMN_PAD)))
+            .when(item.role != "user", |d| d.left(zpx(COLUMN_PAD)))
+            .opacity(opacity)
+            .when(opacity < 0.01 && !copied, |d| d.invisible())
+            .children(can_copy.then_some(button))
+            .into_any_element();
+    }
     div()
         .w_full()
         .px_4()
@@ -5921,6 +5960,87 @@ pub fn prose_max_w() -> f32 {
     f32::from(crate::style::column_content_max()) / crate::style::zoom()
 }
 
+/// Fraction of the reading column a chat bubble may occupy.
+pub const BUBBLE_MAX_FRAC: f32 = 0.84;
+/// Horizontal padding inside a bot / bot-DM bubble (`px_3p5`).
+const BUBBLE_PAD_X: f32 = 14.;
+
+fn bubble_cap(d: gpui::Div, rc: &RowContext) -> gpui::Div {
+    match rc.bubble_max_w {
+        Some(w) => d.max_w(px(w)),
+        None => d.max_w(relative(BUBBLE_MAX_FRAC)),
+    }
+}
+
+/// Design-pixel width of the mermaid / table card inside a bubble: the outer
+/// cap less the bubble's own horizontal pad, then converted from window px.
+fn bubble_inner_col(bubble_max_w: f32, zoom: f32) -> f32 {
+    (bubble_max_w - BUBBLE_PAD_X * 2.).max(1.) / zoom.max(0.001)
+}
+
+/// Design-pixel width mermaid and tables should scale to. Inside a bubble
+/// this is the card inside [`RowContext::bubble_max_w`], not the outer cap.
+fn bubble_scale_w(rc: &RowContext, inside_bubble: bool) -> f32 {
+    if inside_bubble {
+        rc.bubble_max_w
+            .map(|w| bubble_inner_col(w, crate::style::zoom()))
+            .unwrap_or(rc.column_w)
+    } else {
+        rc.column_w
+    }
+}
+
+/// Layout and scale a mermaid fence for a column `col` design-px wide.
+/// Outside a bubble this is [`crate::mermaid::maybe_swap_direction`] plus
+/// [`crate::mermaid::inline_scale`]. Inside a bubble, skip a TD→LR swap that
+/// would overflow at [`crate::mermaid::MIN_TEXT_SCALE`], and shrink to the
+/// card rather than clipping node labels.
+fn mermaid_inline_layout(content: &str, col: f32, fit_tight: bool) -> (String, (f32, f32), f32) {
+    let mut source = crate::mermaid::maybe_swap_direction(content, col).into_owned();
+    let mut size = crate::mermaid::size(&source).unwrap_or((1., 1.));
+    if !fit_tight {
+        return (source, size, crate::mermaid::inline_scale(size, col));
+    }
+    let avail = (col - crate::mermaid::PAD * 2.).max(1.);
+    if source != content && (avail / size.0).min(1.) < crate::mermaid::MIN_TEXT_SCALE {
+        source = content.to_string();
+        size = crate::mermaid::size(&source).unwrap_or((1., 1.));
+    }
+    let s = (avail / size.0).min(1.);
+    (source, size, s)
+}
+
+/// Token remap so typography, tables, and code chrome stay readable on an
+/// accent user bubble in both light and dark themes. Surfaces are ink mixed
+/// over the bot accent, which reads as a translucent on-accent wash.
+fn accent_bubble_tokens(t: Tokens, accent: u32) -> Tokens {
+    let ink = t.text_on_accent;
+    let wash = |a: f32| crate::code_block::mix(ink, accent, a);
+    Tokens {
+        surface: wash(0.12),
+        floating: wash(0.12),
+        input: wash(0.12),
+        code: wash(0.12),
+        hover: wash(0.10),
+        selected: wash(0.16),
+        border: wash(0.22),
+        text: ink,
+        text_muted: wash(0.75),
+        text_faint: wash(0.55),
+        accent: ink,
+        accent_hover: wash(0.90),
+        focus: wash(0.45),
+        selection: wash(0.22),
+        ..t
+    }
+}
+
+/// The Copy control sits in a bubble (user or bot reply), not in the
+/// agent-session reading column.
+pub(crate) fn is_bubble_copy_item(item: &TranscriptRowItem) -> bool {
+    matches!(item.block, TranscriptBlock::UserMessage { .. })
+}
+
 /// Slack in a prose row's pre-layout height: the gap above it plus the row's
 /// own padding. Tracks the paragraph rhythm so an entrance isn't short.
 const PROSE_HEIGHT_FUDGE: f32 = 19.;
@@ -6291,16 +6411,33 @@ fn render_row_body_inner(
             );
     }
     // Body text a touch dimmer than headings and bold, so they lead.
-    let on_bot_user_bubble = inside_bubble && role_is_user && rc.bot_theme.is_some();
+    // On an accent user bubble, text colour is set on the wrapper; children
+    // use remapped tokens (see `paint_rc`) instead of a per-paragraph override.
+    let on_accent = inside_bubble && role_is_user && rc.bot_theme.is_some();
+    let paint_tokens = if on_accent {
+        accent_bubble_tokens(
+            t,
+            rc.bot_theme.as_ref().unwrap().appearance.color.accent_rgba(),
+        )
+    } else {
+        t
+    };
+    let t = paint_tokens;
+    let paint_rc_store = on_accent.then(|| {
+        let mut cloned = rc.clone();
+        cloned.tokens = t;
+        cloned
+    });
+    let paint_rc = paint_rc_store.as_ref().unwrap_or(rc);
     let prose = |d: gpui::Div| {
         d.w_full()
             .max_w(zpx(rc.prose_max_w))
             .text_size(zpx(READING.size))
             .line_height(TranscriptState::prose_line_height())
-            .text_color(if on_bot_user_bubble {
-                gpui::white()
-            } else if rc.muted {
+            .text_color(if rc.muted {
                 c(t.text_muted)
+            } else if on_accent {
+                c(t.text)
             } else {
                 c(t.text).opacity(0.88)
             })
@@ -6328,18 +6465,18 @@ fn render_row_body_inner(
             ..
         } => {
             if let Some(diagram) = crate::diagram::parse(language.as_deref(), content) {
-                return render_diagram(item, language, content, &diagram, rc);
+                return render_diagram(item, language, content, &diagram, rc, inside_bubble, on_accent);
             }
             let is_mermaid_lang = matches!(
                 language.as_deref().map(str::trim),
                 Some("mermaid" | "diagram")
             );
-            if is_mermaid_lang && *closed && crate::mermaid::renders(content, &t) {
-                return render_mermaid(item, language, content, rc);
+            if is_mermaid_lang && *closed && crate::mermaid::renders(content, &rc.tokens) {
+                return render_mermaid(item, language, content, rc, inside_bubble, on_accent);
             }
-            let mut props = fence_props(item, language, content, spans, *closed, run.is_some(), rc);
+            let mut props = fence_props(item, language, content, spans, *closed, run.is_some(), paint_rc, on_accent);
             let streaming_mermaid = is_mermaid_lang && !*closed;
-            if is_mermaid_lang && *closed && !crate::mermaid::renders(content, &t) {
+            if is_mermaid_lang && *closed && !crate::mermaid::renders(content, &rc.tokens) {
                 props.variant = crate::code_block::CodeVariant::Destructive;
                 props.title = Some(crate::mermaid::diagram_title(content));
                 let line_count = content.lines().count().max(1);
@@ -6451,7 +6588,7 @@ fn render_row_body_inner(
                     content,
                     spans,
                     0,
-                    rc,
+                    paint_rc,
                 ))
         }
         // Unwrapped at the top of this fn.
@@ -6514,7 +6651,7 @@ fn render_row_body_inner(
             header,
             rows,
             ..
-        } => render_table(item, align, header, rows, rc),
+        } => render_table(item, align, header, rows, paint_rc, inside_bubble),
         TranscriptBlock::List { items, .. } => prose(div())
             .flex()
             .flex_col()
@@ -6560,7 +6697,7 @@ fn render_row_body_inner(
                                 &it.text,
                                 &it.spans,
                                 ix as u64,
-                                rc,
+                                paint_rc,
                             )),
                     )
             })),
@@ -6732,18 +6869,20 @@ fn render_row_body_inner(
                 .flex_col()
                 .items_end()
                 .child(
-                    div()
-                        .max_w(relative(0.8))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3p5()
-                        .py_2()
-                        .rounded(zpx(16.))
-                        .rounded_br(zpx(4.))
-                        .bg(accent)
-                        .text_color(gpui::white())
-                        .shadow_sm()
-                        .child(with_bot_head(content_elem.into_any_element())),
+                    bubble_cap(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px_3p5()
+                            .py_2()
+                            .rounded(zpx(16.))
+                            .rounded_br(zpx(4.))
+                            .bg(accent)
+                            .text_color(c(t.text_on_accent))
+                            .shadow_sm(),
+                        rc,
+                    )
+                    .child(with_bot_head(content_elem.into_any_element())),
                 );
         }
         let is_trace_row = matches!(
@@ -6764,18 +6903,20 @@ fn render_row_body_inner(
                 .flex_col()
                 .items_start()
                 .child(
-                    div()
-                        .max_w(relative(0.84))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3p5()
-                        .py_2()
-                        .rounded(zpx(16.))
-                        .rounded_bl(zpx(4.))
-                        .bg(c(t.surface))
-                        .border_1()
-                        .border_color(accent.opacity(0.22))
-                        .child(with_bot_head(content_elem.into_any_element())),
+                    bubble_cap(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px_3p5()
+                            .py_2()
+                            .rounded(zpx(16.))
+                            .rounded_bl(zpx(4.))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(accent.opacity(0.22)),
+                        rc,
+                    )
+                    .child(with_bot_head(content_elem.into_any_element())),
                 );
         }
         if !role_is_error && is_trace_row {
@@ -6805,7 +6946,7 @@ fn render_row_body_inner(
         .child(
             div()
                 .when(role_is_user, |s| {
-                    s.max_w(relative(0.85))
+                    bubble_cap(s, rc)
                         .min_w_0()
                         .overflow_hidden()
                         .px_3()
@@ -6835,7 +6976,8 @@ pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
         TranscriptBlock::TurnSummary { .. }
         | TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
-        | TranscriptBlock::Subagent { .. } => true,
+        | TranscriptBlock::Subagent { .. }
+        | TranscriptBlock::FileChanges { .. } => true,
         TranscriptBlock::ToolGroup { tools, .. } => !tools.iter().any(|t| {
             t.name == "create_bot" && t.state == "done" && !t.output_tail.trim().is_empty()
         }),
@@ -7554,11 +7696,171 @@ fn url_chip_label(label: &str, url: &str) -> String {
     }
 }
 
-/// A floating popover tooltip with favicon, domain, and rich content preview.
+/// The link tooltip's entrance: [`URL_TIP_IN`] ms on `ease_out_strong`,
+/// fading while it drops [`URL_TIP_RISE`] px from the pill. gpui divs can't
+/// scale, so there is no scale from 0.96 (and no transform origin).
+const URL_TIP_IN: f32 = 160.;
+/// The exit is quicker than the entrance.
+const URL_TIP_OUT: f32 = 100.;
+const URL_TIP_RISE: f32 = 4.;
+/// Clear space above and below the card: gpui seats a tooltip 1 px from the
+/// pointer, which would put it over the pill's own text.
+const URL_TIP_GAP: f32 = 10.;
+
+/// What a link card shows, kept whole so the exit can redraw it after gpui
+/// has dropped the tooltip.
+#[derive(Clone)]
+struct UrlCard {
+    t: Tokens,
+    host: String,
+    url: String,
+    title: Option<String>,
+    /// A merge or pull request's number and repo; absent for plain links.
+    meta: Option<String>,
+}
+
+/// A card that is leaving: gpui drops a tooltip the moment the pointer
+/// goes, so the window paints this copy fading out over [`URL_TIP_OUT`].
+struct UrlGhost {
+    card: UrlCard,
+    /// Top-left of the card at rest (its entrance offset removed).
+    origin: gpui::Point<gpui::Pixels>,
+    width: gpui::Pixels,
+    from_opacity: f32,
+    from_dy: f32,
+    since: Instant,
+}
+
+thread_local! {
+    static URL_GHOSTS: std::cell::RefCell<Vec<UrlGhost>> = const { std::cell::RefCell::new(Vec::new()) };
+    static URL_PRESS: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// A press on a link: its tooltip leaves at once, with no exit.
+fn note_url_press() {
+    URL_PRESS.with(|p| p.set(Some(Instant::now())));
+}
+
+/// The leaving link card, if one plays now. Ask once per frame from the
+/// window root; it requests frames only while the fade runs.
+pub(crate) fn url_tip_ghosts(window: &gpui::Window) -> Option<AnyElement> {
+    let now = Instant::now();
+    URL_GHOSTS.with(|g| {
+        let mut g = g.borrow_mut();
+        g.retain(|x| now.saturating_duration_since(x.since).as_secs_f32() * 1000. < URL_TIP_OUT);
+        let x = g.last()?;
+        window.request_animation_frame();
+        let k = crate::motion::ease_out(
+            now.saturating_duration_since(x.since).as_secs_f32() * 1000. / URL_TIP_OUT,
+        );
+        let opacity = x.from_opacity * (1. - k);
+        // Back toward the pill, the way it came.
+        let dy = x.from_dy + (-URL_TIP_RISE - x.from_dy) * k;
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(gpui::point(x.origin.x, x.origin.y + zpx(dy)))
+                    .child(url_card(&x.card).w(x.width).opacity(opacity)),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    })
+}
+
+/// The card: favicon and domain, the page title, the full URL. No
+/// dividers; spacing and three text tones carry the hierarchy.
+fn url_card(card: &UrlCard) -> gpui::Div {
+    let t = card.t;
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .gap(zpx(4.))
+        .p(zpx(12.))
+        .min_w(zpx(220.))
+        .max_w(zpx(320.))
+        .floating_surface(t)
+        .shadow(vec![gpui::BoxShadow {
+            color: c(t.shadow),
+            offset: gpui::point(px(0.), zpx(4.)),
+            blur_radius: zpx(14.),
+            spread_radius: zpx(-2.),
+            inset: false,
+        }])
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(8.))
+                .mb(zpx(4.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(zpx(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(RADIUS_SM)
+                        .bg(c(t.hover))
+                        .child(favicon_badge(&card.host, 14., t)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .t_small()
+                        .text_color(c(t.text_muted))
+                        .child(card.host.clone()),
+                )
+                // The whole pill opens the link; this only says so.
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(c(t.text_faint))
+                        .child(Icon::External.el(zpx(11.))),
+                ),
+        )
+        .when_some(card.title.clone(), |d, title| {
+            d.child(
+                div()
+                    .t_body()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(t.text))
+                    .line_clamp(2)
+                    .child(title),
+            )
+        })
+        .when_some(card.meta.clone(), |d, meta| {
+            d.child(
+                div()
+                    .t_caption()
+                    .text_color(c(t.text_muted))
+                    .truncate()
+                    .child(meta),
+            )
+        })
+        .child(
+            div()
+                .t_caption()
+                .text_color(c(t.text_faint))
+                .truncate()
+                .child(card.url.clone()),
+        )
+}
+
+/// A floating popover tooltip with favicon, domain, title and URL.
 struct UrlTip {
     url: String,
     title: Option<String>,
     tokens: Tokens,
+    entrance: crate::view::tooltip::Entrance,
+    /// The card as last painted, for the exit.
+    card: Option<UrlCard>,
+    bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    shown_dy: f32,
 }
 
 impl UrlTip {
@@ -7566,6 +7868,9 @@ impl UrlTip {
         fetch_preview_title(url.to_string());
         let host = url_host(url);
         start_favicon_fetch(&host);
+        // A new card takes over from one still leaving: two never overlap.
+        URL_GHOSTS.with(|g| g.borrow_mut().clear());
+        cx.on_release(|this, cx| this.leave(cx)).detach();
 
         let url_key = url.to_string();
         let path = host_favicon_path(&host);
@@ -7592,160 +7897,91 @@ impl UrlTip {
             url: url.to_string(),
             title,
             tokens,
+            entrance: crate::view::tooltip::Entrance::new(),
+            card: None,
+            bounds: Default::default(),
+            shown_dy: 0.,
         }
+    }
+
+    /// gpui is dropping this tooltip: hand its card to the window root to
+    /// fade out. Not for reduced motion or a click (those cut at once), nor
+    /// for a card that never painted.
+    fn leave(&mut self, cx: &mut gpui::App) {
+        let now = Instant::now();
+        let pressed = URL_PRESS.with(|p| p.get())
+            .is_some_and(|at| now.saturating_duration_since(at) < std::time::Duration::from_millis(250));
+        if pressed || crate::view::tooltip::reduced() {
+            return;
+        }
+        let (Some(card), Some(b)) = (self.card.take(), self.bounds.get()) else {
+            return;
+        };
+        let (from_opacity, from_dy, _) = self.entrance.look_with(
+            now,
+            URL_TIP_IN,
+            URL_TIP_RISE,
+            crate::motion::ease_out_strong,
+        );
+        URL_GHOSTS.with(|g| {
+            g.borrow_mut().push(UrlGhost {
+                card,
+                origin: gpui::point(b.origin.x, b.origin.y - zpx(self.shown_dy)),
+                width: b.size.width,
+                from_opacity,
+                from_dy,
+                since: now,
+            })
+        });
+        cx.refresh_windows();
     }
 }
 
 impl Render for UrlTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens;
+        let (opacity, dy, moving) = self.entrance.look_with(
+            Instant::now(),
+            URL_TIP_IN,
+            URL_TIP_RISE,
+            crate::motion::ease_out_strong,
+        );
+        if moving {
+            window.request_animation_frame();
+        }
         let preview = parse_url_preview(&self.url, self.title.as_deref());
         let cached = get_cached_preview(&self.url);
 
-        let display_title = cached
+        let title = cached
             .or(preview.title)
             .or_else(|| self.title.clone())
             .filter(|title| !title.is_empty() && *title != preview.host && *title != self.url);
-
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(zpx(6.))
-            .px(zpx(12.))
-            .py(zpx(9.))
-            .max_w(zpx(360.))
-            .min_w(zpx(220.))
-            .rounded(RADIUS_MD)
-            .border_1()
-            .border_color(c(t.border))
-            .shadow(vec![gpui::BoxShadow {
-                color: c(t.shadow),
-                offset: gpui::point(px(0.), zpx(5.)),
-                blur_radius: zpx(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .bg(c(t.floating))
-            // 1. Header: Favicon + Domain name + "Open ↗" action
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(zpx(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(7.))
-                            .child(
-                                div()
-                                    .size(zpx(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(4.))
-                                    .bg(c(t.hover))
-                                    .border_1()
-                                    .border_color(c(t.border))
-                                    .child(favicon_badge(&preview.host, 14., t)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(zpx(12.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(c(t.text))
-                                    .child(preview.host.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(3.))
-                            .text_color(c(t.text_faint))
-                            .text_size(zpx(11.))
-                            .child("Open")
-                            .child(Icon::External.el(zpx(10.))),
-                    ),
-            )
-            // 2. Content Preview Section
-            .when(
-                display_title.is_some() || preview.category.is_some() || preview.subtitle.is_some(),
-                |d| {
-                    let category = preview.category.clone();
-                    let subtitle = preview.subtitle.clone();
-                    let has_category = category.is_some();
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(zpx(3.))
-                            .py(zpx(5.))
-                            .border_y_1()
-                            .border_color(c(t.border))
-                            .when_some(category, |d, cat| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(zpx(5.))
-                                        .child(
-                                            div()
-                                                .px(zpx(5.))
-                                                .py(zpx(1.))
-                                                .rounded(px(3.))
-                                                .bg(c(t.info).opacity(0.15))
-                                                .text_color(c(t.info))
-                                                .text_size(zpx(10.))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .child(cat),
-                                        )
-                                        .when_some(subtitle.as_ref(), |d, sub| {
-                                            d.child(
-                                                div()
-                                                    .text_size(zpx(11.))
-                                                    .text_color(c(t.text_muted))
-                                                    .child(sub.clone()),
-                                            )
-                                        }),
-                                )
-                            })
-                            .when_some(display_title, |d, title| {
-                                d.child(
-                                    div()
-                                        .text_size(zpx(12.5))
-                                        .line_height(zpx(17.))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(c(t.text))
-                                        .child(title),
-                                )
-                            })
-                            .when(!has_category && subtitle.is_some(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(zpx(11.))
-                                        .text_color(c(t.text_muted))
-                                        .child(subtitle.unwrap()),
-                                )
-                            }),
-                    )
-                },
-            )
-            // 3. Full URL Footer
-            .child(
-                div()
-                    .text_size(zpx(10.5))
-                    .line_height(zpx(14.))
-                    .text_color(c(t.text_faint))
-                    .truncate()
-                    .child(self.url.clone()),
-            )
+        // A path breadcrumb only repeats the URL; a merge request's number
+        // and repo don't.
+        let meta = preview.category.map(|cat| match preview.subtitle {
+            Some(repo) => format!("{cat} · {repo}"),
+            None => cat,
+        });
+        let card = UrlCard {
+            t,
+            host: preview.host,
+            url: self.url.clone(),
+            title,
+            meta,
+        };
+        self.card = Some(card.clone());
+        self.shown_dy = dy;
+        let rec = self.bounds.clone();
+        div().py(zpx(URL_TIP_GAP)).child(
+            url_card(&card)
+                .top(zpx(dy))
+                .opacity(opacity)
+                .child(
+                    gpui::canvas(move |b, _, _| rec.set(Some(b)), |_, _, _, _| {})
+                        .absolute()
+                        .inset_0(),
+                ),
+        )
     }
 }
 
@@ -7853,6 +8089,8 @@ fn link_chip(
                 .text_color(c(t.text_faint).opacity(0.7))
                 .child(Icon::External.el(zpx(9.))),
         )
+        .tooltip_show_delay(crate::view::tooltip::delay())
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, _| note_url_press())
         .tooltip(move |_, cx| {
             cx.new(|cx| {
                 UrlTip::new(
@@ -7894,6 +8132,8 @@ fn compact_link_chip(
     .cursor_pointer()
     .hover(|s| s.text_color(c(t.text)).border_color(c(t.border)))
     .hover_fade(c(t.hover), Some(c(t.selected)))
+    .tooltip_show_delay(crate::view::tooltip::delay())
+    .on_mouse_down(gpui::MouseButton::Left, |_, _, _| note_url_press())
     .tooltip(move |_, cx| {
         cx.new(|cx| {
             UrlTip::new(
@@ -9141,6 +9381,7 @@ fn render_table(
     header: &[Inline],
     rows: &[Vec<Inline>],
     rc: &RowContext,
+    inside_bubble: bool,
 ) -> gpui::Div {
     let t = rc.tokens;
     let cols = header
@@ -9233,6 +9474,7 @@ fn render_table(
     scroller.style().restrict_scroll_to_axis = Some(true);
     div()
         .w_full()
+        .when(inside_bubble, |d| d.min_w_0())
         .my_1()
         .rounded(RADIUS_MD)
         .border_1()
@@ -10291,6 +10533,38 @@ mod tests {
     }
 
     #[test]
+    fn bubble_inner_col_drops_the_bubble_pad() {
+        assert!((bubble_inner_col(200., 1.) - 172.).abs() < 0.01);
+        assert!((bubble_inner_col(200., 2.) - 86.).abs() < 0.01);
+    }
+
+    #[test]
+    fn mermaid_in_a_bubble_shrinks_to_the_card_instead_of_clipping() {
+        let source = concat!(
+            "flowchart LR\n",
+            "A[Approved action] --> B[Complete]\n",
+            "B --> C[Human checks the result]\n",
+            "C --> D[Human approval]\n",
+        );
+        let Some(size) = crate::mermaid::size(source) else {
+            return; // merman unavailable in this environment
+        };
+        let col = 220.;
+        let avail = col - crate::mermaid::PAD * 2.;
+        let floor = crate::mermaid::inline_scale(size, col);
+        assert!(
+            size.0 * floor > avail + 1.,
+            "precondition: MIN_TEXT_SCALE would overflow the card"
+        );
+        let (_, fitted, s) = mermaid_inline_layout(source, col, true);
+        assert!(
+            fitted.0 * s <= avail + 0.5,
+            "tight fit must stay inside the card (got {} in {avail})",
+            fitted.0 * s
+        );
+    }
+
+    #[test]
     fn tall_mermaid_preview_has_no_footer_height() {
         let mut source = String::from("sequenceDiagram\nparticipant A\nparticipant B\n");
         for step in 0..40 {
@@ -10927,6 +11201,7 @@ fn fence_props(
     closed: bool,
     runnable: bool,
     rc: &RowContext,
+    on_accent: bool,
 ) -> crate::code_block::CodeBlockProps {
     let row = item.row_id();
     let more = rc
@@ -10945,5 +11220,9 @@ fn fence_props(
     props.toggled_at = rc.toggles.get(&format!("{row}~more")).map(|(_, at)| *at);
     props.reduced = rc.reduced;
     props.runnable = runnable;
+    props.on_accent = on_accent;
+    if on_accent {
+        props.spans = None;
+    }
     props
 }

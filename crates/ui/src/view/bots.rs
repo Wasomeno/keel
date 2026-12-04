@@ -2,7 +2,9 @@
 //! header and empty thread, the built-in Dr. Keelee creator, and the split-studio Bot
 //! Customizer modal (name, color, attire, eyes, hair, mustache, size).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnimationExt as _, AnyElement, ClickEvent, Context, ElementId, Entity, IntoElement,
@@ -22,7 +24,7 @@ use crate::creature::{
     BotMood, TraitPreview, random_appearance, render_bot_avatar, render_bot_stage,
     render_trait_preview,
 };
-use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
+use crate::hover_fade::{Fade, HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
 use crate::style::{KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, c, r_md, zpx};
 
@@ -253,6 +255,9 @@ pub(super) struct BotsUi {
     pub(super) info_leaving: Option<(u64, String)>,
     pub(super) info_scroll: ScrollHandle,
     pub(super) info_copied_at: Option<std::time::Instant>,
+    /// Per-bot presence fade: 1 while `DisplayStatus::Running`, eases to 0
+    /// over [`crate::motion::BASE`] when the run ends. Idle bots have no entry.
+    presence: HashMap<String, Fade>,
 }
 
 impl BotsUi {
@@ -286,6 +291,7 @@ impl BotsUi {
             info_leaving: None,
             info_scroll: ScrollHandle::new(),
             info_copied_at: None,
+            presence: HashMap::new(),
         }
     }
 
@@ -1197,14 +1203,10 @@ impl KeelWindow {
         let bar_right_spacer = (col_inset - right_pad - gap_px).max(0.);
 
         let status = self.bot_display_status(&bot);
-        let working = status == DisplayStatus::Running;
         let awaiting = status == DisplayStatus::AwaitingInput;
         let reduced = self.reduced();
-        let accent = c(bot.appearance.color.accent_rgba());
 
-        let status_text: String = if working {
-            "Working…".to_string()
-        } else if awaiting {
+        let status_text: String = if awaiting {
             "Waiting for your reply".to_string()
         } else if !bot.tagline.is_empty() {
             bot.tagline.clone()
@@ -1340,9 +1342,7 @@ impl KeelWindow {
                     .child(
                         div()
                             .t_caption()
-                            .text_color(if working {
-                                accent
-                            } else if awaiting {
+                            .text_color(if awaiting {
                                 c(t.warning)
                             } else {
                                 c(t.text_muted)
@@ -1531,6 +1531,7 @@ impl KeelWindow {
                         d.child(
                             div()
                                 .w_full()
+                                .min_w_0()
                                 .p_3()
                                 .rounded(RADIUS_LG)
                                 .bg(c(t.surface))
@@ -1548,6 +1549,8 @@ impl KeelWindow {
                                 )
                                 .children(bot.anti_jobs.iter().take(4).map(|rule| {
                                     div()
+                                        .w_full()
+                                        .min_w_0()
                                         .flex()
                                         .flex_row()
                                         .items_start()
@@ -1556,10 +1559,16 @@ impl KeelWindow {
                                         .text_color(c(t.text_muted))
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .text_color(c(t.text_faint))
                                                 .child("•"),
                                         )
-                                        .child(rule.clone())
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(rule.clone()),
+                                        )
                                 })),
                         )
                     })
@@ -3455,6 +3464,30 @@ impl KeelWindow {
         pane.into_any_element()
     }
 
+    /// `1` while this bot is running, easing to `0` over 160ms when the run
+    /// ends. Idle bots that have never run have no map entry and cost nothing.
+    fn bot_presence_run(&mut self, bot_id: &str, working: bool, reduced: bool) -> (f32, bool) {
+        let now = Instant::now();
+        if working {
+            let fade = self.bots.presence.entry(bot_id.to_string()).or_insert_with(|| {
+                Fade::new_with(true, Duration::from_millis(1), crate::motion::BASE, true)
+            });
+            fade.set(true, now, reduced);
+            fade.value(now)
+        } else if let Some(fade) = self.bots.presence.get_mut(bot_id) {
+            fade.set(false, now, reduced);
+            let (v, moving) = fade.value(now);
+            if !moving && v <= 0.001 {
+                self.bots.presence.remove(bot_id);
+                (0., false)
+            } else {
+                (v, moving)
+            }
+        } else {
+            (0., false)
+        }
+    }
+
     /// One conversation row. `pinned` is Dr. Keelee, kept at the top of the inbox.
     fn render_bot_room(
         &mut self,
@@ -3555,14 +3588,7 @@ impl KeelWindow {
         let avatar_size = 38.;
         let group = format!("bot-room-{}", bot.id);
         let room_id = format!("bot-room-row-{}", bot.id);
-        let presence_color = if working {
-            t.accent
-        } else if awaiting {
-            t.warning
-        } else {
-            t.danger
-        };
-        let show_presence = working || awaiting || aborted;
+        let (presence_run, presence_fading) = self.bot_presence_run(&bot.id, working, reduced);
 
         let row = div()
             .id(ElementId::Name(room_id.into()))
@@ -3590,51 +3616,51 @@ impl KeelWindow {
                     .relative()
                     .flex_none()
                     .size(zpx(avatar_size))
-                    .rounded_full()
-                    .bg(accent.opacity(0.12))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child({
-                        let avatar_path = self.bot_avatar_path(&bot);
-                        let avatar_dim = if avatar_path.is_some() {
-                            avatar_size
-                        } else {
-                            32.
-                        };
-                        render_bot_avatar(
-                            &bot.id,
-                            bot.appearance,
-                            avatar_path.as_deref(),
-                            bot.is_creator(),
-                            if working {
-                                BotMood::Working
-                            } else if awaiting {
-                                BotMood::Awaiting
-                            } else {
-                                BotMood::Idle
-                            },
-                            avatar_dim,
-                            self.clock_epoch,
-                            t,
-                            reduced,
-                        )
-                    })
-                    .when(show_presence, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom(zpx(-1.))
-                                .right(zpx(-1.))
-                                .size(zpx(12.))
-                                .rounded_full()
-                                .bg(c(if active { t.surface } else { t.window }))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(div().size(zpx(7.)).rounded_full().bg(c(presence_color))),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .size(zpx(avatar_size))
+                            .rounded_full()
+                            .bg(accent.opacity(0.12))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child({
+                                let avatar_path = self.bot_avatar_path(&bot);
+                                let avatar_dim = if avatar_path.is_some() {
+                                    avatar_size
+                                } else {
+                                    32.
+                                };
+                                render_bot_avatar(
+                                    &bot.id,
+                                    bot.appearance,
+                                    avatar_path.as_deref(),
+                                    bot.is_creator(),
+                                    if working {
+                                        BotMood::Working
+                                    } else if awaiting {
+                                        BotMood::Awaiting
+                                    } else {
+                                        BotMood::Idle
+                                    },
+                                    avatar_dim,
+                                    self.clock_epoch,
+                                    t,
+                                    reduced,
+                                )
+                            }),
+                    )
+                    .child(room_presence_dot(
+                        &bot.id,
+                        accent,
+                        presence_run,
+                        awaiting,
+                        aborted,
+                        active,
+                        t,
+                        reduced,
+                        presence_fading,
+                    )),
             )
             .child(
                 div()
@@ -4302,13 +4328,20 @@ impl KeelWindow {
                             .gap(zpx(6.))
                             .children(bot.anti_jobs.iter().map(|rule| {
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .items_start()
                                     .gap(zpx(7.))
                                     .t_small()
                                     .text_color(c(t.text))
-                                    .child(div().text_color(c(t.text_faint)).child("•"))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(c(t.text_faint))
+                                            .child("•"),
+                                    )
                                     .child(div().flex_1().min_w_0().child(rule.clone()))
                             }))
                     }),
@@ -4446,6 +4479,110 @@ impl KeelWindow {
     }
 }
 
+/// Live fill is the bot's own `appearance.color.accent_rgba()` — the same
+/// solid swatch as the Customizer "ACCENT COLOR" chips and UI badges, not
+/// the 12% avatar-circle tint and not theme `success`.
+const PRESENCE_RING: f32 = 12.;
+const PRESENCE_CORE: f32 = 7.;
+const PRESENCE_HALO: f32 = 16.;
+/// Halo trough/peak. Soft enough to read as a glow, not a second disc.
+const PRESENCE_HALO_LO: f32 = 0.25;
+const PRESENCE_HALO_HI: f32 = 0.62;
+
+fn presence_core_color(
+    t: Tokens,
+    live: gpui::Hsla,
+    run: f32,
+    awaiting: bool,
+    aborted: bool,
+) -> gpui::Hsla {
+    if awaiting {
+        c(t.warning)
+    } else if aborted {
+        c(t.danger)
+    } else {
+        c(t.text_faint).blend(live.opacity(run))
+    }
+}
+
+fn presence_halo_opacity(pulse: f32, run: f32) -> f32 {
+    pulse * run
+}
+
+/// Corner presence on a sidebar room: idle grey, live bot accent with a
+/// breathing halo while running, and a 160ms ease_out_strong return to grey.
+/// gpui cannot animate a shadow, so the glow is a slightly larger circle
+/// behind the core whose opacity pulses.
+fn room_presence_dot(
+    bot_id: &str,
+    live: gpui::Hsla,
+    run: f32,
+    awaiting: bool,
+    aborted: bool,
+    row_active: bool,
+    t: Tokens,
+    reduced: bool,
+    fade_moving: bool,
+) -> AnyElement {
+    let ring = c(if row_active { t.surface } else { t.window });
+    let core = presence_core_color(t, live, run, awaiting, aborted);
+    let breathe = !reduced && run > 0.005 && !awaiting && !aborted;
+    // Hang the 12px ring at the same bottom-right as before; the 16px halo
+    // extends 2px past it, so the wrapper sits 2px further out.
+    let outset = (PRESENCE_HALO - PRESENCE_RING) / 2. + 1.;
+    let halo = if breathe {
+        let id = ElementId::Name(format!("bot-room-presence-pulse-{bot_id}").into());
+        div()
+            .absolute()
+            .inset_0()
+            .rounded_full()
+            .bg(live)
+            .with_animation(
+                id,
+                gpui::Animation::new(crate::motion::PULSE)
+                    .repeat()
+                    .with_easing(gpui::pulsating_between(PRESENCE_HALO_LO, PRESENCE_HALO_HI)),
+                move |el, delta| el.opacity(presence_halo_opacity(delta, run)),
+            )
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+    let mut badge = div()
+        .absolute()
+        .bottom(zpx(-outset))
+        .right(zpx(-outset))
+        .size(zpx(PRESENCE_HALO))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(halo)
+        .child(
+            div()
+                .relative()
+                .size(zpx(PRESENCE_RING))
+                .rounded_full()
+                .bg(ring)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(zpx(PRESENCE_CORE)).rounded_full().bg(core)),
+        );
+    if fade_moving {
+        badge = badge.child(
+            gpui::canvas(
+                |_, _, _| (),
+                |_, _, window, _| {
+                    window.request_animation_frame();
+                },
+            )
+            .absolute()
+            .size(px(0.)),
+        );
+    }
+    badge.into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4464,6 +4601,14 @@ mod tests {
             bot_room_rank(DisplayStatus::AwaitingInput) < bot_room_rank(DisplayStatus::Running)
         );
         assert!(bot_room_rank(DisplayStatus::Running) < bot_room_rank(DisplayStatus::Idle));
+    }
+
+    #[test]
+    fn presence_halo_settles_with_the_run_instead_of_snapping() {
+        assert_eq!(presence_halo_opacity(0.7, 1.0), 0.7);
+        assert_eq!(presence_halo_opacity(0.7, 0.0), 0.0);
+        let mid = presence_halo_opacity(1.0, 0.5);
+        assert!(mid > 0.4 && mid < 0.6);
     }
 
     #[test]

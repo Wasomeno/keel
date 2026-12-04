@@ -276,6 +276,15 @@ pub fn browse_skills(
         }
     };
 
+    // If the app ships a newer bundled catalog than the cached or remote index,
+    // prefer the bundled snapshot so newly added skills appear immediately.
+    let (index, fetched_at, source) = match bundled_index() {
+        Ok(bundled) if bundled.updated_at > index.updated_at => {
+            (bundled, 0, "bundled".to_string())
+        }
+        _ => (index, fetched_at, source),
+    };
+
     let installed = skills::list_skills(None, agent).unwrap_or_default();
     let locks = skills::read_all_skill_locks(agent);
     let views = build_views(data_dir, index.skills, &installed, &locks);

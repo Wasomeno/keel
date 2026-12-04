@@ -343,6 +343,25 @@ impl CatalogSkillRow {
     }
 }
 
+/// Open/close edge tracking for a Filter trigger: each flip bumps `flips`, which
+/// keys the trigger's one-shot chevron turn and highlight fade.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TriggerTurn {
+    seen_open: bool,
+    pub flips: u64,
+}
+
+impl TriggerTurn {
+    /// Record this frame's `open`; returns the current flip generation.
+    pub fn sync(&mut self, open: bool) -> u64 {
+        if self.seen_open != open {
+            self.seen_open = open;
+            self.flips += 1;
+        }
+        self.flips
+    }
+}
+
 /// Where an added skill is about to be copied, or a delete/replace still to confirm.
 #[derive(Clone)]
 pub(super) enum SkillConfirm {
@@ -392,15 +411,13 @@ pub(super) struct SkillsPage {
     pub catalog_scroll: gpui::ScrollHandle,
     pub installed_scroll: gpui::ScrollHandle,
     pub installed_usage_filter: Option<String>,
-    pub installed_strip_origin: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
-    pub installed_chip_bounds: std::rc::Rc<
-        std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>,
-    >,
     pub category_filter: Option<String>,
     pub category_menu_open: bool,
     pub catalog_author_filter: Option<String>,
     pub catalog_filter_menu_open: bool,
     pub catalog_filter_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub catalog_filter_turn: TriggerTurn,
+    pub creator_filter_turn: TriggerTurn,
     pub installing: std::collections::HashSet<String>,
     pub install_errors: std::collections::HashMap<String, String>,
     pub modal_catalog: Option<CatalogSkillRow>,
@@ -425,10 +442,6 @@ pub(super) struct SkillsPage {
     pub tab_nav_at: Option<std::time::Instant>,
     pub filter_at: Option<std::time::Instant>,
     pub filter_forward: bool,
-    pub category_strip_origin: std::rc::Rc<std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>>,
-    pub category_chip_bounds: std::rc::Rc<
-        std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>,
-    >,
 }
 
 impl Default for SkillsPage {
@@ -465,13 +478,13 @@ impl Default for SkillsPage {
             catalog_scroll: gpui::ScrollHandle::default(),
             installed_scroll: gpui::ScrollHandle::default(),
             installed_usage_filter: None,
-            installed_strip_origin: Default::default(),
-            installed_chip_bounds: Default::default(),
             category_filter: None,
             category_menu_open: false,
             catalog_author_filter: None,
             catalog_filter_menu_open: false,
             catalog_filter_btn_bounds: Default::default(),
+            catalog_filter_turn: TriggerTurn::default(),
+            creator_filter_turn: TriggerTurn::default(),
             installing: std::collections::HashSet::new(),
             install_errors: std::collections::HashMap::new(),
             modal_catalog: None,
@@ -491,8 +504,6 @@ impl Default for SkillsPage {
             tab_nav_at: None,
             filter_at: None,
             filter_forward: true,
-            category_strip_origin: Default::default(),
-            category_chip_bounds: Default::default(),
         }
     }
 }
@@ -625,6 +636,13 @@ impl KeelWindow {
         self.skills.modal_catalog_leaving = None;
         self.skills.category_menu_open = false;
         self.skills.creator_menu_open = false;
+        self.skills.catalog_filter_menu_open = false;
+        self.skills.catalog_filter_turn = TriggerTurn::default();
+        self.skills.creator_filter_turn = TriggerTurn::default();
+        for key in ["skill-creator-menu", "discover-creator-menu"] {
+            self.menus_open.remove(key);
+            self.menus_leaving.remove(key);
+        }
         self.memory.open = false;
         self.memory.transition = None;
         self.memory.modal = None;

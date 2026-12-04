@@ -621,9 +621,7 @@ impl KeelWindow {
             let menu = self
                 .menu_phase(PERMISSION_MENU_ID, is_open, cx)
                 .map(|leaving| self.render_permission_menu(leaving, t, cx));
-            let mode = self.effective_permission();
             let planning = self.plan_on();
-            let full = mode == PermissionMode::FullAccess && !planning;
             let label = if planning {
                 div()
                     .flex()
@@ -657,13 +655,8 @@ impl KeelWindow {
                 .children(menu)
                 .child(
                     chip("permission-picker-btn", t, is_open)
-                        .when(full, |d| d.text_color(c(t.warning)))
                         .child(label)
-                        .child(Icon::ChevronDown.el(zpx(10.)).text_color(c(if full {
-                            t.warning
-                        } else {
-                            t.text_faint
-                        })))
+                        .child(Icon::ChevronDown.el(zpx(10.)).text_color(c(t.text_faint)))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if this.menu_just_dismissed(PERMISSION_MENU_ID) {
                                 return;

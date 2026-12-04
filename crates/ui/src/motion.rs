@@ -1010,6 +1010,122 @@ pub fn copy_swap_look(
     }
 }
 
+/// Vertical travel (logical px) for the Copy ↔ Copied label crossfade:
+/// a subtle directional hint sized for compact caption-height pill triggers.
+pub const COPY_LABEL_SHIFT: f32 = 5.;
+
+/// One frame of a Copy ↔ Copied pill trigger: stacked icon spring swap,
+/// directional label crossfade, and unified `progress` (`0.0` idle → `1.0`
+/// copied) for width, text color, and subtle success wash interpolation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CopyPillLook {
+    pub icon: CopySwapLook,
+    pub progress: f32,
+    pub copy_label_opacity: f32,
+    pub copy_label_dy: f32,
+    pub copied_label_opacity: f32,
+    pub copied_label_dy: f32,
+    pub animating: bool,
+}
+
+/// Timestamp-driven Copy ↔ Copied pill transition:
+/// - Enter: strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`) for the width,
+///   tint, and directional label crossfade paired with [`copy_swap_look`]'s
+///   spring check pop (stays under 300 ms).
+/// - Hold: zero animation frames until [`crate::code_block::COPIED_HOLD_MS`].
+/// - Exit: quicker `ease_out` reversal (`COPY_SWAP_OUT_MS`) matching entry
+///   spatial direction.
+/// - Reduced motion: instant state cut with zero movement or scale.
+pub fn copy_pill_look(
+    copied: bool,
+    copied_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    reduced: bool,
+) -> CopyPillLook {
+    let icon = copy_swap_look(copied, copied_at, now, reduced);
+    let rest = CopyPillLook {
+        icon,
+        progress: 0.,
+        copy_label_opacity: 1.,
+        copy_label_dy: 0.,
+        copied_label_opacity: 0.,
+        copied_label_dy: COPY_LABEL_SHIFT,
+        animating: false,
+    };
+    if !copied {
+        return rest;
+    }
+    let hold = crate::code_block::COPIED_HOLD_MS;
+    let done = hold + COPY_SWAP_OUT_MS;
+    let Some(at) = copied_at else {
+        return CopyPillLook {
+            icon,
+            progress: 1.,
+            copy_label_opacity: 0.,
+            copy_label_dy: -COPY_LABEL_SHIFT,
+            copied_label_opacity: 1.,
+            copied_label_dy: 0.,
+            animating: false,
+        };
+    };
+    let ms = now.saturating_duration_since(at).as_secs_f32() * 1000.;
+    if reduced {
+        let on = ms < done;
+        return CopyPillLook {
+            icon,
+            progress: if on { 1. } else { 0. },
+            copy_label_opacity: if on { 0. } else { 1. },
+            copy_label_dy: 0.,
+            copied_label_opacity: if on { 1. } else { 0. },
+            copied_label_dy: 0.,
+            animating: false,
+        };
+    }
+    if ms < COPY_SWAP_IN_MS {
+        let progress = ease_out_strong((ms / 200.).min(1.));
+        let out_p = ease_out_strong((ms / 110.).min(1.));
+        let in_p = ease_out_strong(((ms - 35.).max(0.) / 165.).min(1.));
+        return CopyPillLook {
+            icon,
+            progress,
+            copy_label_opacity: (1. - out_p).clamp(0., 1.),
+            copy_label_dy: -COPY_LABEL_SHIFT * out_p,
+            copied_label_opacity: in_p,
+            copied_label_dy: COPY_LABEL_SHIFT * (1. - in_p),
+            animating: true,
+        };
+    }
+    if ms < hold {
+        return CopyPillLook {
+            icon,
+            progress: 1.,
+            copy_label_opacity: 0.,
+            copy_label_dy: -COPY_LABEL_SHIFT,
+            copied_label_opacity: 1.,
+            copied_label_dy: 0.,
+            animating: false,
+        };
+    }
+    if ms < done {
+        let rel = ms - hold;
+        let e = ease_out((rel / COPY_SWAP_OUT_MS).clamp(0., 1.));
+        let out_p = ease_out((rel / (COPY_SWAP_OUT_MS * 0.6)).min(1.));
+        let in_p = ease_out(
+            ((rel - COPY_SWAP_OUT_MS * 0.25).max(0.) / (COPY_SWAP_OUT_MS * 0.75)).min(1.),
+        );
+        return CopyPillLook {
+            icon,
+            progress: (1. - e).clamp(0., 1.),
+            copy_label_opacity: in_p,
+            copy_label_dy: -COPY_LABEL_SHIFT * (1. - in_p),
+            copied_label_opacity: (1. - out_p).clamp(0., 1.),
+            copied_label_dy: COPY_LABEL_SHIFT * out_p,
+            animating: true,
+        };
+    }
+    rest
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1333,5 +1449,52 @@ mod tests {
         assert!(!reduced.animating);
         assert_eq!((reduced.copy_scale, reduced.check_scale), (1., 1.));
         assert_eq!((reduced.copy_opacity, reduced.check_opacity), (0., 1.));
+    }
+
+    #[test]
+    fn copy_pill_crossfades_label_width_and_reverses_cleanly() {
+        let t0 = std::time::Instant::now();
+        let at = |ms| copy_pill_look(true, Some(t0), t0 + Duration::from_millis(ms), false);
+
+        let rest = copy_pill_look(false, Some(t0), t0, false);
+        assert_eq!(rest.progress, 0.);
+        assert_eq!(rest.copy_label_opacity, 1.);
+        assert_eq!(rest.copied_label_opacity, 0.);
+        assert!(!rest.animating);
+
+        let mid_in = at(70);
+        assert!(mid_in.animating);
+        assert!(mid_in.progress > 0. && mid_in.progress < 1.);
+        assert!(mid_in.copy_label_dy < 0., "Copy lifts upward on exit");
+        assert!(mid_in.copied_label_dy > 0., "Copied rises from below");
+        assert!(mid_in.copied_label_opacity > 0. && mid_in.copied_label_opacity < 1.);
+
+        let held = at(320);
+        assert!(!held.animating);
+        assert_eq!(held.progress, 1.);
+        assert_eq!(held.copy_label_opacity, 0.);
+        assert_eq!(held.copied_label_opacity, 1.);
+        assert_eq!(held.copied_label_dy, 0.);
+
+        let mid_out = at(crate::code_block::COPIED_HOLD_MS as u64 + 75);
+        assert!(mid_out.animating);
+        assert!(mid_out.progress > 0. && mid_out.progress < 1.);
+        assert!(mid_out.copied_label_dy > 0., "Copied exits downward");
+        assert!(mid_out.copy_label_dy < 0., "Copy returns from above");
+
+        let done = at(crate::code_block::COPIED_HOLD_MS as u64 + 200);
+        assert!(!done.animating);
+        assert_eq!(done.progress, 0.);
+        assert_eq!(done.copy_label_opacity, 1.);
+        assert_eq!(done.copied_label_opacity, 0.);
+
+        let reduced = copy_pill_look(true, Some(t0), t0 + Duration::from_millis(40), true);
+        assert!(!reduced.animating);
+        assert_eq!(reduced.progress, 1.);
+        assert_eq!((reduced.copy_label_dy, reduced.copied_label_dy), (0., 0.));
+        assert_eq!(
+            (reduced.copy_label_opacity, reduced.copied_label_opacity),
+            (0., 1.)
+        );
     }
 }

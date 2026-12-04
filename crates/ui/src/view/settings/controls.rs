@@ -274,7 +274,7 @@ fn raised_shadow(t: Tokens) -> Vec<gpui::BoxShadow> {
 }
 
 /// White would blow out on `window` (contrast above 7): a dark theme.
-fn is_dark(t: Tokens) -> bool {
+pub(crate) fn is_dark(t: Tokens) -> bool {
     keel_theme::contrast(0xFFFF_FFFF, t.window) > 7.0
 }
 

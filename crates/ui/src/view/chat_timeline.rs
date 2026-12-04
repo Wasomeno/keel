@@ -1,32 +1,37 @@
-//! Right-edge chat timeline rail: hairline turn ticks and a bottom "Latest"
-//! anchor with smooth enter/exit and scroll-tracking motion.
+//! Right-edge chat timeline rail: one hairline dash per user turn. A scrollspy
+//! lights the turn under the reading line; hovering a dash shows its text.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Render, Window, div, point, prelude::*, px, size,
+    Animation, AnimationExt, AnyElement, Bounds, ClickEvent, Context, Element, ElementId,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Window, div, point,
+    prelude::*, px, size,
 };
 use keel_proto::ChatStatus;
 use keel_theme::Tokens;
 
 use super::KeelWindow;
 use crate::hover_fade::Fade;
-use crate::motion::{ease_out_strong, elapsed_label};
-use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_LG, c, zpx};
+use crate::style::{HEADER_HEIGHT, KeelStyled, c, zpx};
 
 const RAIL_WIDTH: f32 = 34.0;
 const RAIL_RIGHT_INSET: f32 = 12.0;
 const RAIL_SLIDE_PX: f32 = 8.0;
 const RAIL_PAD_Y: f32 = 6.0;
-const PREVIEW_WIDTH: f32 = 248.0;
+const PREVIEW_MAX_WIDTH: f32 = 280.0;
+const PREVIEW_H: f32 = 32.0;
 const PREVIEW_GAP: f32 = 10.0;
-const PREVIEW_GLIDE_MS: u64 = 85;
+/// The hover card slides this far (px) out from the rail as it fades in.
+const PREVIEW_SLIDE: f32 = 4.0;
 const TICK_MIN_PITCH: f32 = 7.0;
 const TICK_MAX_PITCH: f32 = 11.0;
+/// Mid-scroll resting place of the reading line, as a fraction of the
+/// transcript viewport height.
+const READING_MID: f32 = 1.0 / 3.0;
 
 #[derive(Clone)]
 struct TimelinePoint {
@@ -143,6 +148,30 @@ impl ChatTimelineView {
         self.stick_flag.get()
             || (max - current) <= crate::transcript::TranscriptState::RE_ENGAGE_THRESHOLD
     }
+
+    fn is_at_top(&self) -> bool {
+        if self.transcript_empty || self.points.is_empty() {
+            return true;
+        }
+        let current = -self.list_state.scroll_px_offset_for_scrollbar().y;
+        current <= crate::transcript::TranscriptState::RE_ENGAGE_THRESHOLD
+    }
+
+    /// 0 at the top of the chat, 1 at the bottom.
+    fn scroll_progress(&self, at_top: bool, at_bottom: bool) -> f32 {
+        if at_bottom {
+            return 1.0;
+        }
+        if at_top {
+            return 0.0;
+        }
+        let max = f32::from(self.list_state.max_offset_for_scrollbar().y);
+        let current = f32::from(-self.list_state.scroll_px_offset_for_scrollbar().y);
+        if max <= 0.0 {
+            return 1.0;
+        }
+        (current / max).clamp(0.0, 1.0)
+    }
 }
 
 impl Render for ChatTimelineView {
@@ -150,12 +179,13 @@ impl Render for ChatTimelineView {
         let host = div().absolute().top_0().right_0().bottom_0().w(px(0.));
         let now = Instant::now();
         let at_bottom = self.is_at_bottom();
+        let at_top = self.is_at_top();
         if !self.active_chat || self.points.is_empty() {
             self.presence.cut();
             return host;
         }
 
-        let want_rail = self.points.len() >= 2 || !at_bottom;
+        let want_rail = self.points.len() >= 2;
         self.presence.set(want_rail, now, self.reduced);
         if self.presence.animating(now) {
             window.request_animation_frame();
@@ -167,14 +197,21 @@ impl Render for ChatTimelineView {
         let leaving = self.presence.leaving(now);
 
         let top_ix = self.list_state.logical_scroll_top().item_ix;
-        let active_ix = active_timeline_index(&self.timeline_points, top_ix, at_bottom);
+        let max_scroll = f32::from(self.list_state.max_offset_for_scrollbar().y);
+        let viewport_h = f32::from(self.list_state.viewport_bounds().size.height);
+        let frac = reading_line_frac(
+            self.scroll_progress(at_top, at_bottom),
+            reading_end_span(viewport_h, max_scroll),
+        );
+        let reading_ix = reading_row(&self.list_state, top_ix, frac);
+        let active = active_turn(&self.timeline_points, reading_ix, at_top, at_bottom);
 
         let viewport_h = f32::from(window.viewport_size().height);
         let safe_top = f32::from(HEADER_HEIGHT) + 16.0;
         let safe_bottom = self.dock_h.get().max(88.0) + 16.0;
         let avail_h = (viewport_h - safe_top - safe_bottom).max(60.0);
         let rail_pad_y = f32::from(zpx(RAIL_PAD_Y)).round();
-        let total_items = self.timeline_points.len() + 1;
+        let total_items = self.timeline_points.len();
         let ticks_avail = (avail_h - 2.0 * rail_pad_y).max(20.0);
         let pitch = (compute_pitch(ticks_avail, total_items) * crate::style::zoom())
             .min(ticks_avail / (total_items as f32))
@@ -186,9 +223,7 @@ impl Render for ChatTimelineView {
         host.child(ChatTimelineRail {
             t: self.t,
             points: self.timeline_points.clone(),
-            active_ix,
-            at_bottom,
-            running_since: self.running_since,
+            active,
             rail_top,
             rail_h,
             rail_pad_y,
@@ -196,6 +231,7 @@ impl Render for ChatTimelineView {
             presence_opacity: look.opacity,
             leaving,
             scroll_until: self.scroll_until.get(),
+            running: self.running_since.is_some(),
             reduced: self.reduced,
             on_jump_row: self.on_jump_row.clone(),
             on_jump_latest: self.on_jump_latest.clone(),
@@ -255,41 +291,171 @@ fn compute_pitch(avail_h: f32, count: usize) -> f32 {
     }
 }
 
-fn active_timeline_index(points: &[TimelinePoint], top_ix: usize, at_bottom: bool) -> usize {
-    if at_bottom {
-        return points.len();
+/// How much of the scroll range is used to ramp the reading line in from
+/// the top (and out to the bottom). One viewport when the chat is long
+/// enough; at most half the range so the two ramps never overlap.
+fn reading_end_span(viewport_h: f32, max_scroll: f32) -> f32 {
+    if max_scroll <= 0.0 {
+        return 0.5;
     }
-    points
-        .iter()
-        .rposition(|p| p.row_ix <= top_ix + 1)
-        .unwrap_or(0)
+    (viewport_h / max_scroll).clamp(0.05, 0.5)
 }
 
-fn latest_tick_style(
+/// Where the reading line sits in the viewport (0 = top, 1 = bottom).
+/// At the top of the chat it is at the top, so a short first turn stays
+/// active; at the bottom it is at the bottom, so a short last turn is
+/// reachable; through the middle it rests near [`READING_MID`].
+fn reading_line_frac(progress: f32, end_span: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    let span = end_span.clamp(0.05, 0.5);
+    if p <= span {
+        return READING_MID * (p / span);
+    }
+    if p >= 1.0 - span {
+        return READING_MID + (1.0 - READING_MID) * ((p - (1.0 - span)) / span);
+    }
+    READING_MID
+}
+
+/// The turn the reading line is in: the last turn whose first row is at or
+/// above `reading_row`. Pinned to the first turn at the top of the chat
+/// (even if a later turn's start already sits below the resting line) and
+/// to the last turn at the bottom, so short turns at both ends are
+/// reachable. If the chat fits in the viewport, the last turn wins.
+fn active_turn(
+    points: &[TimelinePoint],
+    reading_row: usize,
+    at_top: bool,
+    at_bottom: bool,
+) -> Option<usize> {
+    if points.is_empty() {
+        return None;
+    }
+    if at_bottom {
+        return Some(points.len() - 1);
+    }
+    if at_top {
+        return Some(0);
+    }
+    Some(
+        points
+            .iter()
+            .rposition(|p| p.row_ix <= reading_row)
+            .unwrap_or(0),
+    )
+}
+
+/// The last list row whose top edge is at or above the reading line.
+fn reading_row(list: &gpui::ListState, top_ix: usize, frac: f32) -> usize {
+    let viewport = list.viewport_bounds();
+    let line = viewport.top() + viewport.size.height * frac;
+    let mut last = top_ix;
+    for ix in top_ix..list.item_count() {
+        match list.bounds_for_item(ix) {
+            Some(b) if b.top() <= line => last = ix,
+            _ => break,
+        }
+    }
+    last
+}
+
+/// The active turn for a scroll position, used to test that a continuous
+/// sweep visits every turn. `starts` are document Y positions of each
+/// turn's first row.
+#[cfg(test)]
+fn active_from_scroll(
+    starts: &[f32],
+    scroll: f32,
+    max_scroll: f32,
+    viewport_h: f32,
+    threshold: f32,
+) -> Option<usize> {
+    if starts.is_empty() {
+        return None;
+    }
+    let at_top = scroll <= threshold;
+    let at_bottom = max_scroll - scroll <= threshold;
+    if at_bottom {
+        return Some(starts.len() - 1);
+    }
+    if at_top {
+        return Some(0);
+    }
+    let progress = if max_scroll <= 0.0 {
+        1.0
+    } else {
+        (scroll / max_scroll).clamp(0.0, 1.0)
+    };
+    let line = scroll + viewport_h * reading_line_frac(progress, reading_end_span(viewport_h, max_scroll));
+    Some(starts.iter().rposition(|&y| y <= line).unwrap_or(0))
+}
+
+/// A dash's look: (width, height, color). `viewing` and `hover` are 0..1
+/// fades; `wake` and `rail` lift the whole rail a little while scrolling and
+/// while the pointer is on it.
+fn dash_style(
     t: Tokens,
-    active: f32,
+    viewing: f32,
     hover: f32,
-    neighbor: f32,
-    emphasis: f32,
-    running: bool,
+    wake: f32,
+    rail: f32,
     pressed: bool,
-) -> (f32, gpui::Hsla) {
-    // Reaching the bottom only changes color. Using the current fade value
-    // for both colors keeps the first frame continuous when it retargets.
-    let width = 14.0 + 6.0 * hover.max(neighbor) - if pressed { 1.5 } else { 0.0 };
-    let base_alpha = (0.55 + 0.23 * active + emphasis).min(1.0);
-    let alpha = base_alpha + (0.95_f32.max(base_alpha) - base_alpha) * hover;
+) -> (f32, f32, gpui::Hsla) {
+    let width = 8.0 + 8.0 * viewing + 2.0 * hover - if pressed { 1.5 } else { 0.0 };
+    let height = if viewing > 0.5 || hover > 0.5 { 2.0 } else { 1.5 };
+    let idle = 0.34 + 0.14 * wake + 0.10 * rail;
+    let lit = 0.80 + 0.14 * wake;
+    let alpha = (idle + (lit - idle) * viewing + 0.22 * hover).min(1.0);
     let color = if pressed {
         c(t.accent)
-    } else if running {
-        c(t.text)
-            .blend(c(t.accent).opacity(1.0 - active))
-            .opacity(1.0 + (alpha - 1.0) * active)
     } else {
-        c(t.text).opacity(alpha)
+        c(t.text_faint)
+            .blend(c(t.text).opacity(viewing.max(hover)))
+            .opacity(alpha)
     };
-    (width, color)
+    (width, height, color)
 }
+
+/// Mix the running breath (`pulse`, 0.45..1) with the dash's resting alpha.
+/// `run` is 1 while a reply is in flight and eases to 0 when it ends, so the
+/// pulse settles instead of snapping off.
+fn running_dash_opacity(pulse: f32, run: f32, rest: f32) -> f32 {
+    rest * (1.0 - run) + pulse * run
+}
+
+/// The last dash, when a reply is in flight: a soft opacity breath on a
+/// solid text-colored mark. Under reduced motion it stays at the peak,
+/// with no loop. When the run ends, `run` eases to 0 and the mark
+/// returns to `color`.
+fn running_dash(
+    t: Tokens,
+    width: f32,
+    height: f32,
+    color: gpui::Hsla,
+    pulse: bool,
+    run: f32,
+    reduced: bool,
+) -> AnyElement {
+    let mark = || div().w(zpx(width)).h(zpx(height)).rounded_full();
+    if !pulse || run <= 0.005 {
+        return mark().bg(color).into_any_element();
+    }
+    if reduced {
+        return mark().bg(c(t.text)).into_any_element();
+    }
+    let rest = color.a;
+    mark()
+        .bg(c(t.text))
+        .with_animation(
+            "timeline-run-pulse",
+            Animation::new(crate::motion::PULSE)
+                .repeat()
+                .with_easing(gpui::pulsating_between(0.45, 1.0)),
+            move |el, delta| el.opacity(running_dash_opacity(delta, run, rest)),
+        )
+        .into_any_element()
+}
+
 
 struct TimelineState {
     rail_fade: Fade,
@@ -301,20 +467,20 @@ struct TimelineState {
     hovered_ix: Option<usize>,
     shown_ix: Option<usize>,
     pressed_ix: Option<usize>,
-    /// Frozen snapshot while `leaving` is true so ticks never snap/resize mid-exit.
-    exit_snapshot: Option<(usize, bool)>,
-    preview_y_from: f32,
-    preview_y_to: f32,
-    preview_y_at: Option<Instant>,
+    /// Frozen snapshot while `leaving` is true so dashes never snap/resize mid-exit.
+    exit_snapshot: Option<Option<usize>>,
+    /// 1 while a reply is running, eases out over [`crate::motion::FAST`] when it ends.
+    run_fade: Fade,
 }
 
 impl Default for TimelineState {
     fn default() -> Self {
         Self {
+            // The hover card: in over BASE, out over 100 ms, on ease_out_strong.
             rail_fade: Fade::new_with(
                 false,
-                Duration::from_millis(130),
-                Duration::from_millis(90),
+                crate::motion::BASE,
+                Duration::from_millis(100),
                 true,
             ),
             scroll_fade: Fade::new_with(
@@ -331,22 +497,25 @@ impl Default for TimelineState {
             shown_ix: None,
             pressed_ix: None,
             exit_snapshot: None,
-            preview_y_from: 0.0,
-            preview_y_to: 0.0,
-            preview_y_at: None,
+            run_fade: Fade::new_with(
+                false,
+                Duration::from_millis(1),
+                crate::motion::FAST,
+                true,
+            ),
         }
     }
 }
 
 impl TimelineState {
-    fn ensure_ticks(&mut self, count: usize, active_ix: usize) {
+    fn ensure_ticks(&mut self, count: usize, active: Option<usize>) {
         if self.tick_fades.len() != count {
             self.tick_fades.resize(
                 count,
                 Fade::new_with(
                     false,
-                    Duration::from_millis(95),
-                    Duration::from_millis(80),
+                    crate::motion::FAST,
+                    Duration::from_millis(100),
                     true,
                 ),
             );
@@ -355,42 +524,21 @@ impl TimelineState {
             self.active_fades = (0..count)
                 .map(|ix| {
                     Fade::new_with(
-                        ix == active_ix,
-                        Duration::from_millis(150),
-                        Duration::from_millis(130),
+                        active == Some(ix),
+                        Duration::from_millis(140),
+                        crate::motion::FAST,
                         true,
                     )
                 })
                 .collect();
         }
     }
-
-    fn preview_y(&self, now: Instant, reduced: bool) -> (f32, bool) {
-        if reduced {
-            return (self.preview_y_to, false);
-        }
-        let Some(at) = self.preview_y_at else {
-            return (self.preview_y_to, false);
-        };
-        let dur = Duration::from_millis(PREVIEW_GLIDE_MS).as_secs_f32();
-        let t = (now.saturating_duration_since(at).as_secs_f32() / dur).min(1.0);
-        if t >= 1.0 {
-            return (self.preview_y_to, false);
-        }
-        let e = ease_out_strong(t);
-        (
-            self.preview_y_from + (self.preview_y_to - self.preview_y_from) * e,
-            true,
-        )
-    }
 }
 
 struct ChatTimelineRail {
     t: Tokens,
     points: Rc<Vec<TimelinePoint>>,
-    active_ix: usize,
-    at_bottom: bool,
-    running_since: Option<Instant>,
+    active: Option<usize>,
     rail_top: f32,
     rail_h: f32,
     rail_pad_y: f32,
@@ -398,6 +546,7 @@ struct ChatTimelineRail {
     presence_opacity: f32,
     leaving: bool,
     scroll_until: Option<Instant>,
+    running: bool,
     reduced: bool,
     on_jump_row: Rc<dyn Fn(usize, &mut Window, &mut gpui::App)>,
     on_jump_latest: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -454,7 +603,7 @@ impl Element for ChatTimelineRail {
         window: &mut Window,
         cx: &mut gpui::App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let total_items = self.points.len() + 1;
+        let total_items = self.points.len();
         let state =
             window.with_element_state(id.unwrap(), |s: Option<Rc<RefCell<TimelineState>>>, _| {
                 let s = s.unwrap_or_default();
@@ -465,26 +614,22 @@ impl Element for ChatTimelineRail {
         let scroll_active =
             !leaving && !self.reduced && self.scroll_until.is_some_and(|until| now < until);
         let (
-            eff_active_ix,
-            eff_at_bottom,
             wake,
             rail_t,
-            preview_y,
-            hovered_ix,
+            run_t,
             shown_ix,
             pressed_ix,
             tick_ts,
             active_ts,
-            mut moving,
+            moving,
         ) = {
             let mut st = state.borrow_mut();
-            st.ensure_ticks(total_items, self.active_ix);
-            let (eff_active_ix, eff_at_bottom) = if leaving {
-                *st.exit_snapshot
-                    .get_or_insert((self.active_ix, self.at_bottom))
+            st.ensure_ticks(total_items, self.active);
+            let eff_active = if leaving {
+                *st.exit_snapshot.get_or_insert(self.active)
             } else {
-                st.exit_snapshot = Some((self.active_ix, self.at_bottom));
-                (self.active_ix, self.at_bottom)
+                st.exit_snapshot = Some(self.active);
+                self.active
             };
             let mut wake_moving = if leaving {
                 false
@@ -496,11 +641,10 @@ impl Element for ChatTimelineRail {
             let mut active_moving = false;
             if !leaving {
                 for (ix, fade) in st.active_fades.iter_mut().enumerate() {
-                    active_moving |= fade.set(ix == eff_active_ix, now, self.reduced);
+                    active_moving |= fade.set(eff_active == Some(ix), now, self.reduced);
                 }
             }
             let (rail_t, rail_moving) = st.rail_fade.value(now);
-            let (preview_y, py_moving) = st.preview_y(now, self.reduced);
             let mut tick_moving = false;
             let mut tick_ts = std::mem::take(&mut st.scratch_tick_ts);
             tick_ts.clear();
@@ -516,13 +660,16 @@ impl Element for ChatTimelineRail {
                 active_moving |= m;
                 v
             }));
+            let run_moving = st.run_fade.set(
+                self.running && !leaving,
+                now,
+                self.reduced,
+            );
+            let (run_t, rm) = st.run_fade.value(now);
             (
-                eff_active_ix,
-                eff_at_bottom,
                 wake,
                 rail_t,
-                preview_y,
-                st.hovered_ix,
+                run_t,
                 st.shown_ix,
                 st.pressed_ix,
                 tick_ts,
@@ -530,57 +677,40 @@ impl Element for ChatTimelineRail {
                 scroll_active
                     || wake_moving
                     || rail_moving
-                    || py_moving
                     || tick_moving
-                    || active_moving,
+                    || active_moving
+                    || run_moving
+                    || rm,
             )
         };
-        if self.running_since.is_some() && !eff_at_bottom {
-            moving = true;
-        }
         if moving {
             window.request_animation_frame();
         }
 
         let t = self.t;
         let pitch = self.pitch;
+        let last_ix = self.points.len().saturating_sub(1);
         let mut tick_rows: Vec<AnyElement> = Vec::with_capacity(total_items);
 
         for (ix, point) in self.points.iter().enumerate() {
-            let tick_t = tick_ts.get(ix).copied().unwrap_or(0.0);
-            let active_t = active_ts.get(ix).copied().unwrap_or(0.0);
-            let neighbor_t = hovered_ix
-                .filter(|&h| h != ix && h.abs_diff(ix) == 1)
-                .map(|h| tick_ts.get(h).copied().unwrap_or(0.0) * 0.45)
-                .unwrap_or(0.0);
-            let focus_t = tick_t.max(neighbor_t);
-
+            let hover_t = tick_ts.get(ix).copied().unwrap_or(0.0);
+            let viewing_t = active_ts.get(ix).copied().unwrap_or(0.0);
             let is_pressed = !leaving && pressed_ix == Some(ix);
-            let rest_w = 9.0 + 5.0 * active_t;
-            let hover_w = 19.0 + active_t;
-            let press_nudge = if is_pressed { 1.5 } else { 0.0 };
-            let line_w = (rest_w + (hover_w - rest_w) * focus_t - press_nudge).max(7.0);
-            let line_h = if active_t > 0.5 || tick_t > 0.5 {
-                2.0
-            } else {
-                1.5
-            };
-
-            let base_alpha = 0.40 + 0.24 * wake + 0.24 * rail_t + 0.14 * neighbor_t;
-            let active_alpha = 0.78 + 0.18 * wake;
-            let alpha = base_alpha + (active_alpha - base_alpha) * active_t;
-            let color = if is_pressed {
-                c(t.accent)
-            } else if tick_t > 0.25 {
-                c(t.text).opacity((0.60 + 0.35 * tick_t).max(alpha))
-            } else if active_t > 0.15 {
-                c(t.text).opacity(alpha)
-            } else {
-                c(t.text_faint).opacity(alpha.min(0.92))
-            };
+            let (line_w, line_h, color) =
+                dash_style(t, viewing_t, hover_t, wake, rail_t, is_pressed);
+            let mark = running_dash(
+                t,
+                line_w,
+                line_h,
+                color,
+                ix == last_ix && !leaving,
+                run_t,
+                self.reduced,
+            );
 
             let row_ix = point.row_ix;
             let on_jump = self.on_jump_row.clone();
+            let on_latest = self.on_jump_latest.clone();
             tick_rows.push(
                 div()
                     .id(("timeline-tick", ix))
@@ -592,54 +722,28 @@ impl Element for ChatTimelineRail {
                     .items_center()
                     .justify_end()
                     .cursor_pointer()
-                    .on_click(move |_: &ClickEvent, window, cx| on_jump(row_ix, window, cx))
-                    .child(div().w(zpx(line_w)).h(zpx(line_h)).rounded_full().bg(color))
+                    // The last dash is the newest turn: it goes to the bottom.
+                    .on_click(move |_: &ClickEvent, window, cx| {
+                        if ix == last_ix {
+                            on_latest(window, cx)
+                        } else {
+                            on_jump(row_ix, window, cx)
+                        }
+                    })
+                    .child(mark)
                     .into_any_element(),
             );
         }
-
-        // Bottom "Latest" line: matches the ruler with no extra arrow icon.
-        let latest_ix = self.points.len();
-        let latest_t = tick_ts.get(latest_ix).copied().unwrap_or(0.0);
-        let latest_active_t = active_ts.get(latest_ix).copied().unwrap_or(0.0);
-        let latest_neighbor_t = hovered_ix
-            .filter(|&h| h != latest_ix && h.abs_diff(latest_ix) == 1)
-            .map(|h| tick_ts.get(h).copied().unwrap_or(0.0) * 0.45)
-            .unwrap_or(0.0);
-        let latest_pressed = !leaving && pressed_ix == Some(latest_ix);
-        let (line_w, color) = latest_tick_style(
-            t,
-            latest_active_t,
-            latest_t,
-            latest_neighbor_t,
-            0.16 * wake + 0.12 * rail_t,
-            self.running_since.is_some(),
-            latest_pressed,
-        );
         {
             let mut st = state.borrow_mut();
             st.scratch_tick_ts = tick_ts;
             st.scratch_active_ts = active_ts;
         }
-        let on_latest = self.on_jump_latest.clone();
-        tick_rows.push(
-            div()
-                .id(("timeline-tick", latest_ix))
-                .w_full()
-                .h(px(pitch))
-                .px(zpx(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .cursor_pointer()
-                .on_click(move |_: &ClickEvent, window, cx| on_latest(window, cx))
-                .child(div().w(zpx(line_w)).h(zpx(2.0)).rounded_full().bg(color))
-                .into_any_element(),
-        );
 
         let preview_card = if !leaving && rail_t > 0.005 {
-            shown_ix.map(|ix| self.render_preview_card(ix, preview_y, rail_t, eff_active_ix, t))
+            shown_ix
+                .filter(|&ix| ix < self.points.len())
+                .map(|ix| self.render_preview_card(ix, rail_t, t))
         } else {
             None
         };
@@ -674,7 +778,7 @@ impl Element for ChatTimelineRail {
         cx: &mut gpui::App,
     ) -> Self::PrepaintState {
         el.prepaint(window, cx);
-        let total_items = self.points.len() + 1;
+        let total_items = self.points.len();
         let strip = Bounds {
             origin: point(bounds.origin.x, bounds.origin.y + px(self.rail_pad_y)),
             size: size(
@@ -695,7 +799,7 @@ impl Element for ChatTimelineRail {
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
-        let total_items = self.points.len() + 1;
+        let total_items = self.points.len();
         let pitch = self.pitch;
         let strip = *strip;
         let new_hovered = if self.leaving || cx.has_active_drag() {
@@ -713,26 +817,16 @@ impl Element for ChatTimelineRail {
         let now = Instant::now();
         let (needs_frame, pressed_active) = {
             let mut st = state.borrow_mut();
-            st.ensure_ticks(total_items, self.active_ix);
-            let was_hovered = st.hovered_ix.is_some();
+            st.ensure_ticks(total_items, self.active);
             let is_hovered = new_hovered.is_some();
             let mut changed = st.rail_fade.set(is_hovered, now, self.reduced);
             for (ix, fade) in st.tick_fades.iter_mut().enumerate() {
                 changed |= fade.set(new_hovered == Some(ix), now, self.reduced);
             }
             if new_hovered != st.hovered_ix {
+                // Moving between dashes swaps the card at once; only
+                // entering and leaving the rail fades it.
                 if let Some(new_i) = new_hovered {
-                    let target_y = self.slot_center_y(new_i);
-                    if was_hovered {
-                        let (cur_y, _) = st.preview_y(now, self.reduced);
-                        st.preview_y_from = cur_y;
-                        st.preview_y_to = target_y;
-                        st.preview_y_at = (!self.reduced).then_some(now);
-                    } else {
-                        st.preview_y_from = target_y;
-                        st.preview_y_to = target_y;
-                        st.preview_y_at = None;
-                    }
                     st.shown_ix = Some(new_i);
                     changed = true;
                 }
@@ -787,113 +881,40 @@ impl Element for ChatTimelineRail {
 }
 
 impl ChatTimelineRail {
-    fn render_preview_card(
-        &self,
-        ix: usize,
-        preview_y: f32,
-        rail_t: f32,
-        active_ix: usize,
-        t: Tokens,
-    ) -> AnyElement {
-        let total = self.points.len();
-        let is_latest = ix >= total;
-        let is_active = ix == active_ix;
-        let right_offset = RAIL_WIDTH + PREVIEW_GAP - 6.0 * (1.0 - rail_t);
-        let top_offset = (preview_y - 22.0).clamp(-16.0, (self.rail_h - 30.0).max(-16.0));
+    /// The hover card: the turn's first line, nothing else. Same surface as
+    /// the link tooltip. It fades in over BASE while sliding out
+    /// [`PREVIEW_SLIDE`] px from the rail, and fades out over 100 ms.
+    fn render_preview_card(&self, ix: usize, rail_t: f32, t: Tokens) -> AnyElement {
+        let right_offset = RAIL_WIDTH + PREVIEW_GAP - PREVIEW_SLIDE * (1.0 - rail_t);
+        let top_offset = self.slot_center_y(ix) - PREVIEW_H / 2.0;
+        let text = self.points[ix]
+            .preview
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
 
-        let card = div()
+        div()
             .absolute()
             .top(px(top_offset))
             .right(zpx(right_offset))
-            .w(zpx(PREVIEW_WIDTH))
-            .px_3()
-            .py_2()
-            .rounded(RADIUS_LG)
+            .max_w(zpx(PREVIEW_MAX_WIDTH))
+            .h(zpx(PREVIEW_H))
+            .px(zpx(12.0))
+            .flex()
+            .items_center()
             .floating_surface(t)
             .opacity(rail_t)
-            .flex()
-            .flex_col()
-            .gap(zpx(3.0));
-
-        if is_latest {
-            let status_text = match self.running_since {
-                Some(since) => format!("Running · {}", elapsed_label(since.elapsed())),
-                None if self.at_bottom => "At latest".to_string(),
-                None => "Jump to latest".to_string(),
-            };
-            card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .when(self.running_since.is_some(), |d| {
-                                d.child(crate::motion::dot_grid(
-                                    c(t.text),
-                                    "timeline-running-dots",
-                                    self.reduced,
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .t_small()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(c(t.text))
-                                    .child("Latest"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .t_caption()
-                            .text_color(c(if self.at_bottom {
-                                t.text_faint
-                            } else {
-                                t.text_muted
-                            }))
-                            .child(status_text),
-                    ),
-            )
-            .into_any_element()
-        } else {
-            let point = &self.points[ix];
-            card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().t_caption().text_color(c(t.text_faint)).child(format!(
-                        "{} / {}",
-                        ix + 1,
-                        total
-                    )))
-                    .when(is_active && !self.at_bottom, |d| {
-                        d.child(
-                            div()
-                                .t_caption()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(t.accent))
-                                .child("Viewing"),
-                        )
-                    }),
-            )
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .t_small()
                     .text_color(c(t.text))
-                    .line_clamp(2)
-                    .child(point.preview.clone()),
+                    .child(text),
             )
             .into_any_element()
-        }
     }
 }
 
@@ -901,62 +922,131 @@ impl ChatTimelineRail {
 mod tests {
     use super::*;
 
-    #[test]
-    fn active_index_tracks_bottom_and_scrolled_turn() {
-        let pts = vec![
-            TimelinePoint {
-                row_ix: 0,
-                preview: "First".into(),
-            },
-            TimelinePoint {
-                row_ix: 5,
-                preview: "Second".into(),
-            },
-            TimelinePoint {
-                row_ix: 12,
-                preview: "Third".into(),
-            },
-        ];
-        assert_eq!(active_timeline_index(&pts, 0, true), 3);
-        assert_eq!(active_timeline_index(&pts, 0, false), 0);
-        assert_eq!(active_timeline_index(&pts, 4, false), 1);
-        assert_eq!(active_timeline_index(&pts, 9, false), 1);
-        assert_eq!(active_timeline_index(&pts, 12, false), 2);
+    fn turns(rows: &[usize]) -> Vec<TimelinePoint> {
+        rows.iter()
+            .map(|&row_ix| TimelinePoint {
+                row_ix,
+                preview: String::new(),
+            })
+            .collect()
     }
 
     #[test]
-    fn latest_tick_keeps_its_width_as_active_color_fades() {
+    fn scroll_zero_selects_the_first_turn_even_when_it_is_short() {
+        // Turn 2 already starts "on screen" at a mid-viewport reading line,
+        // which is the case at scroll 0 with a short first turn.
+        let pts = turns(&[0, 2, 10]);
+        assert_eq!(active_turn(&pts, 2, true, false), Some(0));
+        assert_eq!(active_turn(&[], 0, true, false), None);
+    }
+
+    #[test]
+    fn bottom_selects_the_last_turn_even_when_it_is_short() {
+        let pts = turns(&[0, 5, 12]);
+        assert_eq!(active_turn(&pts, 8, false, true), Some(2));
+        // The chat fits: both ends are true, and the last turn wins.
+        assert_eq!(active_turn(&pts, 0, true, true), Some(2));
+    }
+
+    #[test]
+    fn active_turn_is_the_section_under_the_reading_line() {
+        let pts = turns(&[0, 5, 12]);
+        // The reading line is inside turn 2 (rows 5..12).
+        assert_eq!(active_turn(&pts, 5, false, false), Some(1));
+        assert_eq!(active_turn(&pts, 8, false, false), Some(1));
+        assert_eq!(active_turn(&pts, 11, false, false), Some(1));
+        // Reached the last turn's start, but not yet the bottom.
+        assert_eq!(active_turn(&pts, 12, false, false), Some(2));
+        // Rows before the first message still belong to the first turn.
+        let late = turns(&[2, 6]);
+        assert_eq!(active_turn(&late, 0, false, false), Some(0));
+    }
+
+    #[test]
+    fn a_single_tall_turn_stays_active() {
+        let pts = turns(&[0]);
+        assert_eq!(active_turn(&pts, 0, true, false), Some(0));
+        assert_eq!(active_turn(&pts, 40, false, false), Some(0));
+        assert_eq!(active_turn(&pts, 40, false, true), Some(0));
+    }
+
+    #[test]
+    fn reading_line_starts_at_the_top_and_rests_near_a_third() {
+        let span = 0.25;
+        assert_eq!(reading_line_frac(0.0, span), 0.0);
+        assert_eq!(reading_line_frac(1.0, span), 1.0);
+        let mid = reading_line_frac(0.5, span);
+        assert!((mid - READING_MID).abs() < 0.001);
+        // Through the first viewport it ramps; it must not jump to mid at once.
+        let early = reading_line_frac(span * 0.5, span);
+        assert!(early > 0.0 && early < READING_MID);
+    }
+
+    #[test]
+    fn scrolling_visits_every_turn_in_order() {
+        // Short, tall, short, tall, short last — the first and last would
+        // be skipped by a fixed 1/3 reading line.
+        let starts = [0.0, 80.0, 480.0, 560.0, 1060.0];
+        let viewport_h = 600.0;
+        let max_scroll = 1160.0 - viewport_h;
+        let threshold = 2.0;
+        assert_eq!(
+            active_from_scroll(&starts, 0.0, max_scroll, viewport_h, threshold),
+            Some(0)
+        );
+        assert_eq!(
+            active_from_scroll(&starts, max_scroll, max_scroll, viewport_h, threshold),
+            Some(4)
+        );
+
+        let mut seen = Vec::new();
+        let mut last = None;
+        for i in 0..=500 {
+            let scroll = max_scroll * (i as f32 / 500.0);
+            let active = active_from_scroll(&starts, scroll, max_scroll, viewport_h, threshold);
+            assert!(active.is_some(), "no turn at scroll {scroll}");
+            if active != last {
+                if let (Some(prev), Some(next)) = (last, active) {
+                    assert_eq!(
+                        next,
+                        prev + 1,
+                        "jumped from {prev} to {next} at scroll {scroll}"
+                    );
+                }
+                seen.push(active.unwrap());
+                last = active;
+            }
+        }
+        assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn viewing_dashes_are_longer_and_brighter_and_hover_brightens() {
         for dark in [false, true] {
             let t = keel_theme::resolve_theme(None, dark);
-            let mut state = TimelineState::default();
-            state.ensure_ticks(4, 2);
-            let fade = &mut state.active_fades[3];
-            let now = Instant::now();
-            let style =
-                |active, running| latest_tick_style(t, active, 0.0, 0.0, 0.16, running, false);
-            let away = fade.value(now).0;
-            fade.set(true, now, false);
-            let first = fade.value(now).0;
-            let mid = fade.value(now + Duration::from_millis(50)).0;
-            let end = fade.value(now + Duration::from_millis(150)).0;
-            for running in [false, true] {
-                assert_eq!(style(away, running), style(first, running));
-                for active in [first, mid, end] {
-                    assert_eq!(style(active, running).0, 14.0);
-                }
-                assert_ne!(style(first, running).1, style(mid, running).1);
-                assert_ne!(style(mid, running).1, style(end, running).1);
-            }
-            assert!(style(first, false).1.a < style(mid, false).1.a);
-            assert!(style(mid, false).1.a < style(end, false).1.a);
-            assert_eq!(style(first, true).1, c(t.accent));
-            assert_eq!(style(end, true), style(end, false));
-            fade.set(false, now + Duration::from_millis(150), true);
-            assert_eq!(
-                style(fade.value(now + Duration::from_millis(150)).0, false),
-                style(away, false)
-            );
+            let (idle_w, _, idle) = dash_style(t, 0.0, 0.0, 0.0, 0.0, false);
+            let (lit_w, _, lit) = dash_style(t, 1.0, 0.0, 0.0, 0.0, false);
+            let (hover_w, _, hover) = dash_style(t, 0.0, 1.0, 0.0, 0.0, false);
+            assert!(lit_w > idle_w && lit.a > idle.a);
+            assert!(hover.a > idle.a && hover_w > idle_w);
+            // Halfway through a fade it sits between the two ends.
+            let (mid_w, _, mid) = dash_style(t, 0.5, 0.0, 0.0, 0.0, false);
+            assert!(mid_w > idle_w && mid_w < lit_w && mid.a > idle.a && mid.a < lit.a);
         }
+    }
+
+    #[test]
+    fn running_breath_settles_to_the_resting_dash() {
+        let breath = gpui::pulsating_between(0.45, 1.0);
+        let samples: Vec<f32> = (0..16).map(|i| breath(i as f32 / 16.0)).collect();
+        assert!(samples.iter().all(|&v| (0.45..=1.0).contains(&v)));
+        assert!(samples.iter().any(|&v| v <= 0.46));
+        assert!(samples.iter().any(|&v| v >= 0.99));
+        // Ends of the mix: full pulse, or the resting dash.
+        assert_eq!(running_dash_opacity(0.7, 1.0, 0.34), 0.7);
+        assert_eq!(running_dash_opacity(0.7, 0.0, 0.34), 0.34);
+        let mid = running_dash_opacity(1.0, 0.5, 0.4);
+        assert!((mid - 0.7).abs() < 0.001);
     }
 
     #[test]

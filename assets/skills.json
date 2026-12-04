@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-11-26T00:00:00Z",
+  "updated_at": "2026-12-03T00:00:00Z",
   "skills": [
     {
       "id": "anthropics/skills/skills/frontend-design",
@@ -969,6 +969,310 @@
         "Drafting a clean Conventional Commits message for staged changes",
         "Writing concise breaking-change or migration notes in a commit body",
         "Avoiding verbose commit descriptions that just restate filenames"
+      ]
+    },
+    {
+      "id": "shadcn-ui/ui/skills/shadcn",
+      "name": "shadcn",
+      "description": "Manages shadcn components and projects — adding, searching, fixing, debugging, styling, and composing UI, including chat interfaces and design systems.",
+      "author": "shadcn",
+      "category": "Design",
+      "trending": true,
+      "repo": "shadcn-ui/ui",
+      "branch": "main",
+      "path": "skills/shadcn",
+      "source_url": "https://github.com/shadcn-ui/ui/tree/main/skills/shadcn",
+      "commit": "",
+      "tldr": "Teaches the agent the official shadcn/ui CLI workflow, component composition rules, and Tailwind token conventions for building and debugging UI.",
+      "when_to_use": [
+        "Adding, searching, or upgrading shadcn/ui components via the official CLI",
+        "Composing accessible dialogs, forms, tables, or chat UIs with shadcn primitives",
+        "Debugging broken theme tokens, CSS variables, or registry configuration in a shadcn project"
+      ]
+    },
+    {
+      "id": "cloudflare/security-audit-skill/skills/security-audit",
+      "name": "security-audit",
+      "description": "Security guidance and vulnerability review for codebases, APIs, services, CLI tools, libraries, and daemons. Finds vulnerabilities that violate real trust boundaries.",
+      "author": "Cloudflare",
+      "category": "Engineering",
+      "trending": true,
+      "repo": "cloudflare/security-audit-skill",
+      "branch": "main",
+      "path": "skills/security-audit",
+      "source_url": "https://github.com/cloudflare/security-audit-skill/tree/main/skills/security-audit",
+      "commit": "",
+      "tldr": "Runs Cloudflare's multi-phase security review—mapping trust boundaries, hunting real exploit paths, and validating findings with source evidence and minimal fixes.",
+      "when_to_use": [
+        "Auditing an API, web service, CLI tool, or daemon for real trust-boundary vulnerabilities",
+        "Triaging and reproducing suspected security bugs before shipping a release",
+        "Reviewing authentication, authorization, input parsing, or sandbox isolation code"
+      ]
+    },
+    {
+      "id": "microsoft/playwright-cli/skills/playwright-cli",
+      "name": "playwright-cli",
+      "description": "Automate browser interactions, test web pages and work with Playwright tests using snapshot refs and CLI commands.",
+      "author": "Microsoft",
+      "category": "Engineering",
+      "trending": true,
+      "repo": "microsoft/playwright-cli",
+      "branch": "main",
+      "path": "skills/playwright-cli",
+      "source_url": "https://github.com/microsoft/playwright-cli/tree/main/skills/playwright-cli",
+      "commit": "",
+      "tldr": "Equips the agent with Microsoft's Playwright CLI workflow for driving real browsers, inspecting accessibility snapshots, and verifying end-to-end web flows.",
+      "when_to_use": [
+        "Driving a live browser to test interactive web flows, forms, or authentication",
+        "Inspecting DOM snapshots, console logs, and network behavior during UI debugging",
+        "Writing or reproducing end-to-end Playwright test cases against a local dev server"
+      ]
+    },
+    {
+      "id": "coreyhaines31/marketingskills/skills/copywriting",
+      "name": "copywriting",
+      "description": "Write or rewrite page copy (homepage, landing, pricing, feature), or decide which headline, promise, or message angle drives clear conversion.",
+      "author": "Corey Haines",
+      "category": "Documents",
+      "trending": true,
+      "repo": "coreyhaines31/marketingskills",
+      "branch": "main",
+      "path": "skills/copywriting",
+      "source_url": "https://github.com/coreyhaines31/marketingskills/tree/main/skills/copywriting",
+      "commit": "",
+      "tldr": "Applies structured conversion copywriting frameworks to craft clear, specific headlines, value propositions, pricing pages, and CTAs without generic marketing fluff.",
+      "when_to_use": [
+        "Writing or sharpening homepage, landing page, or feature page copy",
+        "Clarifying product positioning, headlines, and calls to action on a pricing page",
+        "Rewriting vague or jargon-heavy marketing text into concrete customer outcomes"
+      ]
+    },
+    {
+      "id": "vercel-labs/agent-skills/skills/composition-patterns",
+      "name": "vercel-composition-patterns",
+      "description": "React composition patterns that scale. Use when refactoring components with boolean prop proliferation, building flexible component libraries, or designing reusable APIs.",
+      "author": "Vercel Labs",
+      "category": "Frontend",
+      "trending": false,
+      "repo": "vercel-labs/agent-skills",
+      "branch": "main",
+      "path": "skills/composition-patterns",
+      "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/composition-patterns",
+      "commit": "",
+      "tldr": "Replaces sprawling boolean-prop React components with clean compound components, context providers, and React 19 composition APIs.",
+      "when_to_use": [
+        "Refactoring a React component weighed down by dozens of conditional boolean props",
+        "Designing reusable compound-component APIs for a UI library or design system",
+        "Upgrading component architecture to modern React 19 patterns"
+      ]
+    },
+    {
+      "id": "vercel-labs/agent-skills/skills/react-native-skills",
+      "name": "vercel-react-native-skills",
+      "description": "React Native and Expo best practices for building performant mobile apps, optimizing list performance, implementing animations, and working with native modules.",
+      "author": "Vercel Labs",
+      "category": "Frontend",
+      "trending": false,
+      "repo": "vercel-labs/agent-skills",
+      "branch": "main",
+      "path": "skills/react-native-skills",
+      "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/react-native-skills",
+      "commit": "",
+      "tldr": "Guides React Native and Expo mobile development with prioritized rules for list virtualization, gesture/animation fluidity, and native platform integration.",
+      "when_to_use": [
+        "Building new screens or navigation flows in a React Native or Expo app",
+        "Fixing scroll jank, slow FlatList/FlashList rendering, or dropped animation frames on mobile",
+        "Integrating native iOS or Android modules cleanly in an Expo project"
+      ]
+    },
+    {
+      "id": "vercel-labs/agent-skills/skills/vercel-optimize",
+      "name": "vercel-optimize",
+      "description": "Observability-first Vercel cost and performance optimization audit on deployed projects, especially Next.js, SvelteKit, Nuxt, and Astro.",
+      "author": "Vercel Labs",
+      "category": "Cloud",
+      "trending": false,
+      "repo": "vercel-labs/agent-skills",
+      "branch": "main",
+      "path": "skills/vercel-optimize",
+      "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/vercel-optimize",
+      "commit": "",
+      "tldr": "Runs a metrics-first Vercel audit starting from production signals to cut serverless compute, bandwidth, ISR, and caching waste.",
+      "when_to_use": [
+        "Investigating high Vercel function invocations, bandwidth, or Fluid Compute spend",
+        "Auditing Next.js, SvelteKit, or Nuxt caching and rendering modes in production",
+        "Prioritizing deployment optimizations using real production telemetry instead of guesswork"
+      ]
+    },
+    {
+      "id": "vercel-labs/agent-skills/skills/writing-guidelines",
+      "name": "writing-guidelines",
+      "description": "Review docs and prose for technical Writing Guidelines compliance, clarity, active voice, and concise developer-facing style.",
+      "author": "Vercel Labs",
+      "category": "Documents",
+      "trending": false,
+      "repo": "vercel-labs/agent-skills",
+      "branch": "main",
+      "path": "skills/writing-guidelines",
+      "source_url": "https://github.com/vercel-labs/agent-skills/tree/main/skills/writing-guidelines",
+      "commit": "",
+      "tldr": "Audits technical documentation, READMEs, and changelog prose against Vercel's style rules for clarity, brevity, and consistent voice.",
+      "when_to_use": [
+        "Reviewing developer documentation, guides, or API references before publishing",
+        "Tightening wordy or inconsistent technical prose in READMEs and release notes",
+        "Checking docs across a repo for style and formatting consistency"
+      ]
+    },
+    {
+      "id": "coreyhaines31/marketingskills/skills/seo-audit",
+      "name": "seo-audit",
+      "description": "Audit or diagnose technical and on-page SEO issues, crawlability, indexation, metadata, canonicals, and ranking drops with actionable fixes.",
+      "author": "Corey Haines",
+      "category": "Frontend",
+      "trending": false,
+      "repo": "coreyhaines31/marketingskills",
+      "branch": "main",
+      "path": "skills/seo-audit",
+      "source_url": "https://github.com/coreyhaines31/marketingskills/tree/main/skills/seo-audit",
+      "commit": "",
+      "tldr": "Diagnoses crawlability, sitemap, canonical, structured-data, and on-page SEO gaps and turns them into a prioritized engineering checklist.",
+      "when_to_use": [
+        "Auditing a web app or marketing site for technical SEO and indexation bugs",
+        "Checking canonical URLs, robots.txt, sitemaps, and Open Graph or schema metadata",
+        "Investigating why important pages aren't ranking or lost organic traffic"
+      ]
+    },
+    {
+      "id": "janestreet/agent_skills/socratic-tutor",
+      "name": "socratic-tutor",
+      "description": "Structured Socratic tutoring when you want to be taught, quizzed, or drilled to mastery on a topic using diagnostic skill maps and guided questioning.",
+      "author": "Jane Street",
+      "category": "Workflow",
+      "trending": false,
+      "repo": "janestreet/agent_skills",
+      "branch": "master",
+      "path": "socratic-tutor",
+      "source_url": "https://github.com/janestreet/agent_skills/tree/master/socratic-tutor",
+      "commit": "",
+      "tldr": "Turns the agent into a disciplined Socratic tutor that maps your current understanding and builds mastery through targeted questions instead of lectures.",
+      "when_to_use": [
+        "Deeply learning a new language, systems concept, or algorithm through active recall",
+        "Drilling weak spots in a codebase or domain with adaptive diagnostic questions",
+        "Preparing for technical interviews or architecture design reviews"
+      ]
+    },
+    {
+      "id": "openai/skills/skills/.curated/cli-creator",
+      "name": "cli-creator",
+      "description": "Build a composable, agent-friendly CLI from API docs, an OpenAPI spec, existing curl examples, an SDK, or an internal web tool.",
+      "author": "OpenAI",
+      "category": "Engineering",
+      "trending": false,
+      "repo": "openai/skills",
+      "branch": "main",
+      "path": "skills/.curated/cli-creator",
+      "source_url": "https://github.com/openai/skills/tree/main/skills/.curated/cli-creator",
+      "commit": "",
+      "tldr": "Guides designing clean, scriptable command-line tools with predictable flags, structured JSON output, and ergonomic subcommands from existing APIs.",
+      "when_to_use": [
+        "Wrapping a REST API, OpenAPI spec, or curl workflow into a clean local CLI",
+        "Designing subcommands, exit codes, and JSON output modes for agent automation",
+        "Replacing brittle ad-hoc shell scripts with a maintainable command-line utility"
+      ]
+    },
+    {
+      "id": "openai/skills/skills/.curated/define-goal",
+      "name": "define-goal",
+      "description": "Shape ambiguous user intent into a concrete, measurable goal with explicit verification criteria and bounded scope before starting work.",
+      "author": "OpenAI",
+      "category": "Workflow",
+      "trending": false,
+      "repo": "openai/skills",
+      "branch": "main",
+      "path": "skills/.curated/define-goal",
+      "source_url": "https://github.com/openai/skills/tree/main/skills/.curated/define-goal",
+      "commit": "",
+      "tldr": "Turns fuzzy requests into crisp, verifiable objectives with clear done-criteria and scope boundaries before long-running execution begins.",
+      "when_to_use": [
+        "Scoping an ambiguous or multi-hour task before kicking off autonomous execution",
+        "Defining concrete acceptance checks and measurable outcomes for a milestone",
+        "Preventing scope creep when turning high-level product ideas into engineering goals"
+      ]
+    },
+    {
+      "id": "stripe/ai/providers/agent-plugins/plugin/skills/stripe-best-practices",
+      "name": "stripe-best-practices",
+      "description": "Guides Stripe integration decisions across sandboxes, Checkout Sessions vs PaymentIntents, Connect platforms, Billing, Stripe Tax, webhooks, and API key security.",
+      "author": "Stripe",
+      "category": "Engineering",
+      "trending": false,
+      "repo": "stripe/ai",
+      "branch": "main",
+      "path": "providers/agent-plugins/plugin/skills/stripe-best-practices",
+      "source_url": "https://github.com/stripe/ai/tree/main/providers/agent-plugins/plugin/skills/stripe-best-practices",
+      "commit": "",
+      "tldr": "Applies Stripe's official architecture and security playbook for Checkout, subscriptions, Connect marketplaces, tax handling, and webhook verification.",
+      "when_to_use": [
+        "Integrating Stripe Checkout, Payment Element, or subscriptions into an app",
+        "Setting up Connect accounts, webhook signature verification, or idempotent retries",
+        "Migrating off deprecated Stripe APIs or auditing payment key permissions"
+      ]
+    },
+    {
+      "id": "trailofbits/skills/plugins/audit-context-building/skills/audit-context-building",
+      "name": "audit-context-building",
+      "description": "Understand an unfamiliar codebase before looking for bugs—mapping what each function assumes, what it guarantees, and what invariants it depends on.",
+      "author": "Trail of Bits",
+      "category": "Engineering",
+      "trending": false,
+      "repo": "trailofbits/skills",
+      "branch": "main",
+      "path": "plugins/audit-context-building/skills/audit-context-building",
+      "source_url": "https://github.com/trailofbits/skills/tree/main/plugins/audit-context-building/skills/audit-context-building",
+      "commit": "",
+      "tldr": "Builds deep architectural context—assumptions, invariants, data flows, and trust boundaries—before starting a security audit or complex refactor.",
+      "when_to_use": [
+        "Onboarding onto an unfamiliar or security-critical codebase before auditing it",
+        "Mapping assumptions, invariants, and cross-module dependencies for a threat model",
+        "Structuring an architecture review when earlier bug hunts lacked system context"
+      ]
+    },
+    {
+      "id": "huggingface/skills/skills/hf-cli",
+      "name": "hf-cli",
+      "description": "Hugging Face Hub CLI (hf) for downloading, uploading, and managing models, datasets, Spaces, buckets, repos, papers, and Hub jobs.",
+      "author": "Hugging Face",
+      "category": "Cloud",
+      "trending": false,
+      "repo": "huggingface/skills",
+      "branch": "main",
+      "path": "skills/hf-cli",
+      "source_url": "https://github.com/huggingface/skills/tree/main/skills/hf-cli",
+      "commit": "",
+      "tldr": "Guides using the modern Hugging Face hf CLI for fast model/dataset downloads, repo uploads, auth management, and Hub job workflows.",
+      "when_to_use": [
+        "Downloading or syncing open-weight models and datasets from the Hugging Face Hub",
+        "Uploading checkpoints, managing Spaces, or running remote Hub jobs from the terminal",
+        "Migrating scripts off the deprecated huggingface-cli onto the current hf CLI"
+      ]
+    },
+    {
+      "id": "getsentry/skills/skills/agents-md",
+      "name": "agents-md",
+      "description": "Creates and maintains concise AGENTS.md and CLAUDE.md project instruction files by inspecting repo manifests, commands, and conventions first.",
+      "author": "Sentry",
+      "category": "Workflow",
+      "trending": false,
+      "repo": "getsentry/skills",
+      "branch": "main",
+      "path": "skills/agents-md",
+      "source_url": "https://github.com/getsentry/skills/tree/main/skills/agents-md",
+      "commit": "",
+      "tldr": "Authors and trims AGENTS.md and CLAUDE.md files to under 100 lines of concrete repo commands, test workflows, and architectural guardrails.",
+      "when_to_use": [
+        "Creating an AGENTS.md or CLAUDE.md file from scratch for a repository",
+        "Trimming a bloated instruction file down to concise, high-signal engineering rules",
+        "Updating project agent instructions after build tools or test commands change"
       ]
     }
   ]

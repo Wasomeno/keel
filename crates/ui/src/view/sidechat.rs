@@ -348,6 +348,9 @@ impl Pane {
                     &mut rows,
                 );
             }
+            if !streaming {
+                super::settle_stale_live_rows(&mut rows);
+            }
             let now = Instant::now();
             self.observe_tool_lines(&rows, now);
             let summary_id = format!("{head_id}#worked");
@@ -1199,11 +1202,7 @@ impl KeelWindow {
                                 .items_center()
                                 .gap_1()
                                 .px_1p5()
-                                .text_color(c(if mode == keel_proto::PermissionMode::FullAccess {
-                                    t.warning
-                                } else {
-                                    t.text_muted
-                                }))
+                                .text_color(c(t.text_muted))
                                 .child(permission_icon(mode).el(zpx(13.)))
                                 .child(permission_label(mode)),
                         )
@@ -1354,7 +1353,7 @@ impl KeelWindow {
             row_heights,
             prose_max_w: column,
             column_w: column,
-            bubble_max_w: Some(column * 0.85),
+            bubble_max_w: Some(column * crate::transcript::BUBBLE_MAX_FRAC),
             probe: None,
             plan_running: running,
             plan_cards: Default::default(),

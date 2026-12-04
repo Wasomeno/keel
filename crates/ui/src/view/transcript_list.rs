@@ -23,6 +23,7 @@ use gpui::{
 use keel_theme::Tokens;
 
 use super::main_pane::{InlineLoader, TAIL_ROOM};
+use crate::hover_fade::Fade;
 use crate::style::{HEADER_HEIGHT, zpx};
 use crate::transcript::{OnRowAction, RowContext, TranscriptRowItem, TranscriptState, render_row};
 
@@ -37,6 +38,12 @@ pub(super) struct MessageCopyView {
     copied: Option<String>,
     tokens: Tokens,
     on_action: OnRowAction,
+    reduced: bool,
+    fade: Fade,
+}
+
+fn copy_reveal_on(shown: bool, copied: Option<&str>, item: &TranscriptRowItem) -> bool {
+    shown || copied.is_some_and(|k| k == format!("{}#message", item.message_id))
 }
 
 impl MessageCopyView {
@@ -50,6 +57,7 @@ impl MessageCopyView {
         copied: Option<String>,
         tokens: Tokens,
         on_action: OnRowAction,
+        reduced: bool,
         cx: &mut Context<Self>,
     ) {
         if self.items_gen == items_gen
@@ -57,9 +65,11 @@ impl MessageCopyView {
             && self.shown == shown
             && self.copied == copied
             && self.tokens == tokens
+            && self.reduced == reduced
         {
             return;
         }
+        let now = Instant::now();
         self.item = item;
         self.items = items;
         self.items_gen = items_gen;
@@ -68,19 +78,34 @@ impl MessageCopyView {
         self.copied = copied;
         self.tokens = tokens;
         self.on_action = on_action;
+        self.reduced = reduced;
+        self.fade
+            .set(copy_reveal_on(shown, self.copied.as_deref(), &self.item), now, reduced);
         cx.notify();
     }
 
     fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         if self.shown != shown {
             self.shown = shown;
+            self.fade.set(
+                copy_reveal_on(shown, self.copied.as_deref(), &self.item),
+                Instant::now(),
+                self.reduced,
+            );
             cx.notify();
         }
     }
 }
 
 impl Render for MessageCopyView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let on = copy_reveal_on(self.shown, self.copied.as_deref(), &self.item);
+        self.fade.set(on, now, self.reduced);
+        let (opacity, moving) = self.fade.value(now);
+        if moving {
+            window.request_animation_frame();
+        }
         crate::hover_fade::in_list_scope(|| {
             crate::transcript::message_copy_parts(
                 &self.item,
@@ -90,6 +115,7 @@ impl Render for MessageCopyView {
                 self.copied.as_deref(),
                 self.tokens,
                 self.on_action.clone(),
+                opacity,
             )
         })
     }
@@ -384,6 +410,7 @@ impl Render for TranscriptListView {
                                             || cur.shown != shown
                                             || cur.copied != rc.copied
                                             || cur.tokens != rc.tokens
+                                            || cur.reduced != rc.reduced
                                     };
                                     if needs_sync {
                                         entity.update(cx, |v, cx| {
@@ -396,6 +423,7 @@ impl Render for TranscriptListView {
                                                 rc.copied.clone(),
                                                 rc.tokens,
                                                 rc.on_action.clone(),
+                                                rc.reduced,
                                                 cx,
                                             );
                                         });
@@ -411,6 +439,12 @@ impl Render for TranscriptListView {
                                         copied: rc.copied.clone(),
                                         tokens: rc.tokens,
                                         on_action: rc.on_action.clone(),
+                                        reduced: rc.reduced,
+                                        fade: Fade::new(copy_reveal_on(
+                                            shown,
+                                            rc.copied.as_deref(),
+                                            item,
+                                        )),
                                     });
                                     hover_cell.register_copy(&item.message_id, &entity);
                                     copy_views
@@ -479,10 +513,27 @@ impl Render for TranscriptListView {
                                             })
                                             .into_any()
                                     } else {
-                                        div().w_full().child(row).children(copy_el).into_any()
+                                        div()
+                                            .w_full()
+                                            .relative()
+                                            .child(row)
+                                            .children(copy_el)
+                                            .into_any()
                                     }
                                 } else if loader.is_none() && copy_el.is_none() {
                                     render_row(ix, item, prev, &rc)
+                                } else if crate::transcript::is_bubble_copy_item(item) {
+                                    // Absolute Copy is positioned against this wrapper
+                                    // and must not reserve a 22px row under the bubble.
+                                    div()
+                                        .w_full()
+                                        .relative()
+                                        .child(render_row(ix, item, prev, &rc))
+                                        .children(copy_el)
+                                        .children(
+                                            loader.map(|loader| loader.render(rc.clock_epoch)),
+                                        )
+                                        .into_any()
                                 } else {
                                     div()
                                         .w_full()
