@@ -132,14 +132,25 @@ static LIBRARY_LOADER: std::sync::OnceLock<library_loader::LibraryLoader> =
 /// Load and initialize Chromium on the first browser page, not in chat-only
 /// windows. A failed `initialize` is not retried: a second `CefInitialize`
 /// in one process is a Chromium CHECK, not an error code.
-fn ensure_cef_initialized() -> bool {
+fn ensure_cef_initialized(data_dir: &Path) -> bool {
     CEF_INIT.call_once(|| {
-        CEF_READY.store(init_cef(), Ordering::SeqCst);
+        CEF_READY.store(init_cef(data_dir), Ordering::SeqCst);
     });
     CEF_READY.load(Ordering::SeqCst)
 }
 
-fn init_cef() -> bool {
+fn init_cef(data_dir: &Path) -> bool {
+    let cache_dir = data_dir.join("browser");
+    // CEF requires an absolute path. Never fall back to a shared profile.
+    let cache_dir = match std::fs::create_dir_all(&cache_dir)
+        .and_then(|()| cache_dir.canonicalize())
+    {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(%error, path = %cache_dir.display(), "could not open browser profile");
+            return false;
+        }
+    };
     #[cfg(target_os = "macos")]
     LIBRARY_LOADER.get_or_init(|| {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("keel"));
@@ -165,7 +176,6 @@ fn init_cef() -> bool {
     let bph = KeelBrowserProcessHandler::new();
     let mut app = KeelApp::new(bph);
 
-    let cache_dir = dirs_profile();
     let cache_path = cache_dir.to_string_lossy().into_owned();
 
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("keel"));
@@ -282,21 +292,6 @@ fn resolve_bundle_path(exe: &Path) -> Option<String> {
         return Some(p.to_string_lossy().into_owned());
     }
     None
-}
-
-fn dirs_profile() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support/Keel/browser"));
-    #[cfg(not(target_os = "macos"))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(|h| PathBuf::from(h).join("Keel/browser"))
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/Keel/browser"))
-        });
-    let dir = base.unwrap_or_else(|| PathBuf::from("/tmp/keel-browser"));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
 }
 
 wrap_app! {
@@ -937,8 +932,13 @@ pub struct NativePage {
 }
 
 impl NativePage {
-    pub fn new(_window: &gpui::Window, tx: Sender, _radius: f32) -> Result<Self, String> {
-        if !ensure_cef_initialized() {
+    pub fn new(
+        _window: &gpui::Window,
+        tx: Sender,
+        _radius: f32,
+        data_dir: &Path,
+    ) -> Result<Self, String> {
+        if !ensure_cef_initialized(data_dir) {
             return Err("CEF failed to initialize".into());
         }
 

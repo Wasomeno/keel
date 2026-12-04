@@ -1714,7 +1714,12 @@ impl KeelWindow {
             return true;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        match crate::browser::NativePage::new(window, tx, f32::from(RADIUS_LG) - 1.) {
+        match crate::browser::NativePage::new(
+            window,
+            tx,
+            f32::from(RADIUS_LG) - 1.,
+            &self.state.data_dir,
+        ) {
             Ok(native) => {
                 let id = tab.id;
                 tab.native = Some(std::rc::Rc::new(native));

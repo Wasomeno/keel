@@ -623,7 +623,7 @@ impl KeelWindow {
                 });
             }),
             order: 0,
-            live_choices: None,
+            choice_turn: None,
             merges: Rc::new(HashMap::new()),
             mr_fetches: Rc::new(HashMap::new()),
             armed_runs: Rc::new(HashSet::new()),

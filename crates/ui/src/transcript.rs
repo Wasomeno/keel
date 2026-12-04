@@ -952,6 +952,12 @@ pub enum RowAction {
         row_id: String,
         content: String,
     },
+    BotBubbleMenu {
+        position: gpui::Point<gpui::Pixels>,
+        from_user: bool,
+        text: Option<String>,
+        image: Option<String>,
+    },
     /// A diagram's expand button: show it full window, to pan and zoom.
     OpenDiagram {
         row_id: String,
@@ -1114,9 +1120,8 @@ pub struct RowContext {
     pub on_action: OnRowAction,
     /// This row's place in the transcript, for text selection order.
     pub order: u64,
-    /// The message whose choice buttons can be clicked: the latest one, while
-    /// the chat is idle. Older ones are shown dimmed.
-    pub live_choices: Option<String>,
+    /// The latest assistant turn and whether it can accept a choice.
+    pub choice_turn: Option<crate::choices::ChoiceTurn>,
     /// MR cards' Merge buttons that are not idle, by row id.
     pub merges: std::rc::Rc<HashMap<String, MergeUi>>,
     /// MR cards currently refreshing or reporting a fetch error, by row id.
@@ -1829,15 +1834,22 @@ fn recommended_pill(id: String, reduced: bool, t: Tokens) -> gpui::AnyElement {
 
 /// Choice buttons as a card: a header, then one row per option with its
 /// number, label, a "Recommended" pill, and an arrow that lights on hover.
-/// Only the latest turn's card clicks, and only while the chat is idle; an
-/// older one is dimmed and says it was answered.
+/// The latest card waits until the turn finishes before accepting a click.
 fn render_choices(
     item: &TranscriptRowItem,
     choices: &crate::choices::Choices,
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
-    let live = rc.live_choices.as_deref() == Some(item.message_id.as_str());
+    use crate::choices::ChoiceState;
+
+    let state = ChoiceState::for_message(rc.choice_turn.as_ref(), &item.message_id);
+    let live = state == ChoiceState::Ready;
+    let (icon, label) = match state {
+        ChoiceState::Pending => (Icon::Spinner, "Waiting for agent"),
+        ChoiceState::Ready => (Icon::PointerClick, "Pick one"),
+        ChoiceState::Closed => (Icon::Check, "Answered"),
+    };
     let header = div()
         .h(zpx(CHOICE_HEADER_H))
         .px_3()
@@ -1848,15 +1860,8 @@ fn render_choices(
         .border_color(c(t.border).opacity(0.65))
         .text_size(zpx(11.5))
         .text_color(c(t.text_muted))
-        .child(
-            if live {
-                Icon::PointerClick
-            } else {
-                Icon::Check
-            }
-            .el(zpx(12.)),
-        )
-        .child(if live { "Pick one" } else { "Answered" })
+        .child(icon.el(zpx(12.)))
+        .child(label)
         .when(live, |d| {
             d.child(div().text_color(c(t.text_faint)).child("· click to reply"))
         });
@@ -5965,6 +5970,92 @@ pub const BUBBLE_MAX_FRAC: f32 = 0.84;
 /// Horizontal padding inside a bot / bot-DM bubble (`px_3p5`).
 const BUBBLE_PAD_X: f32 = 14.;
 
+/// Detect the quote header written by the bot reply composer. Read the raw
+/// message because the Markdown block flattens the header and quoted text.
+fn compact_bot_reply_quote(text: &str) -> Option<(&str, String)> {
+    use pulldown_cmark::{Event, Parser, TagEnd};
+
+    const MAX_CHARS: usize = 240;
+    let mut lines = text.lines();
+    let author = lines.next()?.strip_prefix("> Replying to ")?.trim();
+    if author.is_empty() || lines.next()?.trim_end() != ">" {
+        return None;
+    }
+    let quote = lines
+        .map_while(|line| line.strip_prefix('>'))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if quote.trim().is_empty() {
+        return None;
+    }
+    let mut plain = String::new();
+    for event in Parser::new(&quote) {
+        match event {
+            Event::Text(text) | Event::Code(text) => plain.push_str(&text),
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            ) => plain.push(' '),
+            _ => {}
+        }
+    }
+    let plain = if plain.trim().is_empty() {
+        &quote
+    } else {
+        &plain
+    };
+    let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = plain.chars();
+    let mut preview: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() && !preview.ends_with('…') {
+        preview.push('…');
+    }
+    Some((author, preview))
+}
+
+fn bot_bubble_actions(
+    bubble: gpui::Div,
+    item: &TranscriptRowItem,
+    rc: &RowContext,
+) -> gpui::Stateful<gpui::Div> {
+    bubble
+        .id(ElementId::Name(
+            format!("bot-actions-{}", item.row_id()).into(),
+        ))
+        .when(rc.bot_theme.is_some() && item.leaving.is_none(), |d| {
+            let action = rc.on_action.clone();
+            let block = item.block.clone();
+            let from_user = item.role == "user";
+            d.on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
+                let text = block_markdown(&block).filter(|text| !text.trim().is_empty());
+                let image = match &block {
+                    TranscriptBlock::UserMessage { blocks, .. } => blocks.iter().find_map(|b| {
+                        if let TranscriptBlock::Images { items, .. } = b {
+                            items.iter().find_map(|image| image.path.clone())
+                        } else {
+                            None
+                        }
+                    }),
+                    _ => None,
+                };
+                if text.is_some() || image.is_some() {
+                    cx.stop_propagation();
+                    action(
+                        RowAction::BotBubbleMenu {
+                            position: event.position,
+                            from_user,
+                            text,
+                            image,
+                        },
+                        cx,
+                    );
+                }
+            })
+        })
+}
+
 fn bubble_cap(d: gpui::Div, rc: &RowContext) -> gpui::Div {
     match rc.bubble_max_w {
         Some(w) => d.max_w(px(w)),
@@ -6443,19 +6534,56 @@ fn render_row_body_inner(
             })
     };
     let content_elem = match &item.block {
-        TranscriptBlock::UserMessage { blocks, .. } => div()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(zpx(8.))
-            .children(blocks.iter().enumerate().map(|(ix, block)| {
-                let child = TranscriptRowItem::new(&item.message_id, &item.role, block.clone());
-                let rc = RowContext {
-                    order: rc.order.saturating_add((ix as u64) << 12),
-                    ..rc.clone()
-                };
-                render_row_body_inner(&child, &rc, true, false)
-            })),
+        TranscriptBlock::UserMessage { text, blocks, .. } => {
+            let mut reply = if role_is_user && rc.bot_theme.is_some() {
+                compact_bot_reply_quote(text)
+            } else {
+                None
+            };
+            div()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(zpx(8.))
+                .children(blocks.iter().enumerate().map(|(ix, block)| {
+                    if matches!(block, TranscriptBlock::Quote { .. })
+                        && let Some((author, preview)) = reply.take()
+                    {
+                        let ink = c(t.text_on_accent);
+                        return div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .pl_2()
+                            .border_l_2()
+                            .border_color(ink.opacity(0.35))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .t_small()
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(ink)
+                                    .child(format!("Replying to {author}")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .t_small()
+                                    .line_clamp(3)
+                                    .text_color(ink)
+                                    .child(preview),
+                            )
+                            .into_any_element();
+                    }
+                    let child = TranscriptRowItem::new(&item.message_id, &item.role, block.clone());
+                    let rc = RowContext {
+                        order: rc.order.saturating_add((ix as u64) << 12),
+                        ..rc.clone()
+                    };
+                    render_row_body_inner(&child, &rc, true, false).into_any_element()
+                }))
+        }
         TranscriptBlock::Code {
             language,
             content,
@@ -6795,7 +6923,8 @@ fn render_row_body_inner(
             .flex()
             .flex_row()
             .flex_wrap()
-            .justify_end()
+            // A single attachment shares the text's leading edge in a bubble.
+            .when(!inside_bubble || items.len() != 1, |d| d.justify_end())
             .gap_1p5()
             .children(
                 items
@@ -6882,6 +7011,7 @@ fn render_row_body_inner(
                             .shadow_sm(),
                         rc,
                     )
+                    .map(|bubble| bot_bubble_actions(bubble, item, rc))
                     .child(with_bot_head(content_elem.into_any_element())),
                 );
         }
@@ -6916,6 +7046,7 @@ fn render_row_body_inner(
                             .border_color(accent.opacity(0.22)),
                         rc,
                     )
+                    .map(|bubble| bot_bubble_actions(bubble, item, rc))
                     .child(with_bot_head(content_elem.into_any_element())),
                 );
         }
@@ -10090,6 +10221,26 @@ mod tests {
             "assistant"
         ));
         assert!(bot_head_for(Some("m1"), Some("user"), "m1", "assistant"));
+    }
+
+    #[test]
+    fn sent_bot_reply_includes_body_text_and_limits_excerpt() {
+        let text = "> Replying to Scout\n>\n> ## Recent news\n> More details\n\nElaborate.";
+        assert_eq!(
+            compact_bot_reply_quote(text),
+            Some(("Scout", "Recent news More details".into()))
+        );
+        let short = "> Replying to Scout\n>\n> **Short quote**\n\nThanks.";
+        assert_eq!(
+            compact_bot_reply_quote(short),
+            Some(("Scout", "Short quote".into()))
+        );
+        let long = format!("> Replying to Scout\n>\n> {}\n\nThanks.", "界".repeat(241));
+        assert_eq!(
+            compact_bot_reply_quote(&long),
+            Some(("Scout", format!("{}…", "界".repeat(240))))
+        );
+        assert_eq!(compact_bot_reply_quote("> An ordinary quote"), None);
     }
 
     #[test]

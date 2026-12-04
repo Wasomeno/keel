@@ -10,6 +10,12 @@ impl KeelWindow {
     /// Attach every window action to the root element.
     pub(super) fn bind_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
         root.key_context(keys::CONTEXT)
+            .capture_action(cx.listener(|this, _: &gpui_base::input::Escape, _, cx| {
+                if this.bot_bubble_menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             // Before a focused input's own Cmd-C, which swallows it even when
             // empty: selected transcript text wins (unless the browser page has focus).
             .capture_action(cx.listener(|this, _: &gpui_base::input::Copy, window, cx| {

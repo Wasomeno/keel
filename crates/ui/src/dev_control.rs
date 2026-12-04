@@ -4,7 +4,7 @@
 //! one line; `view::dev` runs each through the same methods a click calls.
 //!
 //! ```sh
-//! echo 'state' | nc -U ~/Library/Application\ Support/Keel/ui-dev.sock
+//! echo 'state' | nc -U "$HOME/Library/Application Support/Keel Debug/ui-dev.sock"
 //! ```
 //!
 //! Commands: `state`, `chats`, `open <chat id>`, `new`, `type <text>` (`\n`

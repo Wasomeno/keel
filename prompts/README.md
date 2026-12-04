@@ -8,6 +8,7 @@ All of Keel's agent prompts live in this folder and are embedded at compile time
 | :--- | :--- | :--- | :--- |
 | [`system.md`](system.md) | `KEEL_SYSTEM_PROMPT` | Every Keel run (replaces `keel-core`'s coding-agent identity while keeping its working rules; also passed to legacy Pi as `--append-system-prompt`) | `crates/harness/src/keel.rs`, `crates/harness/src/native.rs` |
 | [`indonesian.md`](indonesian.md) | `INDONESIAN_SKILL` | Bundled as the `indonesian-natural` skill; read on demand when writing Bahasa Indonesia | `crates/harness/src/native.rs`, `crates/harness/src/pi.rs` |
+| [`bot-conversation.md`](bot-conversation.md) | `BOT_CONVERSATION_PROMPT` | New sessions for created bots, regardless of workspace or UI tools; not Dr. Keelee | `crates/harness/src/native.rs` |
 | [`cards.md`](cards.md) | `UI_CARDS_PROMPT` | Every turn with UI card tools enabled | `crates/harness/src/lib.rs`, `crates/harness/src/native.rs` |
 | [`memory.md`](memory.md) | `MEMORY_PREAMBLE` | Every session (`<keel_memory>`, pinned in the session header on start; changes on resume sent downstream as `<keel_memory_update>` to preserve KV cache) | `crates/harness/src/native.rs`, `crates/harness/src/pi.rs` |
 | [`plan-mode.md`](plan-mode.md) | `PLAN_MODE_PROMPT` | Passed to `keel-core` via `with_plan_mode_prompt` when UI card tools are enabled (overrides the harness's default plan-mode text so only one prompt is sent) | `crates/harness/src/lib.rs`, `crates/harness/src/native.rs` |

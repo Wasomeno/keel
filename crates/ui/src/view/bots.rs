@@ -532,26 +532,29 @@ fn clock_label(tm: &libc::tm) -> String {
     format!("{h12}:{:02} {ampm}", tm.tm_min)
 }
 
-/// First non-empty line of a message, capped so a pasted wall of text cannot
-/// bloat the room row's text layout.
-fn bot_preview_line(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let mut out = String::new();
-    let mut chars = 0usize;
-    for ch in line.chars() {
-        if chars >= 120 {
-            out.push('…');
-            break;
+/// First visible line of Markdown, using the sidebar's plain-text styling.
+pub(super) fn bot_preview_line(text: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, TagEnd};
+
+    let mut line = String::new();
+    for event in Parser::new_ext(text, Options::ENABLE_STRIKETHROUGH) {
+        match event {
+            Event::Text(text) | Event::Code(text) => line.push_str(&text),
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock,
+            ) if !line.trim().is_empty() => break,
+            _ => {}
         }
-        out.push(ch);
-        chars += 1;
     }
-    // The engine clips the registry preview at 80 chars without an ellipsis.
-    if chars >= 80 && !out.ends_with('…') {
+    let line = line.lines().map(str::trim).find(|line| !line.is_empty());
+    let Some(line) = line else {
+        return String::new();
+    };
+    let mut out: String = line.chars().take(120).collect();
+    // The engine clips the raw registry preview at 80 chars without an ellipsis.
+    if text.chars().nth(79).is_some() && !out.ends_with('…') {
         out.push('…');
     }
     out
@@ -4593,6 +4596,20 @@ mod tests {
         assert_eq!(bot_preview_line("short"), "short");
         let clipped = "x".repeat(80);
         assert_eq!(bot_preview_line(&clipped), format!("{clipped}…"));
+    }
+
+    #[test]
+    fn preview_shows_markdown_content_without_source_markers() {
+        assert_eq!(
+            bot_preview_line("## Recent Prabowo news\n\nDetails"),
+            "Recent Prabowo news"
+        );
+        assert_eq!(bot_preview_line("hatched **scout**"), "hatched scout");
+        assert_eq!(
+            bot_preview_line("- [Source](https://example.com) and `code`"),
+            "Source and code"
+        );
+        assert_eq!(bot_preview_line("---"), "");
     }
 
     #[test]

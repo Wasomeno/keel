@@ -2148,7 +2148,7 @@ impl KeelWindow {
                 });
             }),
             order: 0,
-            live_choices: None,
+            choice_turn: None,
             merges: Default::default(),
             mr_fetches: Default::default(),
             armed_runs: Default::default(),

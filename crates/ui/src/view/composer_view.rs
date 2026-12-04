@@ -529,6 +529,7 @@ impl KeelWindow {
             .t_reading()
             .child(self.composer.clone());
         let input = self.ease_input_height(input, false, window);
+        let reply = self.render_bot_reply_preview(t, accent, window, cx);
         let pending_images = self.render_pending_images(t, false, cx);
 
         let bottom_bar = div()
@@ -567,8 +568,16 @@ impl KeelWindow {
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
-            .children(pending_images)
-            .child(input)
+            .child(
+                div().flex().flex_col().children(reply).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(pending_images)
+                        .child(input),
+                ),
+            )
             .child(div().h(zpx(1.)).w_full().bg(c(t.border)).opacity(0.35))
             .child(bottom_bar);
 
@@ -598,6 +607,94 @@ impl KeelWindow {
                     .child(panel)
                     .children(self.render_create_error(t, cx)),
             )
+    }
+
+    fn render_bot_reply_preview(
+        &mut self,
+        t: Tokens,
+        accent: gpui::Hsla,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const ROW_H: f32 = 34.;
+        const GAP: f32 = 8.;
+        let active = self.bot_reply.is_some();
+        let reduced = self.reduced();
+        let now = std::time::Instant::now();
+        self.bot_reply_presence.set(active, now, reduced);
+        if let Some(reply) = &self.bot_reply
+            && self.bot_reply_snapshot.as_ref() != Some(reply)
+        {
+            self.bot_reply_snapshot = Some(reply.clone());
+        }
+        if (!active && reduced) || !self.bot_reply_presence.mounted(now) {
+            self.bot_reply_snapshot = None;
+            return None;
+        }
+        if !reduced && self.bot_reply_presence.animating(now) {
+            window.request_animation_frame();
+        }
+        let reply = self.bot_reply_snapshot.as_ref()?;
+        let look = self.bot_reply_presence.look_at(now);
+        let opacity = if reduced { 1. } else { look.opacity };
+        let lift = if reduced { 0. } else { -0.7 * look.dy };
+        let preview = super::bots::bot_preview_line(&reply.excerpt);
+        let cancel = icon_chip("bot-reply-cancel", Icon::Close, t).when(active, |button| {
+            button
+                .tooltip(move |_, cx| cx.new(|_| Tip::new("Cancel reply", t)).into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.bot_reply = None;
+                    cx.notify();
+                }))
+        });
+        let row = div()
+            .id("bot-reply-preview")
+            .relative()
+            .top(zpx(lift))
+            .opacity(opacity)
+            .h(zpx(ROW_H))
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_l_2()
+            .border_color(accent)
+            .pl_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .t_small()
+                            .text_color(accent)
+                            .truncate()
+                            .child(format!("Replying to {}", reply.author)),
+                    )
+                    .child(
+                        div()
+                            .t_small()
+                            .text_color(c(t.text_muted))
+                            .truncate()
+                            .child(preview),
+                    ),
+            )
+            .child(cancel);
+        // Only the small preview slot changes height. Include its gap so
+        // unmounting leaves no spacing jump in the composer.
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .h(zpx((ROW_H + GAP) * opacity))
+                .overflow_hidden()
+                .child(row)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_composer(

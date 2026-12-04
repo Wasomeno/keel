@@ -5,6 +5,29 @@
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceTurn {
+    pub message_id: String,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceState {
+    Pending,
+    Ready,
+    Closed,
+}
+
+impl ChoiceState {
+    pub fn for_message(turn: Option<&ChoiceTurn>, message_id: &str) -> Self {
+        match turn.filter(|turn| turn.message_id == message_id) {
+            Some(turn) if turn.ready => Self::Ready,
+            Some(_) => Self::Pending,
+            None => Self::Closed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choices {
     pub options: Vec<String>,
     /// The option the agent recommended, drawn as the primary button.
@@ -47,6 +70,27 @@ impl Choices {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn latest_choice_waits_for_its_turn_to_finish() {
+        let mut turn = ChoiceTurn {
+            message_id: "latest".into(),
+            ready: false,
+        };
+        assert_eq!(
+            ChoiceState::for_message(Some(&turn), "latest"),
+            ChoiceState::Pending
+        );
+        assert_eq!(
+            ChoiceState::for_message(Some(&turn), "older"),
+            ChoiceState::Closed
+        );
+        turn.ready = true;
+        assert_eq!(
+            ChoiceState::for_message(Some(&turn), "latest"),
+            ChoiceState::Ready
+        );
+    }
 
     #[test]
     fn spec_needs_two_options_and_a_recommendation_in_range() {

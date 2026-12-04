@@ -1,8 +1,9 @@
 #!/bin/bash
 # Build the debug Keel and run it as target/KeelDebug.app (bundle id
 # com.keel.dev.debug), in the background. As a bundle, screen tools can
-# capture its window; the installed ~/Applications/Keel.app is untouched.
-# Drive it with ui-dev.sock (see crates/ui/src/dev_control.rs).
+# capture its window. Keel Debug defaults to ~/Library/Application Support/Keel Debug
+# and loopback port 47822, separate from the installed app. Drive it with
+# ui-dev.sock in that data directory (see crates/ui/src/dev_control.rs).
 #
 #   scripts/dev-app.sh            # build, refresh the bundle, relaunch in foreground
 #   scripts/dev-app.sh --no-build # refresh and relaunch only

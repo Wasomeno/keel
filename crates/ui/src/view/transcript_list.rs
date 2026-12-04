@@ -398,7 +398,8 @@ impl Render for TranscriptListView {
                         Some(item) => {
                             let loader =
                                 loader.as_ref().filter(|_| loader_row == Some(ix)).cloned();
-                            let has_copy = crate::transcript::has_message_text(&items, ix);
+                            let has_copy = rc.bot_theme.is_none()
+                                && crate::transcript::has_message_text(&items, ix);
                             let shown = hover_cell.is_msg_hovered(&item.message_id);
                             let copy_el: Option<AnyElement> = if has_copy {
                                 let existing = copy_views.borrow().get(&item.message_id).cloned();
@@ -640,7 +641,7 @@ mod tests {
             copied_at: None,
             on_action: std::rc::Rc::new(|_, _| {}),
             order: 0,
-            live_choices: None,
+            choice_turn: None,
             merges: std::rc::Rc::new(HashMap::new()),
             mr_fetches: std::rc::Rc::new(HashMap::new()),
             armed_runs: std::rc::Rc::new(HashSet::new()),

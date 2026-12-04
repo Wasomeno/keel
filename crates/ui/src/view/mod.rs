@@ -102,18 +102,44 @@ fn group_bot_reply_rows(head: &str, rows: Vec<TranscriptBlock>) -> Vec<Transcrip
         if is_bubble_prose(&row) {
             group.push(row);
         } else {
-            // Hidden bot trace rows (TurnSummary, Reasoning, non-hatched ToolGroup)
-            // are skipped without splitting a single reply into separate bubbles.
-            if crate::transcript::is_bot_hidden_trace_block(&row) {
-                out.push(row);
-            } else {
+            // A tool call separates the opening message from later prose,
+            // even when the tool row itself is hidden. Reasoning does not.
+            if matches!(&row, TranscriptBlock::ToolGroup { .. })
+                || !crate::transcript::is_bot_hidden_trace_block(&row)
+            {
                 flush(&mut group, &mut out, &mut group_ix);
-                out.push(row);
             }
+            out.push(row);
         }
     }
     flush(&mut group, &mut out, &mut group_ix);
     out
+}
+
+struct BotBubbleMenu {
+    position: gpui::Point<gpui::Pixels>,
+    author: String,
+    text: Option<String>,
+    image: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BotReplyDraft {
+    author: String,
+    excerpt: String,
+}
+
+impl BotReplyDraft {
+    fn with_message(&self, message: &str) -> String {
+        let author = self.author.split_whitespace().collect::<Vec<_>>().join(" ");
+        let quoted = self
+            .excerpt
+            .lines()
+            .map(|line| format!("> {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("> Replying to {author}\n>\n{quoted}\n\n{message}")
+    }
 }
 
 /// One message of the active chat: role plus its incremental block parse.
@@ -671,6 +697,10 @@ pub struct KeelWindow {
     lightbox_fx: crate::motion::Presence,
     /// Currently open diagram copy dropdown (row_id).
     pub diagram_menu: Option<String>,
+    bot_bubble_menu: Option<BotBubbleMenu>,
+    bot_reply: Option<BotReplyDraft>,
+    bot_reply_snapshot: Option<BotReplyDraft>,
+    bot_reply_presence: crate::motion::Presence,
     pub diagram_menu_ix: usize,
     pub diagram_menu_keyboard: bool,
     /// Shells and right-side workspace tabs.
@@ -1692,6 +1722,11 @@ impl KeelWindow {
                 std::time::Duration::from_millis(150),
             ),
             diagram_menu: None,
+            bot_bubble_menu: None,
+            bot_reply: None,
+            bot_reply_snapshot: None,
+            bot_reply_presence: crate::motion::Presence::hidden()
+                .with_durations(crate::motion::BASE, crate::motion::FAST),
             diagram_menu_ix: 0,
             diagram_menu_keyboard: false,
             terminal: terminal_panel::TerminalPanel::new(cx.focus_handle()),
@@ -2333,6 +2368,10 @@ impl KeelWindow {
         self.loader_bot = None;
         self.bot_loader_presence.cut();
         self.bot_loader_reply = None;
+        self.bot_bubble_menu = None;
+        self.bot_reply = None;
+        self.bot_reply_snapshot = None;
+        self.bot_reply_presence.cut();
         self.invalidate_suggestion();
         self.subagents.clear();
         self.subagent_open = None;
@@ -3310,19 +3349,8 @@ impl KeelWindow {
         } else if last_turn && !streaming {
             self.step_line = None;
         }
-        if let Some(summary) = summary {
-            rows = fold_turn_rows(rows, summary, open, streaming);
-        } else if streaming && opening_is_provisional(&rows) {
-            // Before the first step, a short opening sentence ("I'll look
-            // up…") is about to fold behind it: hold it so it never paints
-            // outside the trace. It lands once it grows into an answer, a
-            // step arrives, or the turn ends (republished then).
-            rows.retain(|row| !is_trace_text(row));
-        }
+        rows = present_turn_rows(&head, rows, summary, is_bot_turn, open, streaming);
         rows.extend(file_changes);
-        if is_bot_turn {
-            rows = group_bot_reply_rows(&head, rows);
-        }
         if streaming {
             self.streaming_turns.insert(head.clone());
         } else {
@@ -4387,6 +4415,10 @@ impl KeelWindow {
         match compute_button_action(is_running, has_content) {
             PrimaryButtonAction::Send if !has_content => {}
             PrimaryButtonAction::Send | PrimaryButtonAction::Queue => {
+                let text = match self.bot_reply.take() {
+                    Some(reply) => reply.with_message(&text),
+                    None => text,
+                };
                 self.clear_composer(window, cx);
                 self.send_text(&chat_id, text, true, target_bot, cx);
             }
@@ -4396,6 +4428,7 @@ impl KeelWindow {
     }
 
     fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bot_reply = None;
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         // The cards fold away, as with each one's ×.
@@ -4892,16 +4925,12 @@ impl KeelWindow {
         self.loader_seed = (now, uuid::Uuid::new_v4().as_u128() as usize);
     }
 
-    /// The row id (turn head) whose choice buttons click: the latest turn,
-    /// when it is an assistant turn and the chat is idle. A turn's rows live
-    /// under its first message, not its last.
-    pub(super) fn live_choices(&self) -> Option<String> {
-        if matches!(
+    /// The latest assistant turn can show choices before it is ready for a click.
+    pub(super) fn choice_turn(&self) -> Option<crate::choices::ChoiceTurn> {
+        let ready = !matches!(
             self.active_status(),
             Some(ChatStatus::Running | ChatStatus::AwaitingInput)
-        ) {
-            return None;
-        }
+        );
         let last = self.msg_order.len().checked_sub(1)?;
         let last_bot_id = self
             .messages
@@ -4916,7 +4945,10 @@ impl KeelWindow {
             return None;
         }
         let (start, _) = turn_span(&self.msg_order, last, assistant);
-        Some(self.msg_order[start].clone())
+        Some(crate::choices::ChoiceTurn {
+            message_id: self.msg_order[start].clone(),
+            ready,
+        })
     }
 
     /// A choice button: sends its option as the next message, if the chat is
@@ -8068,6 +8100,65 @@ mod turn_tests {
     }
 
     #[test]
+    fn bot_preamble_stays_visible_before_during_and_after_tools() {
+        use crate::markdown::{ToolEntry, TranscriptBlock};
+        let preamble = TranscriptBlock::Paragraph {
+            id: "m#opening".into(),
+            content: "I'll check recent reporting.".into(),
+            spans: Vec::new(),
+        };
+        let reasoning = TranscriptBlock::Reasoning {
+            id: "m#reasoning".into(),
+            content: "Choosing sources".into(),
+            expanded: false,
+        };
+        let tool = |state: &str| TranscriptBlock::ToolGroup {
+            id: "m#tools".into(),
+            tools: vec![ToolEntry {
+                name: "web_search".into(),
+                state: state.into(),
+                ..Default::default()
+            }],
+            expanded: false,
+            overrides: Vec::new(),
+        };
+        let answer = TranscriptBlock::Paragraph {
+            id: "m#answer".into(),
+            content: "Here are the results.".into(),
+            spans: Vec::new(),
+        };
+        for (rows, streaming, expected) in [
+            (vec![preamble.clone()], true, vec!["m#opening"]),
+            (
+                vec![reasoning, preamble.clone(), tool("running")],
+                true,
+                vec!["m#opening"],
+            ),
+            (
+                vec![preamble, tool("done"), answer],
+                false,
+                vec!["m#opening", "m#answer"],
+            ),
+        ] {
+            let summary = super::worked_summary(&rows, "m#worked".into(), false, streaming);
+            let visible = super::present_turn_rows("m", rows, summary, true, false, streaming);
+            let bubbles: Vec<_> = visible
+                .iter()
+                .filter(|row| !crate::transcript::is_bot_hidden_trace_block(row))
+                .collect();
+            assert_eq!(bubbles.len(), expected.len());
+            for (index, (bubble, expected)) in bubbles.into_iter().zip(expected).enumerate() {
+                let TranscriptBlock::UserMessage { id, blocks, .. } = bubble else {
+                    panic!("expected a chat bubble");
+                };
+                assert_eq!(id, &format!("m#bot-bubble-{index}"));
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].id(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn fold_turn_rows_keeps_the_reply_and_hides_the_steps() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let done_tool = ToolEntry {
@@ -8490,6 +8581,18 @@ mod turn_tests {
 #[cfg(test)]
 mod refs_tests {
     use super::*;
+
+    #[test]
+    fn bot_reply_quotes_context_without_quoting_the_new_message() {
+        let reply = BotReplyDraft {
+            author: "Scout".into(),
+            excerpt: "First line\n\nSecond line".into(),
+        };
+        assert_eq!(
+            reply.with_message("Can you expand on that?"),
+            "> Replying to Scout\n>\n> First line\n> \n> Second line\n\nCan you expand on that?"
+        );
+    }
 
     #[test]
     fn picked_refs_follow_the_text_one_per_line() {
@@ -9498,6 +9601,29 @@ fn subagent_running(name: &str) -> String {
     } else {
         format!("Running {name} agent")
     }
+}
+
+fn present_turn_rows(
+    head: &str,
+    mut rows: Vec<TranscriptBlock>,
+    summary: Option<TranscriptBlock>,
+    is_bot_turn: bool,
+    open: bool,
+    streaming: bool,
+) -> Vec<TranscriptBlock> {
+    // Bot chats use normal chat messages for narration, not a working trace.
+    if is_bot_turn {
+        return group_bot_reply_rows(head, rows);
+    }
+    if let Some(summary) = summary {
+        return fold_turn_rows(rows, summary, open, streaming);
+    }
+    if streaming && opening_is_provisional(&rows) {
+        // Hold short narration until it can fold behind the first step or
+        // prove to be an answer. The turn is republished when it settles.
+        rows.retain(|row| !is_trace_text(row));
+    }
+    rows
 }
 
 /// Folds steps and narration behind `summary`. While the turn is streaming,

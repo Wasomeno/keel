@@ -80,12 +80,14 @@ fn main() {
 fn run() -> i32 {
     keel_rpc::set_build(env!("KEEL_BUILD").parse().unwrap_or(0));
     let cli = Cli::parse();
-    let data_dir = match data_dir(cli.data_dir) {
+    let exe = std::env::current_exe().ok();
+    let (app_folder, default_port) = app_defaults(exe.as_deref());
+    let data_dir = match data_dir(cli.data_dir, app_folder) {
         Ok(dir) => dir,
         Err(code) => return code,
     };
     init_tracing(cli.verbose, &data_dir);
-    let port = match ipc_port() {
+    let port = match ipc_port(default_port) {
         Ok(port) => port,
         Err(code) => return code,
     };
@@ -269,7 +271,18 @@ fn init_tracing(verbose: bool, data_dir: &Path) {
         .try_init();
 }
 
-fn data_dir(flag: Option<PathBuf>) -> Result<PathBuf, i32> {
+/// Match the bundle built by scripts/dev-app.sh, not all debug binaries.
+fn app_defaults(exe: Option<&Path>) -> (&'static str, u16) {
+    if cfg!(target_os = "macos")
+        && exe.is_some_and(|path| path.ends_with("KeelDebug.app/Contents/MacOS/keel"))
+    {
+        ("Keel Debug", 47822)
+    } else {
+        ("Keel", DEFAULT_IPC_PORT)
+    }
+}
+
+fn data_dir(flag: Option<PathBuf>, app_folder: &str) -> Result<PathBuf, i32> {
     if let Some(path) = flag {
         return Ok(path);
     }
@@ -282,18 +295,21 @@ fn data_dir(flag: Option<PathBuf>) -> Result<PathBuf, i32> {
             eprintln!("KEEL_DATA_DIR is unset and this platform has no default data directory");
             return Err(1);
         };
-        Ok(PathBuf::from(home).join("Library/Application Support/Keel"))
+        Ok(PathBuf::from(home)
+            .join("Library/Application Support")
+            .join(app_folder))
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = app_folder;
         eprintln!("KEEL_DATA_DIR is unset and this platform has no default data directory");
         Err(1)
     }
 }
 
-fn ipc_port() -> Result<u16, i32> {
+fn ipc_port(default_port: u16) -> Result<u16, i32> {
     match std::env::var("KEEL_IPC_PORT") {
-        Err(_) => Ok(DEFAULT_IPC_PORT),
+        Err(_) => Ok(default_port),
         Ok(text) => text.parse::<u16>().map_err(|_| {
             eprintln!("KEEL_IPC_PORT is not a port");
             1
@@ -304,6 +320,25 @@ fn ipc_port() -> Result<u16, i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn debug_bundle_has_its_own_data_folder_and_port() {
+        let debug = Path::new("/checkout/target/KeelDebug.app/Contents/MacOS/keel");
+        assert_eq!(app_defaults(Some(debug)), ("Keel Debug", 47822));
+
+        for other in [
+            "/Applications/Keel.app/Contents/MacOS/keel",
+            "/checkout/target/debug/keel",
+            "/checkout/NotKeelDebug.app/Contents/MacOS/keel",
+        ] {
+            assert_eq!(
+                app_defaults(Some(Path::new(other))),
+                ("Keel", DEFAULT_IPC_PORT)
+            );
+        }
+        assert_eq!(app_defaults(None), ("Keel", DEFAULT_IPC_PORT));
+    }
 
     #[test]
     fn open_engine_store_creates_the_local_database() {

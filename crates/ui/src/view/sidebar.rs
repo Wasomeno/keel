@@ -364,7 +364,7 @@ impl KeelWindow {
                 .into_any_element(),
         );
 
-        let nav_row = |id: &'static str, icon: Icon, label: &'static str, active: bool| {
+        let nav_row_base = |id: &'static str, icon: Icon, label: &'static str, active: bool| {
             div()
                 .id(id)
                 .h(zpx(crate::style::NAV_ITEM_H))
@@ -380,7 +380,6 @@ impl KeelWindow {
                 .flex_row()
                 .items_center()
                 .gap(zpx(8.))
-                .cursor_pointer()
                 .text_size(zpx(14.))
                 .line_height(zpx(20.))
                 .font_weight(if active {
@@ -390,11 +389,6 @@ impl KeelWindow {
                 })
                 .text_color(c(if active { t.text } else { t.text_muted }))
                 .when(active, |d| d.bg(c(t.selected)))
-                .when(!active, |d| {
-                    d.hover(|s| s.text_color(c(t.text)))
-                        .hover_fade(c(t.hover), None)
-                })
-                .active(|s| s.opacity(0.75))
                 .child(
                     div()
                         .size(zpx(16.))
@@ -406,6 +400,20 @@ impl KeelWindow {
                         .child(icon.el(zpx(15.))),
                 )
                 .child(div().flex_1().child(label))
+        };
+        let nav_row = |id, icon, label, active: bool| {
+            nav_row_base(id, icon, label, active)
+                .cursor_pointer()
+                .when(!active, |d| {
+                    d.hover(|s| s.text_color(c(t.text)))
+                        .hover_fade(c(t.hover), None)
+                })
+                .active(|s| s.opacity(0.75))
+        };
+        let coming_soon_row = |id, icon, label| {
+            nav_row_base(id, icon, label, false)
+                .text_color(c(t.text_faint))
+                .tooltip(move |_, cx| cx.new(|_| super::Tip::new("Coming soon", t)).into())
         };
 
         div()
@@ -454,6 +462,16 @@ impl KeelWindow {
                     }),
                 ),
             )
+            .child(coming_soon_row(
+                "sidebar-workflow",
+                Icon::Network,
+                "Workflow",
+            ))
+            .child(coming_soon_row(
+                "sidebar-automations",
+                Icon::Timer,
+                "Automations",
+            ))
             .child(
                 div()
                     .pt(zpx(6.))

@@ -71,6 +71,9 @@ pub const INDONESIAN_SKILL: &str = include_str!("../../../prompts/indonesian.md"
 pub const DR_KEELEE_SYSTEM_PROMPT: &str =
     include_str!("../../../prompts/dr-keelee.md").trim_ascii_end();
 
+const BOT_CONVERSATION_PROMPT: &str =
+    include_str!("../../../prompts/bot-conversation.md").trim_ascii_end();
+
 const DEFAULT_MAX_TURNS: usize = 48;
 const MEMORY_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -847,6 +850,12 @@ async fn run_bot_session(
         bot_spec.system_prompt
     };
     if !has_stored_system {
+        if !spec.bot_creator {
+            if !prompt_text.trim().is_empty() {
+                prompt_text.push_str("\n\n");
+            }
+            prompt_text.push_str(BOT_CONVERSATION_PROMPT);
+        }
         if has_ui_tools {
             prompt_text.push_str("\n\n");
             prompt_text.push_str(crate::UI_CARDS_PROMPT);

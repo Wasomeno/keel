@@ -33,7 +33,7 @@ pub(super) struct TranscriptSyncKey {
     diagram_menu_keyboard: bool,
     fold_gen: u64,
     copied: Option<(String, std::time::Instant)>,
-    live_choices: Option<String>,
+    choice_turn: Option<crate::choices::ChoiceTurn>,
     merges: std::collections::HashMap<String, crate::transcript::MergeUi>,
     mr_fetches: std::collections::HashMap<String, crate::transcript::CardFetchUi>,
     armed_runs: std::collections::HashSet<String>,
@@ -556,6 +556,7 @@ impl Render for KeelWindow {
             .children(self.render_delete_projects_modal(t, cx))
             .children(self.render_bot_customize_modal(t, window, cx))
             .children(self.render_bot_info_modal(t, cx))
+            .children(self.render_bot_bubble_menu(t, cx))
             .children(self.render_delete_bot_modal(t, cx))
             .children(self.render_app_refresh_bar(t, window))
             .children(probe_end)
@@ -563,6 +564,65 @@ impl Render for KeelWindow {
 }
 
 impl KeelWindow {
+    fn render_bot_bubble_menu(
+        &self,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        self.active_bot()?;
+        let menu = self.bot_bubble_menu.as_ref()?;
+        let items = vec![
+            super::menu_action("bot-bubble-copy", Icon::Copy.el(zpx(14.)), false, t)
+                .child("Copy")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(menu) = this.bot_bubble_menu.take() {
+                        if let Some(text) = menu.text {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        } else if let Some(image) = menu.image {
+                            let path = this.resolve_image_path(&image);
+                            this.copy_local_image_file("bot-bubble-image".into(), path, cx);
+                        }
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+            super::menu_action("bot-bubble-reply", Icon::Comment.el(zpx(14.)), false, t)
+                .child("Reply")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if let Some(menu) = this.bot_bubble_menu.take() {
+                        let mut excerpt = menu.text.unwrap_or_else(|| "[Image attachment]".into());
+                        if let Some((end, _)) = excerpt.char_indices().nth(4000) {
+                            excerpt.truncate(end);
+                            excerpt.push('…');
+                        }
+                        this.bot_reply = Some(super::BotReplyDraft {
+                            author: menu.author,
+                            excerpt,
+                        });
+                        this.composer
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ];
+        Some(super::floating_menu_positioned(
+            "bot-bubble-menu",
+            t,
+            124.,
+            gpui::Anchor::TopLeft,
+            Some(menu.position),
+            false,
+            None,
+            self.reduced(),
+            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                this.bot_bubble_menu = None;
+                cx.notify();
+            }),
+            items,
+        ))
+    }
+
     /// Sleek non-blocking hairline sweep along the top edge of the window when
     /// the user triggers ⌘R (`RefreshApp`). Fast ease-out-strong travel with a
     /// luminous leading edge that dissolves smoothly before settling.
@@ -1735,9 +1795,8 @@ impl KeelWindow {
             5. * (1. - reveal_opacity)
         };
         // Inline loader: the last line of the active turn, under the newest row.
-        // For Bot turns (both 1:1 Bot DMs and `@Bot` turns in shared chats), trace/thinking/tool
-        // rows are hidden; show the bot's typing bubble while waiting for it to speak, and yield
-        // cleanly to the incoming reply bubble the moment visible assistant text arrives.
+        // Bot trace rows are hidden. In a Bot DM, keep the loader through the
+        // opening message and tool work, until a reply follows that work.
         let is_bot_dm = self.active_bot().is_some();
         let running_bot = running
             .then(|| self.active_run_bot().cloned())
@@ -1746,7 +1805,7 @@ impl KeelWindow {
         let is_bot_turn = running_bot.is_some();
         let trace_status = !is_bot_dm && !is_bot_turn && self.transcript.has_live_turn_summary();
         let dm_reply = is_bot_dm
-            .then(|| first_bot_dm_reply(&self.transcript.items))
+            .then(|| first_bot_dm_reply_after_work(&self.transcript.items))
             .flatten();
         let bot_waiting_for_reply = if is_bot_dm {
             dm_reply.is_none()
@@ -1983,7 +2042,7 @@ impl KeelWindow {
                 } else {
                     self.diagram_menu.clone()
                 };
-                let live_choices = self.live_choices();
+                let choice_turn = self.choice_turn();
                 let plan_running = self.active_status() == Some(ChatStatus::Running);
                 let run_at = running.then_some(self.loader_seed.0);
                 let viewport_h = f32::from(window.viewport_size().height);
@@ -2034,7 +2093,7 @@ impl KeelWindow {
                     diagram_menu_keyboard: self.diagram_menu_keyboard,
                     fold_gen: self.fold_gen,
                     copied: self.copied.clone(),
-                    live_choices: live_choices.clone(),
+                    choice_turn: choice_turn.clone(),
                     merges: self.mr_merges.clone(),
                     mr_fetches: self.mr_fetches.clone(),
                     armed_runs: self.armed_runs.clone(),
@@ -2178,6 +2237,27 @@ impl KeelWindow {
                                 return;
                             }
                             let _ = weak.update(cx, |view, cx| match action {
+                                RowAction::BotBubbleMenu {
+                                    position,
+                                    from_user,
+                                    text,
+                                    image,
+                                } => {
+                                    if let Some(bot) = view.active_bot() {
+                                        let author = if from_user {
+                                            "You".into()
+                                        } else {
+                                            bot.name.clone()
+                                        };
+                                        view.bot_bubble_menu = Some(super::BotBubbleMenu {
+                                            position,
+                                            author,
+                                            text,
+                                            image,
+                                        });
+                                        cx.notify();
+                                    }
+                                }
                                 RowAction::Toggle { row_id } => view.toggle_row(&row_id, cx),
                                 RowAction::Copy { row_id, content } => {
                                     view.diagram_menu = None;
@@ -2293,7 +2373,7 @@ impl KeelWindow {
                             });
                         }),
                         order: 0,
-                        live_choices,
+                        choice_turn,
                         merges: std::rc::Rc::new(self.mr_merges.clone()),
                         mr_fetches: std::rc::Rc::new(self.mr_fetches.clone()),
                         armed_runs: std::rc::Rc::new(self.armed_runs.clone()),
@@ -4412,19 +4492,31 @@ fn bot_bubble_label(label: Option<&str>) -> &str {
     }
 }
 
-fn first_bot_dm_reply(items: &[crate::transcript::TranscriptRowItem]) -> Option<usize> {
-    items
-        .iter()
-        .enumerate()
-        .rev()
-        .take_while(|(_, item)| item.role != "user")
-        .filter(|(_, item)| {
-            item.role == "assistant"
-                && item.leaving.is_none()
-                && !crate::transcript::is_bot_hidden_trace_block(&item.block)
-        })
-        .last()
-        .map(|(ix, _)| ix)
+fn first_bot_dm_reply_after_work(items: &[crate::transcript::TranscriptRowItem]) -> Option<usize> {
+    use crate::markdown::TranscriptBlock;
+
+    let mut reply = None;
+    for (ix, item) in items.iter().enumerate().rev() {
+        if item.leaving.is_some() {
+            continue;
+        }
+        if item.role == "user" {
+            break;
+        }
+        if item.role != "assistant" {
+            continue;
+        }
+        if !crate::transcript::is_bot_hidden_trace_block(&item.block) {
+            reply = Some(ix);
+        } else if matches!(&item.block, TranscriptBlock::ToolGroup { tools, .. }
+            if tools.iter().any(|tool| !tool.is_receipt()))
+        {
+            return reply;
+        }
+    }
+    // Before tools start, we cannot tell an opening message from a text-only
+    // answer. Keep the loader mounted rather than hiding and showing it again.
+    None
 }
 
 fn bot_loader_look(progress: f32) -> crate::motion::RowLook {
@@ -4640,7 +4732,7 @@ fn render_breadcrumb_chevron(t: Tokens) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_bubble_label, bot_loader_look, first_bot_dm_reply, tool_verbs};
+    use super::{bot_bubble_label, bot_loader_look, first_bot_dm_reply_after_work, tool_verbs};
 
     #[test]
     fn image_toolbar_tracks_the_fitted_bottom_edge() {
@@ -4656,8 +4748,11 @@ mod tests {
     }
 
     #[test]
-    fn bot_handoff_uses_first_visible_reply_after_the_latest_prompt() {
-        use crate::{markdown::TranscriptBlock, transcript::TranscriptRowItem};
+    fn bot_handoff_uses_first_visible_reply_after_the_latest_work() {
+        use crate::{
+            markdown::{ToolEntry, TranscriptBlock},
+            transcript::TranscriptRowItem,
+        };
         let row = |id: &str, role: &str, trace: bool, leaving: bool| {
             let born = std::time::Instant::now();
             TranscriptRowItem {
@@ -4689,15 +4784,39 @@ mod tests {
             row("old-interim", "assistant", false, true),
             row("thinking", "assistant", true, false),
         ];
-        assert_eq!(first_bot_dm_reply(&items), None);
+        assert_eq!(first_bot_dm_reply_after_work(&items), None);
+        items.push(row("opening", "assistant", false, false));
+        assert_eq!(first_bot_dm_reply_after_work(&items), None);
+
+        let mut work = row("search", "assistant", true, false);
+        work.block = TranscriptBlock::ToolGroup {
+            id: "search".into(),
+            tools: vec![ToolEntry {
+                name: "web_search".into(),
+                state: "running".into(),
+                ..Default::default()
+            }],
+            expanded: false,
+            overrides: Vec::new(),
+        };
+        items.push(work);
+        // The opening text remains in the transcript, but is not the reply
+        // that takes over the loader during or immediately after the search.
+        assert_eq!(first_bot_dm_reply_after_work(&items), None);
+        let TranscriptBlock::ToolGroup { tools, .. } = &mut items[5].block else {
+            unreachable!();
+        };
+        tools[0].state = "done".into();
+        items.push(row("hidden-tail", "assistant", true, false));
+        assert_eq!(first_bot_dm_reply_after_work(&items), None);
+
         items.extend([
-            row("reply", "assistant", false, false),
-            row("other", "assistant", false, false),
-            row("hidden-tail", "assistant", true, false),
+            row("answer", "assistant", false, false),
+            row("more", "assistant", false, false),
         ]);
-        assert_eq!(first_bot_dm_reply(&items), Some(4));
+        assert_eq!(first_bot_dm_reply_after_work(&items), Some(7));
         items.push(row("next", "user", false, false));
-        assert_eq!(first_bot_dm_reply(&items), None);
+        assert_eq!(first_bot_dm_reply_after_work(&items), None);
     }
 
     #[test]
