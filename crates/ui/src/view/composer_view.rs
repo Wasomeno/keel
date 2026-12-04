@@ -355,6 +355,21 @@ impl KeelWindow {
         self.load_branches(cx);
     }
 
+    pub(super) fn model_setup_needed(&self) -> bool {
+        !self.demo_model_loader
+            && self.selected_harness == "keel"
+            && self
+                .models
+                .get(&self.selected_harness)
+                .is_some_and(|list| list.models.is_empty())
+    }
+
+    pub(super) fn open_model_accounts(&mut self, cx: &mut Context<Self>) {
+        self.set_picker(None, cx);
+        self.open_settings(cx);
+        self.select_settings_tab(super::settings::SettingsTab::Accounts, cx);
+    }
+
     fn model_effort_chip(
         &mut self,
         id: &'static str,
@@ -372,9 +387,16 @@ impl KeelWindow {
         } else {
             ("model-chip-roll", "effort-chip-roll")
         };
-        let label = self.model_roll_label(roll_id, window, cap, t);
-        let effort = self
-            .model_has_effort(&self.selected_model)
+        let setup = self.model_setup_needed();
+        let label = if setup {
+            div()
+                .whitespace_nowrap()
+                .child("Connect provider")
+                .into_any_element()
+        } else {
+            self.model_roll_label(roll_id, window, cap, t)
+        };
+        let effort = (!setup && self.model_has_effort(&self.selected_model))
             .then(|| self.effort_roll_label(effort_roll_id, window, t));
         let bounds = self.model_chip_bounds.clone();
         let chip = div()
@@ -410,7 +432,11 @@ impl KeelWindow {
                             .child(effort)
                     })
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_picker_with_search(Picker::Model, window, cx);
+                        if this.model_setup_needed() {
+                            this.open_model_accounts(cx);
+                        } else {
+                            this.open_picker_with_search(Picker::Model, window, cx);
+                        }
                     })),
             );
         (chip, menu)
