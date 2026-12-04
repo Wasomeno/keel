@@ -25,8 +25,37 @@ fn unreachable(e: impl std::fmt::Display) -> UpdateError {
     UpdateError::new(msg::UNREACHABLE, e.to_string())
 }
 
-/// GET the manifest text. No query string, no device id.
+/// GET the manifest text. No query string, no device id. The default feed
+/// is the newest release, prerelease or not: the first public release in
+/// the API list, then that tag's `latest.json`. When the list, its answer
+/// or that file is unavailable (rate limit, offline, a release still
+/// uploading), it falls back to `releases/latest`. Any other URL
+/// (`KEEL_UPDATE_URL`) is fetched as given.
 pub fn fetch_manifest(url: &str) -> Result<String> {
+    if url == crate::DEFAULT_MANIFEST_URL
+        && let Some(body) = newest_release_manifest()
+    {
+        return Ok(body);
+    }
+    get_manifest(url)
+}
+
+fn newest_release_manifest() -> Option<String> {
+    let list = agent()
+        .get(crate::RELEASES_API_URL)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?;
+    let mut body = String::new();
+    list.into_reader()
+        .take(MAX_MANIFEST * 4)
+        .read_to_string(&mut body)
+        .ok()?;
+    let tag = crate::newest_release_tag(&body)?;
+    get_manifest(&crate::tag_manifest_url(&tag)).ok()
+}
+
+fn get_manifest(url: &str) -> Result<String> {
     let resp = agent().get(url).call().map_err(unreachable)?;
     let mut body = String::new();
     resp.into_reader()

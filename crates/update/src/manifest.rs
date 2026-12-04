@@ -126,6 +126,34 @@ pub fn allowed_url(raw: &str, allow_loopback: bool) -> bool {
     }
 }
 
+/// The public release list, newest first. One entry is enough: the newest
+/// release, prerelease or not.
+pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Wasomeno/keel/releases?per_page=1";
+
+/// The first non-draft release's tag in a `releases` API body, when it is
+/// a plain tag name (no path or query characters can reach the URL).
+pub fn newest_release_tag(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+        #[serde(default)]
+        draft: bool,
+    }
+    let releases: Vec<Release> = serde_json::from_str(body).ok()?;
+    let tag = releases.into_iter().find(|r| !r.draft)?.tag_name;
+    let tag = tag.trim();
+    let plain = !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    plain.then(|| tag.to_string())
+}
+
+/// `latest.json` attached to release `tag`.
+pub fn tag_manifest_url(tag: &str) -> String {
+    format!("https://github.com/Wasomeno/keel/releases/download/{tag}/latest.json")
+}
+
 /// The manifest URL and whether it is loopback, or why it is refused.
 pub fn manifest_url() -> Result<(String, bool), UpdateError> {
     match std::env::var("KEEL_UPDATE_URL") {
@@ -212,6 +240,17 @@ mod tests {
         };
         // A newer core version wins even when it is a prerelease.
         assert!(matches!(offers("0.3.0-beta.2", "0.2.6"), Check::Update(_)));
+        // Beta numbers order numerically, not as text.
+        assert!(matches!(
+            offers("0.3.0-beta.7", "0.3.0-beta.6"),
+            Check::Update(_)
+        ));
+        assert!(matches!(
+            offers("0.3.0-beta.10", "0.3.0-beta.9"),
+            Check::Update(_)
+        ));
+        assert_eq!(offers("0.3.0-beta.6", "0.3.0-beta.7"), Check::UpToDate);
+        assert_eq!(offers("0.3.0-beta.6", "0.3.0-beta.6"), Check::UpToDate);
         // Newer prerelease, and stable supersedes its own prereleases.
         assert!(matches!(
             offers("0.3.0-beta.2", "0.3.0-beta.1"),
@@ -221,6 +260,45 @@ mod tests {
         // Older or equal does not.
         assert_eq!(offers("0.3.0-beta.1", "0.3.0-beta.2"), Check::UpToDate);
         assert_eq!(offers("0.3.0-beta.2", "0.3.0-beta.2"), Check::UpToDate);
+    }
+
+    #[test]
+    fn newest_release_tag_is_the_first_non_draft_prerelease_included() {
+        let list = |items: &str| format!("[{items}]");
+        let beta = r#"{"tag_name":"v0.3.0-beta.7","draft":false,"prerelease":true}"#;
+        assert_eq!(
+            newest_release_tag(&list(beta)).as_deref(),
+            Some("v0.3.0-beta.7")
+        );
+        let draft = r#"{"tag_name":"v0.3.0-beta.8","draft":true,"prerelease":true}"#;
+        let stable = r#"{"tag_name":"v0.3.0-beta.3","draft":false,"prerelease":false}"#;
+        assert_eq!(
+            newest_release_tag(&list(&format!("{draft},{stable}"))).as_deref(),
+            Some("v0.3.0-beta.3")
+        );
+        // No `draft` field reads as published.
+        assert_eq!(
+            newest_release_tag(r#"[{"tag_name":"v1.0.0"}]"#).as_deref(),
+            Some("v1.0.0")
+        );
+        for bad in [
+            "[]",
+            "",
+            "not json",
+            r#"{"message":"API rate limit exceeded"}"#,
+            r#"[{"name":"no tag"}]"#,
+            r#"[{"tag_name":""}]"#,
+            r#"[{"tag_name":"v1/../x"}]"#,
+            r#"[{"tag_name":"v1?x=1"}]"#,
+            r#"[{"tag_name":"v1.0.0","draft":true}]"#,
+        ] {
+            assert_eq!(newest_release_tag(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            tag_manifest_url("v0.3.0-beta.7"),
+            "https://github.com/Wasomeno/keel/releases/download/v0.3.0-beta.7/latest.json"
+        );
+        assert!(allowed_url(&tag_manifest_url("v0.3.0-beta.7"), false));
     }
 
     #[test]

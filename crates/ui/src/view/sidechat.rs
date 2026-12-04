@@ -1187,7 +1187,7 @@ impl KeelWindow {
                     let model = self
                         .model_name(&chat.harness, &chat.model)
                         .unwrap_or_else(|| crate::model_menu::format_name(&chat.model));
-                    let provider = crate::model_menu::display_provider(&chat.model, &model);
+                    let provider = self.model_provider(&chat.harness, &chat.model, &model);
                     div()
                         .flex_1()
                         .min_w_0()

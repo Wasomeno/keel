@@ -781,8 +781,7 @@ fn menu_width(models: &[ModelOption], recent_ids: &[String]) -> f32 {
                 .take(model_menu::RECENT_MAX)
                 .any(|r| r == &m.id)
             {
-                crate::model_menu::display_provider(&m.id, &m.name)
-                    .map_or(0, |p| p.chars().count() + 3)
+                crate::model_menu::display_provider_of(m).map_or(0, |p| p.chars().count() + 3)
             } else {
                 0
             };
@@ -842,6 +841,10 @@ impl KeelWindow {
         let m = key.modifiers;
         if m.platform || m.control || m.alt || m.function {
             return false;
+        }
+        if key.key == "enter" && self.model_setup_needed() {
+            self.open_model_accounts(cx);
+            return true;
         }
         if key.key != "escape" && (key.key == "tab" || self.model_menu.effort_hi.is_some()) {
             let levels = effort_choices(
@@ -1361,6 +1364,18 @@ impl KeelWindow {
             }
             w
         };
+        if self.model_setup_needed() {
+            items.push(super::menu_label("No models available", t).into_any_element());
+            items.push(
+                super::menu_item("model-connect-provider", t, true, false)
+                    .child("Connect provider")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.open_model_accounts(cx);
+                    }))
+                    .into_any_element(),
+            );
+            return (items, width);
+        }
         let levels = effort_choices(
             models
                 .as_ref()
@@ -1525,7 +1540,7 @@ impl KeelWindow {
                 .map(|w| format!("{} ctx", crate::usage::compact(w)));
             let selected = m.id == current;
             let prov = (key == "recent")
-                .then(|| crate::model_menu::display_provider(&m.id, &m.name))
+                .then(|| crate::model_menu::display_provider_of(m))
                 .flatten();
             div()
                 .id(ElementId::Name(format!("model-{key}-{}", m.id).into()))

@@ -845,6 +845,14 @@ impl Engine {
             .ok_or_else(|| EngineError::BadParams(format!("unknown harness {harness}")))?;
         let fetch = async move {
             let models = driver.models().await.map_err(|e| e.to_string())?;
+            // Each of the user's own endpoints is listed under its own name.
+            let custom: Vec<keel_harness::CustomEndpoint> = driver
+                .custom_endpoints()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|saved| saved.endpoint)
+                .collect();
             let mut rows = Vec::new();
             for model in &models {
                 let levels = driver
@@ -852,11 +860,15 @@ impl Engine {
                     .await
                     .map(|levels| levels.into_iter().map(|l| l.0).collect::<Vec<_>>())
                     .unwrap_or_default();
-                rows.push(serde_json::json!({
+                let mut row = serde_json::json!({
                     "id": model.id.0,
                     "name": model.name,
                     "reasoning_levels": levels,
-                }));
+                });
+                if let Some(label) = keel_harness::custom_model_label(&model.id.0, &custom) {
+                    row["provider"] = Value::String(label);
+                }
+                rows.push(row);
             }
             let mut body = serde_json::json!({ "models": rows });
             if let Some(first) = models.first() {
@@ -4246,6 +4258,192 @@ impl Engine {
         }
     }
 
+    fn keel_driver(&self) -> Option<Arc<dyn Harness>> {
+        self.inner
+            .harnesses
+            .iter()
+            .find(|h| h.id() == HarnessId::Keel)
+            .cloned()
+    }
+
+    /// The saved custom endpoints, `{ "endpoints": [{ id, name, protocol,
+    /// base_url, models, has_key }] }`. Never includes a key.
+    fn rpc_custom_endpoints(&self, id: &str) -> String {
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move { harness.custom_endpoints().await },
+            Duration::from_secs(5),
+        ) {
+            Some(Ok(endpoints)) => success(id, serde_json::json!({ "endpoints": endpoints })),
+            Some(Err(err)) => failure(id, RpcErrorCode::Internal, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "reading the endpoints timed out",
+            ),
+        }
+    }
+
+    /// `GET {base}/models` (then `{base}/v1/models`) on an OpenAI-compatible
+    /// endpoint, or `{base}/v1/models` with `x-api-key` for `"protocol":
+    /// "anthropic"`: `{ base_url, models }` or a short error. `api_key` is
+    /// optional; without it, the key saved for endpoint `id` is used when the
+    /// base URL is on that endpoint's host.
+    // ponytail: blocks this RPC up to ~12 s on the network, like connect_gitlab.
+    fn rpc_probe_custom_models(&self, id: &str, params: &Value) -> String {
+        let Some(base_url) = trimmed_param(params, "base_url") else {
+            return failure(id, RpcErrorCode::BadParams, "base URL is required");
+        };
+        let api_key = trimmed_param(params, "api_key");
+        let endpoint_id = trimmed_param(params, "id");
+        let protocol = match keel_harness::CustomProtocol::parse(params["protocol"].as_str()) {
+            Ok(protocol) => protocol,
+            Err(why) => return failure(id, RpcErrorCode::BadParams, &why),
+        };
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move {
+                harness
+                    .probe_custom_models(
+                        &base_url,
+                        api_key.as_deref(),
+                        protocol,
+                        endpoint_id.as_deref(),
+                    )
+                    .await
+            },
+            Duration::from_secs(15),
+        ) {
+            Some(Ok(probed)) => success(id, probed),
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "The endpoint didn't answer in time",
+            ),
+        }
+    }
+
+    /// Create (no `id`) or update (`id`) a custom endpoint: `name`
+    /// (required, unique, not a built-in provider), `base_url`, optional
+    /// `protocol` of `openai` (default) or `anthropic`, optional `api_key`
+    /// (absent keeps the saved one), and the `models` a check listed (without
+    /// them it checks itself). Returns `{ endpoint }` with its id, then drops
+    /// cached models so the picker lists it.
+    fn rpc_set_custom_endpoint(&self, id: &str, params: &Value) -> String {
+        let Some(base_url) = trimmed_param(params, "base_url") else {
+            return failure(id, RpcErrorCode::BadParams, "base URL is required");
+        };
+        let Some(name) = trimmed_param(params, "name") else {
+            return failure(id, RpcErrorCode::BadParams, "Give the endpoint a name");
+        };
+        let endpoint_id = trimmed_param(params, "id");
+        let api_key = trimmed_param(params, "api_key");
+        let protocol = match keel_harness::CustomProtocol::parse(params["protocol"].as_str()) {
+            Ok(protocol) => protocol,
+            Err(why) => return failure(id, RpcErrorCode::BadParams, &why),
+        };
+        let models: Vec<String> = params["models"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        let save = async move {
+            let (base_url, models) = if models.is_empty() {
+                let probed = harness
+                    .probe_custom_models(
+                        &base_url,
+                        api_key.as_deref(),
+                        protocol,
+                        endpoint_id.as_deref(),
+                    )
+                    .await?;
+                (probed.base_url, probed.models)
+            } else {
+                (base_url, models)
+            };
+            let endpoint = keel_harness::CustomEndpoint {
+                id: String::new(),
+                base_url,
+                protocol,
+                name: Some(name),
+                models,
+            };
+            harness
+                .save_custom_endpoint(endpoint_id.as_deref(), &endpoint, api_key.as_deref())
+                .await
+        };
+        match block_on_timeout(save, Duration::from_secs(20)) {
+            Some(Ok(endpoint)) => {
+                self.clear_models_cache();
+                success(id, serde_json::json!({ "endpoint": endpoint }))
+            }
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(id, RpcErrorCode::Internal, "saving the endpoint timed out"),
+        }
+    }
+
+    /// Delete custom endpoint `id` and its stored key, then drop cached models.
+    fn rpc_remove_custom_endpoint(&self, id: &str, params: &Value) -> String {
+        let Some(endpoint_id) = trimmed_param(params, "id") else {
+            return failure(id, RpcErrorCode::BadParams, "endpoint id is required");
+        };
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move { harness.remove_custom_endpoint(&endpoint_id).await },
+            Duration::from_secs(5),
+        ) {
+            Some(Ok(())) => {
+                self.clear_models_cache();
+                success(id, serde_json::json!({}))
+            }
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "removing the endpoint timed out",
+            ),
+        }
+    }
+
+    fn clear_models_cache(&self) {
+        self.inner
+            .models
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
     /// Remove a provider's stored credential (subscription or API key) and drop cached models.
     fn rpc_disconnect_provider(&self, id: &str, params: &Value) -> String {
         let Some(provider) = params["provider"]
@@ -6699,6 +6897,12 @@ impl EngineHost for Engine {
             }
             "set_provider_api_key" => self.rpc_set_provider_api_key(&request.id, &request.params),
             "disconnect_provider" => self.rpc_disconnect_provider(&request.id, &request.params),
+            "custom_endpoints" => self.rpc_custom_endpoints(&request.id),
+            "probe_custom_models" => self.rpc_probe_custom_models(&request.id, &request.params),
+            "set_custom_endpoint" => self.rpc_set_custom_endpoint(&request.id, &request.params),
+            "remove_custom_endpoint" => {
+                self.rpc_remove_custom_endpoint(&request.id, &request.params)
+            }
             "list_connections" => {
                 let data_dir = compute_data_dir(&self.inner.profile);
                 success(
@@ -7991,6 +8195,15 @@ fn absolute_dir(value: Option<&Value>) -> Option<PathBuf> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir())
+}
+
+/// `params[key]` as a trimmed, non-empty string.
+fn trimmed_param(params: &Value, key: &str) -> Option<String> {
+    params[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn success(id: &str, result: impl Serialize) -> String {

@@ -6,12 +6,100 @@ use keel_theme::Tokens;
 
 use super::super::KeelWindow;
 use super::controls::{ButtonKind, button, card_group_header, icon_button, settings_card};
-use super::{Account, ApiKeyEditState, HarnessStatus, SignInUi};
+use super::{
+    Account, ApiKeyEditState, CustomCheck, CustomFormTarget, CustomProtocolUi, HarnessStatus,
+    SavedEndpoint, SignInUi,
+};
 use crate::icons::Icon;
 use crate::style::{INPUT_H, KeelStyled, MONO, c, r_md, zpx};
 
 /// Caption under the "Model providers" label.
 const PROVIDERS_CAPTION: &str = "Sign-in opens in your browser. Credentials stay local to Keel.";
+/// Caption under the "Custom endpoints" label.
+const CUSTOM_CAPTION: &str = "OpenAI- or Anthropic-compatible servers. Keys stay on this Mac.";
+/// Model chips shown after a check before "+N more".
+const CUSTOM_CHIPS: usize = 6;
+
+/// `http://` or `https://`, then a host, and no spaces: enough to enable
+/// Check. The engine normalizes and validates for real.
+pub(super) fn is_http_url(text: &str) -> bool {
+    let text = text.trim();
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !host.is_empty()
+        && !host.starts_with(':')
+        && !host.contains('@')
+        && !text.contains(char::is_whitespace)
+}
+
+/// The first `cap` models and how many more there are.
+pub(super) fn chip_split(models: &[String], cap: usize) -> (&[String], usize) {
+    let shown = models.len().min(cap);
+    (&models[..shown], models.len() - shown)
+}
+
+/// Why Save is off for `name`, if it is: empty (no message), or a name
+/// another saved endpoint has, ignoring case. The engine also rejects
+/// built-in provider names.
+pub(super) fn custom_name_issue(
+    name: &str,
+    saved: &[SavedEndpoint],
+    editing: Option<&str>,
+) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("");
+    }
+    let lower = name.to_lowercase();
+    saved
+        .iter()
+        .any(|s| Some(s.id.as_str()) != editing && s.name.to_lowercase() == lower)
+        .then_some("Another endpoint has this name")
+}
+
+/// A custom endpoint row's top line: the network tile, name and subline,
+/// then `rhs`.
+fn custom_row_header(name: String, subline: String, rhs: AnyElement, t: Tokens) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(zpx(12.))
+        .child(
+            div()
+                .size(zpx(28.))
+                .flex_none()
+                .rounded(r_md())
+                .bg(c(t.input))
+                .border_1()
+                .border_color(c(t.border))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::Network.el(zpx(15.)).text_color(c(t.text_muted))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().t_body().text_color(c(t.text)).child(name))
+                .child(
+                    div()
+                        .t_small()
+                        .text_color(c(t.text_muted))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(subline),
+                ),
+        )
+        .child(rhs)
+}
 
 impl KeelWindow {
     /// Keel's Pi and which providers it is signed in to.
@@ -33,6 +121,7 @@ impl KeelWindow {
                             .as_array()
                             .map(|r| r.iter().map(HarnessStatus::parse).collect());
                         this.harness_status = Some(rows.unwrap_or_default());
+                        this.load_custom_endpoints(cx);
                     }
                     Err(err) => this.report("couldn't check the agents", err),
                 }
@@ -396,6 +485,376 @@ impl KeelWindow {
         .detach();
     }
 
+    fn load_custom_endpoints(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = client.call("custom_endpoints", serde_json::json!({})).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(v) = res {
+                    let mut saved = SavedEndpoint::parse_list(&v);
+                    // A row on its way out stays until its exit ends.
+                    if let Some(leaving) = this.custom.leaving.clone()
+                        && let Some(row) = this.custom.saved.iter().find(|s| s.id == leaving)
+                        && !saved.iter().any(|s| s.id == leaving)
+                    {
+                        saved.push(row.clone());
+                    }
+                    this.custom.saved = saved;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the one custom endpoint form: blank for a new endpoint, or
+    /// pre-filled (and already checked) for a saved one. Another open form
+    /// is replaced in place.
+    fn open_custom_form(
+        &mut self,
+        target: CustomFormTarget,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.custom.form.as_ref() == Some(&target) {
+            return;
+        }
+        let saved = match target.id() {
+            Some(id) => match self.custom.saved.iter().find(|s| s.id == id) {
+                Some(s) => Some(s.clone()),
+                None => return,
+            },
+            None => None,
+        };
+        if let Some((prev, _)) = self.account_confirm.take() {
+            self.bump_account_state(&prev);
+        }
+        self.switch_gen += 1;
+        let url = saved
+            .as_ref()
+            .map(|s| s.base_url.clone())
+            .unwrap_or_default();
+        let name = saved.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+        let has_key = saved.as_ref().is_some_and(|s| s.has_key);
+        let custom = &mut self.custom;
+        custom.protocol = saved.as_ref().map(|s| s.protocol).unwrap_or_default();
+        custom.form = Some(target);
+        custom.seq = self.switch_gen;
+        custom.closing = None;
+        custom.saving = false;
+        custom.save_error = None;
+        custom.revealed = false;
+        // A saved endpoint opens already checked, so renaming needs no re-check.
+        match saved.filter(|s| !s.models.is_empty()) {
+            Some(s) => {
+                custom.check = CustomCheck::Ok {
+                    base_url: s.base_url,
+                    models: s.models,
+                };
+                custom.checked_input = Some((url.clone(), String::new()));
+            }
+            None => {
+                custom.check = CustomCheck::Idle;
+                custom.checked_input = None;
+            }
+        }
+        let key_hint = if has_key {
+            "Leave empty to keep the saved key"
+        } else {
+            "Optional"
+        };
+        self.custom_name_input.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.focus(window, cx);
+        });
+        self.custom_key_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_masked(true, window, cx);
+            input.set_placeholder(key_hint, window, cx);
+        });
+        self.custom_url_input
+            .update(cx, |input, cx| input.set_value(url, window, cx));
+        cx.notify();
+    }
+
+    fn close_custom_form(&mut self, window: Option<&mut gpui::Window>, cx: &mut Context<Self>) {
+        let Some(target) = self.custom.form.take() else {
+            return;
+        };
+        self.custom.check = CustomCheck::Idle;
+        self.custom.checked_input = None;
+        self.custom.saving = false;
+        self.custom.save_error = None;
+        if let Some(window) = window {
+            self.custom_key_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.set_masked(true, window, cx);
+            });
+        }
+        self.start_custom_exit(target, cx);
+        cx.notify();
+    }
+
+    /// Keep the closed form on screen for its FAST exit, then drop it.
+    fn start_custom_exit(&mut self, target: CustomFormTarget, cx: &mut Context<Self>) {
+        if self.reduced() {
+            self.custom.closing = None;
+            return;
+        }
+        let seq = self.custom.seq;
+        self.custom.closing = Some((target, seq));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(crate::motion::FAST).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.custom.closing.as_ref().is_some_and(|(_, s)| *s == seq) {
+                    this.custom.closing = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A typed URL or key makes the last check stale; the name does not.
+    pub(in crate::view) fn custom_inputs_changed(&mut self, cx: &mut Context<Self>) {
+        let current = (
+            self.custom_url_input.read(cx).value().trim().to_string(),
+            self.custom_key_input.read(cx).value().trim().to_string(),
+        );
+        let custom = &mut self.custom;
+        let mut changed = custom.save_error.take().is_some();
+        let stale = match &custom.check {
+            CustomCheck::Ok { .. } | CustomCheck::Error(_) | CustomCheck::Checking => {
+                custom.checked_input.as_ref() != Some(&current)
+            }
+            CustomCheck::Idle => false,
+        };
+        if stale {
+            custom.check = CustomCheck::Idle;
+            custom.checked_input = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Picking the other standard makes any finished (or running) check stale.
+    fn set_custom_protocol(&mut self, next: CustomProtocolUi, cx: &mut Context<Self>) {
+        let custom = &mut self.custom;
+        if custom.protocol == next {
+            return;
+        }
+        custom.protocol = next;
+        custom.check = CustomCheck::Idle;
+        custom.checked_input = None;
+        custom.save_error = None;
+        cx.notify();
+    }
+
+    fn toggle_custom_key_revealed(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.custom.revealed = !self.custom.revealed;
+        let masked = !self.custom.revealed;
+        self.custom_key_input
+            .update(cx, |input, cx| input.set_masked(masked, window, cx));
+        cx.notify();
+    }
+
+    /// Asks the engine for the endpoint's models. Editing a saved endpoint
+    /// passes its id, so its saved key is reused on the same host.
+    pub(in crate::view) fn check_custom_endpoint(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.custom.form.clone() else {
+            return;
+        };
+        if self.custom.check == CustomCheck::Checking || self.custom.saving {
+            return;
+        }
+        let url = self.custom_url_input.read(cx).value().trim().to_string();
+        if !is_http_url(&url) {
+            return;
+        }
+        let key = self.custom_key_input.read(cx).value().trim().to_string();
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.custom.check = CustomCheck::Checking;
+        self.custom.save_error = None;
+        self.custom.checked_input = Some((url.clone(), key.clone()));
+        let asked = self.custom.checked_input.clone();
+        cx.notify();
+        let mut params = serde_json::json!({
+            "base_url": url,
+            "protocol": self.custom.protocol.as_str(),
+        });
+        if !key.is_empty() {
+            params["api_key"] = serde_json::Value::String(key);
+        }
+        if let Some(id) = target.id() {
+            params["id"] = serde_json::Value::String(id.to_string());
+        }
+        cx.spawn(async move |this, cx| {
+            let res = client.call("probe_custom_models", params).await;
+            let _ = this.update(cx, |this, cx| {
+                // A newer check, an edit, or another form owns the state now.
+                if this.custom.form.as_ref() != Some(&target)
+                    || this.custom.checked_input != asked
+                    || this.custom.check != CustomCheck::Checking
+                {
+                    return;
+                }
+                this.custom.check = match res {
+                    Ok(v) => {
+                        let models: Vec<String> = v["models"]
+                            .as_array()
+                            .map(|m| {
+                                m.iter()
+                                    .filter_map(|id| id.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let base_url = v["base_url"].as_str().unwrap_or_default().to_string();
+                        if models.is_empty() || base_url.is_empty() {
+                            CustomCheck::Error("The endpoint listed no models".into())
+                        } else {
+                            CustomCheck::Ok { base_url, models }
+                        }
+                    }
+                    Err(err) => CustomCheck::Error(one_line(&err)),
+                };
+                this.custom.check_seq += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Create or update the form's endpoint with the models its check listed.
+    fn save_custom_endpoint(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(target) = self.custom.form.clone() else {
+            return;
+        };
+        let CustomCheck::Ok { base_url, models } = self.custom.check.clone() else {
+            return;
+        };
+        if self.custom.saving {
+            return;
+        }
+        let name = self.custom_name_input.read(cx).value().trim().to_string();
+        if custom_name_issue(&name, &self.custom.saved, target.id()).is_some() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let key = self.custom_key_input.read(cx).value().trim().to_string();
+        let mut params = serde_json::json!({
+            "name": name,
+            "base_url": base_url,
+            "models": models,
+            "protocol": self.custom.protocol.as_str(),
+        });
+        if let Some(id) = target.id() {
+            params["id"] = serde_json::Value::String(id.to_string());
+        }
+        if !key.is_empty() {
+            params["api_key"] = serde_json::Value::String(key);
+        }
+        self.custom.saving = true;
+        self.custom.save_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = client.call("set_custom_endpoint", params).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.custom.form.as_ref() != Some(&target) {
+                    return;
+                }
+                this.custom.saving = false;
+                match res {
+                    Ok(v) => {
+                        if let Some(saved) = SavedEndpoint::parse(&v["endpoint"]) {
+                            let id = saved.id.clone();
+                            match this.custom.saved.iter_mut().find(|s| s.id == id) {
+                                Some(row) => {
+                                    *row = SavedEndpoint {
+                                        has_key: row.has_key,
+                                        ..saved
+                                    }
+                                }
+                                None => this.custom.saved.push(saved),
+                            }
+                            // A new row rises in; an edited one stays put.
+                            if target == CustomFormTarget::New {
+                                this.switch_gen += 1;
+                                this.custom.landed = Some((id, this.switch_gen));
+                            }
+                        }
+                        this.close_custom_form(None, cx);
+                        this.load_custom_endpoints(cx);
+                        this.refresh_models(cx);
+                    }
+                    Err(err) => this.custom.save_error = Some(one_line(&err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_custom_remove(&mut self, id: String, cx: &mut Context<Self>) {
+        self.account_confirm = None;
+        self.bump_account_state(&id);
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.account_busy = Some(id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = client
+                .call("remove_custom_endpoint", serde_json::json!({ "id": id }))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.account_busy.as_deref() == Some(id.as_str()) {
+                    this.account_busy = None;
+                    this.bump_account_state(&id);
+                }
+                match res {
+                    Ok(_) => {
+                        this.drop_custom_row(id, cx);
+                        this.refresh_models(cx);
+                    }
+                    Err(err) => this.report("couldn't remove the endpoint", err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The removed row leaves on FAST (fade, drop 4px); reduced cuts.
+    fn drop_custom_row(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.custom.landed.as_ref().is_some_and(|(l, _)| *l == id) {
+            self.custom.landed = None;
+        }
+        if self.reduced() {
+            self.custom.saved.retain(|s| s.id != id);
+            return;
+        }
+        self.custom.leaving = Some(id.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(crate::motion::FAST).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.custom.leaving.as_deref() == Some(id.as_str()) {
+                    this.custom.leaving = None;
+                    this.custom.saved.retain(|s| s.id != id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn pi_missing(&self) -> bool {
         self.harness_status
             .as_ref()
@@ -464,13 +923,546 @@ impl KeelWindow {
         div()
             .flex()
             .flex_col()
+            .gap(zpx(24.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(card_group_header(
+                        "Model providers",
+                        Some(PROVIDERS_CAPTION),
+                        None,
+                        t,
+                    ))
+                    .child(settings_card(rows, t)),
+            )
+            .when(h.accounts.is_some(), |d| {
+                d.child(self.render_custom_section(t, cx))
+            })
+    }
+
+    /// "Custom endpoints": one compact row per saved endpoint, then the new
+    /// endpoint form while adding. Empty, it is just the header, its caption
+    /// and the Add button.
+    fn render_custom_section(&self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
+        let custom = &self.custom;
+        let adding = custom.form == Some(CustomFormTarget::New);
+        let add_closing =
+            custom.form.is_none() && matches!(&custom.closing, Some((CustomFormTarget::New, _)));
+        let add_btn = (!adding).then(|| {
+            button("custom-add", "Add endpoint", ButtonKind::Ghost, true, t)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_custom_form(CustomFormTarget::New, window, cx)
+                }))
+                .into_any_element()
+        });
+        let mut rows: Vec<AnyElement> = custom
+            .saved
+            .iter()
+            .map(|endpoint| self.render_custom_row(endpoint, t, cx))
+            .collect();
+        if adding || add_closing {
+            let target = CustomFormTarget::New;
+            let (seq, closing) = match &custom.closing {
+                Some((CustomFormTarget::New, seq)) if !adding => (*seq, true),
+                _ => (custom.seq, false),
+            };
+            let header = custom_row_header(
+                "New endpoint".to_string(),
+                "Any OpenAI- or Anthropic-compatible server".to_string(),
+                div().into_any_element(),
+                t,
+            );
+            // Saved, the whole block leaves as the new row rises in.
+            let block = div()
+                .flex()
+                .flex_col()
+                .py(zpx(10.))
+                .pb(zpx(14.))
+                .child(header)
+                .child(self.render_custom_form(&target, seq, false, t, cx));
+            rows.push(if closing && !self.reduced() {
+                use gpui::AnimationExt as _;
+                block
+                    .with_animation(
+                        ElementId::Name(format!("custom-new-out-{seq}").into()),
+                        gpui::Animation::new(crate::motion::FAST)
+                            .with_easing(crate::motion::ease_in),
+                        |el, delta| el.opacity(1. - delta).relative().top(zpx(4. * delta)),
+                    )
+                    .into_any_element()
+            } else {
+                block.into_any_element()
+            });
+        }
+
+        div()
+            .flex()
+            .flex_col()
             .child(card_group_header(
-                "Model providers",
-                Some(PROVIDERS_CAPTION),
-                None,
+                "Custom endpoints",
+                Some(CUSTOM_CAPTION),
+                add_btn,
                 t,
             ))
-            .child(settings_card(rows, t))
+            .when(!rows.is_empty(), |d| d.child(settings_card(rows, t)))
+    }
+
+    /// A saved endpoint: network tile, name, `host · standard · N models`,
+    /// Edit and Remove (two-click danger confirm); Edit opens the form
+    /// inline under it. A new row rises in on BASE; a removed one fades out
+    /// on FAST; reduced cuts.
+    fn render_custom_row(
+        &self,
+        endpoint: &SavedEndpoint,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui::AnimationExt as _;
+
+        let reduced = self.reduced();
+        let custom = &self.custom;
+        let id = endpoint.id.clone();
+        let target = CustomFormTarget::Edit(id.clone());
+        let editing = custom.form.as_ref() == Some(&target);
+        let closing_seq = match &custom.closing {
+            Some((closing, seq)) if custom.form.is_none() && *closing == target => Some(*seq),
+            _ => None,
+        };
+        let busy = self.account_busy.as_deref() == Some(id.as_str());
+        let confirming = self
+            .account_confirm
+            .as_ref()
+            .is_some_and(|(confirm, _)| *confirm == id);
+
+        let rhs: AnyElement = if editing {
+            div().into_any_element()
+        } else if busy {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(6.))
+                .t_small()
+                .text_color(c(t.text_muted))
+                .child(crate::motion::spin(
+                    Icon::Spinner.el(zpx(12.)).text_color(c(t.text_faint)),
+                    ElementId::Name(format!("custom-busy-{id}").into()),
+                    reduced,
+                ))
+                .child("Removing…")
+                .into_any_element()
+        } else if confirming {
+            let confirm_id = id.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(6.))
+                .child(
+                    div()
+                        .mr(zpx(4.))
+                        .t_small()
+                        .text_color(c(t.text_muted))
+                        .child("Remove endpoint?"),
+                )
+                .child(
+                    button(
+                        format!("custom-cancel-rm-{id}"),
+                        "Cancel",
+                        ButtonKind::Secondary,
+                        true,
+                        t,
+                    )
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_account_confirm(cx)),
+                    ),
+                )
+                .child(
+                    button(
+                        format!("custom-confirm-rm-{id}"),
+                        "Remove",
+                        ButtonKind::Danger,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.confirm_custom_remove(confirm_id.clone(), cx)
+                        },
+                    )),
+                )
+                .into_any_element()
+        } else {
+            let edit_id = id.clone();
+            let remove_id = id.clone();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(8.))
+                .child(
+                    button(
+                        format!("custom-edit-{id}"),
+                        "Edit",
+                        ButtonKind::Secondary,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.open_custom_form(
+                                CustomFormTarget::Edit(edit_id.clone()),
+                                window,
+                                cx,
+                            )
+                        },
+                    )),
+                )
+                .child(
+                    button(
+                        format!("custom-remove-{id}"),
+                        "Remove",
+                        ButtonKind::Ghost,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.arm_account_confirm(remove_id.clone(), cx)
+                        },
+                    )),
+                )
+                .into_any_element()
+        };
+
+        let open = editing || closing_seq.is_some();
+        let row = div()
+            .flex()
+            .flex_col()
+            .py(zpx(10.))
+            .pb(zpx(if open { 14. } else { 10. }))
+            .child(custom_row_header(
+                endpoint.name.clone(),
+                endpoint.subline(),
+                rhs,
+                t,
+            ))
+            .when(open, |d| {
+                let (seq, closing) = match closing_seq {
+                    Some(seq) => (seq, true),
+                    None => (custom.seq, false),
+                };
+                d.child(self.render_custom_form(&target, seq, closing, t, cx))
+            });
+
+        if reduced {
+            return row.into_any_element();
+        }
+        if custom.leaving.as_deref() == Some(id.as_str()) {
+            return row
+                .with_animation(
+                    ElementId::Name(format!("custom-row-out-{id}").into()),
+                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_in),
+                    |el, delta| el.opacity(1. - delta).relative().top(zpx(4. * delta)),
+                )
+                .into_any_element();
+        }
+        match &custom.landed {
+            Some((landed, n)) if *landed == id => row
+                .with_animation(
+                    ElementId::Name(format!("custom-row-in-{id}-{n}").into()),
+                    gpui::Animation::new(crate::motion::BASE)
+                        .with_easing(crate::motion::ease_out_strong),
+                    |el, delta| el.opacity(delta).relative().top(zpx(4. * (1. - delta))),
+                )
+                .into_any_element(),
+            _ => row.into_any_element(),
+        }
+    }
+
+    /// The endpoint form (standard, name, URL, key, Check, models, Save),
+    /// indented under its row. In on BASE (rise 4px), out on FAST (drop 4px)
+    /// while `closing`; reduced cuts.
+    fn render_custom_form(
+        &self,
+        target: &CustomFormTarget,
+        seq: u64,
+        closing: bool,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui::AnimationExt as _;
+
+        let reduced = self.reduced();
+        let custom = &self.custom;
+        let field = |label: &'static str, input: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(zpx(4.))
+                .child(div().t_caption().text_color(c(t.text_faint)).child(label))
+                .child(input)
+        };
+        let input_box = |error: bool| {
+            div()
+                .w_full()
+                .min_w_0()
+                .h(zpx(INPUT_H))
+                .pl(zpx(8.))
+                .pr(zpx(4.))
+                .rounded(r_md())
+                .border_1()
+                .border_color(c(if error { t.danger } else { t.border }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(4.))
+        };
+        let name_text = self.custom_name_input.read(cx).value().trim().to_string();
+        let name_issue = custom_name_issue(&name_text, &custom.saved, target.id());
+        let url_text = self.custom_url_input.read(cx).value().trim().to_string();
+        let url_ok = is_http_url(&url_text);
+        let url_error =
+            matches!(custom.check, CustomCheck::Error(_)) || (!url_text.is_empty() && !url_ok);
+        let checking = custom.check == CustomCheck::Checking;
+        let checked = matches!(custom.check, CustomCheck::Ok { .. });
+
+        let standard = div().flex().flex_row().child(self.render_segmented_control(
+            "custom-standard",
+            &[
+                (CustomProtocolUi::OpenAi.label(), CustomProtocolUi::OpenAi),
+                (
+                    CustomProtocolUi::Anthropic.label(),
+                    CustomProtocolUi::Anthropic,
+                ),
+            ],
+            custom.protocol,
+            84.,
+            t,
+            cx,
+            |this, next, cx| this.set_custom_protocol(next, cx),
+        ));
+        let name_box = input_box(name_issue.is_some_and(|why| !why.is_empty())).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .t_small()
+                .child(self.custom_name_input.clone()),
+        );
+        let url_box = input_box(url_error).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(MONO)
+                .t_small()
+                .child(self.custom_url_input.clone()),
+        );
+        let eye = icon_button(
+            "custom-key-eye",
+            if custom.revealed {
+                Icon::EyeOff
+            } else {
+                Icon::Eye
+            },
+            t,
+        )
+        .size(zpx(22.))
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.toggle_custom_key_revealed(window, cx)
+        }));
+        let key_box = input_box(false)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(MONO)
+                    .t_small()
+                    .child(self.custom_key_input.clone()),
+            )
+            .child(eye);
+
+        let can_check = url_ok && !checking && !custom.saving;
+        let check_btn = button(
+            "custom-check",
+            if checking { "Checking…" } else { "Check" },
+            if checked {
+                ButtonKind::Secondary
+            } else {
+                ButtonKind::Primary
+            },
+            can_check,
+            t,
+        )
+        .when(can_check, |b| {
+            b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_custom_endpoint(cx)))
+        });
+        let cancel_btn = button("custom-cancel", "Cancel", ButtonKind::Secondary, true, t)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.close_custom_form(Some(window), cx)
+            }));
+        let can_save = checked && !custom.saving && name_issue.is_none();
+        let save_btn =
+            button(
+                "custom-save",
+                if custom.saving { "Saving…" } else { "Save" },
+                if checked {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                can_save,
+                t,
+            )
+            .when(can_save, |b| {
+                b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.save_custom_endpoint(window, cx)
+                }))
+            });
+
+        let result: Option<AnyElement> = match &custom.check {
+            CustomCheck::Idle => None,
+            CustomCheck::Checking => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .t_small()
+                    .text_color(c(t.text_muted))
+                    .child(crate::motion::spin(
+                        Icon::Spinner.el(zpx(12.)).text_color(c(t.text_faint)),
+                        ElementId::Name("custom-check-spin".into()),
+                        reduced,
+                    ))
+                    .child("Asking the endpoint for its models")
+                    .into_any_element(),
+            ),
+            CustomCheck::Ok { base_url, models } => {
+                let (shown, more) = chip_split(models, CUSTOM_CHIPS);
+                let chip = |text: String| {
+                    div()
+                        .px(zpx(6.))
+                        .py(zpx(2.))
+                        .rounded(r_md())
+                        .bg(c(t.hover))
+                        .font_family(MONO)
+                        .t_caption()
+                        .text_color(c(t.text_muted))
+                        .child(text)
+                };
+                let list = div()
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(zpx(6.))
+                            .t_small()
+                            .text_color(c(t.text_muted))
+                            .child(Icon::Check.el(zpx(12.)).text_color(c(t.success)))
+                            .child(format!(
+                                "{} {} at {base_url}",
+                                models.len(),
+                                if models.len() == 1 { "model" } else { "models" }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(zpx(4.))
+                            .children(shown.iter().cloned().map(chip))
+                            .when(more > 0, |d| d.child(chip(format!("+{more} more")))),
+                    );
+                Some(
+                    crate::motion::appear(
+                        list,
+                        ElementId::Name(format!("custom-models-{}", custom.check_seq).into()),
+                        crate::motion::SLOW,
+                        4.,
+                        reduced,
+                    )
+                    .into_any_element(),
+                )
+            }
+            CustomCheck::Error(why) => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .t_small()
+                    .text_color(c(t.danger))
+                    .child(Icon::Alert.el(zpx(12.)))
+                    .child(why.clone())
+                    .into_any_element(),
+            ),
+        };
+
+        let panel = div()
+            .pl(zpx(40.))
+            .pt(zpx(10.))
+            .flex()
+            .flex_col()
+            .gap(zpx(10.))
+            .child(field("Name", name_box.into_any_element()))
+            .when_some(name_issue.filter(|why| !why.is_empty()), |d, why| {
+                d.child(div().t_small().text_color(c(t.danger)).child(why))
+            })
+            .child(field("Standard", standard.into_any_element()))
+            .child(field("Base URL", url_box.into_any_element()))
+            .child(field("API key", key_box.into_any_element()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(8.))
+                    .child(check_btn)
+                    .child(div().flex_1())
+                    .child(cancel_btn)
+                    .child(save_btn),
+            )
+            .children(result)
+            .when_some(custom.save_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(6.))
+                        .t_small()
+                        .text_color(c(t.danger))
+                        .child(Icon::Alert.el(zpx(12.)))
+                        .child(err),
+                )
+            });
+        // In on BASE (rise 4px), out on FAST (drop 4px); reduced cuts.
+        if reduced {
+            panel.into_any_element()
+        } else if closing {
+            panel
+                .with_animation(
+                    ElementId::Name(format!("custom-form-out-{seq}").into()),
+                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_in),
+                    |el, delta| el.opacity(1. - delta).relative().top(zpx(4. * delta)),
+                )
+                .into_any_element()
+        } else {
+            panel
+                .with_animation(
+                    ElementId::Name(format!("custom-form-in-{seq}").into()),
+                    gpui::Animation::new(crate::motion::BASE)
+                        .with_easing(crate::motion::ease_out_strong),
+                    |el, delta| el.opacity(delta).relative().top(zpx(4. * (1. - delta))),
+                )
+                .into_any_element()
+        }
     }
 
     fn render_account_row(
@@ -1038,5 +2030,111 @@ impl KeelWindow {
             .child(header)
             .children(editor)
             .children(closing_editor)
+    }
+}
+
+/// The first line of an engine error, without a trailing period.
+fn one_line(err: &str) -> String {
+    err.lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('.')
+        .to_string()
+}
+
+#[cfg(test)]
+mod custom_endpoint_tests {
+    use super::super::{CustomFormTarget, CustomProtocolUi, SavedEndpoint};
+    use super::{chip_split, custom_name_issue, is_http_url, one_line};
+
+    fn listed() -> Vec<SavedEndpoint> {
+        SavedEndpoint::parse_list(&serde_json::json!({ "endpoints": [
+            { "id": "custom-lm-studio", "name": "LM Studio", "protocol": "openai",
+              "base_url": "http://localhost:1234/v1", "models": ["qwen", "llama"],
+              "has_key": false },
+            { "id": "custom-team", "name": "Team", "protocol": "anthropic",
+              "base_url": "https://gw.example.com:8443/v1", "models": ["claude-sonnet-4-5"],
+              "has_key": true },
+            { "id": "custom-broken", "name": "No URL" },
+            { "base_url": "http://no-id" },
+            { "id": "custom-unnamed", "base_url": "http://box.local:11434/v1", "models": [] }
+        ]}))
+    }
+
+    #[test]
+    fn saved_endpoints_list_by_id_with_a_host_standard_and_count_subline() {
+        let saved = listed();
+        let ids: Vec<&str> = saved.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["custom-lm-studio", "custom-team", "custom-unnamed"]
+        );
+        assert_eq!(saved[0].subline(), "localhost:1234 · OpenAI · 2 models");
+        assert_eq!(
+            saved[1].subline(),
+            "gw.example.com:8443 · Anthropic · 1 model"
+        );
+        assert_eq!(saved[1].protocol, CustomProtocolUi::Anthropic);
+        assert!(saved[1].has_key && !saved[0].has_key);
+        // No name: the host stands in; no models: no count.
+        assert_eq!(saved[2].name, "box.local:11434");
+        assert_eq!(saved[2].subline(), "box.local:11434 · OpenAI");
+        assert!(SavedEndpoint::parse_list(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn names_must_be_filled_in_and_unique_among_saved_endpoints() {
+        let saved = listed();
+        assert_eq!(custom_name_issue("  ", &saved, None), Some(""));
+        assert!(custom_name_issue("lm studio", &saved, None).is_some_and(|why| !why.is_empty()));
+        assert_eq!(custom_name_issue("Ollama", &saved, None), None);
+        // Editing an endpoint, its own name is not a clash; another's is.
+        let editing = CustomFormTarget::Edit("custom-lm-studio".into());
+        assert_eq!(custom_name_issue("LM Studio", &saved, editing.id()), None);
+        assert!(custom_name_issue("team", &saved, editing.id()).is_some());
+        assert_eq!(CustomFormTarget::New.id(), None);
+    }
+
+    #[test]
+    fn check_needs_an_http_url_with_a_host() {
+        for ok in [
+            "http://localhost:11434/v1",
+            "https://api.example.com",
+            "  HTTPS://openrouter.ai/api/v1 ",
+        ] {
+            assert!(is_http_url(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "localhost:11434",
+            "ftp://host",
+            "https://",
+            "https://:8080",
+            "https://u:p@host",
+            "https://host/a b",
+        ] {
+            assert!(!is_http_url(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn chips_cap_at_six_then_count_the_rest() {
+        let models: Vec<String> = (0..9).map(|i| format!("m{i}")).collect();
+        let (shown, more) = chip_split(&models, 6);
+        assert_eq!(shown.len(), 6);
+        assert_eq!(more, 3);
+        let few: Vec<String> = vec!["a".into(), "b".into()];
+        let (shown, more) = chip_split(&few, 6);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(more, 0);
+    }
+
+    #[test]
+    fn errors_show_as_one_line() {
+        assert_eq!(
+            one_line("The endpoint rejected the key (401).\ndetails"),
+            "The endpoint rejected the key (401)"
+        );
     }
 }
