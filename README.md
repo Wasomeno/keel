@@ -179,6 +179,15 @@ cargo run -p keel -- headless
 cargo run -p keel -- status
 ```
 
+To diagnose prompt caching for an OpenAI Responses chat, start Keel with
+`KEEL_LOG=info,keel_harness::cache=debug`. The local log reports provider token
+counts and whether the wire instructions, tools, request settings, or prior
+input changed. These are client-side observations, not provider cache-miss
+reasons. No prompts, tool output, or credentials are logged by this diagnostic.
+Named chats on the first-party ChatGPT subscription route send a stable
+`session-id` for cache affinity. The log reports whether the header was set,
+not its value. API-key and custom endpoints do not get this header.
+
 ---
 
 ## Documentation

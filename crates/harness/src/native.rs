@@ -23,9 +23,9 @@ use keel_core::{
 };
 use keel_llm_catalog::{AuthSpec, Catalog, LoadedCatalog, ModelSpec, Provider};
 use keel_llm_route::{
-    Client, CredentialRef, CredentialStore, EnvResolver, GROK_DEFAULT_CLIENT_ID, GROK_TOKEN_URL,
-    OAuthError, OAuthProviderConfig, OAuthTokenSet, OPENAI_DEFAULT_CLIENT_ID, OPENAI_TOKEN_URL,
-    SecretResolver, StoreResolver, default_http_client, login_device, login_pkce,
+    CacheProbe, Client, CredentialRef, CredentialStore, EnvResolver, GROK_DEFAULT_CLIENT_ID,
+    GROK_TOKEN_URL, OAuthError, OAuthProviderConfig, OAuthTokenSet, OPENAI_DEFAULT_CLIENT_ID,
+    OPENAI_TOKEN_URL, SecretResolver, StoreResolver, default_http_client, login_device, login_pkce,
 };
 use keel_llm_types::{
     CachePolicy, LlmError, LlmEvent, Message, Part, ProtocolId, ReasoningEffort, Role, ToolSpec,
@@ -125,6 +125,7 @@ pub struct PiHarness {
     max_turns: usize,
     active_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     next_run_id: AtomicU64,
+    cache_probes: Mutex<VecDeque<(String, Arc<CacheProbe>)>>,
 }
 
 pub type KeelHarness = PiHarness;
@@ -156,7 +157,39 @@ impl PiHarness {
             max_turns,
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             next_run_id: AtomicU64::new(1),
+            cache_probes: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn cache_probe(&self, chat_id: &str) -> Arc<CacheProbe> {
+        const MAX_TRACKED_CHATS: usize = 64;
+        let mut probes = self.cache_probes.lock().unwrap_or_else(|e| e.into_inner());
+        let probe = if let Some(index) = probes.iter().position(|(id, _)| id == chat_id) {
+            probes.remove(index).expect("index came from the same queue").1
+        } else {
+            if probes.len() == MAX_TRACKED_CHATS {
+                probes.pop_front();
+            }
+            Arc::new(CacheProbe::new(|report| {
+                let usage = report.usage;
+                tracing::debug!(
+                    target: "keel_harness::cache",
+                    input_tokens = usage.input_tokens,
+                    cached_input_tokens = usage.cache_read_tokens,
+                    uncached_input_tokens = usage.input_tokens.saturating_sub(usage.cache_read_tokens),
+                    output_tokens = usage.output_tokens,
+                    main_request = report.main_request,
+                    previous_age_ms = ?report.previous_age.map(|age| age.as_millis()),
+                    instructions_changed = report.instructions_changed,
+                    tools_changed = report.tools_changed,
+                    settings_changed = report.settings_changed,
+                    previous_input_is_prefix = report.previous_input_is_prefix,
+                    "OpenAI Responses cache usage"
+                );
+            }))
+        };
+        probes.push_back((chat_id.to_owned(), Arc::clone(&probe)));
+        probe
     }
 }
 
@@ -420,6 +453,17 @@ impl Harness for PiHarness {
             build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
         let client = Client::with_resolver(resolver).map_err(failed)?;
         let mut session = Session::new(route, client).with_cache(CachePolicy::None);
+        if provider.id == "grok" && model_spec.compat().supports_reasoning {
+            let effort = if model_spec
+                .effective_reasoning_levels()
+                .contains(&ReasoningEffort::None)
+            {
+                ReasoningEffort::None
+            } else {
+                ReasoningEffort::Low
+            };
+            session = session.with_reasoning(effort);
+        }
         let outcome = tokio::time::timeout(crate::ONE_SHOT_LIMIT, session.step(Some(prompt)))
             .await
             .map_err(|_| HarnessError::Failed("Keel one-shot timed out".to_string()))?
@@ -441,9 +485,29 @@ impl Harness for PiHarness {
         let resolver = secret_resolver();
         let (provider, model_spec) =
             resolve_model(&catalog, resolver.as_ref(), store.as_ref(), &spec.model.0)?;
-        let route =
+        let mut route =
             build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
-        let client = Client::with_resolver(resolver).map_err(failed)?;
+        let control = codex_affinity_control(&spec.cwd);
+        let affinity = !control && set_codex_affinity(&mut route, spec.chat_id.as_deref());
+        if affinity || control {
+            tracing::debug!(target: "keel_harness::cache", session_id_header = affinity,
+                "Codex subscription cache affinity");
+        }
+        let grok_cache_key = set_grok_affinity(&mut route, spec.chat_id.as_deref());
+        if grok_cache_key.is_some() {
+            tracing::debug!(
+                target: "keel_harness::cache",
+                grok_conv_id = grok_cache_key.as_deref().unwrap_or(""),
+                "Grok x-grok-conv-id cache affinity"
+            );
+        }
+        let mut client = Client::with_resolver(resolver).map_err(failed)?;
+        if route.protocol_id() == ProtocolId::OpenAiResponses
+            && tracing::enabled!(target: "keel_harness::cache", tracing::Level::DEBUG)
+            && let Some(chat_id) = &spec.chat_id
+        {
+            client = client.with_cache_probe(self.cache_probe(chat_id));
+        }
         let workspace = if spec.allow_external_paths {
             Workspace::open_unscoped(&spec.cwd).map_err(failed)?
         } else {
@@ -471,6 +535,7 @@ impl Harness for PiHarness {
                 model_spec,
                 route,
                 client,
+                grok_cache_key,
                 workspace,
                 max_turns,
                 cancel,
@@ -496,6 +561,7 @@ async fn run_session(
     model_spec: ModelSpec,
     route: keel_llm_route::Route,
     client: Client,
+    grok_cache_key: Option<String>,
     workspace: Workspace,
     max_turns: usize,
     cancel: CancellationToken,
@@ -539,6 +605,12 @@ async fn run_session(
     };
 
     let mut session = Session::new(route, client).with_cache(cache_policy_from_env());
+    if let Some(key) = grok_cache_key {
+        session = session.with_prompt_cache_key(key);
+    }
+    if let Some(threshold) = grok_compaction_threshold(&provider.id, model_spec.context_window) {
+        session = session.with_compaction_threshold(threshold);
+    }
     if let Some(effort) = spec
         .reasoning
         .as_ref()
@@ -582,6 +654,7 @@ async fn run_session(
         .await;
     }
 
+    let mut grok_dynamic_context: Option<String> = None;
     if !has_stored_system {
         let initial_memory = match memory_socket {
             Some(dir) => Some(fetch_memory_prompt(dir, &spec.cwd).await),
@@ -607,15 +680,30 @@ async fn run_session(
             }
         }
         let profile_prompt = KeelProfile::default().system_prompt;
-        configure_fresh_system_prompt(
-            &mut session,
-            profile_prompt.as_deref(),
-            has_ui_tools,
-            spec.scratch,
-            spec.project.as_ref(),
-            project_instructions.as_ref(),
-            initial_memory.as_deref(),
-        );
+        if provider.id == "grok" {
+            // Keep Grok's top-level `instructions` strictly static so the
+            // prefix cache stays hot across chats; per-chat/workspace blocks
+            // go into the first input message instead.
+            grok_dynamic_context = configure_fresh_system_prompt_split(
+                &mut session,
+                profile_prompt.as_deref(),
+                has_ui_tools,
+                spec.scratch,
+                spec.project.as_ref(),
+                project_instructions.as_ref(),
+                initial_memory.as_deref(),
+            );
+        } else {
+            configure_fresh_system_prompt(
+                &mut session,
+                profile_prompt.as_deref(),
+                has_ui_tools,
+                spec.scratch,
+                spec.project.as_ref(),
+                project_instructions.as_ref(),
+                initial_memory.as_deref(),
+            );
+        }
     }
 
     let (session_log, resumed_from_log, resumed) = match resumed_session.take() {
@@ -639,7 +727,13 @@ async fn run_session(
             Some(log_arc.path().to_string_lossy().into_owned()),
         );
     }
-    session = session.with_sink(Arc::clone(&log_arc) as Arc<dyn keel_core::SessionSink>);
+    registry.register(LabelledTool(ReadToolOutput(log_arc.path().to_path_buf())));
+    session = session
+        .with_sink(Arc::clone(&log_arc) as Arc<dyn keel_core::SessionSink>)
+        .with_tool_output_previews();
+    if let Some(ctx) = grok_dynamic_context {
+        session.push_message(Message::user(ctx));
+    }
 
     if resumed {
         if let Some(dir) = memory_socket {
@@ -764,7 +858,8 @@ async fn run_session(
             context_window,
             cwd_for_diffs.clone(),
             spec.allow_external_paths,
-        );
+        )
+        .with_protocol(model_spec.protocol);
         let outcome = harness
             .run(&prompt, |event| translator.on_event(event))
             .await;
@@ -1011,14 +1106,20 @@ async fn run_bot_session(
             context_window,
             cwd_for_diffs.clone(),
             spec.allow_external_paths,
-        );
+        )
+        .with_protocol(model_spec.protocol);
         let outcome = bot_harness
             .run(&prompt, |ev| match ev {
                 BotEvent::Harness(run_ev) => translator.on_event(run_ev),
                 BotEvent::Nap(NapEvent::Finished { usage, .. }) => {
                     if usage.total() > 0 {
                         let _ = event_tx.send(Ok(AgentEvent::Usage {
-                            usage: to_proto_usage(&full_model_id, usage, None),
+                            usage: to_proto_usage(
+                                &full_model_id,
+                                Some(model_spec.protocol),
+                                usage,
+                                None,
+                            ),
                         }));
                     }
                 }
@@ -1311,6 +1412,7 @@ fn path_inside_dir(root: &Path, raw: &str) -> bool {
 struct EventTranslator {
     tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
     model_id: String,
+    protocol: Option<ProtocolId>,
     context_window: u32,
     cwd: PathBuf,
     allow_external_paths: bool,
@@ -1334,6 +1436,7 @@ impl EventTranslator {
         Self {
             tx,
             model_id,
+            protocol: None,
             context_window,
             cwd,
             allow_external_paths,
@@ -1345,6 +1448,11 @@ impl EventTranslator {
             spawned_agent_calls: HashSet::new(),
             subagent_turns: HashMap::new(),
         }
+    }
+
+    fn with_protocol(mut self, protocol: ProtocolId) -> Self {
+        self.protocol = Some(protocol);
+        self
     }
 
     fn emit(&self, event: AgentEvent) {
@@ -1402,14 +1510,19 @@ impl EventTranslator {
                     && u.total() > 0
                 {
                     self.emit(AgentEvent::Usage {
-                        usage: to_proto_usage(&self.model_id, u, Some(self.context_window)),
+                        usage: to_proto_usage(
+                            &self.model_id,
+                            self.protocol,
+                            u,
+                            Some(self.context_window),
+                        ),
                     });
                 }
             }
             RunEvent::Compacted { summary_usage, .. } => {
                 if summary_usage.total() > 0 {
                     self.emit(AgentEvent::Usage {
-                        usage: to_proto_usage(&self.model_id, summary_usage, None),
+                        usage: to_proto_usage(&self.model_id, self.protocol, summary_usage, None),
                     });
                 }
             }
@@ -1669,7 +1782,7 @@ impl EventTranslator {
                     // `context_window: None` rolls subagent spend into chat totals
                     // without overwriting the parent's context meter.
                     self.emit(AgentEvent::Usage {
-                        usage: to_proto_usage(model, *usage, None),
+                        usage: to_proto_usage(model, self.protocol, *usage, None),
                     });
                 }
                 self.emit(AgentEvent::SubagentMeta {
@@ -1843,18 +1956,30 @@ fn patch_first_path(patch: Option<&str>) -> String {
 
 fn to_proto_usage(
     model_id: &str,
+    protocol: Option<ProtocolId>,
     u: keel_llm_types::Usage,
     context_window: Option<u32>,
 ) -> TokenUsage {
-    let context_used = context_window.map(|_| {
+    // OpenAI Chat & Responses (including xAI/Grok) report `input_tokens`
+    // inclusive of `cache_read_tokens`; Anthropic reports uncached input only.
+    let inclusive_cache = matches!(
+        protocol,
+        Some(ProtocolId::OpenAiResponses | ProtocolId::OpenAiChat)
+    );
+    let uncached_input = if inclusive_cache {
+        u.input_tokens.saturating_sub(u.cache_read_tokens)
+    } else {
         u.input_tokens
+    };
+    let context_used = context_window.map(|_| {
+        uncached_input
             .saturating_add(u.cache_read_tokens)
             .saturating_add(u.cache_write_tokens)
             .saturating_add(u.output_tokens)
     });
     TokenUsage {
         model: model_id.to_string(),
-        input: u.input_tokens,
+        input: uncached_input,
         output: u.output_tokens,
         cache_read: u.cache_read_tokens,
         cache_write: u.cache_write_tokens,
@@ -1999,6 +2124,11 @@ impl<T: Tool> Tool for LabelledTool<T> {
 
     fn spec(&self) -> ToolSpec {
         let mut spec = self.0.spec();
+        if spec.name == "read" {
+            spec.description.push_str(
+                "\nIf a search gives you the relevant line, use offset and limit to read that section rather than the whole file.",
+            );
+        }
         if let Some(obj) = spec.input_schema.as_object_mut() {
             let props = obj
                 .entry("properties")
@@ -2050,6 +2180,80 @@ impl<T: Tool> Tool for LabelledTool<T> {
         }
         self.0.execute(arguments, context)
     }
+}
+
+struct ReadToolOutput(PathBuf);
+
+impl Tool for ReadToolOutput {
+    fn name(&self) -> &str {
+        "read_tool_output"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        keel_tools::tool_spec(
+            self.name(),
+            "Read a recorded tool result from this chat without running the tool again. Supply the call ID from the preview. Use the returned next offset to read another page only if needed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "call_id": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Byte offset (default 0)."}
+                },
+                "required": ["call_id"]
+            }),
+        )
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn allowed_in_plan_mode(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(&'a self, arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let Some(id) = arguments.get("call_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+                return ToolOutcome::error("Expected a non-empty call_id from a tool result preview.");
+            };
+            let offset = match arguments.get("offset") {
+                None | Some(Value::Null) => 0,
+                Some(value) => match value.as_u64().and_then(|offset| usize::try_from(offset).ok()) {
+                    Some(offset) => offset,
+                    None => return ToolOutcome::error("Expected a non-negative byte offset."),
+                },
+            };
+            let path = self.0.clone();
+            let id = id.to_owned();
+            match tokio::task::spawn_blocking(move || keel_core::store::read_tool_output(&path, &id)).await {
+                Ok(Ok(Some(output))) => tool_output_page(&output, offset),
+                Ok(Ok(None)) => ToolOutcome::error("No recorded result with that call ID in this chat."),
+                _ => ToolOutcome::error("Could not read this chat’s recorded tool results."),
+            }
+        })
+    }
+}
+
+fn tool_output_page(output: &str, offset: usize) -> ToolOutcome {
+    const PAGE_BYTES: usize = 4 * 1024;
+    if !output.is_char_boundary(offset) {
+        return ToolOutcome::error("Invalid byte offset. Use 0 or the next offset from a previous page.");
+    }
+    let mut end = offset.saturating_add(PAGE_BYTES).min(output.len());
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    let next = if end < output.len() {
+        format!("; next offset: {end}")
+    } else {
+        "; end of result".into()
+    };
+    ToolOutcome::ok(format!(
+        "[Recorded bytes {offset}..{end} of {}{next}]\n{}",
+        output.len(),
+        &output[offset..end]
+    ))
 }
 
 fn ensure_builtin_skills(data_dir: &Path) {
@@ -2690,6 +2894,61 @@ fn configure_fresh_system_prompt(
     }
 }
 
+/// Configures a fresh session with a strictly static `session.system` (shared
+/// across chats for maximum prompt-cache reuse on xAI/Grok) and returns any
+/// dynamic per-chat/workspace sections (`SCRATCH_PROMPT`, `<keel_project>`,
+/// project instructions, `<keel_memory>`) to be pushed as the first input
+/// message instead.
+fn configure_fresh_system_prompt_split(
+    session: &mut Session,
+    profile_prompt: Option<&str>,
+    has_ui_tools: bool,
+    scratch: bool,
+    project: Option<&crate::ProjectRoots>,
+    project_instructions: Option<&ProjectInstructions>,
+    initial_memory: Option<&str>,
+) -> Option<String> {
+    let host_prompt = profile_prompt
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(KEEL_SYSTEM_PROMPT);
+    session.system = keel_core::effective_system_prompt(
+        Some(host_prompt.trim()),
+        Some(keel_core::default_working_rules()),
+    );
+    if has_ui_tools {
+        session.append_system(crate::UI_CARDS_PROMPT);
+    }
+
+    let mut dynamic: Vec<String> = Vec::new();
+    if scratch {
+        dynamic.push(crate::SCRATCH_PROMPT.trim().to_owned());
+    }
+    if let Some(project) = project.filter(|p| !p.roots.is_empty()) {
+        let mut roots = project.roots.clone();
+        if roots.len() > 1 {
+            roots[1..].sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let text = keel_proto::projects::roots_prompt(&project.name, &roots);
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            dynamic.push(trimmed.to_owned());
+        }
+    }
+    if let Some(rendered) = project_instructions.and_then(ProjectInstructions::render) {
+        let trimmed = rendered.trim();
+        if !trimmed.is_empty() {
+            dynamic.push(trimmed.to_owned());
+        }
+    }
+    if let Some(mem) = initial_memory {
+        let trimmed = mem.trim_end();
+        if !trimmed.is_empty() {
+            dynamic.push(format!("<keel_memory>\n{trimmed}\n</keel_memory>"));
+        }
+    }
+    (!dynamic.is_empty()).then(|| dynamic.join("\n\n"))
+}
+
 fn bot_workspace_prompt(scratch: bool, allow_external_paths: bool) -> Option<&'static str> {
     if !scratch {
         return None;
@@ -2728,6 +2987,9 @@ fn last_known_memory(session: &Session) -> Option<String> {
     for msg in session.history.iter().rev() {
         let text = msg.text();
         if let Some(block) = extract_tagged_block(&text, "keel_memory_update") {
+            return Some(block.to_string());
+        }
+        if let Some(block) = extract_tagged_block(&text, "keel_memory") {
             return Some(block.to_string());
         }
     }
@@ -2938,6 +3200,53 @@ fn create_session_log_with_id(
 
 fn openai_uses_oauth(store: Option<&CredentialStore>) -> bool {
     store.is_some_and(|s| s.get_oauth("openai").ok().flatten().is_some())
+}
+
+/// Soft compaction threshold for Grok models with >= 256K windows so sessions
+/// compact before crossing xAI's 200K long-context 2x pricing cliff. With a
+/// 32,768-token output budget this triggers around ~162K tokens.
+const GROK_LONG_CONTEXT_SOFT_CAP: u32 = 195_000;
+
+fn grok_compaction_threshold(provider_id: &str, context_window: u32) -> Option<u32> {
+    (provider_id == "grok" && context_window >= 256_000).then_some(GROK_LONG_CONTEXT_SOFT_CAP)
+}
+
+fn set_grok_affinity(route: &mut keel_llm_route::Route, chat_id: Option<&str>) -> Option<String> {
+    // xAI routes automatic prompt caches per-server; `x-grok-conv-id` (and the
+    // matching `prompt_cache_key` in the JSON body) pins all turns of a chat to
+    // the same warm KV-cache host.
+    if route.provider.as_str() == "grok"
+        && let Some(chat_id) = chat_id.map(str::trim).filter(|id| !id.is_empty())
+    {
+        let key = format!("keel-grok-{chat_id}");
+        route
+            .headers
+            .push(("x-grok-conv-id".to_owned(), key.clone()));
+        return Some(key);
+    }
+    None
+}
+
+fn set_codex_affinity(route: &mut keel_llm_route::Route, chat_id: Option<&str>) -> bool {
+    // The ChatGPT backend uses this header, independently of the JSON cache key.
+    // Scope it to the first-party OAuth endpoint, not API keys or custom URLs.
+    if route.endpoint == keel_llm_route::OPENAI_CODEX_RESPONSES_URL
+        && matches!(&route.auth, keel_llm_route::Auth::OpenAiCodexBearer { .. })
+        && let Some(chat_id) = chat_id.filter(|id| !id.is_empty())
+    {
+        route.headers.push(("session-id".to_owned(), chat_id.to_owned()));
+        return true;
+    }
+    false
+}
+
+fn codex_affinity_control(cwd: &Path) -> bool {
+    cfg!(debug_assertions)
+        && env_flag("KEEL_CODEX_AFFINITY_EXPERIMENT")
+        && cwd.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("keel-codex-affinity-control-"))
+        && std::env::current_exe()
+            .is_ok_and(|exe| exe.ends_with("KeelDebug.app/Contents/MacOS/keel"))
 }
 
 fn build_route_for_store(
@@ -5003,7 +5312,7 @@ id = "grok-4.7"
 name = "Grok 4.7"
 protocol = "openai-responses"
 context_window = 500000
-max_output_tokens = 500000
+max_output_tokens = 32768
 reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
@@ -5016,7 +5325,7 @@ id = "grok-4.6"
 name = "Grok 4.6"
 protocol = "openai-responses"
 context_window = 500000
-max_output_tokens = 500000
+max_output_tokens = 32768
 reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
@@ -5029,7 +5338,7 @@ id = "grok-4.5"
 name = "Grok 4.5"
 protocol = "openai-responses"
 context_window = 500000
-max_output_tokens = 500000
+max_output_tokens = 32768
 reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
@@ -5563,7 +5872,7 @@ id = "grok-4.7"
 name = "Grok 4.7"
 protocol = "openai-responses"
 context_window = 500000
-max_output_tokens = 500000
+max_output_tokens = 32768
 reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
@@ -5576,7 +5885,7 @@ id = "grok-4.6"
 name = "Grok 4.6"
 protocol = "openai-responses"
 context_window = 500000
-max_output_tokens = 500000
+max_output_tokens = 32768
 reasoning_levels = ["low", "medium", "high", "xhigh"]
 [providers.models.capabilities]
 tools = true
@@ -5589,7 +5898,7 @@ id = "grok-4.5"
 name = "Grok 4.5"
 protocol = "openai-responses"
 context_window = 500000
-max_output_tokens = 500000
+max_output_tokens = 32768
 reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
@@ -5602,13 +5911,13 @@ id = "grok-build-0.1"
 name = "Grok Build 0.1"
 protocol = "openai-responses"
 context_window = 256000
-max_output_tokens = 256000
+max_output_tokens = 32768
 reasoning_levels = ["low", "medium", "high"]
 [providers.models.capabilities]
 tools = true
 images = true
 reasoning = true
-cache = false
+cache = true
 
 [[providers.models]]
 id = "muse-spark-1.3"
@@ -6636,6 +6945,22 @@ mod tests {
     use keel_tools::Tool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
+
+    #[test]
+    fn tool_output_pages_are_utf8_safe_and_bounded() {
+        let output = format!("a{}end", "é".repeat(3_000));
+        let first = tool_output_page(&output, 0);
+        assert!(!first.is_error);
+        assert!(first.text.contains("next offset: 4095"));
+        let second = tool_output_page(&output, 4095);
+        assert!(second.text.contains("end of result"));
+        assert!(second.text.ends_with("end"));
+        let (_, first_body) = first.text.split_once('\n').unwrap();
+        let (_, second_body) = second.text.split_once('\n').unwrap();
+        assert_eq!(format!("{first_body}{second_body}"), output);
+        assert!(tool_output_page(&output, 4096).is_error);
+        assert!(tool_output_page(&output, usize::MAX).is_error);
+    }
 
     struct TmpDir(PathBuf);
 
@@ -7684,9 +8009,27 @@ mod tests {
             keel_llm_route::Auth::OpenAiCodexBearer { .. }
         ));
 
+        // A chat keeps the same affinity after resolving a fresh route.
+        let affinity = |id: &str| {
+            let mut route = codex_route.clone();
+            assert!(set_codex_affinity(&mut route, Some(id)));
+            route.headers.pop().unwrap()
+        };
+        assert_eq!(affinity("chat-a"), ("session-id".into(), "chat-a".into()));
+        assert_eq!(affinity("chat-a"), affinity("chat-a"));
+        assert_ne!(affinity("chat-a"), affinity("chat-b"));
+        let mut anonymous = codex_route.clone();
+        assert!(!set_codex_affinity(&mut anonymous, None));
+        assert_eq!(anonymous.headers, codex_route.headers);
+        let mut custom = codex_route.clone();
+        custom.endpoint = "https://example.invalid/responses".to_owned();
+        assert!(!set_codex_affinity(&mut custom, Some("chat-a")));
+        assert_eq!(custom.headers, codex_route.headers);
+
         // Switching to a plain API key restores the standard Platform API route.
         store.set("openai", "sk-openai-test").unwrap();
-        let api_route = build_route_for_store(provider, codex_model, Some(&store)).unwrap();
+        let mut api_route = build_route_for_store(provider, codex_model, Some(&store)).unwrap();
+        assert!(!set_codex_affinity(&mut api_route, Some("chat-a")));
         assert_eq!(api_route.endpoint, "https://api.openai.com/v1/responses");
         assert!(matches!(
             api_route.auth,
@@ -8485,5 +8828,295 @@ mod tests {
             AgentEvent::ToolFinished { tool_id, output_tail, .. }
             if tool_id == "c3" && output_tail.contains(r#"{"component":"plan"}"#)
         )));
+    }
+
+    #[test]
+    fn grok_catalog_models_have_safe_output_caps_below_context_window() {
+        let (catalog, _) = Catalog::builtin()
+            .with_overlay_and_warnings(KEEL_APP_CATALOG_OVERLAY)
+            .expect("bundled overlay parses");
+        for model_id in ["xai/grok-4.7", "xai/grok-4.6", "xai/grok-4.5", "xai/grok-4.3"] {
+            let (_provider, spec) =
+                resolve_model(&catalog, &EnvResolver, None, model_id).expect(model_id);
+            assert!(
+                spec.max_output_tokens < spec.context_window,
+                "{model_id}: max_output_tokens ({}) must be strictly less than context_window ({})",
+                spec.max_output_tokens,
+                spec.context_window
+            );
+            assert!(spec.capabilities.cache, "{model_id} should enable cache");
+        }
+    }
+
+    #[test]
+    fn grok_affinity_sets_header_and_soft_compaction_cap() {
+        let catalog = load_catalog().catalog;
+        let (provider, model_spec) =
+            resolve_model(&catalog, &EnvResolver, None, "xai/grok-4.7").unwrap();
+        let mut route = build_route(&provider, &model_spec).unwrap();
+        let key = set_grok_affinity(&mut route, Some("chat-grok-1")).expect("grok affinity key");
+        assert_eq!(key, "keel-grok-chat-grok-1");
+        assert!(
+            route
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-grok-conv-id" && v == "keel-grok-chat-grok-1")
+        );
+        assert_eq!(
+            grok_compaction_threshold(&provider.id, model_spec.context_window),
+            Some(GROK_LONG_CONTEXT_SOFT_CAP)
+        );
+        // Non-Grok providers must not get Grok headers or soft caps.
+        let (oai, oai_model) =
+            resolve_model(&catalog, &EnvResolver, None, "openai/gpt-4.1").unwrap();
+        let mut oai_route = build_route(&oai, &oai_model).unwrap();
+        assert!(set_grok_affinity(&mut oai_route, Some("chat-oai")).is_none());
+        assert!(grok_compaction_threshold(&oai.id, oai_model.context_window).is_none());
+    }
+
+    #[test]
+    fn grok_split_system_prompt_keeps_instructions_static_and_tracks_memory() {
+        let catalog = load_catalog().catalog;
+        let (provider, model_spec) =
+            resolve_model(&catalog, &EnvResolver, None, "xai/grok-4.7").unwrap();
+        let route = build_route(&provider, &model_spec).unwrap();
+        let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+        let mut session = Session::new(route, client);
+
+        let dynamic = configure_fresh_system_prompt_split(
+            &mut session,
+            Some(KEEL_SYSTEM_PROMPT),
+            true,
+            true,
+            None,
+            None,
+            Some("Prefer minimal diffs."),
+        )
+        .expect("dynamic context returned");
+
+        let sys = session.system.as_deref().expect("static system");
+        assert!(sys.starts_with(KEEL_SYSTEM_PROMPT));
+        assert!(sys.contains(crate::UI_CARDS_PROMPT));
+        assert!(!sys.contains(crate::SCRATCH_PROMPT));
+        assert!(!sys.contains("<keel_memory>"));
+
+        assert!(dynamic.contains(crate::SCRATCH_PROMPT.trim()));
+        assert!(dynamic.contains("<keel_memory>\nPrefer minimal diffs.\n</keel_memory>"));
+
+        session.push_message(Message::user(dynamic));
+        assert_eq!(
+            last_known_memory(&session).as_deref(),
+            Some("Prefer minimal diffs.")
+        );
+    }
+
+    #[test]
+    fn to_proto_usage_normalizes_openai_and_grok_cached_tokens() {
+        let usage = keel_llm_types::Usage {
+            input_tokens: 100_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 90_000,
+            cache_write_tokens: 0,
+            reasoning_tokens: 400,
+        };
+        let grok = to_proto_usage(
+            "grok/grok-4.7",
+            Some(ProtocolId::OpenAiResponses),
+            usage,
+            Some(500_000),
+        );
+        assert_eq!(grok.input, 10_000);
+        assert_eq!(grok.cache_read, 90_000);
+        assert_eq!(grok.context_used, Some(101_000));
+
+        let anthropic = to_proto_usage(
+            "anthropic/claude-opus-5-5",
+            Some(ProtocolId::AnthropicMessages),
+            usage,
+            Some(1_000_000),
+        );
+        assert_eq!(anthropic.input, 100_000);
+        assert_eq!(anthropic.cache_read, 90_000);
+        assert_eq!(anthropic.context_used, Some(191_000));
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live xAI API; run with --ignored --nocapture"]
+    async fn grok_live_multi_turn_cache_probe() {
+        use futures::StreamExt;
+        use std::sync::Mutex as StdMutex;
+
+        let tmp = TmpDir::new("grok-live");
+        let src_dir = tmp.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            tmp.path().join("README.md"),
+            "# Mini Workspace\n\nUtilities for math and text processing.\n\n## Modules\n- `src/math.rs`: basic arithmetic helpers\n- `src/text.rs`: string normalization helpers\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("math.rs"),
+            "/// Adds two numbers.\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\n// TODO: add clamp(val, min, max)\npub fn multiply(a: i64, b: i64) -> i64 {\n    a * b\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("text.rs"),
+            "/// Trims and lowercases text.\npub fn normalize(s: &str) -> String {\n    s.trim().to_lowercase()\n}\n\n// TODO: add slugify(s)\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("notes.md"),
+            "Design notes:\n- Keep helpers pure and dependency-free.\n- Document every public function.\n- Keep replies concise.\n",
+        )
+        .unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let harness = KeelHarness::keel();
+        let chat_id = format!("live-long-{}", uuid::Uuid::new_v4());
+        let saved_session: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+
+        let prompts = [
+            "List the files in this workspace and summarize what functions exist in src/math.rs and src/text.rs in 2 short bullets.",
+            "Search the workspace for TODO comments and list each file and line.",
+            "Edit src/math.rs to add `pub fn clamp(val: i64, min: i64, max: i64) -> i64` and remove the TODO there.",
+            "Edit src/text.rs to add `pub fn slugify(s: &str) -> String` (lowercase ASCII alphanumeric separated by single hyphens) and remove the TODO there.",
+            "Write a short file `src/summary.txt` listing one line per public function across src/math.rs and src/text.rs.",
+            "Check the line counts of all files in `src/` and report them briefly.",
+            "Update README.md by adding a brief `## Changelog` section with 3 bullets summarizing our edits.",
+            "Without reading any more files, give a 2-sentence final recap of every file we created or edited.",
+        ];
+
+        let mut grand_uncached_in = 0u64;
+        let mut grand_cache_read = 0u64;
+        let mut grand_out = 0u64;
+        let mut after_first_uncached_in = 0u64;
+        let mut after_first_cache_read = 0u64;
+        let mut total_requests = 0usize;
+
+        for (turn_idx, prompt) in prompts.iter().enumerate() {
+            let resume = saved_session
+                .lock()
+                .unwrap()
+                .clone()
+                .map(NativeSessionId);
+            let session_slot = Arc::clone(&saved_session);
+            let spec = SessionSpec {
+                cwd: tmp.path().to_path_buf(),
+                model: ModelId("xai/grok-4.7".to_string()),
+                reasoning: None,
+                resume,
+                initial_text: (*prompt).to_string(),
+                chat_context: None,
+                sidechat_context: None,
+                available_bots: None,
+                attachments: Vec::new(),
+                report_session: Some(Arc::new(move |id, _path| {
+                    *session_slot.lock().unwrap() = Some(id);
+                })),
+                report_usage: None,
+                data_dir: Some(data_dir.clone()),
+                browser_sock: None,
+                browser_chat: None,
+                chat_id: Some(chat_id.clone()),
+                permission: PermissionMode::FullAccess,
+                plan_mode: false,
+                project: None,
+                longer_cache: false,
+                keep_cache_warm: false,
+                idle_eviction_timeout_secs: None,
+                scratch: false,
+                allow_external_paths: false,
+                bot: None,
+                bot_creator: false,
+            };
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut stream = harness
+                .run(spec, RunControls { inbound: rx })
+                .await
+                .expect("grok run starts");
+
+            let mut reply = String::new();
+            let mut step = 0usize;
+            while let Some(item) = stream.next().await {
+                let ev = item.expect("stream event ok");
+                match ev {
+                    AgentEvent::Text { delta, .. } => reply.push_str(&delta),
+                    AgentEvent::Usage { usage } => {
+                        step += 1;
+                        total_requests += 1;
+                        grand_uncached_in += usage.input;
+                        grand_cache_read += usage.cache_read;
+                        grand_out += usage.output;
+                        if total_requests > 1 {
+                            after_first_uncached_in += usage.input;
+                            after_first_cache_read += usage.cache_read;
+                        }
+                        let total_in = usage.input + usage.cache_read;
+                        let hit_pct = if total_in > 0 {
+                            (usage.cache_read as f64 / total_in as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        println!(
+                            "[turn {} step {}] uncached_in={} cache_read={} total_in={} hit={:.1}% out={} ctx_used={:?}",
+                            turn_idx + 1,
+                            step,
+                            usage.input,
+                            usage.cache_read,
+                            total_in,
+                            hit_pct,
+                            usage.output,
+                            usage.context_used,
+                        );
+                    }
+                    AgentEvent::Done { status } => {
+                        let preview: String = reply.trim().chars().take(120).collect();
+                        println!(
+                            "[turn {} done] status={:?} reply={:?}",
+                            turn_idx + 1,
+                            status,
+                            preview
+                        );
+                        assert!(
+                            matches!(status, TurnStatus::Completed {}),
+                            "turn {} failed: {:?}",
+                            turn_idx + 1,
+                            status
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let grand_total_in = grand_uncached_in + grand_cache_read;
+        let grand_hit_pct = (grand_cache_read as f64 / grand_total_in.max(1) as f64) * 100.0;
+        let steady_total_in = after_first_uncached_in + after_first_cache_read;
+        let steady_hit_pct =
+            (after_first_cache_read as f64 / steady_total_in.max(1) as f64) * 100.0;
+        let actual_cost = (grand_uncached_in as f64 * 2.0
+            + grand_cache_read as f64 * 0.5
+            + grand_out as f64 * 6.0)
+            / 1_000_000.0;
+        let uncached_cost = (grand_total_in as f64 * 2.0 + grand_out as f64 * 6.0) / 1_000_000.0;
+        let saved_pct = if uncached_cost > 0.0 {
+            (1.0 - actual_cost / uncached_cost) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "[TOTAL] requests={} uncached_in={} cache_read={} total_in={} overall_hit={:.1}% steady_state_hit={:.1}% out={} est_cost=${:.5} vs_uncached=${:.5} (saved {:.1}%)",
+            total_requests,
+            grand_uncached_in,
+            grand_cache_read,
+            grand_total_in,
+            grand_hit_pct,
+            steady_hit_pct,
+            grand_out,
+            actual_cost,
+            uncached_cost,
+            saved_pct,
+        );
     }
 }
