@@ -20,8 +20,8 @@ pub use fetch::{download, fetch_manifest, public_key_usable, verify_signature};
 pub use gate::{Gate, GateError, bundle_id_of, gate, gate_exe};
 pub use install::{Daemon, Installed, daemon_runs, install, spawn_waiter};
 pub use manifest::{
-    Asset, Check, MAX_ARCHIVE, Offer, RELEASES_API_URL, allowed_url, evaluate, manifest_url,
-    newest_release_tag, tag_manifest_url,
+    Asset, Check, MAX_ARCHIVE, Offer, RELEASES_API_URL, RELEASES_ATOM_URL, allowed_url, evaluate,
+    manifest_url, newest_release_tag, newest_release_tag_from_atom, tag_manifest_url,
 };
 pub use stage::{Ready, cleanup_stale, codesign_ok, find_ready, new_work_dir, stage};
 pub use tar::{check_link, check_names};

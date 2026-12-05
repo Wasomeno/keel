@@ -11,8 +11,9 @@
 set -eu
 
 # By default the newest release is installed, prereleases and betas included:
-# the first entry of the releases API, then that tag's latest.json. When the
-# API is unavailable (rate limit, offline), GitHub's `latest` release is used.
+# the first entry of GitHub's public releases.atom feed (no api.github.com
+# rate limit), falling back to the releases API, then GitHub's `latest` release.
+RELEASES_ATOM_URL="https://github.com/Wasomeno/keel/releases.atom"
 RELEASES_API_URL="https://api.github.com/repos/Wasomeno/keel/releases?per_page=1"
 FALLBACK_MANIFEST_URL="https://github.com/Wasomeno/keel/releases/latest/download/latest.json"
 INSTALL_DIR="${KEEL_INSTALL_DIR:-/Applications}"
@@ -42,9 +43,16 @@ json_get() {
   /usr/bin/plutil -extract "$1" raw -o - "$2" 2>/dev/null
 }
 
-# Prints the newest release's tag, or nothing. The first "tag_name" in the
-# list is the newest release; only plain tag characters are accepted.
+# Prints the newest release's tag, or nothing. Tries releases.atom first (no
+# api.github.com 60/hr IP rate limit), then falls back to the REST API.
 newest_tag() {
+  TAG="$(curl -fsSL "$RELEASES_ATOM_URL" 2>/dev/null |
+    sed -n 's#^.*/releases/tag/\([A-Za-z0-9._+-]*\)".*$#\1#p' |
+    head -n 1)"
+  if [ -n "$TAG" ]; then
+    printf '%s\n' "$TAG"
+    return 0
+  fi
   curl -fsSL -H "Accept: application/vnd.github+json" "$RELEASES_API_URL" 2>/dev/null |
     tr ',' '\n' |
     sed -n 's/^.*"tag_name"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._+-]*\)".*$/\1/p' |

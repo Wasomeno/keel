@@ -126,9 +126,43 @@ pub fn allowed_url(raw: &str, allow_loopback: bool) -> bool {
     }
 }
 
-/// The public release list, newest first. One entry is enough: the newest
-/// release, prerelease or not.
+/// GitHub's public Atom feed of releases, newest first (prereleases included,
+/// drafts excluded). Served from `github.com` rather than `api.github.com`, so
+/// it avoids the 60/hour unauthenticated REST API rate limit on shared IPs.
+pub const RELEASES_ATOM_URL: &str = "https://github.com/Wasomeno/keel/releases.atom";
+
+/// Fallback public release list API, newest first. One entry is enough: the
+/// newest release, prerelease or not.
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/Wasomeno/keel/releases?per_page=1";
+
+fn clean_plain_tag(raw: &str) -> Option<String> {
+    let tag = raw.trim();
+    let plain = !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    plain.then(|| tag.to_string())
+}
+
+/// The first entry's release tag in a GitHub `releases.atom` feed, when it is
+/// a plain tag name.
+pub fn newest_release_tag_from_atom(body: &str) -> Option<String> {
+    let entry = body.split_once("<entry>")?.1;
+    let entry = entry.split_once("</entry>").map_or(entry, |(e, _)| e);
+    if let Some((_, after)) = entry.split_once("/releases/tag/")
+        && let Some((tag, _)) = after.split_once(['"', '\'', '<', '?', '#'])
+        && let Some(clean) = clean_plain_tag(tag)
+    {
+        return Some(clean);
+    }
+    if let Some((_, after_id)) = entry.split_once("<id>")
+        && let Some((id_val, _)) = after_id.split_once("</id>")
+        && let Some((_, tag)) = id_val.rsplit_once('/')
+    {
+        return clean_plain_tag(tag);
+    }
+    None
+}
 
 /// The first non-draft release's tag in a `releases` API body, when it is
 /// a plain tag name (no path or query characters can reach the URL).
@@ -141,12 +175,7 @@ pub fn newest_release_tag(body: &str) -> Option<String> {
     }
     let releases: Vec<Release> = serde_json::from_str(body).ok()?;
     let tag = releases.into_iter().find(|r| !r.draft)?.tag_name;
-    let tag = tag.trim();
-    let plain = !tag.is_empty()
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
-    plain.then(|| tag.to_string())
+    clean_plain_tag(&tag)
 }
 
 /// `latest.json` attached to release `tag`.
@@ -299,6 +328,34 @@ mod tests {
             "https://github.com/Wasomeno/keel/releases/download/v0.3.0-beta.7/latest.json"
         );
         assert!(allowed_url(&tag_manifest_url("v0.3.0-beta.7"), false));
+    }
+
+    #[test]
+    fn newest_release_tag_from_atom_parses_first_entry_and_rejects_unsafe() {
+        let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from keel</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1442477644/v0.3.0-beta.9</id>
+    <link rel="alternate" type="text/html" href="https://github.com/Wasomeno/keel/releases/tag/v0.3.0-beta.9"/>
+    <title>Keel 0.3.0-beta.9</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1442477644/v0.3.0-beta.8</id>
+    <link rel="alternate" type="text/html" href="https://github.com/Wasomeno/keel/releases/tag/v0.3.0-beta.8"/>
+  </entry>
+</feed>"#;
+        assert_eq!(
+            newest_release_tag_from_atom(feed).as_deref(),
+            Some("v0.3.0-beta.9")
+        );
+        assert_eq!(newest_release_tag_from_atom("<feed></feed>"), None);
+        assert_eq!(
+            newest_release_tag_from_atom(
+                r#"<feed><entry><link href="https://github.com/Wasomeno/keel/releases/tag/../evil"/></entry></feed>"#
+            ),
+            None
+        );
     }
 
     #[test]

@@ -41,6 +41,15 @@ pub fn fetch_manifest(url: &str) -> Result<String> {
 }
 
 fn newest_release_manifest() -> Option<String> {
+    // Primary: GitHub's public releases Atom feed on `github.com` (no 60/hr
+    // unauthenticated `api.github.com` rate limit, includes prereleases, omits
+    // drafts).
+    if let Some(tag) = newest_tag_from_atom()
+        && let Ok(manifest) = get_manifest(&crate::tag_manifest_url(&tag))
+    {
+        return Some(manifest);
+    }
+    // Fallback: GitHub REST API.
     let list = agent()
         .get(crate::RELEASES_API_URL)
         .set("Accept", "application/vnd.github+json")
@@ -53,6 +62,21 @@ fn newest_release_manifest() -> Option<String> {
         .ok()?;
     let tag = crate::newest_release_tag(&body)?;
     get_manifest(&crate::tag_manifest_url(&tag)).ok()
+}
+
+fn newest_tag_from_atom() -> Option<String> {
+    let resp = agent()
+        .get(crate::RELEASES_ATOM_URL)
+        .set("Accept", "application/atom+xml, application/xml, text/xml")
+        .call()
+        .ok()?;
+    let mut body = String::new();
+    // Only the first `<entry>` is needed, so a bounded read is enough.
+    resp.into_reader()
+        .take(MAX_MANIFEST * 4)
+        .read_to_string(&mut body)
+        .ok()?;
+    crate::newest_release_tag_from_atom(&body)
 }
 
 fn get_manifest(url: &str) -> Result<String> {
