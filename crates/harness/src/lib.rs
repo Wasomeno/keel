@@ -108,6 +108,9 @@ pub struct CustomEndpoint {
     /// Model ids the endpoint listed when it was saved.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Optional per-model context window sizes discovered from `/models`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_context_windows: std::collections::BTreeMap<String, u32>,
 }
 
 /// A saved custom endpoint as Settings lists it: never the key, only
@@ -160,6 +163,8 @@ impl CustomEndpoint {
 pub struct ProbedModels {
     pub base_url: String,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_context_windows: std::collections::BTreeMap<String, u32>,
 }
 
 /// A step of a [`Harness::sign_in`] the user has to see or act on.

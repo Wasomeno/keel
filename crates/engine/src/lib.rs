@@ -4373,7 +4373,7 @@ impl Engine {
             );
         };
         let save = async move {
-            let (base_url, models) = if models.is_empty() {
+            let (base_url, models, model_context_windows) = if models.is_empty() {
                 let probed = harness
                     .probe_custom_models(
                         &base_url,
@@ -4382,9 +4382,9 @@ impl Engine {
                         endpoint_id.as_deref(),
                     )
                     .await?;
-                (probed.base_url, probed.models)
+                (probed.base_url, probed.models, probed.model_context_windows)
             } else {
-                (base_url, models)
+                (base_url, models, std::collections::BTreeMap::new())
             };
             let endpoint = keel_harness::CustomEndpoint {
                 id: String::new(),
@@ -4392,6 +4392,7 @@ impl Engine {
                 protocol,
                 name: Some(name),
                 models,
+                model_context_windows,
             };
             harness
                 .save_custom_endpoint(endpoint_id.as_deref(), &endpoint, api_key.as_deref())

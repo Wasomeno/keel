@@ -453,7 +453,9 @@ impl Harness for PiHarness {
             build_route_for_store(&provider, &model_spec, store.as_ref()).map_err(failed)?;
         let client = Client::with_resolver(resolver).map_err(failed)?;
         let mut session = Session::new(route, client).with_cache(CachePolicy::None);
-        if provider.id == "grok" && model_spec.compat().supports_reasoning {
+        if (provider.id == "grok" || is_custom_provider(&provider.id))
+            && model_spec.compat().supports_reasoning
+        {
             let effort = if model_spec
                 .effective_reasoning_levels()
                 .contains(&ReasoningEffort::None)
@@ -501,9 +503,13 @@ impl Harness for PiHarness {
                 "Grok x-grok-conv-id cache affinity"
             );
         }
+        let session_cache_key = grok_cache_key
+            .or_else(|| custom_cache_key(&provider.id, route.protocol_id(), spec.chat_id.as_deref()));
         let mut client = Client::with_resolver(resolver).map_err(failed)?;
-        if route.protocol_id() == ProtocolId::OpenAiResponses
-            && tracing::enabled!(target: "keel_harness::cache", tracing::Level::DEBUG)
+        if matches!(
+            route.protocol_id(),
+            ProtocolId::OpenAiResponses | ProtocolId::OpenAiChat
+        ) && tracing::enabled!(target: "keel_harness::cache", tracing::Level::DEBUG)
             && let Some(chat_id) = &spec.chat_id
         {
             client = client.with_cache_probe(self.cache_probe(chat_id));
@@ -535,7 +541,7 @@ impl Harness for PiHarness {
                 model_spec,
                 route,
                 client,
-                grok_cache_key,
+                session_cache_key,
                 workspace,
                 max_turns,
                 cancel,
@@ -680,10 +686,10 @@ async fn run_session(
             }
         }
         let profile_prompt = KeelProfile::default().system_prompt;
-        if provider.id == "grok" {
-            // Keep Grok's top-level `instructions` strictly static so the
-            // prefix cache stays hot across chats; per-chat/workspace blocks
-            // go into the first input message instead.
+        if provider.id == "grok" || is_custom_provider(&provider.id) {
+            // Keep top-level system/instructions strictly static so prefix
+            // caches stay hot across chats on xAI, vLLM/SGLang, DeepSeek,
+            // OpenRouter, and Anthropic-compatible custom endpoints.
             grok_dynamic_context = configure_fresh_system_prompt_split(
                 &mut session,
                 profile_prompt.as_deref(),
@@ -3227,6 +3233,20 @@ fn set_grok_affinity(route: &mut keel_llm_route::Route, chat_id: Option<&str>) -
     None
 }
 
+fn custom_cache_key(
+    provider_id: &str,
+    protocol: ProtocolId,
+    chat_id: Option<&str>,
+) -> Option<String> {
+    if is_custom_provider(provider_id)
+        && matches!(protocol, ProtocolId::OpenAiChat | ProtocolId::OpenAiResponses)
+        && let Some(chat_id) = chat_id.map(str::trim).filter(|id| !id.is_empty())
+    {
+        return Some(format!("keel-custom-{chat_id}"));
+    }
+    None
+}
+
 fn set_codex_affinity(route: &mut keel_llm_route::Route, chat_id: Option<&str>) -> bool {
     // The ChatGPT backend uses this header, independently of the JSON cache key.
     // Scope it to the first-party OAuth endpoint, not API keys or custom URLs.
@@ -4077,10 +4097,11 @@ fn custom_probe_headers(protocol: CustomProtocol, api_key: Option<&str>) -> Vec<
     headers
 }
 
-/// Model ids from a models answer: OpenAI's `{"data":[{"id":..}]}`, plus
-/// `{"models":[..]}` and a bare array, each item an object with `id` (or
-/// `name`) or a string. Order kept, duplicates dropped.
-fn parse_custom_model_ids(body: &str) -> Result<Vec<String>, String> {
+/// Model ids and optional context window lengths from a `/models` answer:
+/// OpenAI's `{"data":[{"id":..}]}`, plus `{"models":[..]}` and a bare array.
+fn parse_custom_models(
+    body: &str,
+) -> Result<(Vec<String>, std::collections::BTreeMap<String, u32>), String> {
     let value: Value = serde_json::from_str(body)
         .map_err(|_| "The endpoint didn't answer with JSON".to_string())?;
     let list = value
@@ -4091,6 +4112,7 @@ fn parse_custom_model_ids(body: &str) -> Result<Vec<String>, String> {
         .ok_or_else(|| "The answer isn't a model list".to_string())?;
     let mut seen = HashSet::new();
     let mut ids = Vec::new();
+    let mut windows = std::collections::BTreeMap::new();
     for item in list {
         let id = item
             .get("id")
@@ -4102,13 +4124,31 @@ fn parse_custom_model_ids(body: &str) -> Result<Vec<String>, String> {
         if let Some(id) = id
             && seen.insert(id.to_string())
         {
+            if let Some(cw) = [
+                "context_length",
+                "max_model_len",
+                "context_window",
+                "input_token_limit",
+                "max_context_length",
+            ]
+            .iter()
+            .find_map(|k| item.get(*k).and_then(Value::as_u64))
+            .filter(|&n| n > 0)
+            {
+                windows.insert(id.to_string(), cw.min(u64::from(u32::MAX)) as u32);
+            }
             ids.push(id.to_string());
         }
     }
     if ids.is_empty() {
         return Err("The endpoint listed no models".into());
     }
-    Ok(ids)
+    Ok((ids, windows))
+}
+
+#[cfg(test)]
+fn parse_custom_model_ids(body: &str) -> Result<Vec<String>, String> {
+    parse_custom_models(body).map(|(ids, _)| ids)
 }
 
 fn stored_key(store: &CredentialStore, id: &str) -> Option<String> {
@@ -4160,11 +4200,12 @@ async fn probe_custom_models_with(
                     last = "The endpoint's answer couldn't be read".into();
                     continue;
                 };
-                match parse_custom_model_ids(&body) {
-                    Ok(models) => {
+                match parse_custom_models(&body) {
+                    Ok((models, model_context_windows)) => {
                         return Ok(ProbedModels {
                             base_url: candidate,
                             models,
+                            model_context_windows,
                         });
                     }
                     Err(why) => last = why,
@@ -4192,12 +4233,18 @@ fn clean_custom_endpoint(endpoint: &CustomEndpoint) -> Result<CustomEndpoint, St
         .filter(|n| !n.is_empty())
         .map(str::to_string);
     let mut seen = HashSet::new();
-    let models = endpoint
+    let models: Vec<String> = endpoint
         .models
         .iter()
         .map(|m| m.trim())
         .filter(|m| !m.is_empty() && seen.insert(m.to_string()))
         .map(str::to_string)
+        .collect();
+    let model_context_windows = endpoint
+        .model_context_windows
+        .iter()
+        .filter(|(k, v)| **v > 0 && seen.contains(k.trim()))
+        .map(|(k, v)| (k.trim().to_string(), *v))
         .collect();
     Ok(CustomEndpoint {
         id: endpoint.id.trim().to_string(),
@@ -4205,6 +4252,7 @@ fn clean_custom_endpoint(endpoint: &CustomEndpoint) -> Result<CustomEndpoint, St
         protocol: endpoint.protocol,
         name,
         models,
+        model_context_windows,
     })
 }
 
@@ -4485,27 +4533,69 @@ fn delete_custom_endpoint(store: &CredentialStore, id: &str) -> Result<(), Harne
 }
 
 /// One catalog provider per saved endpoint, cloned from the `custom`
-/// template (which stays as the env-only legacy endpoint).
+/// template (which stays as the env-only legacy endpoint). Known model ids
+/// inherit context window, output caps, and capabilities from the catalog so
+/// compaction, context meters, and reasoning caps work automatically.
 fn apply_custom_endpoints(catalog: &mut Catalog, endpoints: &[CustomEndpoint]) {
     let Some(template) = catalog.provider(CUSTOM_PROVIDER).cloned() else {
         return;
     };
+    let reference = catalog.clone();
     for endpoint in endpoints {
         if catalog.provider(&endpoint.id).is_none() {
             catalog
                 .providers
-                .push(custom_endpoint_provider(&template, endpoint));
+                .push(custom_endpoint_provider(&template, &reference, endpoint));
         }
     }
+}
+
+/// Look up a known catalog model matching a custom endpoint model id (exact
+/// match, stripped `-flex`/`-fast`/`-speed`/`-turbo` suffix, or the bare name
+/// after `/`).
+fn lookup_known_model_spec<'a>(catalog: &'a Catalog, raw_id: &str) -> Option<&'a ModelSpec> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut candidates = vec![trimmed];
+    if let Some((_, tail)) = trimmed.rsplit_once('/')
+        && !tail.is_empty()
+    {
+        candidates.push(tail);
+    }
+    let mut stripped = Vec::new();
+    for c in &candidates {
+        for suffix in ["-flex", "-fast", "-speed", "-turbo"] {
+            if let Some(base) = c.strip_suffix(suffix)
+                && !base.is_empty()
+            {
+                stripped.push(base);
+            }
+        }
+    }
+    candidates.extend(stripped);
+
+    for candidate in candidates {
+        if let Some((_, spec)) = catalog
+            .models()
+            .find(|(p, m)| !is_custom_provider(&p.id) && m.id.eq_ignore_ascii_case(candidate))
+        {
+            return Some(spec);
+        }
+    }
+    None
 }
 
 /// The endpoint as a provider: its id (the credential store key), its name,
 /// its base URL with no env override, its wire protocol and the key header
 /// that goes with it, and its listed models in place of the placeholder
-/// `default` (each keeps the placeholder's capabilities). OpenAI sends an
-/// optional bearer; Anthropic sends `x-api-key` (the route adds
-/// `anthropic-version`).
-fn custom_endpoint_provider(template: &Provider, endpoint: &CustomEndpoint) -> Provider {
+/// `default` (enriched with catalog or probed metadata when known).
+fn custom_endpoint_provider(
+    template: &Provider,
+    reference: &Catalog,
+    endpoint: &CustomEndpoint,
+) -> Provider {
     let (auth, protocol) = match endpoint.protocol {
         CustomProtocol::OpenAi => (
             AuthSpec::OptionalBearer { env: Vec::new() },
@@ -4526,10 +4616,38 @@ fn custom_endpoint_provider(template: &Provider, endpoint: &CustomEndpoint) -> P
         models = endpoint
             .models
             .iter()
-            .map(|id| ModelSpec {
-                id: id.clone(),
-                name: id.clone(),
-                ..placeholder.clone()
+            .map(|id| {
+                let mut spec = if let Some(known) = lookup_known_model_spec(reference, id) {
+                    let mut inherited = known.clone();
+                    inherited.id = id.clone();
+                    inherited.name = id.clone();
+                    // Keep max_output_tokens strictly below context_window so
+                    // compaction thresholds never degenerate.
+                    if inherited.context_window > 0
+                        && (inherited.max_output_tokens == 0
+                            || inherited.max_output_tokens >= inherited.context_window)
+                    {
+                        inherited.max_output_tokens =
+                            (inherited.context_window / 4).clamp(4096, 32768);
+                    }
+                    inherited
+                } else {
+                    ModelSpec {
+                        id: id.clone(),
+                        name: id.clone(),
+                        ..placeholder.clone()
+                    }
+                };
+                if spec.context_window == 0
+                    && let Some(&probed_cw) = endpoint.model_context_windows.get(id)
+                    && probed_cw > 0
+                {
+                    spec.context_window = probed_cw;
+                    if spec.max_output_tokens == 0 || spec.max_output_tokens >= probed_cw {
+                        spec.max_output_tokens = (probed_cw / 4).clamp(4096, 32768);
+                    }
+                }
+                spec
             })
             .collect();
     }
@@ -9118,5 +9236,185 @@ mod tests {
             uncached_cost,
             saved_pct,
         );
+    }
+
+    #[test]
+    fn custom_endpoint_inherits_catalog_and_probed_context_windows() {
+        let mut catalog = Catalog::builtin()
+            .with_overlay_and_warnings(KEEL_APP_CATALOG_OVERLAY)
+            .expect("bundled overlay parses")
+            .0;
+        let mut windows = std::collections::BTreeMap::new();
+        windows.insert("my-local-model".to_string(), 65_536);
+        let endpoint = CustomEndpoint {
+            id: "custom-nw-test".to_string(),
+            base_url: "https://api.neuralwatt.com/v1".to_string(),
+            protocol: CustomProtocol::OpenAi,
+            name: Some("NW Test".to_string()),
+            models: vec![
+                "qwen-3.8-27b-flex".to_string(),
+                "my-local-model".to_string(),
+            ],
+            model_context_windows: windows,
+        };
+        apply_custom_endpoints(&mut catalog, &[endpoint]);
+
+        let (_, flex) = catalog
+            .find("custom-nw-test", "qwen-3.8-27b-flex")
+            .expect("flex model registered");
+        assert!(
+            flex.context_window > 0,
+            "qwen-3.8-27b-flex should inherit catalog context_window"
+        );
+        assert!(
+            flex.max_output_tokens > 0 && flex.max_output_tokens < flex.context_window,
+            "flex max_output_tokens ({}) must be bounded below context_window ({})",
+            flex.max_output_tokens,
+            flex.context_window
+        );
+
+        let (_, local) = catalog
+            .find("custom-nw-test", "my-local-model")
+            .expect("local model registered");
+        assert_eq!(local.context_window, 65_536);
+        assert_eq!(local.max_output_tokens, 16_384);
+    }
+
+    #[test]
+    fn parse_custom_models_extracts_context_lengths() {
+        let body = r#"{"data":[
+            {"id":"model-a","context_length":131072},
+            {"id":"model-b","max_model_len":65536},
+            {"id":"model-c"}
+        ]}"#;
+        let (ids, windows) = parse_custom_models(body).expect("parses");
+        assert_eq!(ids, vec!["model-a", "model-b", "model-c"]);
+        assert_eq!(windows.get("model-a"), Some(&131_072));
+        assert_eq!(windows.get("model-b"), Some(&65_536));
+        assert!(!windows.contains_key("model-c"));
+    }
+
+    #[test]
+    fn custom_cache_key_sets_per_chat_affinity_for_openai_custom_endpoints() {
+        assert_eq!(
+            custom_cache_key("custom-neuralwatt", ProtocolId::OpenAiChat, Some("chat-9")),
+            Some("keel-custom-chat-9".to_string())
+        );
+        assert!(
+            custom_cache_key("custom-anthropic", ProtocolId::AnthropicMessages, Some("chat-9"))
+                .is_none()
+        );
+        assert!(custom_cache_key("openai", ProtocolId::OpenAiChat, Some("chat-9")).is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live custom-neuralwatt API; run with --ignored --nocapture"]
+    async fn custom_neuralwatt_live_multi_turn_cache_probe() {
+        use futures::StreamExt;
+        use std::sync::Mutex as StdMutex;
+
+        let tmp = TmpDir::new("nw-live");
+        fs::write(tmp.path().join("hello.txt"), "keel-custom-marker=77\n").unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let harness = KeelHarness::keel();
+        let chat_id = format!("live-nw-{}", uuid::Uuid::new_v4());
+        let saved_session: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+
+        let prompts = [
+            "Read hello.txt and reply with only the number after '='.",
+            "Add 23 to that number and reply with only the result.",
+            "Double that result and reply with only the result.",
+        ];
+
+        for (turn_idx, prompt) in prompts.iter().enumerate() {
+            let resume = saved_session
+                .lock()
+                .unwrap()
+                .clone()
+                .map(NativeSessionId);
+            let session_slot = Arc::clone(&saved_session);
+            let spec = SessionSpec {
+                cwd: tmp.path().to_path_buf(),
+                model: ModelId("custom-neuralwatt/qwen-3.8-27b".to_string()),
+                reasoning: None,
+                resume,
+                initial_text: (*prompt).to_string(),
+                chat_context: None,
+                sidechat_context: None,
+                available_bots: None,
+                attachments: Vec::new(),
+                report_session: Some(Arc::new(move |id, _path| {
+                    *session_slot.lock().unwrap() = Some(id);
+                })),
+                report_usage: None,
+                data_dir: Some(data_dir.clone()),
+                browser_sock: None,
+                browser_chat: None,
+                chat_id: Some(chat_id.clone()),
+                permission: PermissionMode::FullAccess,
+                plan_mode: false,
+                project: None,
+                longer_cache: false,
+                keep_cache_warm: false,
+                idle_eviction_timeout_secs: None,
+                scratch: false,
+                allow_external_paths: false,
+                bot: None,
+                bot_creator: false,
+            };
+            let (_tx, rx) = mpsc::unbounded_channel();
+            let mut stream = harness
+                .run(spec, RunControls { inbound: rx })
+                .await
+                .expect("custom-neuralwatt run starts");
+
+            let mut reply = String::new();
+            let mut step = 0usize;
+            while let Some(item) = stream.next().await {
+                let ev = item.expect("stream event ok");
+                match ev {
+                    AgentEvent::Text { delta, .. } => reply.push_str(&delta),
+                    AgentEvent::Usage { usage } => {
+                        step += 1;
+                        let total_in = usage.input + usage.cache_read;
+                        let hit_pct = if total_in > 0 {
+                            (usage.cache_read as f64 / total_in as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        println!(
+                            "[nw turn {} step {}] model={} uncached_in={} cache_read={} total_in={} hit={:.1}% out={} ctx_used={:?}/{:?}",
+                            turn_idx + 1,
+                            step,
+                            usage.model,
+                            usage.input,
+                            usage.cache_read,
+                            total_in,
+                            hit_pct,
+                            usage.output,
+                            usage.context_used,
+                            usage.context_window,
+                        );
+                    }
+                    AgentEvent::Done { status } => {
+                        println!(
+                            "[nw turn {} done] status={:?} reply={:?}",
+                            turn_idx + 1,
+                            status,
+                            reply.trim()
+                        );
+                        assert!(
+                            matches!(status, TurnStatus::Completed {}),
+                            "nw turn {} failed: {:?}",
+                            turn_idx + 1,
+                            status
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
