@@ -104,6 +104,8 @@ impl Render for KeelWindow {
                 &self.question_input,
                 &self.dotify_desc,
                 &self.memory_body,
+                &self.mcp_env_input,
+                &self.mcp_headers_input,
             ] {
                 input.update(cx, |s, cx| {
                     s.set_editor_style(style.clone());
@@ -184,11 +186,13 @@ impl Render for KeelWindow {
         // New-chat hero: on entry its animations replay; on exit the composer
         // drops from the middle to its dock while the transcript fills in.
         let skills_open = self.skills.open;
+        let mcp_open = self.mcp.open;
         let bots_open = self.bots.page_open;
         let hero = self.hero_visible()
             && !show_question
             && !self.projects.home_open()
             && !skills_open
+            && !mcp_open
             && !bots_open
             && self.active_bot().is_none();
         if hero != self.was_hero {
@@ -199,18 +203,20 @@ impl Render for KeelWindow {
             self.sync_right_panel_hero_transition(hero);
             self.was_hero = hero;
         }
-        // Page switch (chat ↔ bots directory ↔ project home ↔ skills ↔ bot DM):
+        // Page switch (chat ↔ bots directory ↔ project home ↔ skills ↔ MCP ↔ bot DM):
         // the arriving page glides 16 px in from its side and fades up; the sidebar holds still.
-        // Putting Bot DM (5) higher than Bots directory (2) makes Bots → Bot DM glide forward
+        // Putting Bot DM (6) higher than Bots directory (2) makes Bots → Bot DM glide forward
         // (from right) and Back → Bots glide backward (from left).
         let page_key = if self.projects.home_open() {
             3
         } else if skills_open {
             4
+        } else if mcp_open {
+            5
         } else if bots_open {
             2
         } else if self.active_bot().is_some() {
-            5
+            6
         } else {
             0
         };
@@ -361,6 +367,7 @@ impl Render for KeelWindow {
                         hero || exiting
                             || (!self.projects.home_open()
                                 && !skills_open
+                                && !mcp_open
                                 && !bots_open
                                 && self.current_chat.is_some()
                                 && !self.state.ui_settings.chat_glow_off),
@@ -389,6 +396,10 @@ impl Render for KeelWindow {
                                     )
                                 } else if skills_open {
                                     d.child(self.render_skills_page(t, cx)).child(
+                                        self.render_header(t, window, true, false, false, cx),
+                                    )
+                                } else if mcp_open {
+                                    d.child(self.render_mcp_page(t, cx)).child(
                                         self.render_header(t, window, true, false, false, cx),
                                     )
                                 } else if bots_open {
@@ -452,7 +463,11 @@ impl Render for KeelWindow {
                             })
                             .children(page_timer)
                             .when(
-                                !hero && !self.projects.home_open() && !skills_open && !bots_open,
+                                !hero
+                                    && !self.projects.home_open()
+                                    && !skills_open
+                                    && !mcp_open
+                                    && !bots_open,
                                 |d| {
                                     self.sync_chat_timeline(t, cx);
                                     if show_question {
@@ -525,6 +540,7 @@ impl Render for KeelWindow {
                 t,
                 hero || self.projects.home_open()
                     || skills_open
+                    || mcp_open
                     || bots_open
                     || self.active_bot().is_some(),
                 cx,

@@ -540,6 +540,17 @@ pub struct KeelWindow {
     custom_name_input: Entity<InputState>,
     custom_url_input: Entity<InputState>,
     custom_key_input: Entity<InputState>,
+    mcp: settings::McpUi,
+    mcp_name_input: Entity<InputState>,
+    mcp_command_input: Entity<InputState>,
+    mcp_args_input: Entity<InputState>,
+    mcp_url_input: Entity<InputState>,
+    mcp_env_input: Entity<TextareaState>,
+    mcp_headers_input: Entity<TextareaState>,
+    /// The MCP page's search, and one masked field per secret a catalog
+    /// server asks for.
+    mcp_filter: Entity<InputState>,
+    mcp_secret_inputs: Vec<Entity<InputState>>,
     /// Settings → Browser: the allowed-sites list, and whether it has been
     /// filled from the saved list since Settings opened.
     browser_sites: Entity<InputState>,
@@ -908,6 +919,29 @@ impl KeelWindow {
                 .placeholder("Optional")
                 .masked(true)
         });
+        let mcp_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. GitHub"));
+        let mcp_command_input = cx.new(|cx| InputState::new(window, cx).placeholder("npx"));
+        let mcp_args_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("-y @modelcontextprotocol/server-github")
+        });
+        let mcp_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com/mcp"));
+        let mcp_env_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .submit_on_enter(false)
+                .placeholder("GITHUB_TOKEN=…  (one per line)")
+        });
+        let mcp_headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 6)
+                .submit_on_enter(false)
+                .placeholder("Authorization: Bearer …  (one per line)")
+        });
+        let mcp_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search servers"));
+        let mcp_secret_inputs: Vec<Entity<InputState>> = (0..settings::MCP_MAX_SECRETS)
+            .map(|_| cx.new(|cx| InputState::new(window, cx).masked(true)))
+            .collect();
         let dotify_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects"));
         let dotify_desc = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1105,6 +1139,60 @@ impl KeelWindow {
                 },
             ),
             cx.subscribe_in(
+                &mcp_name_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
+                        this.mcp_inputs_changed(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &mcp_command_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.test_mcp_server(cx),
+                    InputEvent::Change => this.mcp_inputs_changed(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &mcp_args_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.test_mcp_server(cx),
+                    InputEvent::Change => this.mcp_inputs_changed(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &mcp_url_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.test_mcp_server(cx),
+                    InputEvent::Change => this.mcp_inputs_changed(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &mcp_env_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
+                        this.mcp_inputs_changed(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &mcp_headers_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
+                        this.mcp_inputs_changed(cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &custom_name_input,
                 window,
                 |this, _, event: &InputEvent, _, cx| {
@@ -1134,6 +1222,26 @@ impl KeelWindow {
         // Model menu navigates search/selection while open.
         let weak = cx.entity().downgrade();
         let mut subscriptions = subscriptions;
+        subscriptions.push(cx.subscribe_in(
+            &mcp_filter,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    this.mcp_filter_changed(cx);
+                }
+            },
+        ));
+        for input in &mcp_secret_inputs {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.add_detail_mcp_server(false, window, cx),
+                    InputEvent::Change => this.mcp_secret_changed(cx),
+                    _ => {}
+                },
+            ));
+        }
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let Some(this) = weak.upgrade() else { return };
             let ks = &event.keystroke;
@@ -1635,6 +1743,15 @@ impl KeelWindow {
             custom_name_input,
             custom_url_input,
             custom_key_input,
+            mcp: Default::default(),
+            mcp_name_input,
+            mcp_command_input,
+            mcp_args_input,
+            mcp_url_input,
+            mcp_env_input,
+            mcp_headers_input,
+            mcp_filter,
+            mcp_secret_inputs,
             browser_sites,
             browser_sites_synced: false,
             dotify: Default::default(),
@@ -5496,6 +5613,8 @@ impl KeelWindow {
         self.skills.modal_catalog = None;
         self.skills.creator_menu_open = false;
         self.skills.category_menu_open = false;
+        self.mcp.open = false;
+        self.mcp.detail = None;
         self.bots.page_open = false;
         self.bots.selected_bot = None;
         self.bots.show_header_menu = false;

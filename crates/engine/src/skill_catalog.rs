@@ -368,7 +368,7 @@ fn repo_owner(repo: &str) -> Option<&str> {
     }
 }
 
-fn avatar_file_path(data_dir: &Path, owner: &str) -> PathBuf {
+pub(crate) fn avatar_file_path(data_dir: &Path, owner: &str) -> PathBuf {
     data_dir
         .join("skill-avatars")
         .join(format!("{}.img", owner.to_ascii_lowercase()))

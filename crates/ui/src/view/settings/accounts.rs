@@ -62,7 +62,13 @@ pub(super) fn custom_name_issue(
 
 /// A custom endpoint row's top line: the network tile, name and subline,
 /// then `rhs`.
-fn custom_row_header(name: String, subline: String, rhs: AnyElement, t: Tokens) -> gpui::Div {
+pub(super) fn custom_row_header(
+    icon: Icon,
+    name: String,
+    subline: String,
+    rhs: AnyElement,
+    t: Tokens,
+) -> gpui::Div {
     div()
         .flex()
         .flex_row()
@@ -79,7 +85,7 @@ fn custom_row_header(name: String, subline: String, rhs: AnyElement, t: Tokens) 
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::Network.el(zpx(15.)).text_color(c(t.text_muted))),
+                .child(icon.el(zpx(15.)).text_color(c(t.text_muted))),
         )
         .child(
             div()
@@ -122,6 +128,7 @@ impl KeelWindow {
                             .map(|r| r.iter().map(HarnessStatus::parse).collect());
                         this.harness_status = Some(rows.unwrap_or_default());
                         this.load_custom_endpoints(cx);
+                        this.load_mcp_servers(cx);
                     }
                     Err(err) => this.report("couldn't check the agents", err),
                 }
@@ -250,7 +257,7 @@ impl KeelWindow {
         cx.notify();
     }
 
-    fn bump_account_state(&mut self, provider: &str) {
+    pub(super) fn bump_account_state(&mut self, provider: &str) {
         self.account_state_seq
             .entry(provider.to_string())
             .and_modify(|n| *n += 1)
@@ -398,7 +405,7 @@ impl KeelWindow {
         .detach();
     }
 
-    fn arm_account_confirm(&mut self, provider: String, cx: &mut Context<Self>) {
+    pub(super) fn arm_account_confirm(&mut self, provider: String, cx: &mut Context<Self>) {
         if self.account_busy.as_deref() == Some(provider.as_str()) {
             return;
         }
@@ -968,6 +975,7 @@ impl KeelWindow {
                 _ => (custom.seq, false),
             };
             let header = custom_row_header(
+                Icon::Network,
                 "New endpoint".to_string(),
                 "Any OpenAI- or Anthropic-compatible server".to_string(),
                 div().into_any_element(),
@@ -1143,6 +1151,7 @@ impl KeelWindow {
             .py(zpx(10.))
             .pb(zpx(if open { 14. } else { 10. }))
             .child(custom_row_header(
+                Icon::Network,
                 endpoint.name.clone(),
                 endpoint.subline(),
                 rhs,
@@ -2034,7 +2043,7 @@ impl KeelWindow {
 }
 
 /// The first line of an engine error, without a trailing period.
-fn one_line(err: &str) -> String {
+pub(super) fn one_line(err: &str) -> String {
     err.lines()
         .next()
         .unwrap_or_default()

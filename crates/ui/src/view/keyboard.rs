@@ -175,6 +175,14 @@ impl KeelWindow {
                         this.cancel_account_confirm(cx);
                         cx.stop_propagation();
                     }
+                } else if this.mcp.open && key == "escape" && !m.modified() {
+                    if this.mcp.detail.is_some() {
+                        this.dismiss_mcp_detail(cx);
+                    } else {
+                        this.close_pages();
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
                 } else if this.skills.open && key == "escape" && !m.modified() {
                     if this.skills.modal_skill.is_some() {
                         this.dismiss_skill_modal(cx);

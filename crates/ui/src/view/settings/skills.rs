@@ -939,41 +939,12 @@ impl KeelWindow {
 
         // Segmented Installed / Discover switch, drawn like Settings' segmented
         // control: an input-fill track with a raised, hairline-bordered pill.
-        let dark = super::controls::is_dark(t);
         let make_tab = |id: &'static str,
                         label: &'static str,
                         count: Option<usize>,
                         target: SkillsViewMode| {
-            let active = mode == target;
-            div()
-                .id(id)
-                .h(zpx(CONTROL_H - 4.))
-                .px(zpx(12.))
-                .rounded(r_sm())
-                .border_1()
-                .border_color(if active {
-                    c(t.border)
-                } else {
-                    gpui::transparent_black()
-                })
-                .when(active, |d| {
-                    d.bg(c(if dark { t.selected } else { t.window }))
-                })
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .cursor_pointer()
-                .t_small()
-                .font_weight(if active {
-                    gpui::FontWeight::MEDIUM
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(c(if active { t.text } else { t.text_muted }))
-                .when(!active, |d| d.hover(|s| s.text_color(c(t.text))))
-                .active(|s| s.opacity(0.8))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            view_tab(id, label, count, mode == target, t).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
                     if this.skills.view_mode == target {
                         return;
                     }
@@ -992,30 +963,11 @@ impl KeelWindow {
                         this.load_skills(cx);
                     }
                     cx.notify();
-                }))
-                .child(label)
-                .when_some(count, |d, n| {
-                    d.child(
-                        div()
-                            .font_family(MONO)
-                            .t_caption()
-                            .text_color(c(if active { t.text_muted } else { t.text_faint }))
-                            .child(n.to_string()),
-                    )
-                })
+                },
+            ))
         };
 
-        let tabs = div()
-            .h(zpx(CONTROL_H))
-            .p(zpx(1.))
-            .rounded(r_md())
-            .bg(c(t.input))
-            .border_1()
-            .border_color(c(t.border))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(zpx(2.))
+        let tabs = view_tabs(t)
             .child(make_tab(
                 "skills-tab-installed",
                 "Installed",
@@ -1480,49 +1432,17 @@ impl KeelWindow {
             .to_string()
             .trim()
             .is_empty();
-        div()
+        let clear = has_query.then(|| {
+            search_clear_button("skills-search-clear-btn", t).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| {
+                    this.clear_skills_query(window, cx);
+                },
+            ))
+        });
+        // The pill is flex_none + fixed height; grow it along this row only.
+        search_pill(self.skills_filter.clone().into_any_element(), clear, t)
             .flex_1()
             .min_w_0()
-            .h(zpx(32.))
-            .px(zpx(12.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(zpx(8.))
-            .rounded_full()
-            .bg(c(t.input))
-            .border_1()
-            .border_color(c(t.border).opacity(0.55))
-            .t_small()
-            .text_color(c(t.text_muted))
-            .child(Icon::Search.el(zpx(13.)).text_color(c(t.text_faint)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.skills_filter.clone().into_any_element()),
-            )
-            .when(has_query, |d| {
-                d.child(
-                    div()
-                        .id("skills-search-clear-btn")
-                        .size(zpx(20.))
-                        .flex_none()
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(c(t.text_faint))
-                        .hover(|s| s.text_color(c(t.text)))
-                        .hover_fade(c(t.hover), None)
-                        .active(|s| s.opacity(0.8))
-                        .child(Icon::Close.el(zpx(10.)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.clear_skills_query(window, cx);
-                        })),
-                )
-            })
     }
 
     /// Empty the search field and replay the list settle.
@@ -2643,8 +2563,125 @@ fn catalog_author(skill: &CatalogSkillRow) -> String {
     }
 }
 
+/// One segment of a page's Installed / Discover switch, drawn like Settings'
+/// segmented control: the active one is a raised, hairline-bordered pill.
+pub(super) fn view_tab(
+    id: &'static str,
+    label: &'static str,
+    count: Option<usize>,
+    active: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    let dark = super::controls::is_dark(t);
+    div()
+        .id(id)
+        .h(zpx(CONTROL_H - 4.))
+        .px(zpx(12.))
+        .rounded(r_sm())
+        .border_1()
+        .border_color(if active {
+            c(t.border)
+        } else {
+            gpui::transparent_black()
+        })
+        .when(active, |d| {
+            d.bg(c(if dark { t.selected } else { t.window }))
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(zpx(6.))
+        .cursor_pointer()
+        .t_small()
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(c(if active { t.text } else { t.text_muted }))
+        .when(!active, |d| d.hover(|s| s.text_color(c(t.text))))
+        .active(|s| s.opacity(0.8))
+        .child(label)
+        .when_some(count, |d, n| {
+            d.child(
+                div()
+                    .font_family(MONO)
+                    .t_caption()
+                    .text_color(c(if active { t.text_muted } else { t.text_faint }))
+                    .child(n.to_string()),
+            )
+        })
+}
+
+/// The input-fill track the [`view_tab`] segments sit in.
+pub(super) fn view_tabs(t: Tokens) -> gpui::Div {
+    div()
+        .h(zpx(CONTROL_H))
+        .p(zpx(1.))
+        .rounded(r_md())
+        .bg(c(t.input))
+        .border_1()
+        .border_color(c(t.border))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(zpx(2.))
+}
+
+/// Height of the shared search pill. Locked: in a column, `flex_1` grows
+/// the pill into a tall capsule (MCP Discover, Dec 2026).
+pub(super) const SEARCH_PILL_H: f32 = 32.;
+
+/// The pill search field, with `clear` once there is a query.
+///
+/// Fixed 32 px tall and `flex_none`, so a column parent cannot stretch it.
+/// A caller that shares a row (Skills + its filter) adds `.flex_1().min_w_0()`
+/// so the pill still fills the leftover width.
+pub(super) fn search_pill(
+    input: AnyElement,
+    clear: Option<gpui::Stateful<gpui::Div>>,
+    t: Tokens,
+) -> gpui::Div {
+    div()
+        .flex_none()
+        .min_w_0()
+        .h(zpx(SEARCH_PILL_H))
+        .px(zpx(12.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(zpx(8.))
+        .rounded_full()
+        .bg(c(t.input))
+        .border_1()
+        .border_color(c(t.border).opacity(0.55))
+        .t_small()
+        .text_color(c(t.text_muted))
+        .child(Icon::Search.el(zpx(13.)).text_color(c(t.text_faint)))
+        .child(div().flex_1().min_w_0().child(input))
+        .children(clear)
+}
+
+/// The search pill's round clear button.
+pub(super) fn search_clear_button(id: &'static str, t: Tokens) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .size(zpx(20.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(c(t.text_faint))
+        .hover(|s| s.text_color(c(t.text)))
+        .hover_fade(c(t.hover), None)
+        .active(|s| s.opacity(0.8))
+        .child(Icon::Close.el(zpx(10.)))
+}
+
 /// A muted one-liner centred in the remaining space (loading states).
-fn centered_note(text: &'static str, t: Tokens) -> gpui::Div {
+pub(super) fn centered_note(text: &'static str, t: Tokens) -> gpui::Div {
     div()
         .flex_1()
         .min_h_0()
@@ -2656,7 +2693,7 @@ fn centered_note(text: &'static str, t: Tokens) -> gpui::Div {
         .child(text)
 }
 
-fn error_block(title: &'static str, err: String, t: Tokens) -> gpui::Div {
+pub(super) fn error_block(title: &'static str, err: String, t: Tokens) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -2667,7 +2704,7 @@ fn error_block(title: &'static str, err: String, t: Tokens) -> gpui::Div {
         .child(div().t_small().text_color(c(t.danger)).child(err))
 }
 
-fn empty_state(
+pub(super) fn empty_state(
     icon: Icon,
     title: &'static str,
     hint: Option<&'static str>,
@@ -2703,7 +2740,7 @@ fn empty_state(
 }
 
 /// Quiet group label above a card or strip.
-fn section_label(title: &str, t: Tokens) -> gpui::Div {
+pub(super) fn section_label(title: &str, t: Tokens) -> gpui::Div {
     div()
         .pb(zpx(8.))
         .t_small()
@@ -2713,7 +2750,11 @@ fn section_label(title: &str, t: Tokens) -> gpui::Div {
 }
 
 /// Quiet group label over one hairline card, like Settings' card groups.
-fn skill_section(title: &str, rows: Vec<gpui::Stateful<gpui::Div>>, t: Tokens) -> gpui::Div {
+pub(super) fn skill_section(
+    title: &str,
+    rows: Vec<gpui::Stateful<gpui::Div>>,
+    t: Tokens,
+) -> gpui::Div {
     div()
         .w_full()
         .flex()
@@ -2724,7 +2765,7 @@ fn skill_section(title: &str, rows: Vec<gpui::Stateful<gpui::Div>>, t: Tokens) -
 
 /// One surface card with a hairline border; a hairline between rows. The end
 /// rows take the card's radius so their hover fill stays inside its corners.
-fn skill_list_card(rows: Vec<gpui::Stateful<gpui::Div>>, t: Tokens) -> gpui::Div {
+pub(super) fn skill_list_card(rows: Vec<gpui::Stateful<gpui::Div>>, t: Tokens) -> gpui::Div {
     let last = rows.len().saturating_sub(1);
     div()
         .w_full()
@@ -2744,7 +2785,7 @@ fn skill_list_card(rows: Vec<gpui::Stateful<gpui::Div>>, t: Tokens) -> gpui::Div
 
 /// A rounded-square tile for a skill's avatar. `t.window` sits a step off
 /// `t.surface` in both themes (lighter in light, darker in dark).
-fn icon_tile(avatar: Option<AnyElement>, size: f32, t: Tokens) -> gpui::Div {
+pub(super) fn icon_tile(avatar: Option<AnyElement>, size: f32, t: Tokens) -> gpui::Div {
     div()
         .size(zpx(size))
         .flex_none()
@@ -2764,7 +2805,7 @@ fn icon_tile(avatar: Option<AnyElement>, size: f32, t: Tokens) -> gpui::Div {
 }
 
 /// A slash command as a small monospace code badge.
-fn cmd_badge(cmd: String, t: Tokens) -> gpui::Div {
+pub(super) fn cmd_badge(cmd: String, t: Tokens) -> gpui::Div {
     div()
         .flex_none()
         .px(zpx(5.))
@@ -2780,7 +2821,7 @@ fn cmd_badge(cmd: String, t: Tokens) -> gpui::Div {
 }
 
 /// A 6 px success dot, shown only for an enabled or installed skill.
-fn status_dot(t: Tokens) -> gpui::Div {
+pub(super) fn status_dot(t: Tokens) -> gpui::Div {
     div()
         .flex_none()
         .size(zpx(6.))
@@ -2790,7 +2831,7 @@ fn status_dot(t: Tokens) -> gpui::Div {
 
 /// The row's trailing chevron. It always holds its 14 px, so the control
 /// beside it never moves; only its opacity follows the row's hover.
-fn row_chevron(key: &str, group: String, t: Tokens) -> AnyElement {
+pub(super) fn row_chevron(key: &str, group: String, t: Tokens) -> AnyElement {
     reveal_on_hover(
         ElementId::Name(format!("{key}-chevron").into()),
         group,
@@ -2815,13 +2856,13 @@ fn row_chevron(key: &str, group: String, t: Tokens) -> AnyElement {
 }
 
 /// Height of one Trending card, so every card in the strip matches.
-const TRENDING_CARD_H: f32 = 148.;
+pub(super) const TRENDING_CARD_H: f32 = 148.;
 
 /// A list row: avatar tile, semibold name with a status dot, command badge
 /// and creator, a two-line summary, a trailing control, and a chevron that
 /// appears on hover. Hover changes color and that chevron only.
 #[allow(clippy::too_many_arguments)]
-fn skill_list_row(
+pub(super) fn skill_list_row(
     key: String,
     avatar: Option<AnyElement>,
     name: String,
@@ -2914,7 +2955,7 @@ fn skill_list_row(
 }
 
 /// The quiet "Installed" state in place of an Install button.
-fn installed_badge(t: Tokens) -> gpui::Div {
+pub(super) fn installed_badge(t: Tokens) -> gpui::Div {
     div()
         .h(zpx(CONTROL_H))
         .flex()
@@ -3051,7 +3092,11 @@ fn menu_count(n: usize, t: Tokens) -> gpui::Div {
         .child(n.to_string())
 }
 
-fn back_button(id: &'static str, label: &'static str, t: Tokens) -> gpui::Stateful<gpui::Div> {
+pub(super) fn back_button(
+    id: &'static str,
+    label: &'static str,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(zpx(CONTROL_H))
@@ -3073,7 +3118,7 @@ fn back_button(id: &'static str, label: &'static str, t: Tokens) -> gpui::Statef
         .child(label)
 }
 
-fn tip_icon_button(
+pub(super) fn tip_icon_button(
     id: &'static str,
     icon: Icon,
     tip: &'static str,
@@ -3084,7 +3129,7 @@ fn tip_icon_button(
         .tooltip_show_delay(crate::view::tooltip::delay())
 }
 
-fn detail_nav_bar(back: gpui::Stateful<gpui::Div>, actions: gpui::Div) -> gpui::Div {
+pub(super) fn detail_nav_bar(back: gpui::Stateful<gpui::Div>, actions: gpui::Div) -> gpui::Div {
     div()
         .w_full()
         .h(zpx(32.))
@@ -3101,7 +3146,7 @@ fn detail_nav_bar(back: gpui::Stateful<gpui::Div>, actions: gpui::Div) -> gpui::
 /// Detail header: one surface card holding a 40 px avatar tile, the name
 /// with its command badge, and a muted metadata line.
 #[allow(clippy::too_many_arguments)]
-fn render_detail_header(
+pub(super) fn render_detail_header(
     name: &str,
     avatar: Option<AnyElement>,
     creator: &str,
@@ -3840,7 +3885,7 @@ fn render_skill_instructions(text: &str, t: Tokens) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_skill_summary;
+    use super::{SEARCH_PILL_H, clean_skill_summary};
 
     #[test]
     fn clean_skill_summary_strips_trigger_keyword_tails() {
@@ -3849,6 +3894,51 @@ mod tests {
         assert_eq!(
             clean_skill_summary("Plain summary without triggers."),
             "Plain summary without triggers."
+        );
+    }
+
+    #[test]
+    fn search_pill_is_a_fixed_bar_and_does_not_grow_in_a_column() {
+        // MCP Discover puts this helper in a flex column above a flex_1 list.
+        // flex_1 on the pill itself split that column ~50/50 and rounded_full
+        // turned it into a ~260 px capsule. Keep the height locked; callers
+        // that share a row (Skills) add flex_1 at the call site.
+        assert_eq!(SEARCH_PILL_H, 32.0);
+        let src = include_str!("skills.rs");
+        let start = src.find("pub(super) fn search_pill(").expect("search_pill");
+        let end = src[start..]
+            .find(
+                "
+pub(super) fn search_clear_button",
+            )
+            .map(|i| start + i)
+            .expect("search_clear_button follows search_pill");
+        let body = &src[start..end];
+        assert!(
+            body.contains("flex_none()"),
+            "search_pill must be flex_none so a column cannot stretch it"
+        );
+        let chrome = body
+            .split(".child(")
+            .next()
+            .expect("search_pill has a child");
+        assert!(
+            !chrome.contains("flex_1()"),
+            "the pill's own style must not flex_1; that grows its height in a column"
+        );
+        assert!(
+            body.contains("SEARCH_PILL_H") && body.contains("rounded_full()"),
+            "search_pill stays a 32 px rounded pill"
+        );
+        // Skills still stretches the pill along its search + filter row.
+        let skills_call = src
+            .split("fn render_skills_search")
+            .nth(1)
+            .and_then(|rest| rest.split("fn clear_skills_query").next())
+            .expect("render_skills_search");
+        assert!(
+            skills_call.contains(".flex_1()"),
+            "Skills must still grow the pill horizontally beside the filter"
         );
     }
 }

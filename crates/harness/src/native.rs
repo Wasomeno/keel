@@ -48,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 use crate::keel::{KEEL_SYSTEM_PROMPT, KeelProfile, PiProfile};
 use crate::{
     AuthAccount, BotSessionSpec, ControlMsg, CustomEndpoint, CustomProtocol, Harness, HarnessError,
-    Model, ModelId, NativeSessionId, ProbedModels, ReasoningLevel, RunControls,
+    McpServer, Model, ModelId, NativeSessionId, ProbedModels, ReasoningLevel, RunControls,
     SavedCustomEndpoint, SessionSpec, SignInEvent,
 };
 
@@ -441,6 +441,43 @@ impl Harness for PiHarness {
             saved_custom_key_for(&store, endpoint_id?, &base)
         });
         probe_custom_models_with(&base, key.as_deref(), protocol).await
+    }
+
+    async fn mcp_servers(&self) -> Result<Vec<McpServer>, HarnessError> {
+        let Some(path) = mcp_servers_path() else {
+            return Ok(Vec::new());
+        };
+        Ok(crate::mcp_servers::load(&path)
+            .iter()
+            .map(McpServer::redacted)
+            .collect())
+    }
+
+    async fn save_mcp_server(&self, server: &McpServer) -> Result<McpServer, HarnessError> {
+        let path = mcp_servers_path().ok_or_else(no_store)?;
+        crate::mcp_servers::upsert(&path, server).map_err(HarnessError::Failed)
+    }
+
+    async fn remove_mcp_server(&self, id: &str) -> Result<(), HarnessError> {
+        let path = mcp_servers_path().ok_or_else(no_store)?;
+        crate::mcp_servers::remove(&path, id).map_err(HarnessError::Failed)
+    }
+
+    async fn set_mcp_server_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<McpServer, HarnessError> {
+        let path = mcp_servers_path().ok_or_else(no_store)?;
+        crate::mcp_servers::set_enabled(&path, id, enabled).map_err(HarnessError::Failed)
+    }
+
+    async fn probe_mcp_server(&self, server: &McpServer) -> Result<Vec<String>, HarnessError> {
+        let path = mcp_servers_path().ok_or_else(no_store)?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        crate::mcp_servers::probe(&path, server, home.as_deref())
+            .await
+            .map_err(HarnessError::Failed)
     }
 
     async fn one_shot(&self, model: &ModelId, prompt: &str) -> Result<String, HarnessError> {
@@ -2352,16 +2389,35 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> b
             },
         );
     }
-    if servers.is_empty() {
+    let user = mcp_servers_path()
+        .map(|path| crate::mcp_servers::enabled_configs(&path))
+        .unwrap_or_default();
+    register_mcps(registry, servers, user, &spec.cwd).await
+}
+
+/// Starts the built-in servers and the user's at once. Built-in tools keep
+/// their names; a user tool is `server__tool` and never replaces a name
+/// already registered. A server that fails only logs a warning (names, never
+/// values).
+async fn register_mcps(
+    registry: &mut ToolRegistry,
+    built_in: BTreeMap<String, ServerConfig>,
+    user: Vec<(String, ServerConfig)>,
+    cwd: &Path,
+) -> bool {
+    if built_in.is_empty() && user.is_empty() {
         return false;
     }
     let config = McpConfig {
-        servers,
+        servers: built_in,
         warnings: Vec::new(),
     };
     let reserved: Vec<String> = registry.names().into_iter().map(str::to_string).collect();
-    let setup = config.connect(&reserved, Some(&spec.cwd)).await;
-    for warning in &setup.warnings {
+    let (setup, user_setup) = tokio::join!(
+        config.connect(&reserved, Some(cwd)),
+        crate::mcp_servers::connect_configs(user, &reserved, Some(cwd)),
+    );
+    for warning in setup.warnings.iter().chain(&user_setup.warnings) {
         tracing::warn!(target: "keel_harness::native", warning = %warning, "MCP setup warning");
     }
     let mut has_ui = false;
@@ -2377,6 +2433,14 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> b
         } else {
             registry.register(LabelledTool(tool));
         }
+    }
+    for tool in user_setup.tools {
+        if registry.names().contains(&tool.name()) {
+            tracing::warn!(target: "keel_harness::native", tool = %tool.name(), "MCP tool skipped: the name is already registered");
+            continue;
+        }
+        let allowed = crate::plan_mode_allows(tool.name());
+        registry.register(LabelledTool(tool.with_allowed_in_plan_mode(allowed)));
     }
     has_ui
 }
@@ -3591,6 +3655,15 @@ fn list_models_for_with(
             name: model.name.clone(),
         })
         .collect()
+}
+
+/// `mcp-servers.json`, beside the credential store.
+fn mcp_servers_path() -> Option<PathBuf> {
+    credential_store().map(|store| crate::mcp_servers::path_beside(store.path()))
+}
+
+fn no_store() -> HarnessError {
+    HarnessError::Failed("cannot locate keel credential store".to_string())
 }
 
 fn credential_store() -> Option<CredentialStore> {
@@ -7109,6 +7182,342 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// keel-mcp-testkit's scripted server, built in the sibling checkout
+    /// (`cargo build -p keel-mcp-testkit --bin mcp_fixture` there), or
+    /// `KEEL_MCP_FIXTURE`.
+    fn mcp_fixture() -> Option<PathBuf> {
+        let path = std::env::var_os("KEEL_MCP_FIXTURE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../keel-harness/target/debug/mcp_fixture")
+            });
+        path.is_file().then_some(path)
+    }
+
+    fn fixture_server(name: &str, fixture: &Path, mode: &[&str]) -> McpServer {
+        McpServer {
+            id: String::new(),
+            name: name.to_string(),
+            transport: crate::McpTransport::Stdio {
+                command: fixture.display().to_string(),
+                args: mode.iter().map(|m| m.to_string()).collect(),
+                env: BTreeMap::new(),
+            },
+            enabled: true,
+            startup_timeout_ms: Some(5_000),
+            tools: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn user_mcp_tools_register_beside_built_ins_and_a_broken_server_only_warns() {
+        let Some(fixture) = mcp_fixture() else {
+            eprintln!("skipped: mcp_fixture is not built; see mcp_fixture()");
+            return;
+        };
+        let dir = TmpDir::new("mcpu");
+        let path = crate::mcp_servers::path_beside(&dir.path().join("credentials.json"));
+        let good =
+            crate::mcp_servers::upsert(&path, &fixture_server("Fixture", &fixture, &[])).unwrap();
+        let broken =
+            crate::mcp_servers::upsert(&path, &fixture_server("Broken", &fixture, &["crash"]))
+                .unwrap();
+        let off = crate::mcp_servers::upsert(&path, &fixture_server("Off", &fixture, &[])).unwrap();
+        crate::mcp_servers::set_enabled(&path, &off.id, false).unwrap();
+
+        let mut registry = build_builtin_registry();
+        let built_ins: Vec<String> = registry.names().iter().map(|n| n.to_string()).collect();
+        register_mcps(
+            &mut registry,
+            BTreeMap::new(),
+            crate::mcp_servers::enabled_configs(&path),
+            dir.path(),
+        )
+        .await;
+        let names = registry.names();
+        assert!(names.contains(&"fixture__echo"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.starts_with("broken__")),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|n| n.starts_with("off__")), "{names:?}");
+        for name in &built_ins {
+            assert!(names.contains(&name.as_str()), "built-in {name} kept");
+        }
+
+        // The Settings test lists the server's own names, or says why not.
+        let tools = crate::mcp_servers::probe(&path, &good, None).await.unwrap();
+        assert!(tools.iter().any(|t| t == "echo"), "{tools:?}");
+        let why = crate::mcp_servers::probe(&path, &broken, None)
+            .await
+            .unwrap_err();
+        assert!(why.contains("exited right away"), "{why}");
+    }
+
+    // ---- Real third-party MCP servers (network, npx). Run by hand:
+    //   cargo test -p keel-harness real_mcp -- --ignored --test-threads=1 --nocapture
+    // They use a temp credential store (KEEL_CREDENTIALS), never the app's.
+    // HTTP needs `npx -y @modelcontextprotocol/server-everything streamableHttp`
+    // on :3001 (override with KEEL_REAL_MCP_HTTP) and, for the public one, internet.
+
+    fn real_spec(cwd: &Path) -> SessionSpec {
+        SessionSpec {
+            cwd: cwd.to_path_buf(),
+            model: ModelId("xai/grok-4.7".to_string()),
+            reasoning: None,
+            resume: None,
+            initial_text: String::new(),
+            chat_context: None,
+            sidechat_context: None,
+            available_bots: None,
+            attachments: Vec::new(),
+            report_session: None,
+            report_usage: None,
+            data_dir: None,
+            browser_sock: None,
+            browser_chat: None,
+            chat_id: None,
+            permission: PermissionMode::FullAccess,
+            plan_mode: false,
+            project: None,
+            longer_cache: false,
+            keep_cache_warm: false,
+            idle_eviction_timeout_secs: None,
+            scratch: false,
+            allow_external_paths: false,
+            bot: None,
+            bot_creator: false,
+        }
+    }
+
+    /// A temp credential store the harness's own `credential_store()` finds.
+    fn real_store(label: &str) -> TmpDir {
+        let dir = TmpDir::new(label);
+        // SAFETY: --test-threads=1, set before any harness call.
+        unsafe {
+            std::env::set_var(
+                keel_llm_route::CREDENTIALS_ENV,
+                dir.path().join("credentials.json"),
+            );
+        }
+        dir
+    }
+
+    fn real_stdio(name: &str, args: &[&str]) -> McpServer {
+        McpServer {
+            id: String::new(),
+            name: name.to_string(),
+            transport: crate::McpTransport::Stdio {
+                command: "npx".to_string(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                env: BTreeMap::new(),
+            },
+            enabled: true,
+            startup_timeout_ms: Some(60_000),
+            tools: None,
+        }
+    }
+
+    fn real_http(name: &str, url: &str, timeout_ms: u64) -> McpServer {
+        McpServer {
+            id: String::new(),
+            name: name.to_string(),
+            transport: crate::McpTransport::Http {
+                url: url.to_string(),
+                headers: BTreeMap::new(),
+            },
+            enabled: true,
+            startup_timeout_ms: Some(timeout_ms),
+            tools: None,
+        }
+    }
+
+    /// Save, probe, then build a registry through `connect_keel_mcps` (the
+    /// run-time path) and call `call` with `args` end to end.
+    async fn real_round_trip(server: McpServer, call: &str, args: Value, want: &str) {
+        let tmp = real_store("real");
+        let harness = PiHarness::keel();
+        let started = std::time::Instant::now();
+        let tools = harness.probe_mcp_server(&server).await.expect("probe");
+        eprintln!("probe: {} tools in {:?}: {tools:?}", tools.len(), started.elapsed());
+        assert!(tools.iter().any(|t| t == call), "{tools:?}");
+
+        let saved = harness.save_mcp_server(&server).await.expect("save");
+        let listed = harness.mcp_servers().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], saved);
+
+        let started = std::time::Instant::now();
+        let mut registry = build_builtin_registry();
+        connect_keel_mcps(&mut registry, &real_spec(tmp.path())).await;
+        eprintln!("connect_keel_mcps: {:?}", started.elapsed());
+        let name = format!("{}__{call}", saved.id);
+        let registered: Vec<&str> = registry
+            .names()
+            .into_iter()
+            .filter(|n| n.starts_with(&format!("{}__", saved.id)))
+            .collect();
+        eprintln!("registered {} tools, e.g. {:?}", registered.len(), &registered[..registered.len().min(5)]);
+        assert!(registered.len() >= tools.len().min(1), "{registered:?}");
+        let tool = registry.get(&name).unwrap_or_else(|| panic!("{name} registered"));
+        let context = keel_tools::ToolContext {
+            workspace: keel_tools::Workspace::open(tmp.path()).unwrap(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            limits: keel_tools::tool::ToolLimits::default(),
+            session_state: None,
+            sandbox: false,
+            plan_mode: false,
+        };
+        let mut args = args;
+        args["label"] = "Calling a real MCP tool".into();
+        let started = std::time::Instant::now();
+        let outcome = tool.execute(args, &context).await;
+        eprintln!("call {name}: {:?} error={} text={:?}", started.elapsed(), outcome.is_error, outcome.text);
+        assert!(!outcome.is_error, "{}", outcome.text);
+        assert!(outcome.text.contains(want), "{}", outcome.text);
+    }
+
+    #[tokio::test]
+    #[ignore = "real: needs npx and the network"]
+    async fn real_mcp_stdio_server_everything_probe_register_and_call() {
+        real_round_trip(
+            real_stdio("Everything", &["-y", "@modelcontextprotocol/server-everything"]),
+            "echo",
+            json!({"message": "hello from keel"}),
+            "hello from keel",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real: needs a local server-everything streamableHttp on :3001"]
+    async fn real_mcp_http_local_server_everything_probe_register_and_call() {
+        let url = std::env::var("KEEL_REAL_MCP_HTTP")
+            .unwrap_or_else(|_| "http://localhost:3001/mcp".to_string());
+        real_round_trip(
+            real_http("Everything HTTP", &url, 15_000),
+            "echo",
+            json!({"message": "hello over http"}),
+            "hello over http",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real: needs internet (mcp.deepwiki.com)"]
+    async fn real_mcp_http_deepwiki_probe_and_register() {
+        let tmp = real_store("deep");
+        let harness = PiHarness::keel();
+        let server = real_http("DeepWiki", "https://mcp.deepwiki.com/mcp", 20_000);
+        let started = std::time::Instant::now();
+        let tools = harness.probe_mcp_server(&server).await.expect("probe");
+        eprintln!("deepwiki probe: {} tools in {:?}: {tools:?}", tools.len(), started.elapsed());
+        assert!(tools.iter().any(|t| t == "read_wiki_structure"), "{tools:?}");
+        let saved = harness.save_mcp_server(&server).await.unwrap();
+        let mut registry = build_builtin_registry();
+        connect_keel_mcps(&mut registry, &real_spec(tmp.path())).await;
+        assert!(registry.get(&format!("{}__read_wiki_structure", saved.id)).is_some());
+        let tool = registry
+            .get(&format!("{}__read_wiki_structure", saved.id))
+            .unwrap();
+        let context = keel_tools::ToolContext {
+            workspace: keel_tools::Workspace::open(tmp.path()).unwrap(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            limits: keel_tools::tool::ToolLimits::default(),
+            session_state: None,
+            sandbox: false,
+            plan_mode: false,
+        };
+        let outcome = tool
+            .execute(
+                json!({"repoName": "modelcontextprotocol/servers", "label": "Reading a wiki"}),
+                &context,
+            )
+            .await;
+        eprintln!("deepwiki call error={} text={:.200}", outcome.is_error, outcome.text);
+        assert!(!outcome.is_error, "{}", outcome.text);
+    }
+
+    #[tokio::test]
+    #[ignore = "real: timing and messages; some cases use the network"]
+    async fn real_mcp_error_cases_say_why_and_stay_inside_the_timeout() {
+        let _tmp = real_store("errs");
+        let harness = PiHarness::keel();
+        let cases = [
+            ("bad command", real_stdio("Nope", &[]), "no-such-mcp-binary-xyz"),
+            ("exits at once", real_stdio("Quits", &["-e", "process.exit(3)"]), "node"),
+            (
+                "closed port",
+                real_http("Closed", "http://127.0.0.1:9/mcp", 5_000),
+                "",
+            ),
+            (
+                "unknown host",
+                real_http("NoHost", "https://no-such-host.invalid/mcp", 5_000),
+                "",
+            ),
+            (
+                "not an MCP server",
+                real_http("Html", "https://example.com/", 8_000),
+                "",
+            ),
+            (
+                "silent server",
+                real_stdio("Silent", &["-e", "setTimeout(()=>{},60000)"]),
+                "",
+            ),
+        ];
+        for (label, mut server, command) in cases {
+            if let crate::McpTransport::Stdio { command: c, args, .. } = &mut server.transport {
+                *c = match label {
+                    "bad command" => command.to_string(),
+                    _ => "node".to_string(),
+                };
+                if label == "bad command" {
+                    args.clear();
+                }
+            }
+            if label == "silent server" {
+                server.startup_timeout_ms = Some(3_000);
+            }
+            let started = std::time::Instant::now();
+            let result = harness.probe_mcp_server(&server).await;
+            let took = started.elapsed();
+            eprintln!("{label}: {took:?} -> {result:?}");
+            let why = result.expect_err(label).to_string();
+            assert!(!why.is_empty() && why.lines().count() <= 2, "{label}: {why}");
+            assert!(took < Duration::from_secs(35), "{label} took {took:?}");
+        }
+        // Bad URLs are refused before anything starts.
+        for url in ["not a url", "ftp://x.test/mcp", "https://user:pw@x.test/mcp", "http://"] {
+            let err = harness
+                .probe_mcp_server(&real_http("U", url, 5_000))
+                .await
+                .unwrap_err()
+                .to_string();
+            eprintln!("bad url {url:?}: {err}");
+            assert!(!err.contains("pw@"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "real: run with PATH=/usr/bin:/bin to model a Finder launch"]
+    async fn real_mcp_minimal_path_finds_npx_through_the_login_shell() {
+        let path = std::env::var("PATH").unwrap_or_default();
+        eprintln!("PATH in this process: {path}");
+        assert!(!path.contains("pnpm") && !path.contains("homebrew"), "start with PATH=/usr/bin:/bin");
+        assert!(!std::env::split_paths(&path).any(|d| d.join("npx").exists()), "npx must not be on the bare PATH");
+        let _tmp = real_store("minp");
+        let started = std::time::Instant::now();
+        let tools = PiHarness::keel()
+            .probe_mcp_server(&real_stdio("Everything", &["-y", "@modelcontextprotocol/server-everything"]))
+            .await
+            .expect("probe with a bare PATH");
+        eprintln!("bare-PATH probe: {} tools in {:?}", tools.len(), started.elapsed());
+        assert!(tools.iter().any(|t| t == "echo"));
     }
 
     #[test]

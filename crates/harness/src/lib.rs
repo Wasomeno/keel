@@ -4,6 +4,7 @@
 //! The task that owns the run owns `controls.inbound`.
 
 pub mod keel;
+pub mod mcp_servers;
 mod mock;
 mod native;
 
@@ -19,6 +20,7 @@ use keel_proto::{HarnessId, PermissionMode, UserInputAnswer};
 use tokio::sync::mpsc;
 
 pub use keel::{KeelProfile, PI_VERSION, PiProfile, pi_agent_dir, set_pi_agent_dir};
+pub use mcp_servers::{McpServer, McpTransport};
 pub use mock::{MockHarness, Step};
 pub use native::{
     KeelHarness, LABEL_DESC, MEMORY_PREAMBLE, MEMORY_PROTO, MEMORY_UNAVAILABLE, PiHarness,
@@ -1506,6 +1508,49 @@ pub trait Harness: Send + Sync {
     ) -> Result<ProbedModels, HarnessError> {
         Err(HarnessError::Failed(format!(
             "{} does not support custom endpoints",
+            self.display_name()
+        )))
+    }
+
+    /// The saved MCP servers, values blanked ([`McpServer::redacted`]).
+    async fn mcp_servers(&self) -> Result<Vec<McpServer>, HarnessError> {
+        Ok(Vec::new())
+    }
+
+    /// Create (`server.id` empty) or update an MCP server, returning it
+    /// redacted. A blank env or header value keeps the saved one. Applies to
+    /// new runs.
+    async fn save_mcp_server(&self, _server: &McpServer) -> Result<McpServer, HarnessError> {
+        Err(HarnessError::Failed(format!(
+            "{} does not support MCP servers",
+            self.display_name()
+        )))
+    }
+
+    async fn remove_mcp_server(&self, _id: &str) -> Result<(), HarnessError> {
+        Err(HarnessError::Failed(format!(
+            "{} does not support MCP servers",
+            self.display_name()
+        )))
+    }
+
+    async fn set_mcp_server_enabled(
+        &self,
+        _id: &str,
+        _enabled: bool,
+    ) -> Result<McpServer, HarnessError> {
+        Err(HarnessError::Failed(format!(
+            "{} does not support MCP servers",
+            self.display_name()
+        )))
+    }
+
+    /// Connect to `server`, list its tools and disconnect: the server's own
+    /// tool names, or a one-line reason. Blank values come from the saved
+    /// server with the same id. Never echoes a value.
+    async fn probe_mcp_server(&self, _server: &McpServer) -> Result<Vec<String>, HarnessError> {
+        Err(HarnessError::Failed(format!(
+            "{} does not support MCP servers",
             self.display_name()
         )))
     }

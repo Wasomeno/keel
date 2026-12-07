@@ -5,6 +5,8 @@ mod accounts;
 mod controls;
 mod general;
 mod integrations;
+mod mcp;
+mod mcp_discover;
 mod memory;
 mod notifications;
 mod shortcuts;
@@ -25,6 +27,8 @@ pub(super) use controls::{
     ButtonKind, button, icon_button, section_header, setting_row_info, settings_close_motion,
     settings_list, settings_open_motion, toggle,
 };
+pub(in crate::view) use mcp::McpUi;
+pub(in crate::view) use mcp_discover::MCP_MAX_SECRETS;
 
 const RAIL_WIDTH: f32 = 196.0;
 const ITEM_GAP: f32 = 2.0;

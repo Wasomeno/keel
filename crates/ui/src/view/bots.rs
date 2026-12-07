@@ -1529,52 +1529,6 @@ impl KeelWindow {
                                 })),
                         )
                     })
-                    // Anti-jobs chips for created bots.
-                    .when(!is_creator && !bot.anti_jobs.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .p_3()
-                                .rounded(RADIUS_LG)
-                                .bg(c(t.surface))
-                                .border_1()
-                                .border_color(c(t.border).opacity(0.75))
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .t_caption()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(c(t.text_muted))
-                                        .child("GUARDRAILS (ANTI-JOBS)"),
-                                )
-                                .children(bot.anti_jobs.iter().take(4).map(|rule| {
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_row()
-                                        .items_start()
-                                        .gap_1p5()
-                                        .t_small()
-                                        .text_color(c(t.text_muted))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_color(c(t.text_faint))
-                                                .child("•"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(rule.clone()),
-                                        )
-                                })),
-                        )
-                    })
                     // Starter message pills.
                     .child(
                         div()

@@ -11,6 +11,7 @@ pub mod connections;
 pub mod dotify;
 pub mod files;
 mod genui;
+pub mod mcp_catalog;
 pub mod memory;
 pub mod skill_catalog;
 pub mod skills;
@@ -4437,6 +4438,147 @@ impl Engine {
         }
     }
 
+    /// The saved MCP servers, `{ "servers": [{ id, name, transport, enabled,
+    /// startup_timeout_ms?, tools? }] }`. Env and header values are blank.
+    fn rpc_mcp_servers(&self, id: &str) -> String {
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move { harness.mcp_servers().await },
+            Duration::from_secs(5),
+        ) {
+            Some(Ok(servers)) => success(id, serde_json::json!({ "servers": servers })),
+            Some(Err(err)) => failure(id, RpcErrorCode::Internal, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "reading the MCP servers timed out",
+            ),
+        }
+    }
+
+    /// Create (no `id`) or update (`id`) an MCP server: `name`, `transport`
+    /// (`{ type: "stdio", command, args, env }` or `{ type: "http", url,
+    /// headers }`), optional `enabled`, `startup_timeout_ms` and the `tools`
+    /// a test listed. A blank env or header value keeps the saved one.
+    /// Returns `{ server }`, redacted. New runs pick it up.
+    fn rpc_set_mcp_server(&self, id: &str, params: &Value) -> String {
+        let server = match mcp_server_from_params(params) {
+            Ok(server) => server,
+            Err(why) => return failure(id, RpcErrorCode::BadParams, &why),
+        };
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move { harness.save_mcp_server(&server).await },
+            Duration::from_secs(5),
+        ) {
+            Some(Ok(server)) => success(id, serde_json::json!({ "server": server })),
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "saving the MCP server timed out",
+            ),
+        }
+    }
+
+    fn rpc_remove_mcp_server(&self, id: &str, params: &Value) -> String {
+        let Some(server_id) = trimmed_param(params, "id") else {
+            return failure(id, RpcErrorCode::BadParams, "server id is required");
+        };
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move { harness.remove_mcp_server(&server_id).await },
+            Duration::from_secs(5),
+        ) {
+            Some(Ok(())) => success(id, serde_json::json!({})),
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "removing the MCP server timed out",
+            ),
+        }
+    }
+
+    /// `{ id, enabled }` → `{ server }`.
+    fn rpc_set_mcp_server_enabled(&self, id: &str, params: &Value) -> String {
+        let Some(server_id) = trimmed_param(params, "id") else {
+            return failure(id, RpcErrorCode::BadParams, "server id is required");
+        };
+        let Some(enabled) = params["enabled"].as_bool() else {
+            return failure(id, RpcErrorCode::BadParams, "enabled must be true or false");
+        };
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move { harness.set_mcp_server_enabled(&server_id, enabled).await },
+            Duration::from_secs(5),
+        ) {
+            Some(Ok(server)) => success(id, serde_json::json!({ "server": server })),
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "updating the MCP server timed out",
+            ),
+        }
+    }
+
+    /// Same params as `set_mcp_server`, nothing saved: connects, lists the
+    /// tools and disconnects. `{ tools, count }` or a one-line error.
+    // ponytail: blocks this RPC up to ~30 s on the server, like probe_custom_models.
+    fn rpc_probe_mcp_server(&self, id: &str, params: &Value) -> String {
+        let server = match mcp_server_from_params(params) {
+            Ok(server) => server,
+            Err(why) => return failure(id, RpcErrorCode::BadParams, &why),
+        };
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        match block_on_timeout(
+            async move { harness.probe_mcp_server(&server).await },
+            keel_harness::mcp_servers::PROBE_TIMEOUT + Duration::from_secs(5),
+        ) {
+            Some(Ok(tools)) => success(
+                id,
+                serde_json::json!({ "count": tools.len(), "tools": tools }),
+            ),
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "The server didn't answer in time",
+            ),
+        }
+    }
+
     fn clear_models_cache(&self) {
         self.inner
             .models
@@ -6394,6 +6536,25 @@ impl Engine {
         "{}".to_string()
     }
 
+    /// The curated MCP server catalog, stale-while-revalidate like `browse_skills`.
+    fn rpc_browse_mcp(&self, id: &str, params: &Value, outbound: &keel_rpc::Outbound) -> String {
+        let flag = |key: &str| params.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let (force, cache_only) = (flag("force"), flag("cache_only"));
+        let (data_dir, id, outbound) = (
+            compute_data_dir(&self.inner.profile),
+            id.to_string(),
+            outbound.clone(),
+        );
+        std::thread::spawn(move || {
+            let reply = match mcp_catalog::browse_mcp(&data_dir, force, cache_only) {
+                Ok(resp) => success(&id, serde_json::json!(resp)),
+                Err(err) => failure(&id, RpcErrorCode::Internal, &err),
+            };
+            outbound.push(&reply);
+        });
+        "{}".to_string()
+    }
+
     fn rpc_fetch_catalog_skill_readme(
         &self,
         id: &str,
@@ -6904,6 +7065,13 @@ impl EngineHost for Engine {
             "remove_custom_endpoint" => {
                 self.rpc_remove_custom_endpoint(&request.id, &request.params)
             }
+            "mcp_servers" => self.rpc_mcp_servers(&request.id),
+            "set_mcp_server" => self.rpc_set_mcp_server(&request.id, &request.params),
+            "remove_mcp_server" => self.rpc_remove_mcp_server(&request.id, &request.params),
+            "set_mcp_server_enabled" => {
+                self.rpc_set_mcp_server_enabled(&request.id, &request.params)
+            }
+            "probe_mcp_server" => self.rpc_probe_mcp_server(&request.id, &request.params),
             "list_connections" => {
                 let data_dir = compute_data_dir(&self.inner.profile);
                 success(
@@ -6969,6 +7137,7 @@ impl EngineHost for Engine {
             "add_skill" => self.rpc_add_skill(&request.id, &request.params),
             "remove_skill" => self.rpc_remove_skill(&request.id, &request.params),
             "browse_skills" => self.rpc_browse_skills(&request.id, &request.params, outbound),
+            "browse_mcp" => self.rpc_browse_mcp(&request.id, &request.params, outbound),
             "fetch_catalog_skill_readme" => {
                 self.rpc_fetch_catalog_skill_readme(&request.id, &request.params, outbound)
             }
@@ -8196,6 +8365,32 @@ fn absolute_dir(value: Option<&Value>) -> Option<PathBuf> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir())
+}
+
+/// `set_mcp_server` / `probe_mcp_server` params as a server draft. Shape
+/// only; the harness validates the fields.
+fn mcp_server_from_params(params: &Value) -> Result<keel_harness::McpServer, String> {
+    let name = trimmed_param(params, "name").ok_or("Give the server a name")?;
+    let transport: keel_harness::McpTransport =
+        serde_json::from_value(params["transport"].clone()).map_err(|_| {
+            "transport must be { type: \"stdio\", command, args, env } or { type: \"http\", url, headers }"
+                .to_string()
+        })?;
+    let tools = params["tools"].as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    });
+    Ok(keel_harness::McpServer {
+        id: trimmed_param(params, "id").unwrap_or_default(),
+        name,
+        transport,
+        enabled: params["enabled"].as_bool().unwrap_or(true),
+        startup_timeout_ms: params["startup_timeout_ms"].as_u64(),
+        tools,
+    })
 }
 
 /// `params[key]` as a trimmed, non-empty string.

@@ -251,8 +251,10 @@ impl KeelWindow {
         let bots_active = (self.bots.page_open || self.active_bot().is_some())
             && !self.settings_open
             && !self.projects.home_open()
-            && !self.skills.open;
+            && !self.skills.open
+            && !self.mcp.open;
         let skills_active = self.skills.open && !self.settings_open;
+        let mcp_active = self.mcp.open && !self.settings_open;
         let reduced = self.reduced();
         let (_coworkers, running, awaiting) = self.bots_fleet_counts();
         let stack_bots: Vec<_> = self.bots.store.bots.iter().take(3).cloned().collect();
@@ -461,6 +463,18 @@ impl KeelWindow {
                         }
                     }),
                 ),
+            )
+            .child(
+                nav_row("sidebar-mcp-btn", Icon::Plug, "MCP", mcp_active).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if this.mcp.open && !this.settings_open {
+                            this.close_pages();
+                            cx.notify();
+                        } else {
+                            this.open_mcp_page(cx);
+                        }
+                    },
+                )),
             )
             .child(coming_soon_row(
                 "sidebar-workflow",

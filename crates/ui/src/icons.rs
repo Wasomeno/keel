@@ -74,6 +74,7 @@ icons! {
     BookOpen => "book-open",
     PenLine => "pen-line",
     Puzzle => "puzzle",
+    Plug => "plug",
     // The effort chip: one sparkle per level lit.
     Sparkle => "sparkle",
     SparkleFilled => "sparkle-filled",

@@ -1,0 +1,1244 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-07T00:00:00Z",
+  "servers": [
+    {
+      "id": "github",
+      "name": "GitHub",
+      "author": "GitHub",
+      "description": "Read and manage repositories, issues, pull requests, and Actions runs through GitHub's hosted server.",
+      "category": "Developer tools",
+      "repo": "github/github-mcp-server",
+      "homepage": "https://github.com/github/github-mcp-server",
+      "featured": true,
+      "transport": {
+        "type": "http",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Personal access token",
+            "description": "A GitHub personal access token with the repo scopes you want Keel to use.",
+            "help_url": "https://github.com/settings/personal-access-tokens/new"
+          }
+        ]
+      },
+      "tags": [
+        "git",
+        "issues",
+        "pull requests"
+      ]
+    },
+    {
+      "id": "playwright",
+      "name": "Playwright",
+      "author": "Microsoft",
+      "description": "Drive a real browser: open pages, click, type, and read the accessibility tree instead of screenshots.",
+      "category": "Browser",
+      "repo": "microsoft/playwright-mcp",
+      "homepage": "https://github.com/microsoft/playwright-mcp",
+      "featured": true,
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@playwright/mcp@latest"
+        ]
+      },
+      "tags": [
+        "browser",
+        "automation",
+        "testing"
+      ]
+    },
+    {
+      "id": "context7",
+      "name": "Context7",
+      "author": "Upstash",
+      "description": "Up-to-date, version-specific library docs and code examples pulled into the chat on demand.",
+      "category": "Docs & knowledge",
+      "repo": "upstash/context7",
+      "homepage": "https://github.com/upstash/context7",
+      "featured": true,
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.context7.com/mcp"
+      },
+      "tags": [
+        "docs",
+        "libraries"
+      ]
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "author": "Notion",
+      "description": "Search, read, and edit pages and databases in your Notion workspace.",
+      "category": "Productivity",
+      "repo": "makenotion/notion-mcp-server",
+      "homepage": "https://github.com/makenotion/notion-mcp-server",
+      "featured": true,
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@notionhq/notion-mcp-server"
+        ],
+        "env_required": [
+          {
+            "name": "NOTION_TOKEN",
+            "label": "Integration token",
+            "description": "An internal integration secret (ntn_\u2026) shared with the pages Keel may use.",
+            "help_url": "https://www.notion.so/profile/integrations"
+          }
+        ]
+      },
+      "tags": [
+        "notes",
+        "wiki",
+        "databases"
+      ],
+      "icon_owner": "notionhq"
+    },
+    {
+      "id": "chrome-devtools",
+      "name": "Chrome DevTools",
+      "author": "Chrome DevTools",
+      "description": "Control and inspect a live Chrome: performance traces, network requests, console, and screenshots.",
+      "category": "Browser",
+      "repo": "ChromeDevTools/chrome-devtools-mcp",
+      "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "chrome-devtools-mcp@latest"
+        ]
+      },
+      "tags": [
+        "browser",
+        "debugging",
+        "performance"
+      ]
+    },
+    {
+      "id": "deepwiki",
+      "name": "DeepWiki",
+      "author": "Cognition",
+      "description": "Ask questions about any public GitHub repository and read its generated wiki.",
+      "category": "Docs & knowledge",
+      "icon_owner": "CognitionAI",
+      "homepage": "https://docs.devin.ai/work-with-devin/deepwiki-mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.deepwiki.com/mcp"
+      },
+      "tags": [
+        "docs",
+        "github",
+        "repositories"
+      ]
+    },
+    {
+      "id": "linear",
+      "name": "Linear",
+      "author": "Linear",
+      "description": "Find, create, and update Linear issues, projects, and comments.",
+      "category": "Productivity",
+      "icon_owner": "linear",
+      "homepage": "https://linear.app/docs/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.linear.app/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API key",
+            "description": "A Linear personal API key (Settings \u2192 Security & access).",
+            "help_url": "https://linear.app/settings/account/security"
+          }
+        ]
+      },
+      "tags": [
+        "issues",
+        "project management"
+      ]
+    },
+    {
+      "id": "sentry",
+      "name": "Sentry",
+      "author": "Sentry",
+      "description": "Look up issues, events, and stack traces from your Sentry organization.",
+      "category": "Developer tools",
+      "repo": "getsentry/toolkit",
+      "homepage": "https://github.com/getsentry/toolkit",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@sentry/mcp-server"
+        ],
+        "env_required": [
+          {
+            "name": "SENTRY_AUTH_TOKEN",
+            "label": "Auth token",
+            "description": "A Sentry user auth token (sntryu_\u2026) with read access to your org.",
+            "help_url": "https://sentry.io/settings/account/api/auth-tokens/"
+          }
+        ]
+      },
+      "tags": [
+        "errors",
+        "monitoring"
+      ]
+    },
+    {
+      "id": "supabase",
+      "name": "Supabase",
+      "author": "Supabase",
+      "description": "Manage Supabase projects: run SQL, inspect tables, read logs, and search the docs.",
+      "category": "Developer tools",
+      "repo": "supabase/mcp",
+      "homepage": "https://supabase.com/docs/guides/getting-started/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.supabase.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Access token",
+            "description": "A Supabase personal access token.",
+            "help_url": "https://supabase.com/dashboard/account/tokens"
+          }
+        ]
+      },
+      "tags": [
+        "database",
+        "postgres"
+      ]
+    },
+    {
+      "id": "stripe",
+      "name": "Stripe",
+      "author": "Stripe",
+      "description": "Work with Stripe customers, payments, products, and docs through Stripe's hosted server.",
+      "category": "Developer tools",
+      "repo": "stripe/ai",
+      "homepage": "https://docs.stripe.com/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.stripe.com",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Secret or restricted key",
+            "description": "A Stripe restricted key is safest; test-mode keys work too.",
+            "help_url": "https://dashboard.stripe.com/apikeys"
+          }
+        ]
+      },
+      "tags": [
+        "payments",
+        "billing"
+      ]
+    },
+    {
+      "id": "cloudflare-docs",
+      "name": "Cloudflare Docs",
+      "author": "Cloudflare",
+      "description": "Search Cloudflare's developer documentation for Workers, R2, D1, and the rest of the platform.",
+      "category": "Docs & knowledge",
+      "repo": "cloudflare/mcp-server-cloudflare",
+      "homepage": "https://github.com/cloudflare/mcp-server-cloudflare",
+      "transport": {
+        "type": "http",
+        "url": "https://docs.mcp.cloudflare.com/mcp"
+      },
+      "tags": [
+        "docs",
+        "cloudflare"
+      ]
+    },
+    {
+      "id": "microsoft-learn",
+      "name": "Microsoft Learn",
+      "author": "Microsoft",
+      "description": "Search and fetch official Microsoft and Azure documentation and code samples.",
+      "category": "Docs & knowledge",
+      "repo": "MicrosoftDocs/mcp",
+      "homepage": "https://github.com/MicrosoftDocs/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://learn.microsoft.com/api/mcp"
+      },
+      "tags": [
+        "docs",
+        "azure",
+        "dotnet"
+      ]
+    },
+    {
+      "id": "hugging-face",
+      "name": "Hugging Face",
+      "author": "Hugging Face",
+      "description": "Search models, datasets, Spaces, and papers on the Hugging Face Hub.",
+      "category": "Docs & knowledge",
+      "repo": "huggingface/hf-mcp-server",
+      "homepage": "https://github.com/huggingface/hf-mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://huggingface.co/mcp"
+      },
+      "tags": [
+        "models",
+        "datasets",
+        "ml"
+      ]
+    },
+    {
+      "id": "exa",
+      "name": "Exa",
+      "author": "Exa",
+      "description": "Web search and page fetching built for agents, with clean content back instead of raw HTML.",
+      "category": "Search & web",
+      "repo": "exa-labs/exa-mcp-server",
+      "homepage": "https://github.com/exa-labs/exa-mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.exa.ai/mcp"
+      },
+      "tags": [
+        "search",
+        "web"
+      ]
+    },
+    {
+      "id": "brave-search",
+      "name": "Brave Search",
+      "author": "Brave",
+      "description": "Web, news, image, and local search through the Brave Search API.",
+      "category": "Search & web",
+      "repo": "brave/brave-search-mcp-server",
+      "homepage": "https://github.com/brave/brave-search-mcp-server",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@brave/brave-search-mcp-server"
+        ],
+        "env_required": [
+          {
+            "name": "BRAVE_API_KEY",
+            "label": "API key",
+            "description": "A Brave Search API key (the free plan works).",
+            "help_url": "https://brave.com/search/api/"
+          }
+        ]
+      },
+      "tags": [
+        "search",
+        "web"
+      ]
+    },
+    {
+      "id": "fetch",
+      "name": "Fetch",
+      "author": "Model Context Protocol",
+      "description": "Fetch a URL and hand it back as clean markdown. Needs uv installed.",
+      "category": "Search & web",
+      "repo": "modelcontextprotocol/servers",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+      "transport": {
+        "type": "stdio",
+        "command": "uvx",
+        "args": [
+          "mcp-server-fetch"
+        ]
+      },
+      "tags": [
+        "web",
+        "reference"
+      ]
+    },
+    {
+      "id": "figma",
+      "name": "Framelink Figma",
+      "author": "Framelink",
+      "description": "Give the agent the layout and styling of a Figma file or frame so it can build from the design.",
+      "category": "Developer tools",
+      "repo": "GLips/Figma-Context-MCP",
+      "homepage": "https://github.com/GLips/Figma-Context-MCP",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "figma-developer-mcp",
+          "--stdio"
+        ],
+        "env_required": [
+          {
+            "name": "FIGMA_API_KEY",
+            "label": "Personal access token",
+            "description": "A Figma personal access token with read access to files.",
+            "help_url": "https://help.figma.com/hc/en-us/articles/8085703771159"
+          }
+        ]
+      },
+      "tags": [
+        "design",
+        "figma"
+      ]
+    },
+    {
+      "id": "filesystem",
+      "name": "Filesystem",
+      "author": "Model Context Protocol",
+      "description": "Read, write, and search files inside the folders you allow. Starts with your home folder; edit the arguments to narrow it.",
+      "category": "Reference servers",
+      "repo": "modelcontextprotocol/servers",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@modelcontextprotocol/server-filesystem",
+          "~"
+        ]
+      },
+      "tags": [
+        "files",
+        "reference"
+      ]
+    },
+    {
+      "id": "git",
+      "name": "Git",
+      "author": "Model Context Protocol",
+      "description": "Read and work with local Git repositories: status, diffs, logs, commits, and branches. Needs uv installed.",
+      "category": "Reference servers",
+      "repo": "modelcontextprotocol/servers",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
+      "transport": {
+        "type": "stdio",
+        "command": "uvx",
+        "args": [
+          "mcp-server-git"
+        ]
+      },
+      "tags": [
+        "git",
+        "reference"
+      ]
+    },
+    {
+      "id": "memory",
+      "name": "Memory",
+      "author": "Model Context Protocol",
+      "description": "A local knowledge graph the agent can write facts to and recall across chats.",
+      "category": "Reference servers",
+      "repo": "modelcontextprotocol/servers",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@modelcontextprotocol/server-memory"
+        ]
+      },
+      "tags": [
+        "memory",
+        "reference"
+      ]
+    },
+    {
+      "id": "sequential-thinking",
+      "name": "Sequential Thinking",
+      "author": "Model Context Protocol",
+      "description": "A scratchpad tool for breaking a hard problem into revisable, branching steps.",
+      "category": "Reference servers",
+      "repo": "modelcontextprotocol/servers",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@modelcontextprotocol/server-sequential-thinking"
+        ]
+      },
+      "tags": [
+        "reasoning",
+        "reference"
+      ]
+    },
+    {
+      "id": "everything",
+      "name": "Everything",
+      "author": "Model Context Protocol",
+      "description": "The protocol's test server: sample tools, prompts, and resources for checking that MCP works.",
+      "category": "Reference servers",
+      "repo": "modelcontextprotocol/servers",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/everything",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@modelcontextprotocol/server-everything"
+        ]
+      },
+      "tags": [
+        "testing",
+        "reference"
+      ]
+    },
+    {
+      "id": "tavily",
+      "name": "Tavily",
+      "author": "Tavily",
+      "description": "Web search built for agents: results come back as clean excerpts, not a page of links.",
+      "category": "Search & web",
+      "repo": "tavily-ai/tavily-mcp",
+      "homepage": "https://github.com/tavily-ai/tavily-mcp",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "tavily-mcp"
+        ],
+        "env_required": [
+          {
+            "name": "TAVILY_API_KEY",
+            "label": "API key",
+            "description": "A Tavily API key from the Tavily dashboard.",
+            "help_url": "https://app.tavily.com/home"
+          }
+        ]
+      },
+      "tags": [
+        "search",
+        "web"
+      ]
+    },
+    {
+      "id": "firecrawl",
+      "name": "Firecrawl",
+      "author": "Firecrawl",
+      "description": "Search, scrape, and crawl the web, and turn pages into clean markdown for the agent.",
+      "category": "Search & web",
+      "repo": "firecrawl/firecrawl-mcp-server",
+      "homepage": "https://github.com/firecrawl/firecrawl-mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.firecrawl.dev/v2/mcp"
+      },
+      "tags": [
+        "search",
+        "scrape",
+        "web"
+      ]
+    },
+    {
+      "id": "perplexity",
+      "name": "Perplexity",
+      "author": "Perplexity",
+      "description": "Real-time web search, reasoning, and research through Perplexity's API.",
+      "category": "Search & web",
+      "icon_owner": "perplexityai",
+      "homepage": "https://docs.perplexity.ai/docs/getting-started/integrations/mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://api.perplexity.ai/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API key",
+            "description": "A Perplexity API key.",
+            "help_url": "https://www.perplexity.ai/settings/api"
+          }
+        ]
+      },
+      "tags": [
+        "search",
+        "research"
+      ]
+    },
+    {
+      "id": "apify",
+      "name": "Apify",
+      "author": "Apify",
+      "description": "Run scrapers, crawlers, and automations from the Apify Store, and extract data from any website.",
+      "category": "Search & web",
+      "repo": "apify/apify-mcp-server",
+      "homepage": "https://mcp.apify.com",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.apify.com/",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API token",
+            "description": "An Apify API token from Account \u2192 Integrations.",
+            "help_url": "https://console.apify.com/settings/integrations"
+          }
+        ]
+      },
+      "tags": [
+        "scrape",
+        "automation"
+      ]
+    },
+    {
+      "id": "wolfram",
+      "name": "Wolfram",
+      "author": "Wolfram",
+      "description": "Ask Wolfram|Alpha and Wolfram Language for curated data, math, and computed answers.",
+      "category": "Search & web",
+      "icon_owner": "WolframResearch",
+      "homepage": "https://www.wolfram.com/wolfram-alpha/",
+      "transport": {
+        "type": "http",
+        "url": "https://agenttools.wolfram.com/mcp"
+      },
+      "tags": [
+        "math",
+        "knowledge"
+      ]
+    },
+    {
+      "id": "browser-use",
+      "name": "Browser Use",
+      "author": "Browser Use",
+      "description": "Cloud browser agents that can open pages, fill forms, and extract data from the web.",
+      "category": "Browser",
+      "repo": "browser-use/browser-use",
+      "homepage": "https://browser-use.com",
+      "transport": {
+        "type": "http",
+        "url": "https://api.browser-use.com/v3/mcp"
+      },
+      "tags": [
+        "browser",
+        "automation"
+      ]
+    },
+    {
+      "id": "browserbase",
+      "name": "Browserbase",
+      "author": "Browserbase",
+      "description": "A hosted browser for agents: run web tasks with Browserbase and Stagehand.",
+      "category": "Browser",
+      "repo": "browserbase/mcp-server-browserbase",
+      "homepage": "https://docs.browserbase.com/integrations/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.browserbase.com/mcp"
+      },
+      "tags": [
+        "browser",
+        "automation"
+      ]
+    },
+    {
+      "id": "vercel",
+      "name": "Vercel",
+      "author": "Vercel",
+      "description": "Search projects, deployments, and logs, and work with your Vercel account.",
+      "category": "Cloud",
+      "repo": "vercel/vercel-mcp-overview",
+      "homepage": "https://github.com/vercel/vercel-mcp-overview",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.vercel.com",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Access token",
+            "description": "A Vercel access token with access to the teams you want to use.",
+            "help_url": "https://vercel.com/account/tokens"
+          }
+        ]
+      },
+      "tags": [
+        "deploy",
+        "hosting"
+      ]
+    },
+    {
+      "id": "neon",
+      "name": "Neon",
+      "author": "Neon",
+      "description": "Manage Neon projects and Lakebase Postgres databases: branches, SQL, and schema.",
+      "category": "Cloud",
+      "repo": "neondatabase/mcp-server-neon",
+      "homepage": "https://neon.com/docs/ai/neon-mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.neon.tech/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API key",
+            "description": "A Neon API key.",
+            "help_url": "https://console.neon.tech/app/settings/api-keys"
+          }
+        ]
+      },
+      "tags": [
+        "postgres",
+        "database"
+      ]
+    },
+    {
+      "id": "netlify",
+      "name": "Netlify",
+      "author": "Netlify",
+      "description": "Manage Netlify projects, deploys, forms, and project settings from the official MCP server.",
+      "category": "Cloud",
+      "repo": "netlify/netlify-mcp",
+      "homepage": "https://docs.netlify.com/welcome/build-with-ai/netlify-mcp-server/",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@netlify/mcp"
+        ],
+        "env_required": [
+          {
+            "name": "NETLIFY_PERSONAL_ACCESS_TOKEN",
+            "label": "Personal access token",
+            "description": "A Netlify personal access token.",
+            "help_url": "https://app.netlify.com/user/applications#personal-access-tokens"
+          }
+        ]
+      },
+      "tags": [
+        "deploy",
+        "hosting"
+      ]
+    },
+    {
+      "id": "azure",
+      "name": "Azure",
+      "author": "Microsoft",
+      "description": "Work with Azure from the official MCP server. Uses the Azure CLI login already on this Mac.",
+      "category": "Cloud",
+      "repo": "microsoft/mcp",
+      "homepage": "https://github.com/microsoft/mcp",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@azure/mcp@latest",
+          "server",
+          "start"
+        ]
+      },
+      "tags": [
+        "azure",
+        "cloud"
+      ]
+    },
+    {
+      "id": "clerk",
+      "name": "Clerk",
+      "author": "Clerk",
+      "description": "Look up Clerk documentation and SDK snippets, and manage applications, users, and domains.",
+      "category": "Cloud",
+      "icon_owner": "clerk",
+      "homepage": "https://clerk.com/docs/guides/ai/mcp/clerk-mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.clerk.com/mcp"
+      },
+      "tags": [
+        "auth",
+        "users"
+      ]
+    },
+    {
+      "id": "workos",
+      "name": "WorkOS",
+      "author": "WorkOS",
+      "description": "Manage a WorkOS workspace in plain language: organizations, users, SSO, Directory Sync, and AuthKit.",
+      "category": "Cloud",
+      "icon_owner": "workos",
+      "homepage": "https://workos.com/docs/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.workos.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API key",
+            "description": "A WorkOS API key.",
+            "help_url": "https://dashboard.workos.com/api-keys"
+          }
+        ]
+      },
+      "tags": [
+        "auth",
+        "sso"
+      ]
+    },
+    {
+      "id": "mongodb",
+      "name": "MongoDB",
+      "author": "MongoDB",
+      "description": "Search and manage MongoDB databases and Atlas from the official MCP server.",
+      "category": "Data",
+      "repo": "mongodb-js/mongodb-mcp-server",
+      "homepage": "https://github.com/mongodb-js/mongodb-mcp-server",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "mongodb-mcp-server"
+        ],
+        "env_required": [
+          {
+            "name": "MDB_MCP_CONNECTION_STRING",
+            "label": "Connection string",
+            "description": "A MongoDB connection string (mongodb:// or mongodb+srv://).",
+            "help_url": "https://www.mongodb.com/docs/manual/reference/connection-string/"
+          }
+        ]
+      },
+      "tags": [
+        "database",
+        "atlas"
+      ]
+    },
+    {
+      "id": "redis",
+      "name": "Redis",
+      "author": "Redis",
+      "description": "Query and manage data in Redis with the official Redis MCP server.",
+      "category": "Data",
+      "repo": "redis/mcp-redis",
+      "homepage": "https://github.com/redis/mcp-redis",
+      "transport": {
+        "type": "stdio",
+        "command": "uvx",
+        "args": [
+          "redis-mcp-server"
+        ],
+        "env_required": [
+          {
+            "name": "REDIS_URL",
+            "label": "Redis URL",
+            "description": "A Redis URL, for example redis://localhost:6379 or your cloud endpoint.",
+            "help_url": "https://github.com/redis/mcp-redis"
+          }
+        ]
+      },
+      "tags": [
+        "database",
+        "cache"
+      ]
+    },
+    {
+      "id": "airtable",
+      "name": "Airtable",
+      "author": "Airtable",
+      "description": "Read and update Airtable bases through Airtable's official MCP server.",
+      "category": "Data",
+      "icon_owner": "airtable",
+      "homepage": "https://www.airtable.com/guides/ai/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.airtable.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Personal access token",
+            "description": "An Airtable personal access token with access to the bases you want to use.",
+            "help_url": "https://airtable.com/create/tokens"
+          }
+        ]
+      },
+      "tags": [
+        "spreadsheet",
+        "database"
+      ]
+    },
+    {
+      "id": "grafana",
+      "name": "Grafana",
+      "author": "Grafana",
+      "description": "Search Grafana dashboards, query data sources, and inspect alerts through Grafana Cloud.",
+      "category": "Observability",
+      "repo": "grafana/mcp-grafana",
+      "homepage": "https://grafana.com/docs/grafana/latest/developer-resources/mcp/",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.grafana.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Service account token",
+            "description": "A Grafana Cloud service account token.",
+            "help_url": "https://grafana.com/auth/sign-in/"
+          }
+        ]
+      },
+      "tags": [
+        "dashboards",
+        "metrics"
+      ]
+    },
+    {
+      "id": "pagerduty",
+      "name": "PagerDuty",
+      "author": "PagerDuty",
+      "description": "Incidents, on-call, services, and schedules through PagerDuty's official hosted server.",
+      "category": "Observability",
+      "icon_owner": "PagerDuty",
+      "homepage": "https://docs.pagerduty.com/ai-automation/advance/pagerduty-mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.pagerduty.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API token",
+            "description": "A PagerDuty user or app API token.",
+            "help_url": "https://support.pagerduty.com/main/docs/api-access-keys"
+          }
+        ]
+      },
+      "tags": [
+        "incidents",
+        "on-call"
+      ]
+    },
+    {
+      "id": "new-relic",
+      "name": "New Relic",
+      "author": "New Relic",
+      "description": "Query New Relic metrics, logs, traces, and entities from the official MCP server.",
+      "category": "Observability",
+      "icon_owner": "newrelic",
+      "homepage": "https://docs.newrelic.com/",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.newrelic.com/mcp",
+        "headers_required": [
+          {
+            "name": "api-key",
+            "label": "API key",
+            "description": "A New Relic user API key (the header is named api-key).",
+            "help_url": "https://one.newrelic.com/api-keys"
+          }
+        ]
+      },
+      "tags": [
+        "metrics",
+        "logs",
+        "apm"
+      ]
+    },
+    {
+      "id": "posthog",
+      "name": "PostHog",
+      "author": "PostHog",
+      "description": "Query analytics, manage feature flags and experiments, and investigate errors in PostHog.",
+      "category": "Observability",
+      "repo": "PostHog/posthog",
+      "homepage": "https://posthog.com/docs/model-context-protocol",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.posthog.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Personal API key",
+            "description": "A PostHog personal API key.",
+            "help_url": "https://app.posthog.com/settings/user-api-keys"
+          }
+        ]
+      },
+      "tags": [
+        "analytics",
+        "feature flags"
+      ]
+    },
+    {
+      "id": "amplitude",
+      "name": "Amplitude",
+      "author": "Amplitude",
+      "description": "Search, access, and get insights from your Amplitude analytics data.",
+      "category": "Observability",
+      "icon_owner": "amplitude",
+      "homepage": "https://amplitude.com/",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.amplitude.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API key",
+            "description": "An Amplitude API key or secret, sent as a Bearer token.",
+            "help_url": "https://amplitude.com/docs/apis/authentication"
+          }
+        ]
+      },
+      "tags": [
+        "analytics"
+      ]
+    },
+    {
+      "id": "atlassian",
+      "name": "Atlassian",
+      "author": "Atlassian",
+      "description": "Search and manage Jira, Confluence, and Loom through the official Atlassian Rovo MCP server.",
+      "category": "Productivity",
+      "repo": "atlassian/atlassian-mcp-server",
+      "homepage": "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.atlassian.com/v2/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API token",
+            "description": "An Atlassian API token, or an OAuth access token.",
+            "help_url": "https://id.atlassian.com/manage-profile/security/api-tokens"
+          }
+        ]
+      },
+      "tags": [
+        "jira",
+        "confluence"
+      ]
+    },
+    {
+      "id": "monday",
+      "name": "monday.com",
+      "author": "monday.com",
+      "description": "Read and update monday.com boards, items, and workspaces.",
+      "category": "Productivity",
+      "repo": "mondaycom/mcp",
+      "homepage": "https://github.com/mondaycom/mcp",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.monday.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API token",
+            "description": "A monday.com API token.",
+            "help_url": "https://monday.com/"
+          }
+        ]
+      },
+      "tags": [
+        "boards",
+        "projects"
+      ]
+    },
+    {
+      "id": "todoist",
+      "name": "Todoist",
+      "author": "Doist",
+      "description": "Manage Todoist tasks and projects through the official hosted server.",
+      "category": "Productivity",
+      "repo": "Doist/todoist-mcp",
+      "icon_owner": "Doist",
+      "homepage": "https://www.todoist.com/help/todoist/todoist-and-ai/connect-todoist-to-an-ai-assistant-xMSzFfHng",
+      "transport": {
+        "type": "http",
+        "url": "https://ai.todoist.net/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API token",
+            "description": "A Todoist API token.",
+            "help_url": "https://app.todoist.com/app/settings/integrations/developer"
+          }
+        ]
+      },
+      "tags": [
+        "tasks",
+        "todo"
+      ]
+    },
+    {
+      "id": "zapier",
+      "name": "Zapier",
+      "author": "Zapier",
+      "description": "Run actions and automations across thousands of apps through the official Zapier MCP server.",
+      "category": "Productivity",
+      "repo": "zapier/zapier-mcp",
+      "homepage": "https://docs.zapier.com/mcp/home",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.zapier.com/api/v1/connect",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "MCP token",
+            "description": "A Zapier MCP server token from the Zapier MCP dashboard.",
+            "help_url": "https://docs.zapier.com/mcp/home"
+          }
+        ]
+      },
+      "tags": [
+        "automation",
+        "integrations"
+      ]
+    },
+    {
+      "id": "hubspot",
+      "name": "HubSpot",
+      "author": "HubSpot",
+      "description": "Search and update HubSpot CRM records through the official HubSpot MCP server.",
+      "category": "Productivity",
+      "icon_owner": "HubSpot",
+      "homepage": "https://www.npmjs.com/package/@hubspot/mcp-server",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@hubspot/mcp-server"
+        ],
+        "env_required": [
+          {
+            "name": "PRIVATE_APP_ACCESS_TOKEN",
+            "label": "Private app token",
+            "description": "A HubSpot private app access token.",
+            "help_url": "https://developers.hubspot.com/docs/apps/legacy-apps/private-apps/overview"
+          }
+        ]
+      },
+      "tags": [
+        "crm",
+        "marketing"
+      ]
+    },
+    {
+      "id": "gitlab",
+      "name": "GitLab",
+      "author": "GitLab",
+      "description": "Work with GitLab projects, issues, and merge requests through GitLab's official MCP server.",
+      "category": "Developer tools",
+      "icon_owner": "gitlab",
+      "homepage": "https://docs.gitlab.com/user/gitlab_duo/model_context_protocol/",
+      "transport": {
+        "type": "http",
+        "url": "https://gitlab.com/api/v4/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "Personal access token",
+            "description": "A GitLab personal access token with the scopes you want Keel to use.",
+            "help_url": "https://gitlab.com/-/user_settings/personal_access_tokens"
+          }
+        ]
+      },
+      "tags": [
+        "git",
+        "merge requests"
+      ]
+    },
+    {
+      "id": "shopify",
+      "name": "Shopify Dev",
+      "author": "Shopify",
+      "description": "Shopify.dev docs, APIs, and Liquid references for building on Shopify.",
+      "category": "Docs & knowledge",
+      "homepage": "https://www.npmjs.com/package/@shopify/dev-mcp",
+      "transport": {
+        "type": "stdio",
+        "command": "npx",
+        "args": [
+          "-y",
+          "@shopify/dev-mcp@latest"
+        ]
+      },
+      "tags": [
+        "shopify",
+        "docs",
+        "commerce"
+      ],
+      "icon_owner": "Shopify"
+    },
+    {
+      "id": "resend",
+      "name": "Resend",
+      "author": "Resend",
+      "description": "Send and receive email, and manage contacts, templates, domains, and webhooks.",
+      "category": "Developer tools",
+      "repo": "resend/resend-mcp",
+      "homepage": "https://resend.com/docs/mcp-server",
+      "transport": {
+        "type": "http",
+        "url": "https://mcp.resend.com/mcp",
+        "headers_required": [
+          {
+            "name": "Authorization",
+            "prefix": "Bearer ",
+            "label": "API key",
+            "description": "A Resend API key (re_\u2026).",
+            "help_url": "https://resend.com/api-keys"
+          }
+        ]
+      },
+      "tags": [
+        "email"
+      ]
+    },
+    {
+      "id": "time",
+      "name": "Time",
+      "author": "Model Context Protocol",
+      "description": "Look up the current time and convert between IANA time zones. Needs uv installed.",
+      "category": "Reference servers",
+      "repo": "modelcontextprotocol/servers",
+      "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
+      "transport": {
+        "type": "stdio",
+        "command": "uvx",
+        "args": [
+          "mcp-server-time"
+        ]
+      },
+      "tags": [
+        "time",
+        "reference"
+      ]
+    }
+  ]
+}

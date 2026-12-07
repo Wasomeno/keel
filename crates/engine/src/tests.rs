@@ -5433,3 +5433,77 @@ async fn shutdown_stops_live_runs_evicts_harnesses_and_leaves_chats_idle() {
     });
     assert_eq!(reopened.chat_status(&chat_id).as_deref(), Some("idle"));
 }
+
+#[test]
+fn mcp_server_params_parse_both_transports_and_reject_bad_shapes() {
+    let stdio = super::mcp_server_from_params(&json!({
+        "name": " GitHub ",
+        "transport": {
+            "type": "stdio",
+            "command": "npx",
+            "args": ["-y", "server"],
+            "env": { "TOKEN": "" }
+        },
+        "tools": ["list_issues"]
+    }))
+    .expect("stdio");
+    assert_eq!(stdio.name, "GitHub");
+    assert!(stdio.id.is_empty());
+    assert!(stdio.enabled);
+    assert_eq!(
+        stdio.tools.as_deref(),
+        Some(&["list_issues".to_string()][..])
+    );
+    assert!(matches!(
+        stdio.transport,
+        keel_harness::McpTransport::Stdio { ref args, .. } if args.len() == 2
+    ));
+
+    let http = super::mcp_server_from_params(&json!({
+        "id": "remote",
+        "name": "Remote",
+        "enabled": false,
+        "startup_timeout_ms": 5000,
+        "transport": { "type": "http", "url": "https://a.test/mcp" }
+    }))
+    .expect("http");
+    assert_eq!(http.id, "remote");
+    assert!(!http.enabled);
+    assert_eq!(http.startup_timeout_ms, Some(5000));
+
+    assert!(
+        super::mcp_server_from_params(&json!({ "transport": { "type": "stdio", "command": "x" } }))
+            .is_err()
+    );
+    let err = super::mcp_server_from_params(&json!({
+        "name": "x",
+        "transport": { "type": "smoke-signal", "secret": "sekrit" }
+    }))
+    .unwrap_err();
+    assert!(!err.contains("sekrit"), "{err}");
+}
+
+#[test]
+fn mcp_rpcs_need_keels_harness() {
+    let tmp = Tmp::new("mcp");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, 1 << 20);
+    for reply in [
+        engine.rpc_mcp_servers("a"),
+        engine.rpc_set_mcp_server(
+            "b",
+            &json!({ "name": "x", "transport": { "type": "stdio", "command": "x" } }),
+        ),
+        engine.rpc_probe_mcp_server(
+            "c",
+            &json!({ "name": "x", "transport": { "type": "stdio", "command": "x" } }),
+        ),
+        engine.rpc_remove_mcp_server("d", &json!({ "id": "x" })),
+        engine.rpc_set_mcp_server_enabled("e", &json!({ "id": "x", "enabled": true })),
+    ] {
+        assert!(reply.contains("Keel's harness is not available"), "{reply}");
+    }
+    let reply = engine.rpc_set_mcp_server_enabled("f", &json!({ "id": "x" }));
+    assert!(reply.contains("enabled must be"), "{reply}");
+}
