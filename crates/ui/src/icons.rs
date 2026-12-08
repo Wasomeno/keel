@@ -280,6 +280,24 @@ pub const HERO_IMAGE: &str = "hero.jpg";
 /// Its bytes, embedded.
 pub const HERO_BYTES: &[u8] = include_bytes!("../assets/hero.jpg");
 
+/// Bundled MCP product marks (`crates/ui/assets/mcp-logos`), when a GitHub
+/// org avatar is a wordmark, photo, or the wrong product.
+pub fn mcp_logo_path(icon: &str) -> Option<&'static str> {
+    match icon {
+        "playwright" => Some("mcp-logos/playwright.png"),
+        "tavily" => Some("mcp-logos/tavily.png"),
+        _ => None,
+    }
+}
+
+fn mcp_logo_bytes(path: &str) -> Option<&'static [u8]> {
+    match path {
+        "mcp-logos/playwright.png" => Some(include_bytes!("../assets/mcp-logos/playwright.png")),
+        "mcp-logos/tavily.png" => Some(include_bytes!("../assets/mcp-logos/tavily.png")),
+        _ => None,
+    }
+}
+
 /// Asset source for the window: the embedded icons and images.
 pub struct Assets;
 
@@ -287,6 +305,9 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         if path == HERO_IMAGE {
             return Ok(Some(Cow::Borrowed(HERO_BYTES)));
+        }
+        if let Some(bytes) = mcp_logo_bytes(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         Ok(Icon::bytes(path).map(Cow::Borrowed))
     }
@@ -315,5 +336,22 @@ mod tests {
             assert!(bytes.starts_with(b"<svg"), "{icon:?} is not an svg");
         }
         assert!(Assets.load("icons/nope.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn bundled_mcp_logos_are_png() {
+        for name in ["playwright", "tavily"] {
+            let path = mcp_logo_path(name).expect(name);
+            let bytes = Assets
+                .load(path)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} missing"));
+            assert!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "{name} is not a png"
+            );
+        }
+        assert!(mcp_logo_path("not-a-logo").is_none());
+        assert!(Assets.load("mcp-logos/nope.png").unwrap().is_none());
     }
 }
