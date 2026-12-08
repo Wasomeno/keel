@@ -1,5 +1,6 @@
 //! The Keel window: state and behavior here, rendering split by region.
 
+mod automations;
 mod bots;
 mod browser_panel;
 mod chat_timeline;
@@ -13,6 +14,7 @@ mod files_panel;
 mod gitlab;
 mod keyboard;
 mod main_pane;
+mod mention_inline;
 mod model_picker;
 mod projects;
 mod prompt_suggestion;
@@ -430,8 +432,8 @@ pub struct KeelWindow {
     loader_bot: Option<(crate::transcript::BotChatTheme, Option<StepLine>)>,
     bot_loader_presence: crate::motion::Presence,
     bot_loader_reply: Option<String>,
-    /// Tagged `@Bot` awaiting its first assistant message per chat (before `note_assistant` lands).
-    pending_target_bot: HashMap<String, String>,
+    /// Tagged `@Bot` id(s) awaiting their first assistant message per chat (before `note_assistant` lands).
+    pending_target_bots: HashMap<String, Vec<String>>,
     submitted_sends: HashMap<String, Option<String>>,
     queued_sends: keel_proto::rpc::QueuedSends,
     /// The queued-message card's retained content and eased presence.
@@ -462,6 +464,7 @@ pub struct KeelWindow {
     /// Named groups of folders (`{data_dir}/projects.json`).
     projects: projects::Projects,
     bots: bots::BotsUi,
+    automations: automations::AutomationsUi,
     /// New-chat hero: shown last frame, when it last went away (for the
     /// composer's drop to the bottom), and a counter naming its animations.
     was_hero: bool,
@@ -1687,7 +1690,7 @@ impl KeelWindow {
                 std::time::Duration::from_millis(140),
             ),
             bot_loader_reply: None,
-            pending_target_bot: HashMap::new(),
+            pending_target_bots: HashMap::new(),
             submitted_sends: HashMap::new(),
             queued_sends: Default::default(),
             queue_card: main_pane::QueueCard::new(),
@@ -1698,6 +1701,7 @@ impl KeelWindow {
             geo_trace: Default::default(),
             projects,
             bots,
+            automations: Default::default(),
             sidebar_from: 0.,
             right_panel_anim: None,
             right_panel_from: 0.,
@@ -2933,15 +2937,23 @@ impl KeelWindow {
             crate::platform_notify::bounce_dock();
         }
         if settings.banner {
-            let title = self
-                .state
-                .chats
-                .get(&chat_id)
-                .map(|chat| chat.title.clone())
+            let chat = self.state.chats.get(&chat_id);
+            let title = chat
+                .map(|c| c.title.clone())
                 .filter(|t| !t.is_empty());
+            let is_auto = chat.is_some_and(|c| c.automation_source.is_some());
+            let body = if is_auto {
+                match event {
+                    NotifyEvent::Finished => "Ready in Review Queue",
+                    NotifyEvent::NeedsInput => "Automation needs your approval",
+                    NotifyEvent::Error => "Automation stopped with an error",
+                }
+            } else {
+                event.message()
+            };
             crate::platform_notify::show_banner(
                 title.as_deref().unwrap_or("Chat"),
-                event.message(),
+                body,
                 Some(&chat_id),
             );
         }
@@ -2968,6 +2980,15 @@ impl KeelWindow {
                 self.state.open_or_focus_tab(&parent);
                 self.sync_active_chat(window, cx);
                 self.open_sidechat(id, window, cx);
+            } else if self.state.chats.get(&id).is_some_and(|c| {
+                c.status != ChatStatus::AwaitingInput
+                    && c.automation_source.as_ref().is_some_and(|a| {
+                        a.review_state != keel_proto::automations::AutomationReviewState::Promoted
+                    })
+            }) {
+                self.open_automations_page(cx);
+                self.automations.tab = automations::AutomationsTab::ReviewQueue;
+                self.automations.selected_run_chat_id = Some(id);
             } else {
                 self.state.open_or_focus_tab(&id);
             }
@@ -3028,7 +3049,7 @@ impl KeelWindow {
         {
             self.last_sent_prompt = Some((chat.clone(), text.to_string()));
             if let Some(target) = self.submitted_sends.remove(id) {
-                self.start_prompt_loader(&chat, target);
+                self.start_prompt_loader(&chat, target, text);
             }
         }
         let images = ImageRef::parse_list(view);
@@ -3045,10 +3066,34 @@ impl KeelWindow {
         {
             self.bot_messages_gen += 1;
         }
+        let is_new_message = !self.messages.contains_key(id);
         if role == "assistant"
-            && let Some(chat) = self.current_chat.as_deref()
+            && let Some(chat) = self.current_chat.clone()
         {
-            self.pending_target_bot.remove(chat);
+            if let Some(bid) = bot_id.as_deref() {
+                if let Some(list) = self.pending_target_bots.get_mut(&chat) {
+                    list.retain(|pending| pending != bid);
+                    if list.is_empty() {
+                        self.pending_target_bots.remove(&chat);
+                    }
+                }
+            } else if is_new_message {
+                self.pending_target_bots.remove(&chat);
+            } else if self.active_bot().is_none()
+                && !self.pending_target_bots.contains_key(&chat)
+                && !self.awaiting_first_output
+            {
+                let created = self.bots.store.bots.iter().filter(|b| !b.builtin);
+                let mut ids: Vec<String> = Vec::new();
+                for (_, bot) in keel_proto::bots::mentioned_bots(text, created) {
+                    if !ids.iter().any(|existing| existing == &bot.id) {
+                        ids.push(bot.id.clone());
+                    }
+                }
+                if !ids.is_empty() {
+                    self.pending_target_bots.insert(chat, ids);
+                }
+            }
         }
         let entry = self.message_entry(id, role);
         if bot_id.is_some() {
@@ -3218,9 +3263,50 @@ impl KeelWindow {
                     self.turn_gen += 1;
                     self.invalidate_git_stats();
                     self.refresh_git_stats(cx);
-                    if let Some(chat) = self.current_chat.as_ref() {
-                        self.pending_target_bot.remove(chat);
-                        if let Some(item) = self.state.chats.get_mut(chat) {
+                    if let Some(chat) = self.current_chat.clone() {
+                        let handoff_bots = if matches!(status, TurnStatus::Completed {})
+                            && self.active_bot().is_none()
+                        {
+                            self.msg_order
+                                .iter()
+                                .rev()
+                                .find_map(|id| {
+                                    let entry = self.messages.get(id)?;
+                                    if entry.role == "user" {
+                                        return Some(Vec::new());
+                                    }
+                                    if entry.role != "assistant" {
+                                        return None;
+                                    }
+                                    let from_bot = entry.bot_id.as_deref();
+                                    let created = self
+                                        .bots
+                                        .store
+                                        .bots
+                                        .iter()
+                                        .filter(|b| !b.builtin)
+                                        .filter(|b| Some(b.id.as_str()) != from_bot);
+                                    let mut ids: Vec<String> = Vec::new();
+                                    for (_, bot) in keel_proto::bots::mentioned_bots(
+                                        &entry.blocks.full_text,
+                                        created,
+                                    ) {
+                                        if !ids.iter().any(|existing| existing == &bot.id) {
+                                            ids.push(bot.id.clone());
+                                        }
+                                    }
+                                    (!ids.is_empty()).then_some(ids)
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if handoff_bots.is_empty() {
+                            self.pending_target_bots.remove(&chat);
+                        } else {
+                            self.pending_target_bots.insert(chat.clone(), handoff_bots);
+                        }
+                        if let Some(item) = self.state.chats.get_mut(&chat) {
                             item.status = match status {
                                 TurnStatus::Completed {} | TurnStatus::Interrupted {} => {
                                     ChatStatus::Idle
@@ -4150,6 +4236,19 @@ impl KeelWindow {
                 },
             },
         };
+        // The `@` of a bot pill already in the text is that mention, not a
+        // new one: the caret resting against a pill must not reopen the menu.
+        if mention_inline::inside_token(
+            self.composer
+                .read(cx)
+                .tokens()
+                .iter()
+                .map(|span| span.range()),
+            at,
+        ) {
+            self.mention = None;
+            return;
+        }
         let query = query.to_string();
         let active = match &self.mention {
             Some(m) if m.at == at && m.query == query && m.slash == slash => m.active,
@@ -4343,13 +4442,15 @@ impl KeelWindow {
                 self.pending_refs.insert(0, MentionItem::Command(command));
                 String::new()
             }
-            // One bot per send: a second pick takes the first one's place.
+            // A created bot goes into the text at the caret, as an inline pill
+            // that is the `@Name` mention itself. Where it was picked is where
+            // it is sent and shown; several can be picked, and routing reads
+            // them from the text like a typed `@Name`.
             MentionItem::Bot(bot) => {
-                self.pending_refs
-                    .retain(|r| !matches!(r, MentionItem::Bot(_)));
-                self.refs_leaving.retain(|key, _| !key.starts_with("bot:"));
-                self.pending_refs.insert(0, MentionItem::Bot(bot));
-                String::new()
+                self.insert_bot_mention(m.at, &bot, window, cx);
+                self.update_mention(cx);
+                cx.notify();
+                return true;
             }
             item => {
                 // Picking one that is folding away brings it back instead.
@@ -4999,7 +5100,7 @@ impl KeelWindow {
             self.transcript.on_own_send();
         } else if self.active_status() != Some(ChatStatus::Running) {
             self.last_sent_prompt = Some((chat_id.to_string(), text.clone()));
-            self.start_prompt_loader(chat_id, None);
+            self.start_prompt_loader(chat_id, None, "");
         }
         let cmd = keel_proto::UserCommand::Send {
             command_id: new_command_id(),
@@ -5029,11 +5130,22 @@ impl KeelWindow {
         .detach();
     }
 
-    fn start_prompt_loader(&mut self, chat_id: &str, target_bot: Option<String>) {
+    fn start_prompt_loader(&mut self, chat_id: &str, target_bot: Option<String>, text: &str) {
+        let mut pending: Vec<String> = Vec::new();
         if let Some(bot_id) = target_bot.filter(|id| !id.is_empty()) {
-            self.pending_target_bot.insert(chat_id.to_string(), bot_id);
+            pending.push(bot_id);
+        } else if self.active_bot().is_none() {
+            let created = self.bots.store.bots.iter().filter(|b| !b.builtin);
+            for (_, bot) in keel_proto::bots::mentioned_bots(text, created) {
+                if !pending.iter().any(|id| id == &bot.id) {
+                    pending.push(bot.id.clone());
+                }
+            }
+        }
+        if !pending.is_empty() {
+            self.pending_target_bots.insert(chat_id.to_string(), pending);
         } else {
-            self.pending_target_bot.remove(chat_id);
+            self.pending_target_bots.remove(chat_id);
         }
         self.awaiting_first_output = true;
         self.loader_verbs = &["Thinking"];
@@ -5619,6 +5731,9 @@ impl KeelWindow {
         self.bots.selected_bot = None;
         self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;
+        self.automations.open = false;
+        self.automations.draft = None;
+        self.automations.memory_draft = None;
     }
 
     pub(super) fn begin_settings_exit(&mut self) {
@@ -7189,31 +7304,31 @@ struct TurnChipKey {
 }
 
 /// The message as sent: a picked command first (the CLIs only expand one
-/// that leads the message), then what was typed. A picked bot becomes an
-/// inline `@Name` mention, not a detached line; it is left alone when the
-/// text already names that bot. Other references follow, one per line:
-/// `@path` for files and folders, a markdown link for an issue (so the agent
-/// gets its number, title and address).
+/// that leads the message), then what was typed. Picked bots become inline
+/// `@Name` mentions, not detached lines; each is left alone when the text
+/// already names that bot. Other references follow, one per line: `@path` for
+/// files and folders, a markdown link for an issue (so the agent gets its
+/// number, title and address).
 fn with_refs(typed: &str, refs: &[MentionItem]) -> String {
     let command = refs.iter().find_map(|item| match item {
         MentionItem::Command(c) => Some(c.insert.as_str()),
         _ => None,
     });
-    let picked_bot = refs.iter().find_map(|item| match item {
-        MentionItem::Bot(bot) => Some(bot),
-        _ => None,
-    });
-    let typed = match picked_bot {
-        Some(bot) if keel_proto::bots::mentioned_bot(typed, std::iter::once(bot)).is_none() => {
+    let mut typed = typed.to_string();
+    for item in refs {
+        let MentionItem::Bot(bot) = item else {
+            continue;
+        };
+        if keel_proto::bots::mentioned_bot(&typed, std::iter::once(bot)).is_none() {
             let mention = format!("@{}", bot.name.trim());
             if typed.is_empty() {
-                mention
+                typed = mention;
             } else {
-                format!("{typed} {mention}")
+                typed.push(' ');
+                typed.push_str(&mention);
             }
         }
-        _ => typed.to_string(),
-    };
+    }
     let lead = match (command, typed.is_empty()) {
         (Some(command), true) => command.to_string(),
         (Some(command), false) => format!("{command} {typed}"),
@@ -7252,7 +7367,7 @@ const MENTION_COMMAND_ROWS: usize = 10;
 enum MentionItem {
     Issue(gitlab::Issue),
     Path(String),
-    /// A created bot addressed by `@Name`. At most one per send.
+    /// A created bot addressed by `@Name`. Multiple bots dispatch in parallel.
     Bot(keel_proto::bots::Bot),
     /// A card like the rest, but it leads the message when sent.
     Command(SlashCommand),
@@ -7271,25 +7386,34 @@ impl MentionItem {
     }
 }
 
-/// The one bot a send is addressed to, from the picked cards.
-fn bot_target(refs: &[MentionItem]) -> Option<String> {
-    refs.iter().find_map(|item| match item {
-        MentionItem::Bot(bot) => Some(bot.id.clone()),
-        _ => None,
-    })
-}
-
-/// A picked bot wins; otherwise a bot named directly in the text addresses
-/// the turn, even when the user never opened the `@` menu.
+/// Direct single-bot target for a send.
+///
+/// When exactly one unique bot is addressed (via picked cards or inline `@Name`),
+/// returns that bot's id so it answers directly. When two or more unique bots are
+/// addressed, returns `None` so the main agent coordinates them in parallel.
 fn send_target(
     text: &str,
     refs: &[MentionItem],
     bots: &keel_proto::bots::BotsStore,
 ) -> Option<String> {
-    bot_target(refs).or_else(|| {
-        let created = bots.bots.iter().filter(|bot| !bot.builtin);
-        keel_proto::bots::mentioned_bot(text, created).map(|bot| bot.id.clone())
-    })
+    let mut ids: Vec<String> = Vec::new();
+    for item in refs {
+        if let MentionItem::Bot(bot) = item
+            && !ids.iter().any(|id| id == &bot.id)
+        {
+            ids.push(bot.id.clone());
+        }
+    }
+    let created = bots.bots.iter().filter(|bot| !bot.builtin);
+    for (_, bot) in keel_proto::bots::mentioned_bots(text, created) {
+        if !ids.iter().any(|id| id == &bot.id) {
+            ids.push(bot.id.clone());
+        }
+    }
+    match ids.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
 }
 
 /// The run of consecutive messages around `pos` that `same` accepts:
@@ -8768,15 +8892,40 @@ mod refs_tests {
         assert_eq!(with_refs("look here", &refs), "look here @Scout");
         assert_eq!(with_refs("", &refs), "@Scout");
         assert_eq!(with_refs("@scout look here", &refs), "@scout look here");
-        assert_eq!(bot_target(&refs).as_deref(), Some("scout"));
         assert_eq!(refs[0].key(), "bot:scout");
-        assert_eq!(bot_target(&[]), None);
+
+        let rivet = keel_proto::bots::Bot {
+            id: "rivet".into(),
+            builtin: false,
+            name: "Rivet".into(),
+            tagline: "Builds things".into(),
+            system_prompt: String::new(),
+            anti_jobs: Vec::new(),
+            chat_id: None,
+            appearance: keel_proto::bots::BotAppearance::naked_default(),
+            avatar: None,
+            created_at: 0,
+        };
+        let multi = [MentionItem::Bot(bot.clone()), MentionItem::Bot(rivet.clone())];
+        assert_eq!(with_refs("audit this", &multi), "audit this @Scout @Rivet");
+        assert_eq!(with_refs("@Scout audit", &multi), "@Scout audit @Rivet");
 
         let mut store = keel_proto::bots::BotsStore::default();
         store.bots.push(bot);
+        store.bots.push(rivet);
+        assert_eq!(
+            send_target("look here", &refs, &store).as_deref(),
+            Some("scout")
+        );
         assert_eq!(
             send_target("ask @Scout to look", &[], &store).as_deref(),
             Some("scout")
+        );
+        // Two or more bots route to the main agent as parallel coordinator.
+        assert_eq!(send_target("audit this", &multi, &store), None);
+        assert_eq!(
+            send_target("@Scout @Rivet audit this", &[], &store),
+            None
         );
         assert_eq!(
             send_target("`@Scout` is code", &[], &store).as_deref(),
@@ -9713,8 +9862,10 @@ fn one_line(text: &str) -> String {
 
 fn subagent_running(name: &str) -> String {
     let name = name.trim();
-    if name.is_empty() || name == "subagent" {
-        "Running subagent".to_string()
+    if let Some(bot_id) = keel_proto::bots::bot_id_from_subagent(name) {
+        format!("Running {bot_id}")
+    } else if name.is_empty() || name == "subagent" {
+        "Running bot".to_string()
     } else if name.ends_with("agent") {
         format!("Running {name}")
     } else {

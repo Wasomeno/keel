@@ -402,6 +402,10 @@ impl KeelWindow {
             || self.select_mode
             || !self.selected_chats.is_empty()
             || self.project_modal_open
+            || self.automations.draft.is_some()
+            || self.automations.memory_draft.is_some()
+            || self.automations.row_menu.is_some()
+            || self.automations.run_menu
             || self.bots.customize_open
             || self.bots.info_bot.is_some()
             || self.bots.confirming_delete.is_some()
@@ -424,8 +428,21 @@ impl KeelWindow {
         }
         self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;
+        self.automations.row_menu = None;
+        self.automations.run_menu = false;
         if self.project_modal_open {
             self.dismiss_project_modal(cx);
+        }
+        if self
+            .automations
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.open_select.is_some())
+        {
+            self.close_automation_select(cx);
+        } else if self.automations.draft.is_some() || self.automations.memory_draft.is_some() {
+            self.automations.draft = None;
+            self.automations.memory_draft = None;
         }
         if self.confirming_delete_projects.is_some() {
             self.dismiss_delete_projects_confirm(cx);

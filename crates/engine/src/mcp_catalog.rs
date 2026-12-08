@@ -94,6 +94,10 @@ pub struct McpCatalogEntry {
     /// GitHub owner whose avatar is the icon, when `repo` isn't the source.
     #[serde(default)]
     pub icon_owner: String,
+    /// Bundled logo slug (`mcp-logos/{icon}.png`), when the GitHub avatar
+    /// is a wordmark, a photo, or the wrong product.
+    #[serde(default)]
+    pub icon: String,
     #[serde(default)]
     pub homepage: String,
     #[serde(default)]
@@ -104,6 +108,12 @@ pub struct McpCatalogEntry {
 }
 
 impl McpCatalogEntry {
+    /// Bundled logo slug, when set and well formed.
+    pub fn icon_asset(&self) -> Option<&str> {
+        let name = self.icon.trim();
+        valid_icon(name).then_some(name)
+    }
+
     /// The GitHub owner whose avatar stands for this server.
     pub fn icon_owner(&self) -> Option<&str> {
         let owner = if self.icon_owner.trim().is_empty() {
@@ -182,6 +192,14 @@ impl McpCatalogEntry {
         }
         None
     }
+}
+
+fn valid_icon(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 fn valid_owner(owner: &str) -> bool {
@@ -398,7 +416,13 @@ pub fn browse_mcp(
         .valid()
         .into_iter()
         .map(|entry| {
-            let owner = entry.icon_owner().map(str::to_string);
+            // A bundled mark wins: don't prefetch a GitHub avatar that
+            // would fight it (wordmark, photo, or the wrong product).
+            let owner = if entry.icon_asset().is_some() {
+                None
+            } else {
+                entry.icon_owner().map(str::to_string)
+            };
             let avatar_path = owner
                 .as_deref()
                 .map(|o| skill_catalog::avatar_file_path(data_dir, o))
@@ -625,5 +649,26 @@ mod tests {
         assert_eq!(e.icon_owner(), Some("CognitionAI"));
         e.icon_owner = "../etc".into();
         assert_eq!(e.icon_owner(), None);
+    }
+
+    #[test]
+    fn icon_asset_is_a_safe_slug() {
+        let entry = |icon: &str| {
+            serde_json::from_value::<McpCatalogEntry>(serde_json::json!({
+                "id": "playwright",
+                "name": "Playwright",
+                "description": "Browser",
+                "repo": "microsoft/playwright-mcp",
+                "icon": icon,
+                "transport": { "type": "stdio", "command": "npx" }
+            }))
+            .unwrap()
+        };
+        assert_eq!(entry("playwright").icon_asset(), Some("playwright"));
+        assert_eq!(entry("playwright").icon_owner(), Some("microsoft"));
+        assert_eq!(entry("../etc").icon_asset(), None);
+        assert_eq!(entry("HasCaps").icon_asset(), None);
+        assert_eq!(entry(&"a".repeat(33)).icon_asset(), None);
+        assert_eq!(entry("").icon_asset(), None);
     }
 }

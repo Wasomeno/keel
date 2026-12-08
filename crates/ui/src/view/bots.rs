@@ -591,22 +591,38 @@ impl KeelWindow {
             matches!(entry.role.as_str(), "user" | "assistant").then_some(entry)
         });
         match last_turn_entry {
-            Some(entry) if entry.role == "assistant" => entry
-                .bot_id
+            Some(entry) if entry.role == "assistant" => self
+                .current_chat
                 .as_deref()
-                .or_else(|| {
-                    self.current_chat
-                        .as_deref()
-                        .and_then(|chat_id| self.pending_target_bot.get(chat_id))
-                        .map(String::as_str)
-                })
+                .and_then(|chat_id| self.pending_target_bots.get(chat_id))
+                .and_then(|list| list.first())
+                .map(String::as_str)
+                .or(entry.bot_id.as_deref())
                 .and_then(|id| self.bots.store.by_id(id)),
             _ => self
                 .current_chat
                 .as_deref()
-                .and_then(|chat_id| self.pending_target_bot.get(chat_id))
+                .and_then(|chat_id| self.pending_target_bots.get(chat_id))
+                .and_then(|list| list.first())
                 .and_then(|bot_id| self.bots.store.by_id(bot_id)),
         }
+    }
+
+    /// All shared-chat bots still waiting to emit their first reply on this turn
+    /// (for parallel `@Scout @Folio` multi-bot typing loaders).
+    pub(super) fn waiting_run_bots(&self) -> Vec<Bot> {
+        if self.active_bot().is_some() || self.active_status() != Some(ChatStatus::Running) {
+            return Vec::new();
+        }
+        self.current_chat
+            .as_deref()
+            .and_then(|chat_id| self.pending_target_bots.get(chat_id))
+            .map(|list| {
+                list.iter()
+                    .filter_map(|id| self.bots.store.by_id(id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Look up a bot's live display status from its 1:1 DM chat in `self.state`.

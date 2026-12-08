@@ -4267,6 +4267,7 @@ version = "0.3.0-beta.10"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "chrono",
  "futures",
  "keel-doc",
  "keel-harness",
@@ -4283,6 +4284,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
  "ureq 2.12.1",

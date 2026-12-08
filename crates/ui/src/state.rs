@@ -45,6 +45,7 @@ impl SpaceItem {
 pub struct ChatItem {
     pub id: String,
     pub sidechat_source: Option<keel_proto::rpc::SidechatSource>,
+    pub automation_source: Option<keel_proto::automations::AutomationRunSource>,
     pub space_id: String,
     pub title: String,
     pub status: ChatStatus,
@@ -84,6 +85,7 @@ impl ChatItem {
         Self {
             id: id.to_string(),
             sidechat_source: None,
+            automation_source: None,
             space_id: space_id.to_string(),
             title: title.to_string(),
             status,
@@ -342,7 +344,14 @@ impl AppState {
         let mut attention_list: Vec<AttentionChat> = self
             .chats
             .values()
-            .filter(|chat| !chat.tombstoned && !chat.archived && chat.sidechat_source.is_none())
+            .filter(|chat| {
+                !chat.tombstoned
+                    && !chat.archived
+                    && chat.sidechat_source.is_none()
+                    && chat.automation_source.as_ref().is_none_or(|a| {
+                        a.review_state == keel_proto::automations::AutomationReviewState::Promoted
+                    })
+            })
             .filter(|chat| match &self.space_filter {
                 Some(space_id) => &chat.space_id == space_id,
                 None => true,
@@ -365,6 +374,55 @@ impl AppState {
                 (chat, disp)
             })
             .collect()
+    }
+
+    /// Automation runs for the Review Queue, sorted by urgency then recency.
+    pub fn automation_runs(&self, include_archived: bool) -> Vec<&ChatItem> {
+        use keel_proto::automations::AutomationReviewState;
+        let mut runs: Vec<&ChatItem> = self
+            .chats
+            .values()
+            .filter(|chat| !chat.tombstoned && !chat.archived)
+            .filter(|chat| {
+                let Some(src) = &chat.automation_source else {
+                    return false;
+                };
+                match src.review_state {
+                    AutomationReviewState::Promoted => false,
+                    AutomationReviewState::Archived => include_archived,
+                    AutomationReviewState::Unread | AutomationReviewState::NeedsApproval => true,
+                }
+            })
+            .collect();
+        runs.sort_by(|a, b| {
+            let rank = |c: &ChatItem| -> u8 {
+                let needs = c.status == ChatStatus::AwaitingInput
+                    || c.automation_source.as_ref().is_some_and(|s| {
+                        s.review_state == AutomationReviewState::NeedsApproval
+                    });
+                if needs {
+                    0
+                } else if c.status == ChatStatus::Running {
+                    1
+                } else if c.automation_source.as_ref().is_some_and(|s| {
+                    s.review_state == AutomationReviewState::Unread
+                }) {
+                    2
+                } else {
+                    3
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.last_message_at.cmp(&a.last_message_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        runs
+    }
+
+    /// Count of automation runs currently awaiting review or approval.
+    pub fn automation_unread_count(&self) -> usize {
+        self.automation_runs(false).len()
     }
 
     /// The sidebar's space sections, by name. Each keeps attention order
@@ -764,6 +822,9 @@ impl AppState {
             .or_insert_with(|| ChatItem::test(id, "", "", ChatStatus::Idle, 0, 0));
         if let Some(source) = view.get("sidechat_source") {
             chat.sidechat_source = serde_json::from_value(source.clone()).ok();
+        }
+        if let Some(auto) = view.get("automation_source") {
+            chat.automation_source = serde_json::from_value(auto.clone()).ok();
         }
         if let Some(status) = view.get("status").and_then(|v| v.as_str()) {
             chat.status = match status {

@@ -1380,6 +1380,7 @@ impl KeelWindow {
             reduced,
             look: None,
             bot: None,
+            extra_bots: Vec::new(),
         });
         if animate {
             window.request_animation_frame();

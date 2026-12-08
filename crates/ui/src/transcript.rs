@@ -8699,8 +8699,35 @@ fn bot_mention_chip(
     rc: &RowContext,
     runs: &FlowRuns,
 ) -> AnyElement {
-    let accent = c(bot.appearance.color.accent_rgba());
     let name = flow_text(format!("@{}", bot.name.trim()), true, runs);
+    bot_chip(
+        id,
+        bot,
+        t,
+        max_w,
+        rc.bot_avatars.get(&bot.id).map(std::path::PathBuf::as_path),
+        rc.clock_epoch,
+        rc.reduced,
+        name,
+    )
+    .into_any_element()
+}
+
+/// The pill itself: tinted by the bot's accent, its mini creature (or custom
+/// avatar) first, then `name`. The transcript fills `name` with a selectable
+/// flow run; the composer's inline mention passes plain text, so a mention
+/// looks the same typed as it does sent.
+pub(crate) fn bot_chip(
+    id: &str,
+    bot: &Bot,
+    t: Tokens,
+    max_w: gpui::Pixels,
+    avatar_path: Option<&std::path::Path>,
+    clock_epoch: std::time::Instant,
+    reduced: bool,
+    name: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
+    let accent = c(bot.appearance.color.accent_rgba());
     div()
         .id(ElementId::Name(format!("bot-mention-{id}").into()))
         .flex_none()
@@ -8719,13 +8746,13 @@ fn bot_mention_chip(
         .child(crate::creature::render_bot_avatar(
             &bot.id,
             bot.appearance,
-            rc.bot_avatars.get(&bot.id).map(std::path::PathBuf::as_path),
+            avatar_path,
             bot.is_creator(),
             crate::creature::BotMood::Still,
             15.,
-            rc.clock_epoch,
+            clock_epoch,
             t,
-            rc.reduced,
+            reduced,
         ))
         .child(
             div()
@@ -8738,7 +8765,6 @@ fn bot_mention_chip(
                 .text_color(accent)
                 .child(name),
         )
-        .into_any_element()
 }
 
 /// Pixel cap for an inline file chip. `bubble_max_w` is already window

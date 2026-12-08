@@ -64,7 +64,9 @@ impl Engine {
                     && state
                         .live
                         .get(&parent.id)
-                        .is_some_and(|run| run.turn_messages.contains(&message.id)))
+                        .is_some_and(|runs| {
+                            runs.iter().any(|run| run.turn_messages.contains(&message.id))
+                        }))
         };
         let index = if let Some(message_id) = request.message_id {
             let index = view

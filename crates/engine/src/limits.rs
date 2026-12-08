@@ -18,7 +18,7 @@ pub const HEARTBEAT_MS: i64 = 15_000;
 pub const WARM_DAYS: i64 = 14;
 pub const WARM_MS: i64 = WARM_DAYS * 24 * 60 * 60 * 1000;
 pub const WARM_CAP: usize = 30;
-pub const MAX_LIVE_RUNS: usize = 4;
+pub const MAX_LIVE_RUNS: usize = 8;
 pub const JOURNAL_SYNC_EVERY: u64 = 50;
 pub const JOURNAL_SYNC_MS: i64 = 1_000;
 

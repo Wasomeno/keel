@@ -14,6 +14,7 @@ All of Keel's agent prompts live in this folder and are embedded at compile time
 | [`plan-mode.md`](plan-mode.md) | `PLAN_MODE_PROMPT` | Passed to `keel-core` via `with_plan_mode_prompt` when UI card tools are enabled (overrides the harness's default plan-mode text so only one prompt is sent) | `crates/harness/src/lib.rs`, `crates/harness/src/native.rs` |
 | [`scratch.md`](scratch.md) | `SCRATCH_PROMPT` | Only when chatting in a no-project scratch folder | `crates/harness/src/lib.rs`, `crates/harness/src/native.rs` |
 | [`project-roots.md`](project-roots.md) | `roots_prompt` | Only when a project is attached (`{project}` is replaced with the project name, followed by the root list) | `crates/proto/src/projects.rs`, `crates/harness/src/native.rs` |
+| (built in code) | `mcp_servers::servers_prompt` | New and resumed native chats: one `<keel_mcp_servers>` message listing the connected MCP servers (built in and user-added), their tool prefixes and tool counts; resent only when the list changes. Never holds env or header values | `crates/harness/src/mcp_servers.rs`, `crates/harness/src/native.rs` |
 
 ## Verifying changes
 

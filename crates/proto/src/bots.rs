@@ -18,6 +18,22 @@ pub const DR_KEELEE_NAME: &str = "Dr. Keelee";
 /// Default tagline for Dr. Keelee.
 pub const DR_KEELEE_TAGLINE: &str = "Bot architect & lab director";
 
+/// Prefix used when a created bot is registered as a parallel team subagent.
+pub const BOT_SUBAGENT_PREFIX: &str = "bot:";
+
+/// Stable subagent profile name for a created bot (`bot:<id>`).
+pub fn bot_subagent_name(bot_id: &str) -> String {
+    format!("{BOT_SUBAGENT_PREFIX}{}", bot_id.trim())
+}
+
+/// Extract the bot id from a team-bot subagent name (`bot:<id>`), if it is one.
+pub fn bot_id_from_subagent(name: &str) -> Option<&str> {
+    name.trim()
+        .strip_prefix(BOT_SUBAGENT_PREFIX)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
 /// Creature body color theme (also tints messaging accents & studio backdrop).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

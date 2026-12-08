@@ -24,7 +24,7 @@ use super::skills::{
     view_tabs,
 };
 use crate::hover_fade::HoverFadeExt;
-use crate::icons::Icon;
+use crate::icons::{Icon, mcp_logo_path};
 use crate::style::{INPUT_H, KeelStyled, MONO, c, r_lg, r_md, zpx};
 
 /// Secrets one catalog server may ask for (the engine drops entries with more).
@@ -83,6 +83,8 @@ pub(in crate::view) struct CatalogMcp {
     pub transport: CatalogTransport,
     pub secrets: Vec<McpSecretSpec>,
     pub source_url: String,
+    /// Bundled logo slug, when the catalog ships the mark itself.
+    pub icon: Option<String>,
     /// Lowercase GitHub owner whose avatar is the icon.
     pub avatar_owner: Option<String>,
     /// `owner/_`, for `prefetch_skill_avatars`.
@@ -150,7 +152,12 @@ impl CatalogMcp {
             return None;
         }
         let avatar_repo = v["avatar_repo"].as_str().map(str::to_string);
+        let icon = {
+            let name = text(&v["icon"]);
+            mcp_logo_path(&name).and(Some(name))
+        };
         Some(Self {
+            icon,
             avatar_owner: avatar_repo
                 .as_deref()
                 .and_then(|r| r.split_once('/'))
@@ -421,27 +428,33 @@ pub(super) fn catalog_form_text(
 }
 
 /// A product logo filling its tile, or the plug glyph.
+fn mcp_tile_logo(source: impl Into<gpui::ImageSource>, tile: f32) -> AnyElement {
+    let size = tile - 2.;
+    div()
+        .size(zpx(size))
+        .flex_none()
+        .rounded(if tile > 32. { r_lg() } else { r_md() })
+        .overflow_hidden()
+        .child(
+            gpui::img(source)
+                .size(zpx(size))
+                .object_fit(gpui::ObjectFit::Cover),
+        )
+        .into_any_element()
+}
+
 fn mcp_tile_content(
     avatars: &HashMap<String, PathBuf>,
     owner: Option<&str>,
+    icon: Option<&str>,
     tile: f32,
     t: Tokens,
 ) -> Option<AnyElement> {
+    if let Some(path) = icon.and_then(mcp_logo_path) {
+        return Some(mcp_tile_logo(path, tile));
+    }
     if let Some(path) = owner.and_then(|o| avatars.get(o)).filter(|p| p.is_file()) {
-        let size = tile - 2.;
-        return Some(
-            div()
-                .size(zpx(size))
-                .flex_none()
-                .rounded(if tile > 32. { r_lg() } else { r_md() })
-                .overflow_hidden()
-                .child(
-                    gpui::img(path.clone())
-                        .size(zpx(size))
-                        .object_fit(gpui::ObjectFit::Cover),
-                )
-                .into_any_element(),
-        );
+        return Some(mcp_tile_logo(path.clone(), tile));
     }
     Some(
         Icon::Plug
@@ -824,14 +837,25 @@ impl KeelWindow {
         tile: f32,
         t: Tokens,
     ) -> Option<AnyElement> {
-        let owner = match &self.mcp.catalog {
-            Some(Ok(entries)) => entries
-                .iter()
-                .find(|e| catalog_match(e, std::slice::from_ref(server)).is_some())
-                .and_then(|e| e.avatar_owner.clone()),
-            _ => None,
+        let (owner, icon) = match &self.mcp.catalog {
+            Some(Ok(entries)) => {
+                let entry = entries
+                    .iter()
+                    .find(|e| catalog_match(e, std::slice::from_ref(server)).is_some());
+                (
+                    entry.and_then(|e| e.avatar_owner.clone()),
+                    entry.and_then(|e| e.icon.clone()),
+                )
+            }
+            _ => (None, None),
         };
-        mcp_tile_content(&self.mcp.avatars, owner.as_deref(), tile, t)
+        mcp_tile_content(
+            &self.mcp.avatars,
+            owner.as_deref(),
+            icon.as_deref(),
+            tile,
+            t,
+        )
     }
 
     fn recent_mcp(&self, at: Option<std::time::Instant>, window: std::time::Duration) -> bool {
@@ -1248,7 +1272,13 @@ impl KeelWindow {
         let open = entry.clone();
         skill_list_row(
             format!("mcp-catalog-row-{}", entry.id),
-            mcp_tile_content(&self.mcp.avatars, entry.avatar_owner.as_deref(), 28., t),
+            mcp_tile_content(
+                &self.mcp.avatars,
+                entry.avatar_owner.as_deref(),
+                entry.icon.as_deref(),
+                28.,
+                t,
+            ),
             entry.name.clone(),
             String::new(),
             entry.author.clone(),
@@ -1277,7 +1307,13 @@ impl KeelWindow {
             .items_center()
             .gap(zpx(12.))
             .child(icon_tile(
-                mcp_tile_content(&self.mcp.avatars, entry.avatar_owner.as_deref(), 28., t),
+                mcp_tile_content(
+                    &self.mcp.avatars,
+                    entry.avatar_owner.as_deref(),
+                    entry.icon.as_deref(),
+                    28.,
+                    t,
+                ),
                 28.,
                 t,
             ))
@@ -1389,7 +1425,13 @@ impl KeelWindow {
 
         let header = render_detail_header(
             &entry.name,
-            mcp_tile_content(&self.mcp.avatars, entry.avatar_owner.as_deref(), 40., t),
+            mcp_tile_content(
+                &self.mcp.avatars,
+                entry.avatar_owner.as_deref(),
+                entry.icon.as_deref(),
+                40.,
+                t,
+            ),
             &entry.author,
             "",
             &[(entry.category.clone(), false)],
@@ -1828,6 +1870,22 @@ mod tests {
         assert_eq!(ids, ["playwright", "github", "notion", "filesystem"]);
         let pw = entry("playwright");
         assert_eq!(pw.avatar_owner.as_deref(), Some("microsoft"));
+        assert_eq!(pw.icon, None);
+        // A known bundled slug is kept; anything else is dropped.
+        let with_icon = CatalogMcp::parse(&serde_json::json!({
+            "id": "tavily", "name": "Tavily", "description": "Search",
+            "icon": "tavily",
+            "transport": { "type": "stdio", "command": "npx", "args": ["-y", "tavily-mcp"] }
+        }))
+        .unwrap();
+        assert_eq!(with_icon.icon.as_deref(), Some("tavily"));
+        let unknown = CatalogMcp::parse(&serde_json::json!({
+            "id": "x", "name": "X", "description": "X",
+            "icon": "not-a-logo",
+            "transport": { "type": "stdio", "command": "npx" }
+        }))
+        .unwrap();
+        assert_eq!(unknown.icon, None);
         assert_eq!(pw.target_line(), "npx -y @playwright/mcp@latest");
         assert_eq!(pw.runner_badge(), "npx");
         assert_eq!(entry("github").runner_badge(), "Remote");

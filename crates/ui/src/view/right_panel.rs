@@ -933,7 +933,7 @@ impl KeelWindow {
     /// `(color, bright, tooltip_hint)`.
     pub(super) fn right_panel_activity(&self, t: Tokens) -> Option<(u32, bool, &'static str)> {
         if self.running_subagent_count() > 0 {
-            return Some((t.accent, true, "Subagents running"));
+            return Some((t.accent, true, "Bot team running"));
         }
         if self.terminal.busy {
             return Some((t.accent, true, "Terminal command running"));
@@ -1292,7 +1292,7 @@ impl KeelWindow {
                             };
                             (
                                 None,
-                                "Subagents".into(),
+                                "Bot Team".into(),
                                 (running > 0).then_some(t.accent),
                                 badge,
                                 false,
@@ -1733,13 +1733,13 @@ impl KeelWindow {
                         .t_small()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c(t.text_muted))
-                        .child("No subagents in this chat"),
+                        .child("No bots active in this chat"),
                 )
                 .child(
                     div()
                         .t_caption()
                         .text_color(c(t.text_faint))
-                        .child("Delegated agents will appear here as they run."),
+                        .child("Parallel bot teammates will appear here as they run."),
                 )
                 .into_any_element();
         }
@@ -1825,17 +1825,45 @@ impl KeelWindow {
                     status_label
                 };
 
+                let bot_match = keel_proto::bots::bot_id_from_subagent(&name)
+                    .and_then(|bot_id| self.bots.store.by_id(bot_id));
+                let display_name = bot_match
+                    .map(|bot| bot.name.clone())
+                    .or_else(|| {
+                        keel_proto::bots::bot_id_from_subagent(&name).map(str::to_string)
+                    })
+                    .unwrap_or_else(|| name.clone());
                 let leading: AnyElement = div()
                     .flex_none()
-                    .child(crate::subagent_entity::render_entity(
-                        &id,
-                        &name,
-                        crate::subagent_entity::EntityState::from_status(&status),
-                        34.,
-                        self.clock_epoch,
-                        t,
-                        reduced,
-                    ))
+                    .child(if let Some(bot) = bot_match {
+                        let avatar_path = self.bot_avatar_path(bot);
+                        let mood = match status.as_str() {
+                            "running" => crate::creature::BotMood::Working,
+                            "blocked" => crate::creature::BotMood::Awaiting,
+                            _ => crate::creature::BotMood::Still,
+                        };
+                        crate::creature::render_bot_avatar(
+                            &bot.id,
+                            bot.appearance,
+                            avatar_path.as_deref(),
+                            bot.is_creator(),
+                            mood,
+                            34.,
+                            self.clock_epoch,
+                            t,
+                            reduced,
+                        )
+                    } else {
+                        crate::subagent_entity::render_entity(
+                            &id,
+                            &name,
+                            crate::subagent_entity::EntityState::from_status(&status),
+                            34.,
+                            self.clock_epoch,
+                            t,
+                            reduced,
+                        )
+                    })
                     .into_any_element();
 
                 let open_id = id.clone();
@@ -1884,7 +1912,7 @@ impl KeelWindow {
                                             .t_small()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c(t.text))
-                                            .child(name),
+                                            .child(display_name),
                                     )
                                     .when_some(mode_tag, |d, tag| {
                                         d.child(
@@ -2283,7 +2311,7 @@ impl KeelWindow {
                                 .hover(|s| s.text_color(c(t.text)))
                                 .active(|s| s.opacity(0.8))
                                 .child(Icon::Back.el(zpx(13.)))
-                                .child("Subagents")
+                                .child("Bot Team")
                                 .child(
                                     div()
                                         .ml_1()
@@ -2297,13 +2325,35 @@ impl KeelWindow {
                                 })),
                         ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(crate::subagent_entity::render_entity(
+                    .child({
+                        let bot_match = keel_proto::bots::bot_id_from_subagent(&name)
+                            .and_then(|bot_id| self.bots.store.by_id(bot_id));
+                        let display_name = bot_match
+                            .map(|bot| bot.name.clone())
+                            .or_else(|| {
+                                keel_proto::bots::bot_id_from_subagent(&name).map(str::to_string)
+                            })
+                            .unwrap_or_else(|| name.clone());
+                        let hero_visual = if let Some(bot) = bot_match {
+                            let avatar_path = self.bot_avatar_path(bot);
+                            let mood = match status.as_str() {
+                                "running" => crate::creature::BotMood::Working,
+                                "blocked" => crate::creature::BotMood::Awaiting,
+                                _ => crate::creature::BotMood::Idle,
+                            };
+                            crate::creature::render_bot_avatar(
+                                &bot.id,
+                                bot.appearance,
+                                avatar_path.as_deref(),
+                                bot.is_creator(),
+                                mood,
+                                44.,
+                                self.clock_epoch,
+                                t,
+                                reduced,
+                            )
+                        } else {
+                            crate::subagent_entity::render_entity(
                                 subagent_id,
                                 &name,
                                 crate::subagent_entity::EntityState::from_status(&status),
@@ -2311,7 +2361,14 @@ impl KeelWindow {
                                 self.clock_epoch,
                                 t,
                                 reduced,
-                            ))
+                            )
+                        };
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(hero_visual)
                             .child(
                                 div()
                                     .min_w_0()
@@ -2319,7 +2376,7 @@ impl KeelWindow {
                                     .t_title()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(t.text))
-                                    .child(name),
+                                    .child(display_name),
                             )
                             .child(
                                 div()
@@ -2339,8 +2396,8 @@ impl KeelWindow {
                                         div().size(zpx(5.)).flex_none().rounded_full().bg(c(color)),
                                     )
                                     .child(label),
-                            ),
-                    )
+                            )
+                    })
                     .when(!description.is_empty(), |d| {
                         d.child(
                             div()

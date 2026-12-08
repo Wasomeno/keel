@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-07T00:00:00Z",
+  "updated_at": "2026-12-07T10:25:00Z",
   "servers": [
     {
       "id": "github",
@@ -51,7 +51,8 @@
         "browser",
         "automation",
         "testing"
-      ]
+      ],
+      "icon": "playwright"
     },
     {
       "id": "context7",
@@ -101,7 +102,7 @@
         "wiki",
         "databases"
       ],
-      "icon_owner": "notionhq"
+      "icon_owner": "makenotion"
     },
     {
       "id": "chrome-devtools",
@@ -397,7 +398,8 @@
       "tags": [
         "design",
         "figma"
-      ]
+      ],
+      "icon_owner": "figma"
     },
     {
       "id": "filesystem",
@@ -531,7 +533,8 @@
       "tags": [
         "search",
         "web"
-      ]
+      ],
+      "icon": "tavily"
     },
     {
       "id": "firecrawl",
@@ -756,7 +759,8 @@
       "tags": [
         "azure",
         "cloud"
-      ]
+      ],
+      "icon_owner": "Azure"
     },
     {
       "id": "clerk",
@@ -828,7 +832,8 @@
       "tags": [
         "database",
         "atlas"
-      ]
+      ],
+      "icon_owner": "mongodb"
     },
     {
       "id": "redis",
@@ -1072,7 +1077,7 @@
       "description": "Manage Todoist tasks and projects through the official hosted server.",
       "category": "Productivity",
       "repo": "Doist/todoist-mcp",
-      "icon_owner": "Doist",
+      "icon_owner": "todoist",
       "homepage": "https://www.todoist.com/help/todoist/todoist-and-ai/connect-todoist-to-an-ai-assistant-xMSzFfHng",
       "transport": {
         "type": "http",
