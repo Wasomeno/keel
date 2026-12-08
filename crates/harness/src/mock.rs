@@ -61,6 +61,8 @@ pub struct MockHarness {
     chat_context: Arc<Mutex<Option<String>>>,
     available_bots: Arc<Mutex<Option<String>>>,
     main_available_bots: Arc<Mutex<Option<String>>>,
+    team_bots: Arc<Mutex<Vec<crate::TeamBotSpec>>>,
+    team_dispatch: Arc<Mutex<Option<String>>>,
     model: Arc<Mutex<String>>,
     reasoning: Arc<Mutex<Option<String>>>,
     bot: Arc<Mutex<Option<String>>>,
@@ -158,6 +160,14 @@ impl MockHarness {
             .clone()
     }
 
+    pub fn team_bots(&self) -> Vec<crate::TeamBotSpec> {
+        self.team_bots.lock().expect("team bots").clone()
+    }
+
+    pub fn team_dispatch(&self) -> Option<String> {
+        self.team_dispatch.lock().expect("team dispatch").clone()
+    }
+
     /// Give a bot its own script. The default `steps` answer everything else.
     pub fn with_bot_script(self, bot_id: &str, steps: Vec<Step>) -> Self {
         self.bot_steps
@@ -215,6 +225,8 @@ impl MockHarness {
             chat_context: Arc::new(Mutex::new(None)),
             available_bots: Arc::new(Mutex::new(None)),
             main_available_bots: Arc::new(Mutex::new(None)),
+            team_bots: Arc::new(Mutex::new(Vec::new())),
+            team_dispatch: Arc::new(Mutex::new(None)),
             model: Arc::new(Mutex::new(String::new())),
             reasoning: Arc::new(Mutex::new(None)),
             bot: Arc::new(Mutex::new(None)),
@@ -333,6 +345,8 @@ impl Harness for MockHarness {
         *self.cwd.lock().expect("cwd") = spec.cwd.clone();
         *self.chat_context.lock().expect("context") = spec.chat_context.clone();
         *self.available_bots.lock().expect("available bots") = spec.available_bots.clone();
+        *self.team_bots.lock().expect("team bots") = spec.team_bots.clone();
+        *self.team_dispatch.lock().expect("team dispatch") = spec.team_dispatch.clone();
         if spec.bot.is_none() {
             *self
                 .main_available_bots
@@ -489,6 +503,8 @@ mod tests {
             chat_context: None,
             sidechat_context: None,
             available_bots: None,
+            team_bots: Vec::new(),
+            team_dispatch: None,
             attachments: Vec::new(),
             report_session: None,
             data_dir: None,

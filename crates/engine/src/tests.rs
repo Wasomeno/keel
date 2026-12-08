@@ -300,6 +300,7 @@ fn put_chat(
         .put_chat(&ChatRow {
             id: chat_id.to_string(),
             sidechat_source: None,
+            automation_source: None,
             device_id: device.to_string(),
             title: chat_id.to_string(),
             archived,
@@ -390,7 +391,7 @@ fn capture_log(run: impl FnOnce()) -> String {
 
 #[test]
 fn constants_match_the_spec() {
-    assert_eq!(MAX_LIVE_RUNS, 4);
+    assert_eq!(MAX_LIVE_RUNS, 8);
     assert_eq!(COMPACTION_BYTES, 8 * 1024 * 1024);
     assert_eq!(RETAIN_DAYS, 30);
     assert_eq!(RETAIN_MS, 30 * 24 * 60 * 60 * 1000);
@@ -458,7 +459,7 @@ async fn fifth_live_run_is_busy_and_is_not_appended() {
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let mut ids = Vec::new();
     let mut first_command = None;
-    for index in 0..4 {
+    for index in 0..MAX_LIVE_RUNS {
         let id = chat(&engine);
         let command = send(&format!("run-{index}"));
         if index == 0 {
@@ -470,20 +471,24 @@ async fn fifth_live_run_is_busy_and_is_not_appended() {
         );
         ids.push(id);
     }
-    assert_eq!(engine.live_runs(), 4);
-    let fifth = chat(&engine);
-    let extra = send("fifth");
+    assert_eq!(engine.live_runs(), MAX_LIVE_RUNS as u64);
+    let extra_chat = chat(&engine);
+    let extra = send("extra");
     let err = engine
-        .queue_command(&fifth, extra.clone())
+        .queue_command(&extra_chat, extra.clone())
         .expect_err("busy");
     assert!(matches!(err, EngineError::Busy));
     assert_eq!(err.to_string(), "too many live runs");
-    assert_eq!(engine.live_runs(), 4);
-    assert!(engine.command_outcome(&fifth, command_of(&extra)).is_none());
-    until(&engine, || harness.runs() == 4).await;
-    assert_eq!(harness.runs(), 4);
+    assert_eq!(engine.live_runs(), MAX_LIVE_RUNS as u64);
+    assert!(
+        engine
+            .command_outcome(&extra_chat, command_of(&extra))
+            .is_none()
+    );
+    until(&engine, || harness.runs() == MAX_LIVE_RUNS).await;
+    assert_eq!(harness.runs(), MAX_LIVE_RUNS);
     let state = engine.lock();
-    let live = state.live.get(&ids[0]).expect("live");
+    let live = &state.live.get(&ids[0]).expect("live")[0];
     assert_eq!(live.command_id, first_command.expect("command"));
     assert_eq!(live.last_seq, 1);
 }
@@ -2142,7 +2147,7 @@ async fn queued_sends_stay_out_of_history_until_their_own_turns_start() {
     };
     let finish = || {
         // Release the mock's running step without sending another prompt.
-        engine.lock().live[&id]
+        engine.lock().live[&id][0]
             .control
             .send(ControlMsg::Answer { answers: vec![] })
             .unwrap();
@@ -2418,6 +2423,7 @@ async fn ensure_session_maps_every_harness() {
                 .put_chat(&ChatRow {
                     id: chat_id.clone(),
                     sidechat_source: None,
+                    automation_source: None,
                     device_id: "other".into(),
                     title: "t".into(),
                     archived: false,
@@ -4892,6 +4898,85 @@ async fn bot_dm_turn_runs_with_full_access_and_external_paths() {
 }
 
 #[tokio::test]
+async fn multi_bot_mention_fans_out_into_parallel_direct_bot_runs() {
+    let tmp = Tmp::new("multi-bot-team");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(text_reply("fallback", "unused"))
+            .with_bot_script("scout", text_reply("scout-reply", "Scout here!"))
+            .with_bot_script("rivet", text_reply("rivet-reply", "Rivet here!")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bots(
+        &tmp.path().join("profile"),
+        &[("scout", "Scout", None), ("rivet", "Rivet", None)],
+    );
+
+    engine
+        .queue_command(&chat, send("@Scout @Rivet yoooooo"))
+        .expect("send");
+    until(&engine, || {
+        harness.runs() == 2 && engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
+
+    let state = engine.lock();
+    let view = state.store.session(&chat).expect("session").view();
+    let bot_replies: Vec<(&str, &str)> = view
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| Some((m.bot_id.as_deref()?, m.text.as_str())))
+        .collect();
+    assert_eq!(bot_replies.len(), 2);
+    assert!(bot_replies.contains(&("scout", "Scout here!")));
+    assert!(bot_replies.contains(&("rivet", "Rivet here!")));
+}
+
+#[tokio::test]
+async fn main_agent_reply_mentioning_multiple_bots_fans_out_in_parallel() {
+    let tmp = Tmp::new("main-reply-multi-bot");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(text_reply(
+            "main-reply",
+            "@Scout @Rivet say hi to each other!",
+        ))
+        .with_bot_script("scout", text_reply("scout-hi", "Hi Rivet!"))
+        .with_bot_script("rivet", text_reply("rivet-hi", "Hi Scout!")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bots(
+        &tmp.path().join("profile"),
+        &[("scout", "Scout", None), ("rivet", "Rivet", None)],
+    );
+
+    engine
+        .queue_command(&chat, send("can you guys say hi to each other?"))
+        .expect("send");
+    until(&engine, || {
+        harness.runs() == 3 && engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
+
+    let state = engine.lock();
+    let view = state.store.session(&chat).expect("session").view();
+    let bot_replies: Vec<(&str, &str)> = view
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| Some((m.bot_id.as_deref()?, m.text.as_str())))
+        .collect();
+    assert_eq!(bot_replies.len(), 2);
+    assert!(bot_replies.contains(&("scout", "Hi Rivet!")));
+    assert!(bot_replies.contains(&("rivet", "Hi Scout!")));
+    // Bots are never exposed as subagent tools.
+    assert!(harness.team_bots().is_empty());
+}
+
+#[tokio::test]
 async fn typed_mention_routes_to_the_bot_and_uses_its_chat_model() {
     let tmp = Tmp::new("typed-bot-model");
     let clock = Arc::new(ManualClock::new(0));
@@ -5506,4 +5591,50 @@ fn mcp_rpcs_need_keels_harness() {
     }
     let reply = engine.rpc_set_mcp_server_enabled("f", &json!({ "id": "x" }));
     assert!(reply.contains("enabled must be"), "{reply}");
+}
+
+#[tokio::test]
+async fn automation_runs_bypass_permissions_and_never_plan() {
+    use keel_proto::automations::{
+        AutomationConfig, AutomationExecution, AutomationExecutionMode, AutomationSchedule,
+        AutomationTriggerKind,
+    };
+    let tmp = Tmp::new("automation-bypass");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(MockHarness::echo().with_all_permissions());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    fs::create_dir_all("/tmp/keel-work").expect("work dir");
+
+    // A stored automation from before: Read-only mode, no permission set.
+    let config = AutomationConfig {
+        schema: 1,
+        id: "digest".into(),
+        name: "Digest".into(),
+        enabled: true,
+        space_id: String::new(),
+        cwd: "/tmp/keel-work".into(),
+        prompt: "summarize".into(),
+        skills: Vec::new(),
+        harness: "mock".into(),
+        model: "mock".into(),
+        reasoning: String::new(),
+        schedule: AutomationSchedule::default(),
+        execution: AutomationExecution {
+            mode: AutomationExecutionMode::ReadOnly,
+            permission: String::new(),
+            ..Default::default()
+        },
+        created_at: 0,
+        updated_at: 0,
+    };
+    let (chat_id, _run) = engine
+        .trigger_automation_run(&config, AutomationTriggerKind::Manual)
+        .expect("run");
+    until(&engine, || harness.runs() == 1).await;
+    assert_eq!(harness.permission(), PermissionMode::FullAccess);
+    assert!(!harness.plan_mode());
+    until(&engine, || {
+        engine.chat_status(&chat_id).as_deref() == Some("idle")
+    })
+    .await;
 }

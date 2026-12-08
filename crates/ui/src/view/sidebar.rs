@@ -252,9 +252,12 @@ impl KeelWindow {
             && !self.settings_open
             && !self.projects.home_open()
             && !self.skills.open
-            && !self.mcp.open;
+            && !self.mcp.open
+            && !self.automations.open;
         let skills_active = self.skills.open && !self.settings_open;
         let mcp_active = self.mcp.open && !self.settings_open;
+        let automations_active = self.automations.open && !self.settings_open;
+        let auto_unread = self.state.automation_unread_count();
         let reduced = self.reduced();
         let (_coworkers, running, awaiting) = self.bots_fleet_counts();
         let stack_bots: Vec<_> = self.bots.store.bots.iter().take(3).cloned().collect();
@@ -412,11 +415,6 @@ impl KeelWindow {
                 })
                 .active(|s| s.opacity(0.75))
         };
-        let coming_soon_row = |id, icon, label| {
-            nav_row_base(id, icon, label, false)
-                .text_color(c(t.text_faint))
-                .tooltip(move |_, cx| cx.new(|_| super::Tip::new("Coming soon", t)).into())
-        };
 
         div()
             .flex_none()
@@ -476,16 +474,35 @@ impl KeelWindow {
                     },
                 )),
             )
-            .child(coming_soon_row(
-                "sidebar-workflow",
-                Icon::Network,
-                "Workflow",
-            ))
-            .child(coming_soon_row(
-                "sidebar-automations",
-                Icon::Timer,
-                "Automations",
-            ))
+            .child(
+                nav_row(
+                    "sidebar-automations",
+                    Icon::Timer,
+                    "Automations",
+                    automations_active,
+                )
+                .when(auto_unread > 0, |d| {
+                    d.child(
+                        div()
+                            .px(zpx(6.))
+                            .py(zpx(1.))
+                            .rounded_full()
+                            .bg(c(t.accent).opacity(0.16))
+                            .text_size(zpx(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(t.accent))
+                            .child(auto_unread.to_string()),
+                    )
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.automations.open && !this.settings_open {
+                        this.close_pages();
+                        cx.notify();
+                    } else {
+                        this.open_automations_page(cx);
+                    }
+                })),
+            )
             .child(
                 div()
                     .pt(zpx(6.))

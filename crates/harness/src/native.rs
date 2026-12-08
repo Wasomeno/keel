@@ -18,8 +18,8 @@ use keel_bot_harness::{BotEvent, BotHarness, BotHarnessConfig, BotProfile, NapEv
 use keel_core::store::{SessionLog, SessionMeta, new_id as new_session_id};
 use keel_core::{
     AGENT_TOOL_NAME, Harness as CoreHarness, HookConfig, ProjectInstructions, RunEvent, RunStop,
-    Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentEvent, ToolMode,
-    build_openai_codex_route, build_route,
+    Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentDefinition, SubagentEvent,
+    SubagentSource, ToolMode, WorkspaceIsolation, build_openai_codex_route, build_route,
 };
 use keel_llm_catalog::{AuthSpec, Catalog, LoadedCatalog, ModelSpec, Provider};
 use keel_llm_route::{
@@ -636,7 +636,7 @@ async fn run_session(
         }
     }
 
-    let has_ui_tools = tokio::select! {
+    let mcp_registration = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             let _ = event_tx.send(Ok(AgentEvent::Done {
@@ -644,8 +644,9 @@ async fn run_session(
             }));
             return Ok(());
         }
-        has_ui = connect_keel_mcps(&mut registry, &spec) => has_ui,
+        registration = connect_keel_mcps(&mut registry, &spec) => registration,
     };
+    let has_ui_tools = mcp_registration.has_ui;
 
     let mut session = Session::new(route, client).with_cache(cache_policy_from_env());
     if let Some(key) = grok_cache_key {
@@ -676,6 +677,8 @@ async fn run_session(
     let tool_mode = resolve_tool_mode(env_tool_mode, resumed_session.as_ref());
 
     if let Some(bot_spec) = spec.bot.clone() {
+        // Bot sessions call tools directly, never through `script`.
+        let mcp_servers = crate::mcp_servers::servers_prompt(&mcp_registration.servers, false);
         return run_bot_session(
             spec,
             bot_spec,
@@ -686,6 +689,7 @@ async fn run_session(
             registry,
             skills,
             has_ui_tools,
+            mcp_servers,
             &sessions_dir,
             resumed_session,
             has_stored_system,
@@ -797,7 +801,16 @@ async fn run_session(
         }
     }
 
+    push_mcp_servers(
+        &mut session,
+        crate::mcp_servers::servers_prompt(
+            &mcp_registration.servers,
+            tool_mode == ToolMode::CodeV1,
+        )
+        .as_deref(),
+    );
     push_available_bots(&mut session, spec.available_bots.as_deref());
+    push_team_dispatch(&mut session, spec.team_dispatch.as_deref());
     push_sidechat_context(&mut session, spec.sidechat_context.as_deref());
     push_chat_context(&mut session, spec.chat_context.as_deref());
 
@@ -844,22 +857,20 @@ async fn run_session(
         HookConfig::empty()
     };
 
-    let subagent_catalog = if spec.scratch {
-        SubagentCatalog::builtins()
-    } else {
-        SubagentCatalog::discover(&spec.cwd)
-    };
-    let mut subagent_config = SubagentConfig::new(subagent_catalog)
-        .with_model_catalog(Arc::new(load_catalog().catalog))
-        .with_log_dir(log_arc.subagent_dir())
-        .with_allow_worktree(!spec.scratch);
-    if let Some(dir) = data_dir {
-        subagent_config = subagent_config.with_worktree_dir(
-            KeelProfile::home(dir)
-                .join("worktrees")
-                .join(&resumed_from_log),
-        );
-    }
+    let subagent_config = build_bot_team_catalog(&spec.team_bots).map(|catalog| {
+        let mut cfg = SubagentConfig::new(catalog)
+            .with_model_catalog(Arc::new(load_catalog().catalog))
+            .with_log_dir(log_arc.subagent_dir())
+            .with_allow_worktree(!spec.scratch);
+        if let Some(dir) = data_dir {
+            cfg = cfg.with_worktree_dir(
+                KeelProfile::home(dir)
+                    .join("worktrees")
+                    .join(&resumed_from_log),
+            );
+        }
+        cfg
+    });
 
     let ui_native_tools: Vec<String> = registry
         .names()
@@ -874,12 +885,14 @@ async fn run_session(
         .with_hooks(hooks)
         .with_hook_context(resumed_from_log, if resumed { "resume" } else { "startup" })
         .with_session_state(Arc::clone(&log_arc) as Arc<dyn keel_tools::SessionState>)
-        .with_subagents(subagent_config)
         .with_max_turns(max_turns)
         .with_cancellation(cancel.clone())
         .with_sandbox(env_flag("KEEL_SANDBOX"))
         .with_tool_mode(tool_mode)
         .with_native_tools(ui_native_tools);
+    if let Some(subagent_config) = subagent_config {
+        harness = harness.with_subagents(subagent_config);
+    }
     if let Some(plan_prompt) =
         keel_plan_mode_prompt(has_ui_tools, keel_tools::plan_sandbox_supported())
     {
@@ -961,6 +974,7 @@ async fn run_bot_session(
     registry: ToolRegistry,
     skills: SkillCatalog,
     has_ui_tools: bool,
+    mcp_servers: Option<String>,
     sessions_dir: &Path,
     mut resumed_session: Option<ResumedSession>,
     has_stored_system: bool,
@@ -1043,19 +1057,16 @@ async fn run_bot_session(
     } else {
         HookConfig::empty()
     };
-    let subagent_catalog = if spec.scratch {
-        SubagentCatalog::builtins()
-    } else {
-        SubagentCatalog::discover(&spec.cwd)
-    };
-    let mut subagent_config = SubagentConfig::new(subagent_catalog)
-        .with_model_catalog(Arc::new(load_catalog().catalog))
-        .with_log_dir(sessions_dir.join(format!("{session_id}.subagents")))
-        .with_allow_worktree(!spec.scratch);
-    if let Some(dir) = data_dir {
-        subagent_config = subagent_config
-            .with_worktree_dir(KeelProfile::home(dir).join("worktrees").join(&session_id));
-    }
+    let subagent_config = build_bot_team_catalog(&spec.team_bots).map(|catalog| {
+        let mut cfg = SubagentConfig::new(catalog)
+            .with_model_catalog(Arc::new(load_catalog().catalog))
+            .with_log_dir(sessions_dir.join(format!("{session_id}.subagents")))
+            .with_allow_worktree(!spec.scratch);
+        if let Some(dir) = data_dir {
+            cfg = cfg.with_worktree_dir(KeelProfile::home(dir).join("worktrees").join(&session_id));
+        }
+        cfg
+    });
 
     let mut cfg = BotHarnessConfig::new(profile);
     cfg.nap_mode = NapMode::Background;
@@ -1068,7 +1079,7 @@ async fn run_bot_session(
     cfg.hooks = hooks;
     cfg.sandbox = !spec.allow_external_paths && env_flag("KEEL_SANDBOX");
     cfg.skills = skills;
-    cfg.subagents = Some(subagent_config);
+    cfg.subagents = subagent_config;
 
     let mut bot_harness = BotHarness::new(session, workspace, cfg).map_err(failed)?;
     if let Err(err) = bot_harness.prepare_wake().await {
@@ -1114,7 +1125,9 @@ async fn run_bot_session(
             )));
     }
 
+    push_mcp_servers(bot_harness.session_mut(), mcp_servers.as_deref());
     push_available_bots(bot_harness.session_mut(), spec.available_bots.as_deref());
+    push_team_dispatch(bot_harness.session_mut(), spec.team_dispatch.as_deref());
     push_sidechat_context(bot_harness.session_mut(), spec.sidechat_context.as_deref());
     push_chat_context(bot_harness.session_mut(), spec.chat_context.as_deref());
 
@@ -2350,7 +2363,16 @@ fn normalize_skill_invocation(text: &str) -> String {
     }
 }
 
-async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> bool {
+/// What starting a chat's MCP servers produced: whether the card tools are
+/// there, and one note per server that was started (see
+/// [`crate::mcp_servers::servers_prompt`]).
+#[derive(Default)]
+struct McpRegistration {
+    has_ui: bool,
+    servers: Vec<crate::mcp_servers::McpServerNote>,
+}
+
+async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> McpRegistration {
     let mut servers = BTreeMap::new();
     if let Some(ui) = crate::ui_mcp()
         && is_keel_mcp_exe(&ui.command)
@@ -2389,25 +2411,58 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> b
             },
         );
     }
-    let user = mcp_servers_path()
-        .map(|path| crate::mcp_servers::enabled_configs(&path))
+    let path = mcp_servers_path();
+    let user = path
+        .as_deref()
+        .map(crate::mcp_servers::enabled_configs)
         .unwrap_or_default();
-    register_mcps(registry, servers, user, &spec.cwd).await
+    let mut registration = register_mcps(registry, servers, user, &spec.cwd).await;
+    // The names the user gave their servers, for the model's server list.
+    let names: BTreeMap<String, String> = path
+        .as_deref()
+        .map(|path| {
+            crate::mcp_servers::load(path)
+                .into_iter()
+                .map(|server| (server.id, server.name))
+                .collect()
+        })
+        .unwrap_or_default();
+    for note in &mut registration.servers {
+        if let Some(name) = names.get(&note.id).filter(|_| !note.built_in) {
+            *note = crate::mcp_servers::McpServerNote::new(
+                &note.id,
+                Some(name),
+                false,
+                note.http,
+                note.tools,
+            );
+        }
+    }
+    registration
 }
 
-/// Starts the built-in servers and the user's at once. Built-in tools keep
-/// their names; a user tool is `server__tool` and never replaces a name
-/// already registered. A server that fails only logs a warning (names, never
-/// values).
+/// Starts the built-in servers and the user's at once. Every tool is
+/// `server__tool`; a user tool never replaces a name already registered. A
+/// server that fails only logs a warning (names, never values) and is noted as
+/// failed for the model's server list.
 async fn register_mcps(
     registry: &mut ToolRegistry,
     built_in: BTreeMap<String, ServerConfig>,
     user: Vec<(String, ServerConfig)>,
     cwd: &Path,
-) -> bool {
+) -> McpRegistration {
     if built_in.is_empty() && user.is_empty() {
-        return false;
+        return McpRegistration::default();
     }
+    // Every server started, with how it is reached; tool counts come below.
+    let mut notes: Vec<crate::mcp_servers::McpServerNote> = built_in
+        .iter()
+        .map(|(id, cfg)| (id, cfg, true))
+        .chain(user.iter().map(|(id, cfg)| (id, cfg, false)))
+        .map(|(id, cfg, is_built_in)| {
+            crate::mcp_servers::McpServerNote::new(id, None, is_built_in, cfg.url.is_some(), None)
+        })
+        .collect();
     let config = McpConfig {
         servers: built_in,
         warnings: Vec::new(),
@@ -2421,7 +2476,9 @@ async fn register_mcps(
         tracing::warn!(target: "keel_harness::native", warning = %warning, "MCP setup warning");
     }
     let mut has_ui = false;
+    let mut registered: BTreeMap<String, usize> = BTreeMap::new();
     for tool in setup.tools {
+        *registered.entry(tool.server().to_string()).or_default() += 1;
         let is_ui = keel_proto::is_ui_tool(tool.name());
         if is_ui {
             has_ui = true;
@@ -2439,10 +2496,24 @@ async fn register_mcps(
             tracing::warn!(target: "keel_harness::native", tool = %tool.name(), "MCP tool skipped: the name is already registered");
             continue;
         }
+        *registered.entry(tool.server().to_string()).or_default() += 1;
         let allowed = crate::plan_mode_allows(tool.name());
         registry.register(LabelledTool(tool.with_allowed_in_plan_mode(allowed)));
     }
-    has_ui
+    let connected: std::collections::BTreeSet<&String> = setup
+        .connected
+        .iter()
+        .chain(&user_setup.connected)
+        .collect();
+    for note in &mut notes {
+        if connected.contains(&note.id) {
+            note.tools = Some(registered.get(&note.id).copied().unwrap_or(0));
+        }
+    }
+    McpRegistration {
+        has_ui,
+        servers: notes,
+    }
 }
 
 fn is_keel_mcp_exe(cmd: &str) -> bool {
@@ -3153,13 +3224,96 @@ fn try_resume_session(
     }
 }
 
-/// Bots this participant can hand a turn to by writing `@Name` in its reply.
+/// Build the parallel Bot Team subagent catalog from created Keel bots.
+/// Replaces the generic built-in profiles (`explore`, `plan`, `worker`, `general`).
+/// Returns `None` when there are no team bots, disabling the `agent` tool.
+fn build_bot_team_catalog(team_bots: &[crate::TeamBotSpec]) -> Option<SubagentCatalog> {
+    if team_bots.is_empty() {
+        return None;
+    }
+    let mut catalog = SubagentCatalog::empty();
+    for bot in team_bots {
+        let id = bot.id.trim();
+        let name = bot.name.trim();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let tagline = bot.tagline.trim();
+        let description = if tagline.is_empty() {
+            format!("{name} — specialized Keel bot")
+        } else {
+            format!("{name} — {tagline}")
+        };
+        let def = SubagentDefinition {
+            name: keel_proto::bots::bot_subagent_name(id),
+            description,
+            instructions: bot.effective_system_prompt(),
+            tools: None,
+            disallowed_tools: Vec::new(),
+            model: bot
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+            reasoning: bot
+                .reasoning
+                .as_ref()
+                .and_then(|level| parse_reasoning(&level.0)),
+            max_turns: Some(24),
+            read_only: false,
+            allow_bash_in_read_only: false,
+            isolation: WorkspaceIsolation::Shared,
+            skills: Vec::new(),
+            source: SubagentSource::Builtin,
+        };
+        catalog = catalog.with_definition(def);
+    }
+    (!catalog.is_empty()).then_some(catalog)
+}
+
+/// Bots this participant can address via parallel `agent` calls or `@Name` handoffs.
+/// Tells the model which MCP servers this chat started, once per change. The
+/// system prompt is pinned for the life of a chat, but the user can add,
+/// disable or lose servers between turns, so a resumed chat gets a new message
+/// only when the list differs from the last one it was given.
+fn push_mcp_servers(session: &mut Session, text: Option<&str>) {
+    let tag = format!("<{}>", crate::mcp_servers::SERVERS_TAG);
+    let last = session
+        .history
+        .iter()
+        .rev()
+        .filter(|entry| entry.role == Role::User)
+        .map(|entry| entry.text())
+        .find(|text| text.starts_with(&tag));
+    let wanted = match text {
+        Some(text) => text.to_string(),
+        None if last.is_some() => crate::mcp_servers::no_servers_prompt(),
+        None => return,
+    };
+    if last.as_deref() == Some(wanted.as_str()) {
+        return;
+    }
+    session.push_message(Message::user(wanted));
+}
+
 fn push_available_bots(session: &mut Session, roster: Option<&str>) {
     let Some(roster) = roster.map(str::trim).filter(|text| !text.is_empty()) else {
         return;
     };
     session.push_message(Message::user(format!(
         "<available_bots>\n{roster}\n</available_bots>"
+    )));
+}
+
+/// Out-of-band instruction telling the coordinator which bots the user addressed
+/// in parallel on this turn.
+fn push_team_dispatch(session: &mut Session, dispatch: Option<&str>) {
+    let Some(dispatch) = dispatch.map(str::trim).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    session.push_message(Message::user(format!(
+        "<team_dispatch>\n{dispatch}\n</team_dispatch>"
     )));
 }
 
@@ -7273,6 +7427,8 @@ mod tests {
             chat_context: None,
             sidechat_context: None,
             available_bots: None,
+            team_bots: Vec::new(),
+            team_dispatch: None,
             attachments: Vec::new(),
             report_session: None,
             report_usage: None,
@@ -8673,6 +8829,103 @@ mod tests {
     }
 
     #[test]
+    fn mcp_servers_message_is_pushed_once_and_refreshed_only_on_change() {
+        let catalog = load_catalog().catalog;
+        let (provider, model_spec) =
+            resolve_model(&catalog, &EnvResolver, None, "openai/gpt-4.1").unwrap();
+        let route = build_route(&provider, &model_spec).unwrap();
+        let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+        let mut session = Session::new(route, client);
+
+        push_mcp_servers(&mut session, None);
+        assert!(session.history.is_empty(), "nothing to say, nothing sent");
+
+        let one = "<keel_mcp_servers>\none\n</keel_mcp_servers>";
+        push_mcp_servers(&mut session, Some(one));
+        push_mcp_servers(&mut session, Some(one));
+        assert_eq!(session.history.len(), 1, "same list on resume is not repeated");
+
+        push_mcp_servers(&mut session, Some("<keel_mcp_servers>\ntwo\n</keel_mcp_servers>"));
+        assert_eq!(session.history.len(), 2, "a changed list is sent again");
+
+        push_mcp_servers(&mut session, None);
+        assert_eq!(session.history.len(), 3, "losing every server is said once");
+        let last = session.history.last().unwrap().text();
+        assert!(last.contains("No MCP servers are connected"), "{last}");
+        push_mcp_servers(&mut session, None);
+        assert_eq!(session.history.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn mcp_registration_notes_each_started_server_and_marks_a_failed_one() {
+        let dir = TmpDir::new("mcpnotes");
+        let ghost = ServerConfig {
+            command: "/nonexistent/keel-ku24-ghost".to_string(),
+            args: Vec::new(),
+            enabled: true,
+            env: Vec::new(),
+            parallel_safe: false,
+            startup_timeout_ms: 2_000,
+            url: None,
+            headers: BTreeMap::new(),
+            env_vars: BTreeMap::from([("API_KEY".to_string(), "sk-ku24-env".to_string())]),
+        };
+        let web = ServerConfig {
+            command: String::new(),
+            url: Some("http://127.0.0.1:9/mcp".to_string()),
+            headers: BTreeMap::from([(
+                "Authorization".to_string(),
+                "Bearer sk-ku24-header".to_string(),
+            )]),
+            env_vars: BTreeMap::new(),
+            ..ghost.clone()
+        };
+        let mut user = vec![("ghost".to_string(), ghost), ("web".to_string(), web)];
+        let fixture = mcp_fixture();
+        if let Some(fixture) = &fixture {
+            user.push((
+                "fixture".to_string(),
+                fixture_server("Fixture", fixture, &[]).server_config(),
+            ));
+        }
+
+        let mut registry = build_builtin_registry();
+        let registration = register_mcps(&mut registry, BTreeMap::new(), user, dir.path()).await;
+        assert!(!registration.has_ui);
+        let note = |id: &str| {
+            registration
+                .servers
+                .iter()
+                .find(|n| n.id == id)
+                .unwrap_or_else(|| panic!("no note for {id}: {:?}", registration.servers))
+        };
+        assert_eq!(note("ghost").tools, None, "a server that cannot start has no tools");
+        assert!(!note("ghost").http && !note("ghost").built_in);
+        assert_eq!(note("web").tools, None);
+        assert!(note("web").http);
+        if fixture.is_some() {
+            let n = note("fixture").tools.expect("the fixture connects");
+            assert!(n >= 1, "{n}");
+            assert_eq!(
+                n,
+                registry
+                    .names()
+                    .iter()
+                    .filter(|name| name.starts_with("fixture__"))
+                    .count(),
+                "the note counts the tools the model can call"
+            );
+        }
+
+        let text = crate::mcp_servers::servers_prompt(&registration.servers, true).unwrap();
+        for leaked in ["sk-ku24-env", "sk-ku24-header", "Authorization", "API_KEY", "127.0.0.1"] {
+            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        }
+        assert!(text.contains("- ghost: added by the user, stdio, failed to connect"), "{text}");
+        assert!(text.contains("- web: added by the user, http, failed to connect"), "{text}");
+    }
+
+    #[test]
     fn plan_mode_prompt_helper_unifies_ui_and_sandbox_guidance() {
         assert!(keel_plan_mode_prompt(false, true).is_none());
         assert!(keel_plan_mode_prompt(false, false).is_none());
@@ -8927,6 +9180,45 @@ mod tests {
             AgentEvent::SubagentDone { subagent_id, status: TurnStatus::Completed {} }
             if subagent_id == "sa-001"
         )));
+    }
+
+    #[test]
+    fn build_bot_team_catalog_replaces_builtin_subagents() {
+        assert!(build_bot_team_catalog(&[]).is_none());
+
+        let team = vec![
+            crate::TeamBotSpec {
+                id: "scout".into(),
+                name: "Scout".into(),
+                tagline: "Codebase researcher".into(),
+                system_prompt: "Trace symbols and summarize findings.".into(),
+                anti_jobs: vec!["never edit files".into()],
+                model: Some("anthropic/claude-sonnet-4".into()),
+                reasoning: Some(crate::ReasoningLevel("high".into())),
+            },
+            crate::TeamBotSpec {
+                id: "rivet".into(),
+                name: "Rivet".into(),
+                tagline: "Rust implementer".into(),
+                system_prompt: "Write clean Rust patches.".into(),
+                anti_jobs: Vec::new(),
+                model: None,
+                reasoning: None,
+            },
+        ];
+        let catalog = build_bot_team_catalog(&team).expect("catalog");
+        assert_eq!(catalog.names(), vec!["bot:rivet", "bot:scout"]);
+        assert!(catalog.get("explore").is_none());
+        assert!(catalog.get("plan").is_none());
+        assert!(catalog.get("worker").is_none());
+        assert!(catalog.get("general").is_none());
+
+        let scout = catalog.get("bot:scout").expect("scout def");
+        assert_eq!(scout.description, "Scout — Codebase researcher");
+        assert_eq!(scout.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+        assert_eq!(scout.reasoning, Some(ReasoningEffort::High));
+        assert!(scout.instructions.contains("You are Scout"));
+        assert!(scout.instructions.contains("never edit files"));
     }
 
     #[test]
@@ -9537,6 +9829,8 @@ mod tests {
                 chat_context: None,
                 sidechat_context: None,
                 available_bots: None,
+            team_bots: Vec::new(),
+            team_dispatch: None,
                 attachments: Vec::new(),
                 report_session: Some(Arc::new(move |id, _path| {
                     *session_slot.lock().unwrap() = Some(id);
@@ -9753,6 +10047,8 @@ mod tests {
                 chat_context: None,
                 sidechat_context: None,
                 available_bots: None,
+            team_bots: Vec::new(),
+            team_dispatch: None,
                 attachments: Vec::new(),
                 report_session: Some(Arc::new(move |id, _path| {
                     *session_slot.lock().unwrap() = Some(id);

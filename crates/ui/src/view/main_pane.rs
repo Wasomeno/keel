@@ -58,6 +58,7 @@ pub(super) struct TranscriptSyncKey {
     loader_verbs_ptr: usize,
     loader_look: Option<crate::motion::RowLook>,
     loader_bot_id: Option<String>,
+    loader_extra_bot_ids: Vec<String>,
     bot_theme: Option<crate::transcript::BotChatTheme>,
     bot_messages_gen: u64,
     mention_bots: Vec<keel_proto::bots::Bot>,
@@ -188,12 +189,14 @@ impl Render for KeelWindow {
         let skills_open = self.skills.open;
         let mcp_open = self.mcp.open;
         let bots_open = self.bots.page_open;
+        let automations_open = self.automations.open;
         let hero = self.hero_visible()
             && !show_question
             && !self.projects.home_open()
             && !skills_open
             && !mcp_open
             && !bots_open
+            && !automations_open
             && self.active_bot().is_none();
         if hero != self.was_hero {
             self.hero_gen += 1;
@@ -213,6 +216,8 @@ impl Render for KeelWindow {
             4
         } else if mcp_open {
             5
+        } else if automations_open {
+            7
         } else if bots_open {
             2
         } else if self.active_bot().is_some() {
@@ -369,6 +374,7 @@ impl Render for KeelWindow {
                                 && !skills_open
                                 && !mcp_open
                                 && !bots_open
+                                && !automations_open
                                 && self.current_chat.is_some()
                                 && !self.state.ui_settings.chat_glow_off),
                         |d| {
@@ -400,6 +406,10 @@ impl Render for KeelWindow {
                                     )
                                 } else if mcp_open {
                                     d.child(self.render_mcp_page(t, cx)).child(
+                                        self.render_header(t, window, true, false, false, cx),
+                                    )
+                                } else if automations_open {
+                                    d.child(self.render_automations_page(t, window, cx)).child(
                                         self.render_header(t, window, true, false, false, cx),
                                     )
                                 } else if bots_open {
@@ -467,7 +477,8 @@ impl Render for KeelWindow {
                                     && !self.projects.home_open()
                                     && !skills_open
                                     && !mcp_open
-                                    && !bots_open,
+                                    && !bots_open
+                                    && !automations_open,
                                 |d| {
                                     self.sync_chat_timeline(t, cx);
                                     if show_question {
@@ -542,6 +553,7 @@ impl Render for KeelWindow {
                     || skills_open
                     || mcp_open
                     || bots_open
+                    || automations_open
                     || self.active_bot().is_some(),
                 cx,
             ))
@@ -574,6 +586,8 @@ impl Render for KeelWindow {
             .children(self.render_bot_info_modal(t, cx))
             .children(self.render_bot_bubble_menu(t, cx))
             .children(self.render_delete_bot_modal(t, cx))
+            .children(self.render_automation_modal_overlay(t, window, cx))
+            .children(self.render_automation_memory_modal_overlay(t, window, cx))
             .children(self.render_app_refresh_bar(t, window))
             .children(probe_end)
     }
@@ -1981,6 +1995,16 @@ impl KeelWindow {
                     .and_then(|(ix, _)| last.map(|l| ix.min(l)))
             }
         });
+        let waiting_bots: Vec<crate::transcript::BotChatTheme> = if !is_bot_dm && running {
+            self.waiting_run_bots()
+                .into_iter()
+                .map(|bot| self.bot_chat_theme(&bot))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let extra_loader_bots: Vec<crate::transcript::BotChatTheme> =
+            waiting_bots.iter().skip(1).cloned().collect();
         let loader = loader_row.map(|_| {
             let (since, seed) = self.loader_seed;
             let verbs = self.loader_verbs;
@@ -1992,6 +2016,7 @@ impl KeelWindow {
                 reduced,
                 look,
                 bot: self.loader_bot.clone(),
+                extra_bots: extra_loader_bots.clone(),
             }
         });
         let timer = self.render_timer_corners(t, HEADER_HEIGHT, cx);
@@ -2136,6 +2161,10 @@ impl KeelWindow {
                     loader_bot_id: loader
                         .as_ref()
                         .and_then(|l| l.bot.as_ref().map(|(b, _)| b.id.clone())),
+                    loader_extra_bot_ids: loader
+                        .as_ref()
+                        .map(|l| l.extra_bots.iter().map(|b| b.id.clone()).collect())
+                        .unwrap_or_default(),
                     bot_theme: bot_theme.clone(),
                     bot_messages_gen: self.bot_messages_gen,
                     mention_bots: mention_bots.clone(),
@@ -4196,6 +4225,15 @@ impl KeelWindow {
         let is_bot = bot.is_some();
         let (since, seed) = self.loader_seed;
         let reduced = self.reduced();
+        let extra_bots = if !dm {
+            self.waiting_run_bots()
+                .into_iter()
+                .skip(1)
+                .map(|b| self.bot_chat_theme(&b))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let loader = InlineLoader {
             tokens: t,
             verbs: self.loader_verbs,
@@ -4204,6 +4242,7 @@ impl KeelWindow {
             reduced,
             look: dm.then(|| bot_loader_look(self.bot_loader_presence.look_at(now).opacity)),
             bot,
+            extra_bots,
         };
         let body = loader.render(self.clock_epoch);
         let body = if is_bot && !dm {
@@ -4470,6 +4509,8 @@ pub(super) struct InlineLoader {
     pub(super) look: Option<crate::motion::RowLook>,
     /// DM bots have a progress label. Shared-chat @mentions keep the compact typing indicator.
     pub(super) bot: Option<(crate::transcript::BotChatTheme, Option<super::StepLine>)>,
+    /// Additional shared-chat bots waiting to reply in parallel (`@Scout @Folio`).
+    pub(super) extra_bots: Vec<crate::transcript::BotChatTheme>,
 }
 
 fn measure_bot_loader_line(line: &mut super::StepLine, window: &mut Window) {
@@ -4587,7 +4628,7 @@ impl InlineLoader {
                     self.look,
                 );
             }
-            return crate::creature::render_bot_typing_loader(
+            let first = crate::creature::render_bot_typing_loader(
                 &bot.id,
                 bot.appearance,
                 bot.avatar_path.as_deref(),
@@ -4597,6 +4638,23 @@ impl InlineLoader {
                 self.reduced,
                 self.look,
             );
+            if self.extra_bots.is_empty() {
+                return first;
+            }
+            let mut stack = div().w_full().flex().flex_col().gap_2().child(first);
+            for extra in self.extra_bots {
+                stack = stack.child(crate::creature::render_bot_typing_loader(
+                    &extra.id,
+                    extra.appearance,
+                    extra.avatar_path.as_deref(),
+                    extra.is_creator,
+                    clock_epoch,
+                    t,
+                    self.reduced,
+                    self.look,
+                ));
+            }
+            return stack.into_any_element();
         }
         // The grid's animation re-renders every frame, so the verb and timer tick on their own.
         let verb = label.unwrap_or_else(|| {

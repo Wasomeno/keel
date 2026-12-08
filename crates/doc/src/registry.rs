@@ -10,6 +10,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use keel_proto::automations::{
+    AutomationExecutionMode, AutomationReviewState, AutomationRunSource, AutomationTriggerKind,
+};
 use keel_proto::rpc::SidechatSource;
 use keel_proto::{ChatStatus, TokenUsage};
 use loro::{ExportMode, LoroDoc, LoroMap, Subscription, ToJson, VersionVector};
@@ -35,6 +38,7 @@ pub struct SpaceRow {
 pub struct ChatRow {
     pub id: String,
     pub sidechat_source: Option<SidechatSource>,
+    pub automation_source: Option<AutomationRunSource>,
     pub device_id: String,
     pub title: String,
     pub archived: bool,
@@ -436,6 +440,18 @@ impl RegistryDoc {
         Ok(())
     }
 
+    pub fn set_chat_automation_review_state(
+        &self,
+        id: &str,
+        state: AutomationReviewState,
+    ) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let chat = require_chat(doc, id)?;
+        chat.insert("automation_review_state", state.as_str())?;
+        doc.commit();
+        Ok(())
+    }
+
     /// Seen-mark. Any device may write it. Status stays as it was.
     pub fn mark_seen(
         &self,
@@ -645,6 +661,22 @@ fn write_chat(chat: &LoroMap, row: &ChatRow) -> Result<(), DocError> {
         chat.insert("sidechat_parent", source.parent_chat_id.as_str())?;
         chat.insert("sidechat_message", source.message_id.as_str())?;
     }
+    if let Some(auto) = &row.automation_source {
+        chat.insert("automation_id", auto.automation_id.as_str())?;
+        chat.insert("automation_name", auto.automation_name.as_str())?;
+        chat.insert("automation_run_id", auto.run_id.as_str())?;
+        chat.insert("automation_trigger", auto.trigger.as_str())?;
+        chat.insert("automation_execution_mode", auto.execution_mode.as_str())?;
+        chat.insert(
+            "automation_worktree_branch",
+            auto.worktree_branch.as_deref().unwrap_or(""),
+        )?;
+        chat.insert(
+            "automation_worktree_path",
+            auto.worktree_path.as_deref().unwrap_or(""),
+        )?;
+        chat.insert("automation_review_state", auto.review_state.as_str())?;
+    }
     chat.insert("device_id", row.device_id.as_str())?;
     chat.insert("title", row.title.as_str())?;
     chat.insert("archived", row.archived)?;
@@ -742,11 +774,27 @@ fn read_registry(doc: &LoroDoc) -> RegistryView {
 
 fn read_chat(map: &LoroMap) -> ChatRow {
     let parent_chat_id = map_str(map, "sidechat_parent");
+    let automation_id = map_str(map, "automation_id");
+    let wt_branch = map_str(map, "automation_worktree_branch");
+    let wt_path = map_str(map, "automation_worktree_path");
     ChatRow {
         id: map_str(map, "id"),
         sidechat_source: (!parent_chat_id.is_empty()).then(|| SidechatSource {
             parent_chat_id,
             message_id: map_str(map, "sidechat_message"),
+        }),
+        automation_source: (!automation_id.is_empty()).then(|| AutomationRunSource {
+            automation_id,
+            automation_name: map_str(map, "automation_name"),
+            run_id: map_str(map, "automation_run_id"),
+            trigger: AutomationTriggerKind::parse(&map_str(map, "automation_trigger")),
+            execution_mode: AutomationExecutionMode::parse(&map_str(
+                map,
+                "automation_execution_mode",
+            )),
+            worktree_branch: (!wt_branch.is_empty()).then_some(wt_branch),
+            worktree_path: (!wt_path.is_empty()).then_some(wt_path),
+            review_state: AutomationReviewState::parse(&map_str(map, "automation_review_state")),
         }),
         device_id: map_str(map, "device_id"),
         title: map_str(map, "title"),
@@ -814,6 +862,7 @@ mod tests {
         ChatRow {
             id: id.into(),
             sidechat_source: None,
+            automation_source: None,
             device_id: device.into(),
             title: id.into(),
             archived: false,

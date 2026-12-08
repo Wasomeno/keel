@@ -4,6 +4,7 @@
 //! nothing leaves the machine.
 
 pub mod attachments;
+pub mod automations;
 mod browser;
 mod clock;
 pub mod commands;
@@ -138,7 +139,9 @@ struct Inner {
 
 struct State {
     store: DocsStore,
-    live: HashMap<String, Live>,
+    /// Active runs per chat (`chat_id -> Vec<Live>`). Most turns have one run;
+    /// a parallel multi-bot send (`@Scout @Folio ...`) starts one run per bot.
+    live: HashMap<String, Vec<Live>>,
     subs: Vec<Sub>,
     folds: HashMap<String, Vec<Fold>>,
     warm: HashSet<String>,
@@ -156,6 +159,46 @@ struct State {
     /// Automatic assistant-mention handoffs since the last human send/steer,
     /// per chat. Bounded so bots cannot ping-pong forever.
     auto_bot_hops: HashMap<String, u32>,
+    /// Last automation scheduler check (epoch ms).
+    last_automation_tick_ms: i64,
+    /// Next scheduled fire time (epoch ms) per automation id.
+    automation_next_run: HashMap<String, i64>,
+}
+
+impl State {
+    fn has_live(&self, chat_id: &str) -> bool {
+        self.live.get(chat_id).is_some_and(|runs| !runs.is_empty())
+    }
+
+    fn total_live_runs(&self) -> usize {
+        self.live.values().map(Vec::len).sum()
+    }
+
+    fn live_run(&self, chat_id: &str, run_id: &str) -> Option<&Live> {
+        self.live
+            .get(chat_id)
+            .and_then(|runs| runs.iter().find(|r| r.run_id == run_id))
+    }
+
+    fn live_run_mut(&mut self, chat_id: &str, run_id: &str) -> Option<&mut Live> {
+        self.live
+            .get_mut(chat_id)
+            .and_then(|runs| runs.iter_mut().find(|r| r.run_id == run_id))
+    }
+
+    fn push_live_run(&mut self, chat_id: &str, run: Live) {
+        self.live.entry(chat_id.to_string()).or_default().push(run);
+    }
+
+    fn remove_live_run(&mut self, chat_id: &str, run_id: &str) -> Option<Live> {
+        let runs = self.live.get_mut(chat_id)?;
+        let pos = runs.iter().position(|r| r.run_id == run_id)?;
+        let removed = runs.remove(pos);
+        if runs.is_empty() {
+            self.live.remove(chat_id);
+        }
+        Some(removed)
+    }
 }
 
 struct Live {
@@ -303,6 +346,8 @@ impl Engine {
                     next_stream: 1,
                     flush_count: 0,
                     auto_bot_hops: HashMap::new(),
+                    last_automation_tick_ms: i64::MIN / 2,
+                    automation_next_run: HashMap::new(),
                     last_maintenance_ms: i64::MIN / 2,
                     sweep_due: false,
                 }),
@@ -359,24 +404,40 @@ impl Engine {
                 let mut state = self.lock();
                 let live_chats: Vec<String> = state.live.keys().cloned().collect();
                 for chat_id in live_chats {
-                    if let Some(run) = state.live.get_mut(&chat_id)
-                        && !run.interrupt_sent
-                    {
-                        let _ = run.control.send(ControlMsg::Interrupt);
-                        run.interrupt_sent = true;
-                        run.interrupt_at = Some(now);
-                    }
+                    let run_ids: Vec<String> = state
+                        .live
+                        .get_mut(&chat_id)
+                        .map(|runs| {
+                            for run in runs.iter_mut() {
+                                if !run.interrupt_sent {
+                                    let _ = run.control.send(ControlMsg::Interrupt);
+                                    run.interrupt_sent = true;
+                                    run.interrupt_at = Some(now);
+                                }
+                            }
+                            runs.iter().map(|r| r.run_id.clone()).collect()
+                        })
+                        .unwrap_or_default();
                     self.inner.browser.cancel_chat(&chat_id);
-                    self.end_questions(&mut state, &chat_id, keel_proto::Decision::Stopped, now);
-                    self.finish_run_cleanup(
-                        &mut state,
-                        &chat_id,
-                        now,
-                        TurnStatus::Interrupted {},
-                        TurnStatus::Interrupted {},
-                        ChatStatus::Idle,
-                        false,
-                    );
+                    for run_id in run_ids {
+                        self.end_questions(
+                            &mut state,
+                            &chat_id,
+                            &run_id,
+                            keel_proto::Decision::Stopped,
+                            now,
+                        );
+                        self.finish_run_cleanup(
+                            &mut state,
+                            &chat_id,
+                            &run_id,
+                            now,
+                            TurnStatus::Interrupted {},
+                            TurnStatus::Interrupted {},
+                            ChatStatus::Idle,
+                            false,
+                        );
+                    }
                 }
                 push_shutdown_subs(&state);
                 let _ = save(&mut state, now, true, self.inner.compaction_bytes);
@@ -500,6 +561,7 @@ impl Engine {
             use_worktree,
             branch: branch.map(str::to_string),
             scratch: false,
+            automation_source: None,
         };
         self.create_chat_impl(&params)
             .map(|(chat_id, _, _)| chat_id)
@@ -520,6 +582,7 @@ impl Engine {
             use_worktree: false,
             branch: None,
             scratch: true,
+            automation_source: None,
         };
         self.create_chat_impl(&params)
             .map(|(chat_id, _, _)| chat_id)
@@ -751,9 +814,19 @@ impl Engine {
         } else {
             &params.title
         };
+        let mut automation_source = params.automation_source.clone();
+        if let Some(ref mut auto) = automation_source
+            && params.use_worktree
+        {
+            if !chat_git.branch.is_empty() {
+                auto.worktree_branch = Some(chat_git.branch.clone());
+            }
+            auto.worktree_path = Some(chat_cwd_str.clone());
+        }
         let row = ChatRow {
             id: chat_id.clone(),
             sidechat_source: None,
+            automation_source,
             device_id: device_id.clone(),
             title: title.to_string(),
             archived: false,
@@ -1007,6 +1080,7 @@ impl Engine {
             let profile = self.inner.profile.clone();
             std::thread::spawn(move || sweep_files(&profile, now));
         }
+        self.tick_automations(now);
     }
 
     /// Retention, compaction, the file sweep, and a snapshot, now. The 5 s
@@ -1029,7 +1103,7 @@ impl Engine {
     }
 
     pub fn live_runs(&self) -> u64 {
-        self.lock().live.len() as u64
+        self.lock().total_live_runs() as u64
     }
 
     pub fn last_watchdog(&self) -> Option<String> {
@@ -1321,10 +1395,7 @@ impl Engine {
 
     fn apply_locked(&self, state: &mut State, event: RunEvent, now: i64) -> Vec<Start> {
         let current = |state: &State, chat_id: &str, run_id: &str| {
-            state
-                .live
-                .get(chat_id)
-                .is_some_and(|live| live.run_id == run_id)
+            state.live_run(chat_id, run_id).is_some()
         };
         match event {
             RunEvent::Agent {
@@ -1356,10 +1427,10 @@ impl Engine {
                     }
                     _ => {}
                 }
-                if let Some(live) = state.live.get_mut(&chat_id) {
+                if let Some(live) = state.live_run_mut(&chat_id, &run_id) {
                     live.segments.apply(&mut event);
                 }
-                self.on_agent(state, &chat_id, event, now)
+                self.on_agent(state, &chat_id, &run_id, event, now)
             }
             RunEvent::Failed {
                 chat_id,
@@ -1369,14 +1440,14 @@ impl Engine {
                 if !current(state, &chat_id, &run_id) {
                     return Vec::new();
                 }
-                let carry = self.finish_aborted(state, &chat_id, now, &message);
+                let carry = self.finish_aborted(state, &chat_id, &run_id, now, &message);
                 self.after_run(state, &chat_id, carry, now)
             }
             RunEvent::Closed { chat_id, run_id } => {
                 if !current(state, &chat_id, &run_id) {
                     return Vec::new();
                 }
-                let carry = self.finish_aborted(state, &chat_id, now, "stream closed");
+                let carry = self.finish_aborted(state, &chat_id, &run_id, now, "stream closed");
                 self.after_run(state, &chat_id, carry, now)
             }
             RunEvent::RepoStatus {
@@ -1444,11 +1515,12 @@ impl Engine {
         &self,
         state: &mut State,
         chat_id: &str,
+        run_id: &str,
         event: AgentEvent,
         now: i64,
     ) -> Vec<Start> {
         let seq = {
-            let Some(live) = state.live.get_mut(chat_id) else {
+            let Some(live) = state.live_run_mut(chat_id, run_id) else {
                 return Vec::new();
             };
             match live.journal.append_event(now, &event) {
@@ -1507,7 +1579,7 @@ impl Engine {
                 delta,
                 ..
             } => {
-                self.note_assistant(state, chat_id, &message_id, now);
+                self.note_assistant(state, chat_id, run_id, &message_id, now);
                 let folds = state.folds.entry(chat_id.to_string()).or_default();
                 if let Some(fold) = folds.iter_mut().find(|fold| {
                     // Part ids can repeat across messages (`text-0`).
@@ -1539,7 +1611,7 @@ impl Engine {
                 kind,
                 ..
             } => {
-                let message_id = self.assistant_message(state, chat_id, now);
+                let message_id = self.assistant_message(state, chat_id, run_id, now);
                 if let Some(doc) = state.store.session(chat_id) {
                     let mut row =
                         tool_in_message(doc, &message_id, &tool_id).unwrap_or_else(|| {
@@ -1572,7 +1644,7 @@ impl Engine {
                 if label.is_empty() {
                     return Vec::new();
                 }
-                let message_id = self.assistant_message(state, chat_id, now);
+                let message_id = self.assistant_message(state, chat_id, run_id, now);
                 let updated = state.store.session(chat_id).and_then(|doc| {
                     let mut row =
                         tool_in_message(doc, &message_id, &tool_id).unwrap_or_else(|| {
@@ -1608,7 +1680,7 @@ impl Engine {
                 kind,
                 ..
             } => {
-                let message_id = self.assistant_message(state, chat_id, now);
+                let message_id = self.assistant_message(state, chat_id, run_id, now);
                 // Look the row up and drop the doc borrow before pushing.
                 let updated = state.store.session(chat_id).and_then(|doc| {
                     let mut row = tool_in_message(doc, &message_id, &tool_id)?;
@@ -1624,7 +1696,7 @@ impl Engine {
             }
             AgentEvent::Plan { entries, .. } => {
                 // A harness message id may be a turn id, not a Keel message.
-                let message_id = self.assistant_message(state, chat_id, now);
+                let message_id = self.assistant_message(state, chat_id, run_id, now);
                 let stored = serde_json::to_string(&entries).ok().and_then(|json| {
                     let doc = state.store.session(chat_id)?;
                     doc.upsert_plan(&message_id, &json).ok()
@@ -1646,7 +1718,7 @@ impl Engine {
                 duration_ms,
                 ..
             } => {
-                let message_id = self.assistant_message(state, chat_id, now);
+                let message_id = self.assistant_message(state, chat_id, run_id, now);
                 let prev = state
                     .store
                     .session(chat_id)
@@ -1722,7 +1794,7 @@ impl Engine {
                 Vec::new()
             }
             AgentEvent::Question { id, questions, .. } => {
-                if let Some(live) = state.live.get_mut(chat_id) {
+                if let Some(live) = state.live_run_mut(chat_id, run_id) {
                     live.asked_id = Some(id);
                     for question in questions {
                         live.asked.retain(|q| q.id != question.id);
@@ -1739,7 +1811,7 @@ impl Engine {
                 name,
                 description,
             } => {
-                let message_id = self.assistant_message(state, chat_id, now);
+                let message_id = self.assistant_message(state, chat_id, run_id, now);
                 if let Some(doc) = state.store.session(chat_id) {
                     let _ = doc.ensure_subagent(&subagent_id, now);
                     // A stub from early child traffic keeps its status; a
@@ -1842,7 +1914,7 @@ impl Engine {
                 self.push_registry_chat(state, chat_id);
                 Vec::new()
             }
-            AgentEvent::Done { status } => self.finish_turn(state, chat_id, status, now),
+            AgentEvent::Done { status } => self.finish_turn(state, chat_id, run_id, status, now),
         }
     }
 
@@ -2216,6 +2288,7 @@ impl Engine {
         &self,
         state: &mut State,
         chat_id: &str,
+        run_id: &str,
         status: TurnStatus,
         now: i64,
     ) -> Vec<Start> {
@@ -2223,59 +2296,66 @@ impl Engine {
         // Capture the turn before the live entry is cleared and removed: a
         // completed reply's mention may sit in an earlier assistant message.
         let (from_bot, turn_messages) = state
-            .live
-            .get(chat_id)
+            .live_run(chat_id, run_id)
             .map(|live| (live.bot_id.clone(), live.turn_messages.clone()))
             .unwrap_or_default();
         if matches!(status, TurnStatus::Interrupted {} | TurnStatus::Aborted {}) {
             let messages = state
-                .live
-                .get(chat_id)
+                .live_run(chat_id, run_id)
                 .map(|live| live.turn_messages.clone())
                 .unwrap_or_default();
             self.cancel_open_tools(state, chat_id, &messages, now);
         }
-        if let Some(live) = state.live.get_mut(chat_id) {
+        if let Some(live) = state.live_run_mut(chat_id, run_id) {
             live.turn_messages.clear();
         }
         // Drivers whose wire has no end signal for a subagent (async spawns,
         // a crashed run) leave it running; the turn's end ends it too.
-        let open: Vec<String> = state
-            .store
-            .session(chat_id)
-            .map(|doc| {
-                doc.view()
-                    .subagents
-                    .into_iter()
-                    .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
-                    .map(|sub| sub.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for id in open {
-            self.end_subagent(state, chat_id, &id, &status, now);
-        }
-        let stopped = state
+        let other_runs_active = state
             .live
             .get(chat_id)
+            .is_some_and(|runs| runs.iter().any(|r| r.run_id != run_id));
+        if !other_runs_active {
+            let open: Vec<String> = state
+                .store
+                .session(chat_id)
+                .map(|doc| {
+                    doc.view()
+                        .subagents
+                        .into_iter()
+                        .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
+                        .map(|sub| sub.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for id in open {
+                self.end_subagent(state, chat_id, &id, &status, now);
+            }
+        }
+        let stopped = state
+            .live_run(chat_id, run_id)
             .is_some_and(|live| live.interrupt_sent);
         let decision = if stopped {
             keel_proto::Decision::Stopped
         } else {
             keel_proto::Decision::Canceled
         };
-        self.end_questions(state, chat_id, decision, now);
+        self.end_questions(state, chat_id, run_id, decision, now);
         let watchdog = state
-            .live
-            .get(chat_id)
+            .live_run(chat_id, run_id)
             .map(|live| live.watchdog)
             .unwrap_or(false);
         let completed = matches!(&status, TurnStatus::Completed {});
-        let (run_id, carry) = state
-            .live
-            .remove(chat_id)
+        let (removed_run_id, carry) = state
+            .remove_live_run(chat_id, run_id)
             .map(|live| (live.run_id, live.carry))
             .unwrap_or_default();
+        if state.has_live(chat_id) {
+            self.touch(state, chat_id, now);
+            let _ = save(state, now, true, self.inner.compaction_bytes);
+            tracing::info!(target: "keel_engine", chat_id, run_id = %removed_run_id, "parallel run end");
+            return Vec::new();
+        }
         let chat_status = if watchdog {
             ChatStatus::Aborted
         } else {
@@ -2287,38 +2367,41 @@ impl Engine {
         self.set_status(state, chat_id, chat_status);
         self.touch(state, chat_id, now);
         let _ = save(state, now, true, self.inner.compaction_bytes);
-        tracing::info!(target: "keel_engine", chat_id, run_id = %run_id, "run end");
+        tracing::info!(target: "keel_engine", chat_id, run_id = %removed_run_id, "run end");
         let mut starts = self.after_run(state, chat_id, carry, now);
-        // If the human queued nothing, a completed reply that names a bot
-        // hands the next turn to it. The hop cap bounds bot-to-bot chains.
-        if completed
-            && starts.is_empty()
-            && let Some(start) =
-                self.auto_bot_start(state, chat_id, from_bot.as_deref(), &turn_messages, now)
-        {
-            starts.push(start);
+        // If the human queued nothing, a completed reply that names one or more
+        // bots starts their turns directly in this chat (multiple mentions run
+        // in parallel). The hop cap bounds bot-to-bot chains.
+        if completed && starts.is_empty() {
+            starts.extend(self.auto_bot_starts(
+                state,
+                chat_id,
+                from_bot.as_deref(),
+                &turn_messages,
+                now,
+            ));
         }
         starts
     }
 
-    /// Start a created bot's turn when the just-finished reply addresses it
-    /// with `@Name`. One handoff per turn; `auto_bot_hops` bounds a chain.
-    fn auto_bot_start(
+    /// Start one or more created bots in parallel when the just-finished reply
+    /// addresses them with `@Name`. `auto_bot_hops` bounds a chain.
+    fn auto_bot_starts(
         &self,
         state: &mut State,
         chat_id: &str,
         from_bot: Option<&str>,
         turn_messages: &[String],
         now: i64,
-    ) -> Option<Start> {
+    ) -> Vec<Start> {
         let bots = self.bots();
         // Bot DMs are one-to-one; assistant mentions do not start other bots.
-        if bots.by_chat_id(chat_id).is_some() || state.live.len() >= MAX_LIVE_RUNS {
-            return None;
+        if bots.by_chat_id(chat_id).is_some() || state.total_live_runs() >= MAX_LIVE_RUNS {
+            return Vec::new();
         }
         let hops = state.auto_bot_hops.get(chat_id).copied().unwrap_or(0);
         if hops >= MAX_AUTO_BOT_HOPS {
-            return None;
+            return Vec::new();
         }
         let created: Vec<&keel_proto::bots::Bot> = bots
             .bots
@@ -2327,19 +2410,30 @@ impl Engine {
             .filter(|bot| Some(bot.id.as_str()) != from_bot)
             .collect();
         if created.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let view = state.store.session(chat_id)?.view();
-        // The mention may sit in any assistant message of the turn, not only
+        let Some(view) = state.store.session(chat_id).map(|doc| doc.view()) else {
+            return Vec::new();
+        };
+        // The mention(s) may sit in any assistant message of the turn, not only
         // the last one: a harness can start a fresh message after each tool.
-        let (next, text) = turn_messages.iter().rev().find_map(|id| {
+        let Some((targets, text)) = turn_messages.iter().rev().find_map(|id| {
             let message = view
                 .messages
                 .iter()
                 .find(|message| &message.id == id && message.role == "assistant")?;
-            keel_proto::bots::mentioned_bot(&message.text, created.iter().copied())
-                .map(|bot| (bot.clone(), message.text.clone()))
-        })?;
+            let mut unique: Vec<keel_proto::bots::Bot> = Vec::new();
+            for (_, bot) in
+                keel_proto::bots::mentioned_bots(&message.text, created.iter().copied())
+            {
+                if !unique.iter().any(|existing| existing.id == bot.id) {
+                    unique.push(bot.clone());
+                }
+            }
+            (!unique.is_empty()).then(|| (unique, message.text.clone()))
+        }) else {
+            return Vec::new();
+        };
         state.auto_bot_hops.insert(chat_id.to_string(), hops + 1);
         let from = from_bot
             .and_then(|id| bots.by_id(id))
@@ -2351,33 +2445,39 @@ impl Engine {
             "{from} in this chat:\n\n{}\n\nReply to that message.",
             clip_context(&text)
         );
-        let command = keel_doc::CommandView {
-            command_id: Uuid::new_v4(),
-            kind: "send".to_string(),
-            origin_device: self.inner.device_id.clone(),
-            created_at: now,
-            message_id: String::new(),
-            text: prompt,
-            question_id: String::new(),
-            answers: String::new(),
-            attachments: Vec::new(),
-            target_bot: Some(next.id.clone()),
-            outcome: None,
-            shown: false,
-        };
-        match self.begin_run(state, chat_id, &command, now) {
-            Ok(start) => Some(start),
-            Err(err) => {
-                tracing::warn!(
-                    target: "keel_engine",
-                    chat_id,
-                    bot = %next.id,
-                    error = %err,
-                    "automatic bot handoff could not start"
-                );
-                None
+        let mut starts = Vec::with_capacity(targets.len());
+        for next in targets {
+            if state.total_live_runs() >= MAX_LIVE_RUNS {
+                break;
+            }
+            let command = keel_doc::CommandView {
+                command_id: Uuid::new_v4(),
+                kind: "send".to_string(),
+                origin_device: self.inner.device_id.clone(),
+                created_at: now,
+                message_id: String::new(),
+                text: prompt.clone(),
+                question_id: String::new(),
+                answers: String::new(),
+                attachments: Vec::new(),
+                target_bot: Some(next.id.clone()),
+                outcome: None,
+                shown: false,
+            };
+            match self.begin_run(state, chat_id, &command, now) {
+                Ok(start) => starts.push(start),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "keel_engine",
+                        chat_id,
+                        bot = %next.id,
+                        error = %err,
+                        "automatic bot handoff could not start"
+                    );
+                }
             }
         }
+        starts
     }
 
     /// Running tools of this turn become `cancelled`. Completed and errored
@@ -2425,15 +2525,15 @@ impl Engine {
         let mut starts = Vec::new();
         let mut carry = carry.into_iter();
         if let Some(mut first) = carry.next()
-            && !state.live.contains_key(chat_id)
-            && state.live.len() < MAX_LIVE_RUNS
+            && !state.has_live(chat_id)
+            && state.total_live_runs() < MAX_LIVE_RUNS
         {
             for more in carry {
                 first.text.push_str("\n\n");
                 first.text.push_str(&more.text);
             }
-            if let Ok(start) = self.begin_run(state, chat_id, &first, now) {
-                starts.push(start);
+            if let Ok(started) = self.begin_runs(state, chat_id, &first, now) {
+                starts.extend(started);
             }
         }
         starts.extend(self.drain_pending(state, chat_id, now).starts);
@@ -2445,12 +2545,14 @@ impl Engine {
         &self,
         state: &mut State,
         chat_id: &str,
+        run_id: &str,
         now: i64,
         reason: &str,
     ) -> Vec<keel_doc::CommandView> {
         self.finish_run_cleanup(
             state,
             chat_id,
+            run_id,
             now,
             TurnStatus::Aborted {},
             TurnStatus::Errored {
@@ -2466,6 +2568,7 @@ impl Engine {
         &self,
         state: &mut State,
         chat_id: &str,
+        run_id: &str,
         now: i64,
         journal_status: TurnStatus,
         live_status: TurnStatus,
@@ -2474,61 +2577,79 @@ impl Engine {
     ) -> Vec<keel_doc::CommandView> {
         self.flush_folds(state, chat_id, now, true);
         let messages = state
-            .live
-            .get(chat_id)
+            .live_run(chat_id, run_id)
             .map(|live| live.turn_messages.clone())
             .unwrap_or_default();
         self.cancel_open_tools(state, chat_id, &messages, now);
-        let open_subs: Vec<String> = state
-            .store
-            .session(chat_id)
-            .map(|doc| {
-                doc.view()
-                    .subagents
-                    .into_iter()
-                    .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
-                    .map(|sub| sub.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for sub_id in open_subs {
-            self.end_subagent(state, chat_id, &sub_id, &journal_status, now);
+        let other_runs_active = state
+            .live
+            .get(chat_id)
+            .is_some_and(|runs| runs.iter().any(|r| r.run_id != run_id));
+        if !other_runs_active {
+            let open_subs: Vec<String> = state
+                .store
+                .session(chat_id)
+                .map(|doc| {
+                    doc.view()
+                        .subagents
+                        .into_iter()
+                        .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
+                        .map(|sub| sub.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for sub_id in open_subs {
+                self.end_subagent(state, chat_id, &sub_id, &journal_status, now);
+            }
         }
         let mut carry = Vec::new();
-        if let Some(mut live) = state.live.remove(chat_id) {
+        if let Some(mut live) = state.remove_live_run(chat_id, run_id) {
             let event = AgentEvent::Done {
                 status: journal_status,
             };
             let _ = live.journal.append_event(now, &event);
-            // Viewers learn the turn ended and why.
-            self.push_live(
-                state,
-                chat_id,
-                &AgentEvent::Done {
-                    status: live_status,
-                },
-            );
+            // Viewers learn the turn ended and why once all runs in the chat finish.
+            if !state.has_live(chat_id) {
+                self.push_live(
+                    state,
+                    chat_id,
+                    &AgentEvent::Done {
+                        status: live_status,
+                    },
+                );
+            }
             if let Some(task) = live.task.take() {
                 task.abort();
             }
             carry = std::mem::take(&mut live.carry);
         }
-        self.set_status(state, chat_id, chat_status);
+        if !state.has_live(chat_id) {
+            self.set_status(state, chat_id, chat_status);
+        }
         if flush_now {
             let _ = save(state, now, true, self.inner.compaction_bytes);
         }
-        tracing::info!(target: "keel_engine", chat_id, "run end");
+        tracing::info!(target: "keel_engine", chat_id, run_id, "run end");
         carry
     }
 
-    fn note_assistant(&self, state: &mut State, chat_id: &str, message_id: &str, now: i64) {
-        if let Some(live) = state.live.get_mut(chat_id) {
+    fn note_assistant(
+        &self,
+        state: &mut State,
+        chat_id: &str,
+        run_id: &str,
+        message_id: &str,
+        now: i64,
+    ) {
+        if let Some(live) = state.live_run_mut(chat_id, run_id) {
             live.assistant_id = Some(message_id.to_string());
             if !live.turn_messages.iter().any(|id| id == message_id) {
                 live.turn_messages.push(message_id.to_string());
             }
         }
-        let bot_id = state.live.get(chat_id).and_then(|live| live.bot_id.clone());
+        let bot_id = state
+            .live_run(chat_id, run_id)
+            .and_then(|live| live.bot_id.clone());
         let created = {
             let Some(doc) = state.store.session(chat_id) else {
                 return;
@@ -2558,13 +2679,14 @@ impl Engine {
         &self,
         state: &mut State,
         chat_id: &str,
+        run_id: &str,
         receipts: Vec<(String, keel_proto::Receipt)>,
         now: i64,
     ) {
         if receipts.is_empty() {
             return;
         }
-        let message_id = self.assistant_message(state, chat_id, now);
+        let message_id = self.assistant_message(state, chat_id, run_id, now);
         if let Some(doc) = state.store.session(chat_id) {
             for (question_id, receipt) in receipts {
                 let failed = matches!(
@@ -2589,17 +2711,17 @@ impl Engine {
         self.push_message(state, chat_id, &message_id);
     }
 
-    /// Every unsettled question of the chat's run ends with `decision`.
+    /// Every unsettled question of the run ends with `decision`.
     fn end_questions(
         &self,
         state: &mut State,
         chat_id: &str,
+        run_id: &str,
         decision: keel_proto::Decision,
         now: i64,
     ) {
         let asked = state
-            .live
-            .get_mut(chat_id)
+            .live_run_mut(chat_id, run_id)
             .map(|live| {
                 live.asked_id = None;
                 std::mem::take(&mut live.asked)
@@ -2609,25 +2731,19 @@ impl Engine {
             .iter()
             .map(|q| (q.id.clone(), keel_proto::Receipt::ended(q, decision)))
             .collect();
-        self.write_receipts(state, chat_id, receipts, now);
+        self.write_receipts(state, chat_id, run_id, receipts, now);
     }
 
-    fn assistant_message(&self, state: &mut State, chat_id: &str, now: i64) -> String {
+    fn assistant_message(&self, state: &mut State, chat_id: &str, run_id: &str, now: i64) -> String {
         if let Some(id) = state
-            .live
-            .get(chat_id)
+            .live_run(chat_id, run_id)
             .and_then(|live| live.assistant_id.clone())
         {
-            self.note_assistant(state, chat_id, &id, now);
+            self.note_assistant(state, chat_id, run_id, &id, now);
             return id;
         }
-        let run_id = state
-            .live
-            .get(chat_id)
-            .map(|live| live.run_id.clone())
-            .unwrap_or_else(|| "run".to_string());
         let message_id = format!("a-{run_id}");
-        self.note_assistant(state, chat_id, &message_id, now);
+        self.note_assistant(state, chat_id, run_id, &message_id, now);
         message_id
     }
 
@@ -2638,11 +2754,27 @@ impl Engine {
         let chat_ids: Vec<String> = state.live.keys().cloned().collect();
         for chat_id in chat_ids {
             let mut beat = false;
-            if let Some(live) = state.live.get_mut(&chat_id) {
-                let _ = live.journal.poll_sync(now);
-                if !live.watchdog && now.saturating_sub(live.seen_ms) >= HEARTBEAT_MS {
-                    live.seen_ms = now;
-                    beat = true;
+            let mut stalled_ids: Vec<String> = Vec::new();
+            let mut deadline_ids: Vec<String> = Vec::new();
+            if let Some(runs) = state.live.get_mut(&chat_id) {
+                for live in runs.iter_mut() {
+                    let _ = live.journal.poll_sync(now);
+                    if !live.watchdog && now.saturating_sub(live.seen_ms) >= HEARTBEAT_MS {
+                        live.seen_ms = now;
+                        beat = true;
+                    }
+                    if !live.watchdog
+                        && now.saturating_sub(live.last_event_ms) >= STALL_WATCHDOG_MS
+                        && !live.interrupt_sent
+                    {
+                        stalled_ids.push(live.run_id.clone());
+                    }
+                    if live
+                        .interrupt_at
+                        .is_some_and(|at| now.saturating_sub(at) >= INTERRUPT_DEADLINE_MS)
+                    {
+                        deadline_ids.push(live.run_id.clone());
+                    }
                 }
             }
             if beat {
@@ -2650,35 +2782,27 @@ impl Engine {
                 state.dirty = true;
                 self.push_registry_chat(state, &chat_id);
             }
-            let stalled = state.live.get(&chat_id).is_some_and(|live| {
-                !live.watchdog
-                    && now.saturating_sub(live.last_event_ms) >= STALL_WATCHDOG_MS
-                    && !live.interrupt_sent
-            });
-            if stalled {
-                let seq = {
-                    let live = state.live.get_mut(&chat_id).expect("live");
+            for run_id in stalled_ids {
+                if let Some(live) = state.live_run_mut(&chat_id, &run_id) {
                     let _ = live.control.send(ControlMsg::Interrupt);
                     live.interrupt_sent = true;
                     live.interrupt_at = Some(now);
                     live.watchdog = true;
-                    live.journal.last_seq()
-                };
-                state.last_watchdog = Some(chat_id.clone());
-                tracing::warn!(
-                    target: "keel_engine::watchdog",
-                    chat_id = %chat_id,
-                    last_seq = seq,
-                    "stall"
-                );
+                    let seq = live.journal.last_seq();
+                    state.last_watchdog = Some(chat_id.clone());
+                    tracing::warn!(
+                        target: "keel_engine::watchdog",
+                        chat_id = %chat_id,
+                        run_id = %run_id,
+                        last_seq = seq,
+                        "stall"
+                    );
+                }
                 self.set_status(state, &chat_id, ChatStatus::Aborted);
             }
-            let deadline = state.live.get(&chat_id).is_some_and(|live| {
-                live.interrupt_at
-                    .is_some_and(|at| now.saturating_sub(at) >= INTERRUPT_DEADLINE_MS)
-            });
-            if deadline {
-                let carry = self.finish_aborted(state, &chat_id, now, "interrupt deadline");
+            for run_id in deadline_ids {
+                let carry =
+                    self.finish_aborted(state, &chat_id, &run_id, now, "interrupt deadline");
                 starts.extend(self.after_run(state, &chat_id, carry, now));
             }
         }
@@ -2807,8 +2931,8 @@ impl Engine {
                 starts: Vec::new(),
             });
         }
-        let live = state.live.contains_key(chat_id);
-        if starts_run(&command, live) && state.live.len() >= MAX_LIVE_RUNS {
+        let live = state.has_live(chat_id);
+        if starts_run(&command, live) && state.total_live_runs() >= MAX_LIVE_RUNS {
             return Err(EngineError::Busy);
         }
         state
@@ -2867,13 +2991,13 @@ impl Engine {
             else {
                 continue;
             };
-            let live = state.live.contains_key(chat_id);
+            let live = state.has_live(chat_id);
             // A run whose child already dropped its control receiver is
             // ending; its Done (or Closed) is on the way.
             let open = state
                 .live
                 .get(chat_id)
-                .is_some_and(|run| !run.control.is_closed());
+                .is_some_and(|runs| runs.iter().any(|run| !run.control.is_closed()));
             match command.kind.as_str() {
                 // A run that is ending takes the steer as the next prompt:
                 // leave it queued and the turn-end drain promotes it.
@@ -2896,12 +3020,24 @@ impl Engine {
                     } else {
                         steer_text
                     };
-                    let sent = state.live.get(chat_id).is_some_and(|run| {
-                        run.control
-                            .send(ControlMsg::Steer { text: steer_text })
-                            .is_ok()
-                    });
-                    if !sent && let Some(run) = state.live.get_mut(chat_id) {
+                    let mut sent = false;
+                    if let Some(runs) = state.live.get(chat_id) {
+                        for run in runs {
+                            if run
+                                .control
+                                .send(ControlMsg::Steer {
+                                    text: steer_text.clone(),
+                                })
+                                .is_ok()
+                            {
+                                sent = true;
+                            }
+                        }
+                    }
+                    if !sent
+                        && let Some(runs) = state.live.get_mut(chat_id)
+                        && let Some(run) = runs.last_mut()
+                    {
                         run.carry.push(command.clone());
                     }
                     // A steer is a prompt too: it lifts the chat like a send.
@@ -2910,41 +3046,69 @@ impl Engine {
                 }
                 "interrupt" if live => {
                     self.mark_committed(state, chat_id, command_id, Outcome::Processed, now);
-                    if let Some(run) = state.live.get_mut(chat_id)
-                        && !run.interrupt_sent
-                    {
-                        let _ = run.control.send(ControlMsg::Interrupt);
-                        run.interrupt_sent = true;
-                        run.interrupt_at = Some(now);
-                    }
+                    let run_ids: Vec<String> = state
+                        .live
+                        .get_mut(chat_id)
+                        .map(|runs| {
+                            for run in runs.iter_mut() {
+                                if !run.interrupt_sent {
+                                    let _ = run.control.send(ControlMsg::Interrupt);
+                                    run.interrupt_sent = true;
+                                    run.interrupt_at = Some(now);
+                                }
+                            }
+                            runs.iter().map(|r| r.run_id.clone()).collect()
+                        })
+                        .unwrap_or_default();
                     // Stop also cancels this chat's queued browser actions;
                     // other chats' work carries on.
                     self.inner.browser.cancel_chat(chat_id);
-                    self.end_questions(state, chat_id, keel_proto::Decision::Stopped, now);
+                    for run_id in run_ids {
+                        self.end_questions(
+                            state,
+                            chat_id,
+                            &run_id,
+                            keel_proto::Decision::Stopped,
+                            now,
+                        );
+                    }
                     status = QueueStatus::Processed;
                 }
                 "answer" if live => {
                     self.mark_committed(state, chat_id, command_id, Outcome::Processed, now);
                     let answers = parse_answers(&command.answers);
-                    let mut receipts = Vec::new();
-                    if let Some(run) = state.live.get_mut(chat_id) {
-                        for answer in &answers {
-                            if let Some(at) =
-                                run.asked.iter().position(|q| q.id == answer.question_id)
-                            {
-                                let question = run.asked.remove(at);
-                                receipts.push((
-                                    question.id.clone(),
-                                    keel_proto::Receipt::for_answer(&question, answer),
-                                ));
+                    let mut deliveries: Vec<(String, Vec<(String, keel_proto::Receipt)>)> =
+                        Vec::new();
+                    if let Some(runs) = state.live.get_mut(chat_id) {
+                        for run in runs.iter_mut() {
+                            let mut run_answers = Vec::new();
+                            let mut receipts = Vec::new();
+                            for answer in &answers {
+                                if let Some(at) =
+                                    run.asked.iter().position(|q| q.id == answer.question_id)
+                                {
+                                    let question = run.asked.remove(at);
+                                    receipts.push((
+                                        question.id.clone(),
+                                        keel_proto::Receipt::for_answer(&question, answer),
+                                    ));
+                                    run_answers.push(answer.clone());
+                                }
+                            }
+                            if run.asked.is_empty() {
+                                run.asked_id = None;
+                            }
+                            if !run_answers.is_empty() {
+                                let _ = run.control.send(ControlMsg::Answer {
+                                    answers: run_answers,
+                                });
+                                deliveries.push((run.run_id.clone(), receipts));
                             }
                         }
-                        if run.asked.is_empty() {
-                            run.asked_id = None;
-                        }
-                        let _ = run.control.send(ControlMsg::Answer { answers });
                     }
-                    self.write_receipts(state, chat_id, receipts, now);
+                    for (run_id, receipts) in deliveries {
+                        self.write_receipts(state, chat_id, &run_id, receipts, now);
+                    }
                     self.set_status(state, chat_id, ChatStatus::Running);
                     status = QueueStatus::Processed;
                 }
@@ -2960,13 +3124,13 @@ impl Engine {
                     status = QueueStatus::Queued;
                 }
                 "send" | "steer" => {
-                    if state.live.len() >= MAX_LIVE_RUNS {
+                    if state.total_live_runs() >= MAX_LIVE_RUNS {
                         status = QueueStatus::Queued;
                         break;
                     }
-                    match self.begin_run(state, chat_id, command, now) {
-                        Ok(start) => {
-                            starts.push(start);
+                    match self.begin_runs(state, chat_id, command, now) {
+                        Ok(started) => {
+                            starts.extend(started);
                             status = QueueStatus::Processed;
                             break;
                         }
@@ -2984,6 +3148,52 @@ impl Engine {
         Queued { status, starts }
     }
 
+    /// Start one or more runs for `command`. When a shared-chat message
+    /// addresses two or more created bots (`@Scout @Folio ...`), each bot runs
+    /// directly in parallel in this chat with its own session, model, OptMem,
+    /// and attributed chat bubble — never wrapped in a subagent trace.
+    fn begin_runs(
+        &self,
+        state: &mut State,
+        chat_id: &str,
+        command: &keel_doc::CommandView,
+        now: i64,
+    ) -> Result<Vec<Start>, EngineError> {
+        let bots = self.bots();
+        let dm_bot = bots.by_chat_id(chat_id);
+        let explicit = command
+            .target_bot
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if dm_bot.is_none() && explicit.is_none() {
+            let created = bots.bots.iter().filter(|bot| !bot.builtin);
+            let mut unique: Vec<String> = Vec::new();
+            for (_, bot) in keel_proto::bots::mentioned_bots(&command.text, created) {
+                if !unique.iter().any(|id| id == &bot.id) {
+                    unique.push(bot.id.clone());
+                }
+            }
+            if unique.len() >= 2 {
+                let mut starts = Vec::with_capacity(unique.len());
+                for bot_id in unique {
+                    if state.total_live_runs() >= MAX_LIVE_RUNS {
+                        break;
+                    }
+                    let mut per_bot = command.clone();
+                    per_bot.target_bot = Some(bot_id);
+                    if let Ok(start) = self.begin_run(state, chat_id, &per_bot, now) {
+                        starts.push(start);
+                    }
+                }
+                if !starts.is_empty() {
+                    return Ok(starts);
+                }
+            }
+        }
+        self.begin_run(state, chat_id, command, now).map(|s| vec![s])
+    }
+
     fn begin_run(
         &self,
         state: &mut State,
@@ -2992,7 +3202,7 @@ impl Engine {
         now: i64,
     ) -> Result<Start, EngineError> {
         // A bot DM answers with its own bot. A regular chat answers with its
-        // main agent unless the send picked one created bot with `@`.
+        // main agent unless the send picked a created bot with `@`.
         let bots = self.bots();
         let dm_bot = bots.by_chat_id(chat_id).cloned();
         let requested_bot = if dm_bot.is_none() {
@@ -3006,8 +3216,6 @@ impl Engine {
                 // error, not a reason to fall back to text in the message.
                 Some(id) => Some(id.to_string()),
                 None => {
-                    // Typed `@Name` without opening the menu still addresses
-                    // the bot. Only created bots take part.
                     let created = bots.bots.iter().filter(|bot| !bot.builtin);
                     keel_proto::bots::mentioned_bot(&command.text, created)
                         .map(|bot| bot.id.clone())
@@ -3118,8 +3326,8 @@ impl Engine {
         let path = journal_path(&self.inner.profile, chat_id, &run_id);
         let journal = Journal::create(&path, &command.command_id.to_string(), now)?;
         let (control, inbound) = mpsc::unbounded_channel();
-        state.live.insert(
-            chat_id.to_string(),
+        state.push_live_run(
+            chat_id,
             Live {
                 run_id: run_id.clone(),
                 command_id: command.command_id,
@@ -3143,7 +3351,7 @@ impl Engine {
         );
         if dm_bot.is_none()
             && let Some(bot) = target_bot.as_ref()
-            && let Some(live) = state.live.get_mut(chat_id)
+            && let Some(live) = state.live_run_mut(chat_id, &run_id)
         {
             live.bot_id = Some(bot.id.clone());
         }
@@ -3154,8 +3362,7 @@ impl Engine {
         }
         let _ = save(state, now, false, self.inner.compaction_bytes);
         let command_id = state
-            .live
-            .get(chat_id)
+            .live_run(chat_id, &run_id)
             .map(|live| live.command_id)
             .unwrap_or(command.command_id);
         tracing::info!(
@@ -3303,6 +3510,10 @@ impl Engine {
             .is_none()
             .then(|| available_bots_block(&bots, tagged_bot_id.as_deref()))
             .flatten();
+        // Bots are first-class chat participants addressed via `@Name` messages,
+        // never wrapped behind the `agent` subagent tool.
+        let team_bots = Vec::new();
+        let team_dispatch = None;
         // A tagged bot resumes its own harness session; the chat's main
         // session must survive every `@Bot` turn untouched.
         let resume = self.resume_for(state, chat_id, tagged_bot_id.as_deref());
@@ -3364,6 +3575,8 @@ impl Engine {
                 sidechat_context: (!meta.sidechat_context.is_empty())
                     .then_some(meta.sidechat_context),
                 available_bots,
+                team_bots,
+                team_dispatch,
                 // Only images stored on this device; a send from elsewhere whose
                 // bytes never arrived runs without them.
                 attachments: command
@@ -3682,9 +3895,9 @@ impl Engine {
 
     fn attach_task(&self, chat_id: &str, run_id: &str, task: JoinHandle<()>) {
         let mut state = self.lock();
-        match state.live.get_mut(chat_id) {
-            Some(live) if live.run_id == run_id => live.task = Some(task),
-            _ => task.abort(),
+        match state.live_run_mut(chat_id, run_id) {
+            Some(live) => live.task = Some(task),
+            None => task.abort(),
         }
     }
 
@@ -3692,14 +3905,10 @@ impl Engine {
         let now = self.now();
         let starts = {
             let mut state = self.lock();
-            if !state
-                .live
-                .get(chat_id)
-                .is_some_and(|live| live.run_id == run_id)
-            {
+            if state.live_run(chat_id, run_id).is_none() {
                 return;
             }
-            let carry = self.finish_aborted(&mut state, chat_id, now, message);
+            let carry = self.finish_aborted(&mut state, chat_id, run_id, now, message);
             self.after_run(&mut state, chat_id, carry, now)
         };
         for start in starts {
@@ -3712,6 +3921,33 @@ impl Engine {
             .store
             .registry()
             .set_chat_status(&self.inner.device_id, chat_id, status);
+        // Sync automation Review Queue state when an automation run pauses for approval or resumes.
+        if let Some(auto) = state
+            .store
+            .registry()
+            .view()
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .and_then(|c| c.automation_source.as_ref())
+        {
+            use keel_proto::automations::AutomationReviewState;
+            match (status, auto.review_state) {
+                (ChatStatus::AwaitingInput, AutomationReviewState::Unread) => {
+                    let _ = state.store.registry().set_chat_automation_review_state(
+                        chat_id,
+                        AutomationReviewState::NeedsApproval,
+                    );
+                }
+                (ChatStatus::Running, AutomationReviewState::NeedsApproval) => {
+                    let _ = state.store.registry().set_chat_automation_review_state(
+                        chat_id,
+                        AutomationReviewState::Unread,
+                    );
+                }
+                _ => {}
+            }
+        }
         state.dirty = true;
         self.push_registry_chat(state, chat_id);
     }
@@ -3734,8 +3970,10 @@ impl Engine {
             .store
             .registry()
             .mark_live(chat_id, now, Some(&clip(&preview)));
-        if let Some(live) = state.live.get_mut(chat_id) {
-            live.seen_ms = now;
+        if let Some(runs) = state.live.get_mut(chat_id) {
+            for live in runs.iter_mut() {
+                live.seen_ms = now;
+            }
         }
         state.dirty = true;
         self.push_registry_chat(state, chat_id);
@@ -3813,8 +4051,10 @@ impl Engine {
     /// The user sent a prompt: the one event (besides creation) that moves a
     /// chat up the sidebar.
     fn touch_preview(&self, state: &mut State, chat_id: &str, now: i64, preview: &str) {
-        if let Some(live) = state.live.get_mut(chat_id) {
-            live.seen_ms = now;
+        if let Some(runs) = state.live.get_mut(chat_id) {
+            for live in runs.iter_mut() {
+                live.seen_ms = now;
+            }
         }
         let _ = state
             .store
@@ -5109,7 +5349,7 @@ impl Engine {
         };
         let status = {
             let state = self.lock();
-            let busy = state.live.contains_key(&params.chat_id);
+            let busy = state.has_live(&params.chat_id);
             let status = state
                 .store
                 .registry()
@@ -5212,25 +5452,28 @@ impl Engine {
         for subagent_id in subagent_ids {
             self.push_subagent(&state, &params.chat_id, &subagent_id);
         }
-        if let Some(live) = state.live.get(&params.chat_id)
-            && !live.asked.is_empty()
-        {
-            let question_id = live
-                .asked_id
-                .clone()
-                .unwrap_or_else(|| live.asked[0].id.clone());
-            let item = RpcStreamItem {
-                stream: stream.clone(),
-                event: SubscribeEvent::Live {
-                    agent_event: AgentEvent::Question {
-                        id: question_id,
-                        questions: live.asked.clone(),
-                        subagent: None,
+        if let Some(runs) = state.live.get(&params.chat_id) {
+            for live in runs {
+                if live.asked.is_empty() {
+                    continue;
+                }
+                let question_id = live
+                    .asked_id
+                    .clone()
+                    .unwrap_or_else(|| live.asked[0].id.clone());
+                let item = RpcStreamItem {
+                    stream: stream.clone(),
+                    event: SubscribeEvent::Live {
+                        agent_event: AgentEvent::Question {
+                            id: question_id,
+                            questions: live.asked.clone(),
+                            subagent: None,
+                        },
                     },
-                },
-            };
-            if let Ok(json) = serde_json::to_string(&item) {
-                outbound.push(&json);
+                };
+                if let Ok(json) = serde_json::to_string(&item) {
+                    outbound.push(&json);
+                }
             }
         }
         success(id, StreamBody { stream })
@@ -5797,7 +6040,7 @@ impl Engine {
                 .iter()
                 .filter(|other| shares(other))
                 .find(|other| {
-                    state.live.contains_key(&other.id)
+                    state.has_live(&other.id)
                         || matches!(other.status.as_str(), "running" | "awaiting_input")
                 });
             if let Some(other) = busy {
@@ -6149,6 +6392,7 @@ impl Engine {
             use_worktree: false,
             branch: None,
             scratch: true,
+            automation_source: None,
         };
         let chat_id = match self.create_chat_impl(&create) {
             Ok((cid, _, _)) => cid,
@@ -6220,6 +6464,7 @@ impl Engine {
             use_worktree: false,
             branch: None,
             scratch: true,
+            automation_source: None,
         };
         let chat_id = match self.create_chat_impl(&create) {
             Ok((cid, _, _)) => cid,
@@ -6409,6 +6654,633 @@ impl Engine {
             return failure(id, RpcErrorCode::Internal, &err);
         }
         success(id, serde_json::json!({ "deleted": removed.id }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Automations: TOML store, scheduler, manual runs, and Review Queue
+    // -----------------------------------------------------------------------
+
+    fn tick_automations(&self, now: i64) {
+        const AUTOMATION_TICK_MS: i64 = 15_000;
+        const MAX_CONCURRENT_AUTO_RUNS: usize = 2;
+
+        let should_check = {
+            let mut state = self.lock();
+            if now - state.last_automation_tick_ms < AUTOMATION_TICK_MS {
+                false
+            } else {
+                state.last_automation_tick_ms = now;
+                true
+            }
+        };
+        if !should_check {
+            return;
+        }
+
+        let configs = automations::list_automations(&self.inner.profile);
+        let due_configs: Vec<keel_proto::automations::AutomationConfig> = {
+            let mut state = self.lock();
+            let chats = state.store.registry().view().chats;
+            let live_auto_chats: HashSet<String> = chats
+                .iter()
+                .filter(|c| c.automation_source.is_some() && state.has_live(&c.id))
+                .filter_map(|c| {
+                    c.automation_source
+                        .as_ref()
+                        .map(|s| s.automation_id.clone())
+                })
+                .collect();
+            let mut active_count = live_auto_chats.len();
+
+            let mut due = Vec::new();
+            let valid_ids: HashSet<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+            state
+                .automation_next_run
+                .retain(|id, _| valid_ids.contains(id.as_str()));
+
+            for cfg in &configs {
+                if !cfg.enabled
+                    || cfg.schedule.kind
+                        == keel_proto::automations::AutomationScheduleKind::Manual
+                {
+                    state.automation_next_run.remove(&cfg.id);
+                    continue;
+                }
+                let next = match state.automation_next_run.get(&cfg.id).copied() {
+                    Some(ts) => ts,
+                    None => {
+                        if let Some(ts) = automations::next_run_after(&cfg.schedule, now) {
+                            state.automation_next_run.insert(cfg.id.clone(), ts);
+                        }
+                        continue;
+                    }
+                };
+                if now < next {
+                    continue;
+                }
+                // Advance next_run strictly into the future so sleep/wake never burst-fires.
+                if let Some(future) = automations::next_run_after(&cfg.schedule, now) {
+                    state.automation_next_run.insert(cfg.id.clone(), future);
+                } else {
+                    state.automation_next_run.remove(&cfg.id);
+                }
+
+                // Respect missed_policy: if we woke far past the slot (> 2 min) and policy is Skip, skip it.
+                let missed_by_ms = now - next;
+                if missed_by_ms > 120_000
+                    && cfg.schedule.missed_policy
+                        == keel_proto::automations::MissedPolicy::Skip
+                {
+                    continue;
+                }
+                if live_auto_chats.contains(&cfg.id) || active_count >= MAX_CONCURRENT_AUTO_RUNS {
+                    continue;
+                }
+                active_count += 1;
+                due.push(cfg.clone());
+            }
+            due
+        };
+
+        for cfg in due_configs {
+            let engine = self.clone();
+            std::thread::spawn(move || {
+                if let Err(err) = engine.trigger_automation_run(
+                    &cfg,
+                    keel_proto::automations::AutomationTriggerKind::Scheduled,
+                ) {
+                    tracing::warn!(
+                        target: "keel_engine",
+                        automation = %cfg.id,
+                        error = %err,
+                        "scheduled automation run failed to start"
+                    );
+                }
+            });
+        }
+    }
+
+    fn build_automation_entry(
+        &self,
+        cfg: keel_proto::automations::AutomationConfig,
+    ) -> keel_proto::automations::AutomationEntry {
+        let now = self.now();
+        let next_run_at = if cfg.enabled
+            && cfg.schedule.kind != keel_proto::automations::AutomationScheduleKind::Manual
+        {
+            let state = self.lock();
+            state
+                .automation_next_run
+                .get(&cfg.id)
+                .copied()
+                .or_else(|| automations::next_run_after(&cfg.schedule, now))
+        } else {
+            None
+        };
+
+        let state = self.lock();
+        let chats = state.store.registry().view().chats;
+        let mut last_run_at: Option<i64> = None;
+        let mut last_run_status = String::new();
+        let mut running_chat_id: Option<String> = None;
+        let mut unread_count = 0u32;
+
+        for chat in chats {
+            let Some(src) = &chat.automation_source else {
+                continue;
+            };
+            if src.automation_id != cfg.id {
+                continue;
+            }
+            if src.review_state.is_queue_visible() {
+                unread_count += 1;
+            }
+            if state.has_live(&chat.id) {
+                running_chat_id = Some(chat.id.clone());
+            }
+            if last_run_at.is_none_or(|prev| chat.last_message_at > prev) {
+                last_run_at = Some(chat.last_message_at);
+                last_run_status = chat.status.clone();
+            }
+        }
+
+        keel_proto::automations::AutomationEntry {
+            config: cfg,
+            next_run_at,
+            last_run_at,
+            last_run_status,
+            running_chat_id,
+            unread_count,
+        }
+    }
+
+    pub fn trigger_automation_run(
+        &self,
+        config: &keel_proto::automations::AutomationConfig,
+        trigger: keel_proto::automations::AutomationTriggerKind,
+    ) -> Result<(String, String), EngineError> {
+        let harness = if config.harness.trim().is_empty() {
+            self.default_bot_harness()
+        } else {
+            config.harness.trim().to_string()
+        };
+        let has_workspace = !config.space_id.trim().is_empty() || !config.cwd.trim().is_empty();
+        let scratch = !has_workspace;
+        let use_worktree = has_workspace
+            && config.execution.mode == keel_proto::automations::AutomationExecutionMode::Worktree;
+        // Automations run unattended with full bypass: no approval prompts. Plan
+        // mode forces approvals (the permission gate stays on under it), so it is
+        // never used here, and the config's `permission` and the legacy `ReadOnly`
+        // mode no longer narrow a run.
+        let plan_mode = false;
+
+        let run_id = Uuid::new_v4().to_string();
+        let stamp = chrono::Local::now().format("%b %d · %H:%M").to_string();
+        let title = format!("{} · {}", config.name.trim(), stamp);
+
+        let source = keel_proto::automations::AutomationRunSource {
+            automation_id: config.id.clone(),
+            automation_name: config.name.clone(),
+            run_id: run_id.clone(),
+            trigger,
+            execution_mode: config.execution.mode,
+            worktree_branch: None,
+            worktree_path: None,
+            review_state: keel_proto::automations::AutomationReviewState::Unread,
+        };
+
+        let create = CreateParams {
+            space_id: config.space_id.clone(),
+            title,
+            harness,
+            model: config.model.clone(),
+            reasoning: config.reasoning.clone(),
+            permission: keel_proto::PermissionMode::FullAccess.as_str().to_string(),
+            plan_mode,
+            cwd: config.cwd.clone(),
+            use_worktree,
+            branch: None,
+            scratch,
+            automation_source: Some(source),
+        };
+        let (chat_id, _, _) = self.create_chat_impl(&create)?;
+
+        let prompt_text = automations::build_run_prompt(&self.inner.profile, config);
+        let cmd = UserCommand::Send {
+            command_id: Uuid::new_v4(),
+            message_id: format!("auto-{}", Uuid::new_v4()),
+            text: prompt_text,
+            attachments: Vec::new(),
+            shown: true,
+            target_bot: None,
+        };
+        self.queue_command(&chat_id, cmd)?;
+        Ok((chat_id, run_id))
+    }
+
+    fn rpc_automations_list(&self, id: &str) -> String {
+        let configs = automations::list_automations(&self.inner.profile);
+        let entries: Vec<keel_proto::automations::AutomationEntry> = configs
+            .into_iter()
+            .map(|cfg| self.build_automation_entry(cfg))
+            .collect();
+        success(id, serde_json::json!({ "automations": entries }))
+    }
+
+    fn rpc_automations_upsert(&self, id: &str, params: &Value) -> String {
+        let mut config: keel_proto::automations::AutomationConfig =
+            match serde_json::from_value(params.clone()) {
+                Ok(c) => c,
+                Err(err) => {
+                    return failure(
+                        id,
+                        RpcErrorCode::BadParams,
+                        &format!("invalid automation config: {err}"),
+                    );
+                }
+            };
+        let now = self.now();
+        if config.id.trim().is_empty() {
+            let base = keel_proto::automations::slugify_automation_name(&config.name);
+            let existing: HashSet<String> = automations::list_automations(&self.inner.profile)
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+            let mut candidate = base.clone();
+            let mut n = 2usize;
+            while existing.contains(&candidate) {
+                candidate = format!("{base}-{n}");
+                n += 1;
+            }
+            config.id = candidate;
+            config.created_at = now;
+        } else if config.created_at == 0 {
+            config.created_at = automations::read_automation(&self.inner.profile, &config.id)
+                .map(|old| old.created_at)
+                .unwrap_or(now);
+        }
+        config.updated_at = now;
+
+        if let Err(err) = automations::save_automation(&self.inner.profile, &config) {
+            return failure(id, RpcErrorCode::BadParams, &err);
+        }
+
+        // Refresh next_run cache immediately.
+        {
+            let mut state = self.lock();
+            if config.enabled
+                && config.schedule.kind != keel_proto::automations::AutomationScheduleKind::Manual
+                && let Some(next) = automations::next_run_after(&config.schedule, now)
+            {
+                state.automation_next_run.insert(config.id.clone(), next);
+            } else {
+                state.automation_next_run.remove(&config.id);
+            }
+        }
+
+        let entry = self.build_automation_entry(config);
+        success(id, serde_json::json!({ "automation": entry }))
+    }
+
+    fn rpc_automations_delete(&self, id: &str, params: &Value) -> String {
+        #[derive(serde::Deserialize)]
+        struct DeleteParams {
+            id: String,
+        }
+        let Ok(params) = serde_json::from_value::<DeleteParams>(params.clone()) else {
+            return failure(id, RpcErrorCode::BadParams, "bad params");
+        };
+        if let Err(err) = automations::delete_automation(&self.inner.profile, &params.id) {
+            return failure(id, RpcErrorCode::BadParams, &err);
+        }
+        self.lock().automation_next_run.remove(&params.id);
+        success(id, serde_json::json!({ "deleted": params.id }))
+    }
+
+    fn rpc_automations_run_now(&self, id: &str, params: &Value) -> String {
+        #[derive(serde::Deserialize)]
+        struct RunParams {
+            id: String,
+        }
+        let Ok(params) = serde_json::from_value::<RunParams>(params.clone()) else {
+            return failure(id, RpcErrorCode::BadParams, "bad params");
+        };
+        let cfg = match automations::read_automation(&self.inner.profile, &params.id) {
+            Ok(c) => c,
+            Err(err) => return failure(id, RpcErrorCode::BadParams, &err),
+        };
+        match self.trigger_automation_run(
+            &cfg,
+            keel_proto::automations::AutomationTriggerKind::Manual,
+        ) {
+            Ok((chat_id, run_id)) => success(
+                id,
+                serde_json::json!({ "chat_id": chat_id, "run_id": run_id }),
+            ),
+            Err(err) => engine_failure(id, err),
+        }
+    }
+
+    fn rpc_automations_set_review_state(&self, id: &str, params: &Value) -> String {
+        #[derive(serde::Deserialize)]
+        struct ReviewParams {
+            chat_id: String,
+            review_state: keel_proto::automations::AutomationReviewState,
+        }
+        let Ok(params) = serde_json::from_value::<ReviewParams>(params.clone()) else {
+            return failure(id, RpcErrorCode::BadParams, "bad params");
+        };
+        let now = self.now();
+        let (chat_val, worktree_cleanups) = {
+            let mut state = self.lock();
+            if let Err(err) = state
+                .store
+                .registry()
+                .set_chat_automation_review_state(&params.chat_id, params.review_state)
+            {
+                return engine_failure(id, err.into());
+            }
+            let cleanups =
+                if params.review_state == keel_proto::automations::AutomationReviewState::Archived {
+                    self.worktree_removals(&state, |c| c.id == params.chat_id)
+                } else {
+                    Vec::new()
+                };
+            state.dirty = true;
+            let _ = save(&mut state, now, false, self.inner.compaction_bytes);
+            let updated = state
+                .store
+                .registry()
+                .view()
+                .chats
+                .into_iter()
+                .find(|c| c.id == params.chat_id);
+            let val = updated.as_ref().map(chat_json);
+            if let Some(ref v) = val {
+                self.push_diff(
+                    &state,
+                    None,
+                    DocKind::Registry,
+                    &format!("chats.{}", params.chat_id),
+                    v.clone(),
+                );
+            }
+            (val, cleanups)
+        };
+        if !worktree_cleanups.is_empty() {
+            std::thread::spawn(move || {
+                for (repo_root, wt_path) in worktree_cleanups {
+                    let _ = repo::remove_worktree_sync(&repo_root, &wt_path);
+                }
+            });
+        }
+        success(
+            id,
+            serde_json::json!({
+                "chat_id": params.chat_id,
+                "review_state": params.review_state,
+                "chat": chat_val,
+            }),
+        )
+    }
+
+    fn rpc_automations_preview_schedule(&self, id: &str, params: &Value) -> String {
+        let schedule: keel_proto::automations::AutomationSchedule =
+            match serde_json::from_value(params.clone()) {
+                Ok(s) => s,
+                Err(err) => {
+                    return failure(
+                        id,
+                        RpcErrorCode::BadParams,
+                        &format!("invalid schedule: {err}"),
+                    );
+                }
+            };
+        if let Err(err) = automations::validate_schedule(&schedule) {
+            return failure(id, RpcErrorCode::BadParams, &err);
+        }
+        let now = self.now();
+        let next_runs = automations::next_n_runs(&schedule, now, 3);
+        let formatted: Vec<String> = next_runs
+            .iter()
+            .filter_map(|&ms| {
+                use chrono::TimeZone;
+                chrono::Local
+                    .timestamp_millis_opt(ms)
+                    .single()
+                    .map(|dt| dt.format("%a %b %d, %H:%M").to_string())
+            })
+            .collect();
+        success(
+            id,
+            serde_json::json!({
+                "summary": schedule.summary(),
+                "next_runs": next_runs,
+                "formatted": formatted,
+            }),
+        )
+    }
+
+    fn rpc_automations_daemon_status(&self, id: &str) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            let plist_installed = std::env::var_os("HOME")
+                .map(|h| {
+                    std::path::PathBuf::from(h)
+                        .join("Library/LaunchAgents/sh.keel.engine.plist")
+                        .exists()
+                })
+                .unwrap_or(false);
+            let uid = unsafe { libc::getuid() };
+            let target = format!("gui/{uid}/sh.keel.engine");
+            let running = std::process::Command::new("launchctl")
+                .args(["print", &target])
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false);
+            success(
+                id,
+                serde_json::json!({
+                    "supported": true,
+                    "installed": plist_installed,
+                    "running": running,
+                }),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            success(
+                id,
+                serde_json::json!({
+                    "supported": false,
+                    "installed": false,
+                    "running": false,
+                }),
+            )
+        }
+    }
+
+    fn rpc_automations_enable_daemon(&self, id: &str) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(exe) = std::env::current_exe() else {
+                return failure(
+                    id,
+                    RpcErrorCode::Internal,
+                    "could not locate keel executable",
+                );
+            };
+            match std::process::Command::new(&exe)
+                .args(["daemon", "start"])
+                .output()
+            {
+                Ok(out) if out.status.success() => success(
+                    id,
+                    serde_json::json!({
+                        "installed": true,
+                        "running": true,
+                    }),
+                ),
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let msg = if !stderr.is_empty() {
+                        stderr
+                    } else if !stdout.is_empty() {
+                        stdout
+                    } else {
+                        "failed to start background daemon".to_string()
+                    };
+                    failure(id, RpcErrorCode::Internal, &msg)
+                }
+                Err(err) => failure(
+                    id,
+                    RpcErrorCode::Internal,
+                    &format!("failed to invoke keel daemon start: {err}"),
+                ),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            failure(
+                id,
+                RpcErrorCode::BadParams,
+                "background daemon management is only supported on macOS",
+            )
+        }
+    }
+
+    fn rpc_automations_read_memory(&self, id: &str, params: &Value) -> String {
+        #[derive(serde::Deserialize)]
+        struct ReadMemParams {
+            id: String,
+        }
+        let Ok(params) = serde_json::from_value::<ReadMemParams>(params.clone()) else {
+            return failure(id, RpcErrorCode::BadParams, "bad params");
+        };
+        let path = match automations::automation_memory_path(&self.inner.profile, &params.id) {
+            Ok(p) => p,
+            Err(err) => return failure(id, RpcErrorCode::BadParams, &err),
+        };
+        let content = automations::read_memory(&self.inner.profile, &params.id);
+        success(
+            id,
+            serde_json::json!({
+                "id": params.id,
+                "exists": content.is_some(),
+                "content": content.unwrap_or_default(),
+                "path": path.to_string_lossy(),
+            }),
+        )
+    }
+
+    fn rpc_automations_write_memory(&self, id: &str, params: &Value) -> String {
+        #[derive(serde::Deserialize)]
+        struct WriteMemParams {
+            id: String,
+            content: String,
+        }
+        let Ok(params) = serde_json::from_value::<WriteMemParams>(params.clone()) else {
+            return failure(id, RpcErrorCode::BadParams, "bad params");
+        };
+        if let Err(err) =
+            automations::write_memory(&self.inner.profile, &params.id, &params.content)
+        {
+            return failure(id, RpcErrorCode::BadParams, &err);
+        }
+        success(id, serde_json::json!({ "id": params.id, "saved": true }))
+    }
+
+    fn rpc_automations_run_detail(&self, id: &str, params: &Value) -> String {
+        #[derive(serde::Deserialize)]
+        struct DetailParams {
+            chat_id: String,
+        }
+        let Ok(params) = serde_json::from_value::<DetailParams>(params.clone()) else {
+            return failure(id, RpcErrorCode::BadParams, "bad params");
+        };
+        let session = self.ensure_session(&params.chat_id);
+        let (assistant_messages, tool_calls) = match session {
+            Some(doc) => {
+                let view = doc.view();
+                let mut msgs = Vec::new();
+                let mut tools = 0u64;
+                for m in &view.messages {
+                    if m.role == "assistant" {
+                        for p in &m.parts {
+                            if matches!(p, keel_doc::PartView::Tool(_)) {
+                                tools += 1;
+                            }
+                        }
+                        let trimmed = m.text.trim();
+                        if !trimmed.is_empty() {
+                            msgs.push(serde_json::json!({
+                                "text": trimmed,
+                                "created_at": m.created_at,
+                            }));
+                        }
+                    }
+                }
+                (msgs, tools)
+            }
+            None => (Vec::new(), 0),
+        };
+        let cwd = {
+            let state = self.lock();
+            state
+                .store
+                .registry()
+                .view()
+                .chats
+                .into_iter()
+                .find(|c| c.id == params.chat_id)
+                .map(|c| c.cwd)
+                .unwrap_or_default()
+        };
+        let git = if !cwd.is_empty() && Path::new(&cwd).is_dir() {
+            let g = repo::scan_git_repo_sync(&self.inner.device_id, Path::new(&cwd));
+            if g.is_repo {
+                Some(serde_json::json!({
+                    "branch": g.branch,
+                    "additions": g.numstat.additions,
+                    "deletions": g.numstat.deletions,
+                    "files": g.numstat.files,
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        success(
+            id,
+            serde_json::json!({
+                "chat_id": params.chat_id,
+                "assistant_messages": assistant_messages,
+                "tool_calls": tool_calls,
+                "git": git,
+            }),
+        )
     }
 
     fn delete_bot_chat_internal(&self, chat_id: &str) -> Result<(), String> {
@@ -6703,7 +7575,7 @@ impl Engine {
             if chat.device_id != self.inner.device_id {
                 return failure(id, RpcErrorCode::NotHost, "this chat is on another device");
             }
-            if state.live.contains_key(&params.chat_id) {
+            if state.has_live(&params.chat_id) {
                 return failure(
                     id,
                     RpcErrorCode::BadParams,
@@ -6749,7 +7621,7 @@ impl Engine {
         let Some(chat) = view.chats.into_iter().find(|c| c.id == params.chat_id) else {
             return failure(id, RpcErrorCode::UnknownChat, "unknown chat");
         };
-        if state.live.contains_key(&params.chat_id) {
+        if state.has_live(&params.chat_id) {
             return failure(
                 id,
                 RpcErrorCode::BadParams,
@@ -7134,6 +8006,27 @@ impl EngineHost for Engine {
             "bots_create" => self.rpc_bots_create(&request.id, &request.params),
             "bots_update" => self.rpc_bots_update(&request.id, &request.params),
             "bots_delete" => self.rpc_bots_delete(&request.id, &request.params),
+            "automations_list" => self.rpc_automations_list(&request.id),
+            "automations_upsert" => self.rpc_automations_upsert(&request.id, &request.params),
+            "automations_delete" => self.rpc_automations_delete(&request.id, &request.params),
+            "automations_run_now" => self.rpc_automations_run_now(&request.id, &request.params),
+            "automations_set_review_state" => {
+                self.rpc_automations_set_review_state(&request.id, &request.params)
+            }
+            "automations_preview_schedule" => {
+                self.rpc_automations_preview_schedule(&request.id, &request.params)
+            }
+            "automations_daemon_status" => self.rpc_automations_daemon_status(&request.id),
+            "automations_enable_daemon" => self.rpc_automations_enable_daemon(&request.id),
+            "automations_read_memory" => {
+                self.rpc_automations_read_memory(&request.id, &request.params)
+            }
+            "automations_write_memory" => {
+                self.rpc_automations_write_memory(&request.id, &request.params)
+            }
+            "automations_run_detail" => {
+                self.rpc_automations_run_detail(&request.id, &request.params)
+            }
             "add_skill" => self.rpc_add_skill(&request.id, &request.params),
             "remove_skill" => self.rpc_remove_skill(&request.id, &request.params),
             "browse_skills" => self.rpc_browse_skills(&request.id, &request.params, outbound),
@@ -7368,6 +8261,7 @@ fn chat_json(chat: &ChatRow) -> Value {
     serde_json::json!({
         "id": chat.id,
         "sidechat_source": chat.sidechat_source,
+        "automation_source": chat.automation_source,
         "status": chat.status,
         "title": chat.title,
         "space_id": chat.space_id,
@@ -8105,9 +8999,10 @@ fn available_bots_block(
         return None;
     }
     Some(format!(
-        "Created bots you can hand a turn to by writing their @Name in a reply:\n{}\n\
-         Mentioning a bot starts that bot's next turn in this chat. Do not answer on its behalf; \
-         its reply follows yours.",
+        "Created bots in this chat you can bring in by mentioning their @Name in your reply:\n{}\n\
+         Mentioning one or more bots starts their turns directly in this chat (multiple @Name \
+         mentions run in parallel). Do not answer on their behalf or impersonate them; their \
+         replies follow yours.",
         lines.join("\n")
     ))
 }
@@ -8466,6 +9361,8 @@ struct CreateParams {
     branch: Option<String>,
     #[serde(default)]
     scratch: bool,
+    #[serde(default)]
+    automation_source: Option<keel_proto::automations::AutomationRunSource>,
 }
 
 #[derive(Serialize)]

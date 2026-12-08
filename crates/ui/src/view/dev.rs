@@ -427,6 +427,28 @@ impl KeelWindow {
                 }
                 "ok"
             }
+            "automations" => {
+                if !self.automations.open {
+                    self.open_automations_page(cx);
+                }
+                match arg {
+                    "queue" => {
+                        self.automations.draft = None;
+                        self.automations.tab = super::automations::AutomationsTab::ReviewQueue;
+                        cx.notify();
+                    }
+                    "schedules" => {
+                        self.automations.draft = None;
+                        self.automations.tab = super::automations::AutomationsTab::Schedules;
+                        cx.notify();
+                    }
+                    "new" => {
+                        self.open_new_automation_modal(None, window, cx);
+                    }
+                    _ => {}
+                }
+                "ok"
+            }
             "bot_info" => {
                 if self.bots.store.by_id(arg).is_none() {
                     return format!("error: no bot {arg:?}");

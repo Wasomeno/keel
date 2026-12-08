@@ -1101,6 +1101,7 @@ mod tests {
         let chat = ChatItem {
             id: "chat-1".into(),
             sidechat_source: None,
+            automation_source: None,
             space_id: "space-1".into(),
             title: "Yooo".into(),
             status: ChatStatus::AwaitingInput,
@@ -1165,6 +1166,7 @@ mod tests {
         let chat = ChatItem {
             id: "chat-2".into(),
             sidechat_source: None,
+            automation_source: None,
             space_id: "space-1".into(),
             title: "".into(),
             status: ChatStatus::Idle,

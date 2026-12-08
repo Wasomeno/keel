@@ -1932,8 +1932,14 @@ pub fn render_subagent(
     step.kind = StepKind::Subagent;
     step.verb = crate::trace::verb_for(StepKind::Subagent, "agent");
     let label = name.trim();
-    step.subject = if label.is_empty() || label == "subagent" {
-        "subagent".into()
+    let bot_match = keel_proto::bots::bot_id_from_subagent(label)
+        .and_then(|bot_id| rc.mention_bots.iter().find(|b| b.id == bot_id));
+    step.subject = if let Some(bot) = bot_match {
+        bot.name.clone()
+    } else if let Some(bot_id) = keel_proto::bots::bot_id_from_subagent(label) {
+        bot_id.to_string()
+    } else if label.is_empty() || label == "subagent" {
+        "bot".into()
     } else if label.ends_with("agent") {
         label.to_string()
     } else {
@@ -1999,15 +2005,35 @@ pub fn render_subagent(
     let on_action = rc.on_action.clone();
     let mut lc = LineCtx::new(item.row_id().to_string(), "agent");
     lc.shimmer = status == StepStatus::Running;
-    lc.leading_icon = Some(crate::subagent_entity::render_entity(
-        subagent_id,
-        label,
-        crate::subagent_entity::EntityState::from_status(state),
-        22.,
-        rc.clock_epoch,
-        t,
-        rc.reduced,
-    ));
+    lc.leading_icon = Some(if let Some(bot) = bot_match {
+        let avatar_path = rc.bot_avatars.get(&bot.id).map(std::path::PathBuf::as_path);
+        let mood = match state {
+            "running" | "" => crate::creature::BotMood::Working,
+            "blocked" => crate::creature::BotMood::Awaiting,
+            _ => crate::creature::BotMood::Still,
+        };
+        crate::creature::render_bot_avatar(
+            &bot.id,
+            bot.appearance,
+            avatar_path,
+            bot.is_creator(),
+            mood,
+            22.,
+            rc.clock_epoch,
+            t,
+            rc.reduced,
+        )
+    } else {
+        crate::subagent_entity::render_entity(
+            subagent_id,
+            label,
+            crate::subagent_entity::EntityState::from_status(state),
+            22.,
+            rc.clock_epoch,
+            t,
+            rc.reduced,
+        )
+    });
     let line = render_line(&step, lc, 0, rc);
     let group: gpui::SharedString = format!("sub-{id}").into();
     div().w_full().ml(zpx(-INSET)).child(

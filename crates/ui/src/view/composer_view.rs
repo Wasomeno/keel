@@ -832,6 +832,8 @@ impl KeelWindow {
         let hint = t.text_faint;
         let pill = self.render_suggestion_pill(t, window, cx);
         let has_pill = pill.is_some();
+        // The field, drawing any inline `@bot` pills as the transcript's chip.
+        let composer_field = self.composer_textarea(t, cx);
         let text_area = div()
             .id("composer-text-area")
             .relative()
@@ -841,12 +843,12 @@ impl KeelWindow {
                 Some(text) => d
                     // One line, so the box is the empty composer's height.
                     .child(div().w_full().truncate().text_color(c(hint)).child(text))
-                    .child(div().absolute().inset_0().child(self.composer.clone()))
+                    .child(div().absolute().inset_0().child(composer_field))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.composer
                             .update(cx, |input, cx| input.focus(window, cx));
                     })),
-                None => d.child(self.composer.clone()),
+                None => d.child(composer_field),
             });
         let input = div()
             .id("composer-input")
@@ -1391,16 +1393,30 @@ impl KeelWindow {
                 // Smoothly open/collapse slot width so siblings glide together cleanly.
                 let slot_w = if reduced { 24.0 } else { 24.0 * p };
                 let overlap = if ix > 0 { -5.0 * p } else { 0.0 };
-                div()
-                    .flex_none()
-                    .w(zpx(slot_w))
-                    .h(zpx(24.))
-                    .when(ix > 0, |d| d.ml(zpx(overlap)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(p)
-                    .child(crate::subagent_entity::render_entity_transformed(
+                let bot_match = keel_proto::bots::bot_id_from_subagent(name)
+                    .and_then(|bot_id| self.bots.store.by_id(bot_id));
+                let visual: AnyElement = if let Some(bot) = bot_match {
+                    let avatar_path = self.bot_avatar_path(bot);
+                    let mood = match status.as_str() {
+                        "blocked" => crate::creature::BotMood::Awaiting,
+                        _ => crate::creature::BotMood::Working,
+                    };
+                    div()
+                        .mt(zpx(c_dy))
+                        .child(crate::creature::render_bot_avatar(
+                            &bot.id,
+                            bot.appearance,
+                            avatar_path.as_deref(),
+                            bot.is_creator(),
+                            mood,
+                            24. * c_scale,
+                            clock_epoch,
+                            t,
+                            reduced,
+                        ))
+                        .into_any_element()
+                } else {
+                    crate::subagent_entity::render_entity_transformed(
                         id,
                         name,
                         crate::subagent_entity::EntityState::from_status(status),
@@ -1410,7 +1426,18 @@ impl KeelWindow {
                         clock_epoch,
                         t,
                         reduced,
-                    ))
+                    )
+                };
+                div()
+                    .flex_none()
+                    .w(zpx(slot_w))
+                    .h(zpx(24.))
+                    .when(ix > 0, |d| d.ml(zpx(overlap)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(p)
+                    .child(visual)
                     .into_any_element()
             })
             .collect();
@@ -1424,10 +1451,22 @@ impl KeelWindow {
                 self.right_panel_active_kind(),
                 Some(super::right_panel::RightTabKind::Subagents)
             );
-        let tip_label = if running <= 1 {
-            "1 subagent is working".to_string()
+        let active_names: Vec<String> = active
+            .iter()
+            .filter_map(|(_, name, _)| {
+                keel_proto::bots::bot_id_from_subagent(name)
+                    .and_then(|bot_id| self.bots.store.by_id(bot_id))
+                    .map(|bot| bot.name.clone())
+            })
+            .collect();
+        let tip_label = if active_names.len() == running && running == 1 {
+            format!("{} is working", active_names[0])
+        } else if active_names.len() == running && running == 2 {
+            format!("{} & {} are working", active_names[0], active_names[1])
+        } else if running <= 1 {
+            "1 bot is working".to_string()
         } else {
-            format!("{running} subagents are working")
+            format!("{running} bots are working")
         };
 
         // Reduced motion: gentle opacity fade only, no spatial travel or scale.

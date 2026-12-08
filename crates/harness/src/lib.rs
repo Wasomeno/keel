@@ -298,6 +298,12 @@ pub struct SessionSpec {
     /// Created bots this participant can address with `@Name` in a shared
     /// chat. Rendered as an out-of-band roster; never shown in the transcript.
     pub available_bots: Option<String>,
+    /// Created bots registered as parallel-callable teammates via the `agent`
+    /// tool (replacing generic built-in subagents).
+    pub team_bots: Vec<TeamBotSpec>,
+    /// Out-of-band instruction injected when the user addressed multiple bots
+    /// in one message so the coordinator dispatches them in parallel.
+    pub team_dispatch: Option<String>,
     /// Images on the Send, resolved to files on this device.
     pub attachments: Vec<AttachmentFile>,
     /// The engine stores the CLI session file. Drivers that have none ignore it.
@@ -351,6 +357,48 @@ pub struct BotSessionSpec {
     pub system_prompt: String,
     pub anti_jobs: Vec<String>,
     pub memory_dir: PathBuf,
+}
+
+/// One created bot exposed to a chat as a parallel-callable teammate via the
+/// `agent` tool, replacing generic built-in subagents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamBotSpec {
+    pub id: String,
+    pub name: String,
+    pub tagline: String,
+    pub system_prompt: String,
+    pub anti_jobs: Vec<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<ReasoningLevel>,
+}
+
+impl TeamBotSpec {
+    /// Effective system prompt combining identity, role, instructions, and anti-jobs.
+    pub fn effective_system_prompt(&self) -> String {
+        let mut out = format!("You are {}, a specialized Keel bot.", self.name.trim());
+        if !self.tagline.trim().is_empty() {
+            out.push_str(&format!("\nRole: {}", self.tagline.trim()));
+        }
+        if !self.system_prompt.trim().is_empty() {
+            out.push_str("\n\n");
+            out.push_str(self.system_prompt.trim());
+        }
+        let anti: Vec<&str> = self
+            .anti_jobs
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !anti.is_empty() {
+            out.push_str("\n\n## Anti-jobs (never do these)\n");
+            for rule in anti {
+                out.push_str("- ");
+                out.push_str(rule);
+                out.push('\n');
+            }
+        }
+        out
+    }
 }
 
 /// A project's folders as the agent sees them (see [`SessionSpec::project`]).
