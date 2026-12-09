@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sent_text_keeps_the_mention_where_it_was_and_still_routes() {
+    fn the_sent_text_keeps_the_mention_where_it_was() {
         let mut store = keel_proto::bots::BotsStore::default();
         store.bots.push(bot("sift", "Sift"));
         store.bots.push(bot("bevel", "Bevel"));
@@ -242,19 +242,16 @@ mod tests {
         // already text, so sending adds nothing and moves nothing.
         let typed = "can you say hi to @Bevel, thanks";
         assert_eq!(with_refs(typed, &[]), typed);
-        assert_eq!(send_target(typed, &[], &store).as_deref(), Some("bevel"));
+        assert_eq!(send_target(typed, &store, None), None);
 
-        // At the start and the end alike.
         assert_eq!(with_refs("@Sift yooo", &[]), "@Sift yooo");
         assert_eq!(with_refs("yooo @Sift", &[]), "yooo @Sift");
-        assert_eq!(
-            send_target("@Sift yooo", &[], &store).as_deref(),
-            Some("sift")
-        );
+        assert_eq!(send_target("@Sift yooo", &store, None).as_deref(), Some("sift"));
+        assert_eq!(send_target("yooo @Sift", &store, None), None);
 
-        // Two pills: both stay in place and the main agent coordinates.
+        // Only the leading tag addresses a recipient.
         let two = "@Sift look, then @Bevel review";
         assert_eq!(with_refs(two, &[]), two);
-        assert_eq!(send_target(two, &[], &store), None);
+        assert_eq!(send_target(two, &store, None).as_deref(), Some("sift"));
     }
 }

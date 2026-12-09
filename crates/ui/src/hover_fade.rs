@@ -299,6 +299,8 @@ pub trait HoverFadeExt: Sized {
     /// Mark this element as the hover group `group` for [`reveal_on_hover`]
     /// children. Call before adding children.
     fn hover_probe(self, group: impl Into<SharedString>) -> Self;
+    /// Extend the probe across a small gap to a control outside the parent.
+    fn hover_probe_outset(self, group: impl Into<SharedString>, x: Pixels, y: Pixels) -> Self;
 }
 
 impl HoverFadeExt for Stateful<gpui::Div> {
@@ -358,6 +360,10 @@ impl HoverFadeExt for Stateful<gpui::Div> {
     }
 
     fn hover_probe(self, group: impl Into<SharedString>) -> Self {
+        self.hover_probe_outset(group, Pixels::ZERO, Pixels::ZERO)
+    }
+
+    fn hover_probe_outset(self, group: impl Into<SharedString>, x: Pixels, y: Pixels) -> Self {
         self.child(HoverTint {
             probe: Some(group.into()),
             enabled: true,
@@ -365,7 +371,7 @@ impl HoverFadeExt for Stateful<gpui::Div> {
             color: gpui::transparent_black(),
             press: None,
             radii: Corners::default(),
-            style: layer_style(Pixels::ZERO, Pixels::ZERO),
+            style: layer_style(x, y),
         })
     }
 }
@@ -450,6 +456,12 @@ pub fn reveal_on_hover_curved<E: IntoElement + Styled + 'static>(
 }
 
 impl<E> RevealOnHover<E> {
+    /// Opt in for controls that should fade even in a virtualized list.
+    pub fn animated_in_list(mut self) -> Self {
+        self.instant = false;
+        self
+    }
+
     /// Slide from `(x, y)` px at rest (`v = 0`) to `(0, 0)` when hovered (`v = 1`).
     /// Skipped under reduced motion so the reveal stays a pure opacity fade.
     pub fn with_offset(mut self, x: f32, y: f32) -> Self {

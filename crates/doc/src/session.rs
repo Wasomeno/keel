@@ -849,6 +849,10 @@ impl SessionDoc {
             UserCommand::Interrupt { .. } => {
                 entry.insert("kind", "interrupt")?;
             }
+            UserCommand::StopSubagent { subagent_id, .. } => {
+                entry.insert("kind", "stop_subagent")?;
+                entry.insert("text", subagent_id.as_str())?;
+            }
             UserCommand::Answer {
                 question_id,
                 answers,
@@ -1645,6 +1649,7 @@ fn command_id_of(command: &UserCommand) -> Uuid {
         UserCommand::Send { command_id, .. }
         | UserCommand::Steer { command_id, .. }
         | UserCommand::Interrupt { command_id }
+        | UserCommand::StopSubagent { command_id, .. }
         | UserCommand::Answer { command_id, .. } => *command_id,
     }
 }

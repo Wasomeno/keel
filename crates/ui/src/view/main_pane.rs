@@ -480,8 +480,21 @@ impl Render for KeelWindow {
                                     && !bots_open
                                     && !automations_open,
                                 |d| {
+                                    // The slot a card hands back was sized to the composer;
+                                    // seed its room now so the transcript doesn't wait a
+                                    // frame for the first measure (and jump).
+                                    if !show_question
+                                        && self.dock_h.get() < 1.
+                                        && self.composer_h_last > 1.
+                                        && self.composer_reveal.is_some()
+                                    {
+                                        self.dock_h.set(self.composer_h_last);
+                                    }
                                     self.sync_chat_timeline(t, cx);
                                     if show_question {
+                                        if self.dock_h.get() > 1. {
+                                            self.composer_h_last = self.dock_h.get();
+                                        }
                                         self.dock_h.set(0.);
                                         return d
                                             .child(
@@ -503,6 +516,37 @@ impl Render for KeelWindow {
                                         )
                                     } else {
                                         composer
+                                    };
+                                    // After an approval card leaves, the composer rises into
+                                    // its slot (opacity + 6 px, ease-out); never on reduced motion.
+                                    let reveal = self
+                                        .composer_reveal
+                                        .as_ref()
+                                        .filter(|(chat, _)| Some(chat) == self.current_chat.as_ref())
+                                        .map(|(_, at)| *at);
+                                    let composer = match reveal {
+                                        Some(at) => {
+                                            let ms = std::time::Instant::now()
+                                                .saturating_duration_since(at)
+                                                .as_secs_f32()
+                                                * 1000.;
+                                            match crate::approval::composer_enter(ms, reduced) {
+                                                Some(look) => {
+                                                    window.request_animation_frame();
+                                                    div()
+                                                        .relative()
+                                                        .top(zpx(look.dy))
+                                                        .opacity(look.opacity)
+                                                        .child(composer)
+                                                        .into_any_element()
+                                                }
+                                                None => {
+                                                    self.composer_reveal = None;
+                                                    composer
+                                                }
+                                            }
+                                        }
+                                        None => composer,
                                     };
                                     // The composer floats over the transcript's foot; the
                                     // transcript reserves its height as room under the newest row. Held still while
@@ -584,7 +628,7 @@ impl Render for KeelWindow {
             .children(self.render_delete_projects_modal(t, cx))
             .children(self.render_bot_customize_modal(t, window, cx))
             .children(self.render_bot_info_modal(t, cx))
-            .children(self.render_bot_bubble_menu(t, cx))
+            .children(self.render_bubble_menu(t, cx))
             .children(self.render_delete_bot_modal(t, cx))
             .children(self.render_automation_modal_overlay(t, window, cx))
             .children(self.render_automation_memory_modal_overlay(t, window, cx))
@@ -594,40 +638,121 @@ impl Render for KeelWindow {
 }
 
 impl KeelWindow {
-    fn render_bot_bubble_menu(
+    fn open_bubble_menu(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        row_id: &str,
+        keyboard_window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let items = &self.transcript.items;
+        let Some(item) = items.iter().find(|item| item.row_id() == row_id) else {
+            return;
+        };
+        let dm_bot = self.active_bot();
+        let author_bot = self
+            .messages
+            .get(&item.message_id)
+            .and_then(|message| message.bot_id.as_deref())
+            .and_then(|id| self.bots.store.by_id(id));
+        let author = if item.role == "user" {
+            "You".to_string()
+        } else if let Some(bot) = dm_bot.or(author_bot) {
+            bot.name.clone()
+        } else {
+            "Main agent".to_string()
+        };
+        let bot_id = author_bot.map(|bot| bot.id.clone());
+        let (text, image) = if dm_bot.is_some() {
+            (
+                crate::transcript::block_markdown(&item.block),
+                crate::transcript::bubble_image(&item.block),
+            )
+        } else {
+            let Some(ix) = items
+                .iter()
+                .rposition(|row| row.message_id == item.message_id)
+            else {
+                return;
+            };
+            (
+                crate::transcript::message_text(items, ix),
+                crate::transcript::bubble_image(&item.block)
+                    .or_else(|| crate::transcript::message_image(items, ix)),
+            )
+        };
+        let text = text.filter(|text| !text.trim().is_empty());
+        if text.is_some() || image.is_some() {
+            self.diagram_menu = None;
+            self.bubble_menu = Some(super::BubbleMenu {
+                position,
+                focus_return: keyboard_window.as_ref().and_then(|window| window.focused(cx)),
+                author,
+                bot_id,
+                text,
+                image,
+            });
+            if let Some(window) = keyboard_window {
+                self.bubble_copy_focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn render_bubble_menu(
         &self,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        self.active_bot()?;
-        let menu = self.bot_bubble_menu.as_ref()?;
-        let items = vec![
-            super::menu_action("bot-bubble-copy", Icon::Copy.el(zpx(14.)), false, t)
+        let menu = self.bubble_menu.as_ref()?;
+        let mut items = vec![
+            super::menu_action("bubble-copy", Icon::Copy.el(zpx(14.)), false, t)
+                .track_focus(&self.bubble_copy_focus)
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(c(t.selected)))
                 .child("Copy")
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(menu) = this.bot_bubble_menu.take() {
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if let Some(menu) = this.bubble_menu.take() {
+                        if let Some(focus) = menu.focus_return {
+                            focus.focus(window, cx);
+                        }
                         if let Some(text) = menu.text {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                         } else if let Some(image) = menu.image {
                             let path = this.resolve_image_path(&image);
-                            this.copy_local_image_file("bot-bubble-image".into(), path, cx);
+                            this.copy_local_image_file("bubble-image".into(), path, cx);
                         }
                     }
                     cx.notify();
                 }))
                 .into_any_element(),
-            super::menu_action("bot-bubble-reply", Icon::Comment.el(zpx(14.)), false, t)
+        ];
+        items.push(
+            super::menu_action("bubble-reply", Icon::Comment.el(zpx(14.)), false, t)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(c(t.selected)))
                 .child("Reply")
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    if let Some(menu) = this.bot_bubble_menu.take() {
-                        let mut excerpt = menu.text.unwrap_or_else(|| "[Image attachment]".into());
+                    if let Some(menu) = this.bubble_menu.take() {
+                        let mut excerpt = menu
+                            .text
+                            .as_deref()
+                            .map(|text| {
+                                keel_proto::command::split_reply(text)
+                                    .map_or(text, |(_, _, body)| body)
+                            })
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or("[Image attachment]")
+                            .to_string();
                         if let Some((end, _)) = excerpt.char_indices().nth(4000) {
                             excerpt.truncate(end);
                             excerpt.push('…');
                         }
-                        this.bot_reply = Some(super::BotReplyDraft {
+                        this.reply_draft = Some(super::ReplyDraft {
                             author: menu.author,
                             excerpt,
+                            bot_id: menu.bot_id,
                         });
                         this.composer
                             .update(cx, |input, cx| input.focus(window, cx));
@@ -635,18 +760,18 @@ impl KeelWindow {
                     cx.notify();
                 }))
                 .into_any_element(),
-        ];
+        );
         Some(super::floating_menu_positioned(
-            "bot-bubble-menu",
+            "bubble-menu",
             t,
             124.,
             gpui::Anchor::TopLeft,
             Some(menu.position),
             false,
             None,
-            self.reduced(),
+            self.reduced() || menu.focus_return.is_some(),
             cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                this.bot_bubble_menu = None;
+                this.bubble_menu = None;
                 cx.notify();
             }),
             items,
@@ -2189,6 +2314,22 @@ impl KeelWindow {
                         copied: self.copied.as_ref().map(|(row, _)| row.clone()),
                         copied_at: self.copied.as_ref().map(|(_, at)| *at),
                         on_action: std::rc::Rc::new(move |action, cx| {
+                            if let RowAction::BubbleMenu {
+                                position,
+                                ref row_id,
+                                keyboard: true,
+                            } = action
+                            {
+                                let (weak, row_id) = (weak.clone(), row_id.clone());
+                                cx.defer(move |cx| {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        weak.update(cx, |view, cx| {
+                                            view.open_bubble_menu(position, &row_id, Some(window), cx)
+                                        })
+                                    });
+                                });
+                                return;
+                            }
                             // Opening a file needs the window (the browser pane);
                             // the click is still dispatching, so do it right after.
                             if let RowAction::OpenFile { path } = action {
@@ -2282,26 +2423,8 @@ impl KeelWindow {
                                 return;
                             }
                             let _ = weak.update(cx, |view, cx| match action {
-                                RowAction::BotBubbleMenu {
-                                    position,
-                                    from_user,
-                                    text,
-                                    image,
-                                } => {
-                                    if let Some(bot) = view.active_bot() {
-                                        let author = if from_user {
-                                            "You".into()
-                                        } else {
-                                            bot.name.clone()
-                                        };
-                                        view.bot_bubble_menu = Some(super::BotBubbleMenu {
-                                            position,
-                                            author,
-                                            text,
-                                            image,
-                                        });
-                                        cx.notify();
-                                    }
+                                RowAction::BubbleMenu { position, row_id, .. } => {
+                                    view.open_bubble_menu(position, &row_id, None, cx);
                                 }
                                 RowAction::Toggle { row_id } => view.toggle_row(&row_id, cx),
                                 RowAction::Copy { row_id, content } => {
@@ -2363,6 +2486,9 @@ impl KeelWindow {
                                     }
                                 }
                                 RowAction::OpenSubagent { .. } | RowAction::CustomizeBot { .. } => {
+                                }
+                                RowAction::StopSubagent { subagent_id } => {
+                                    view.stop_subagent(&subagent_id, cx)
                                 }
                                 RowAction::OpenBot { bot_id } => view.open_bot(&bot_id, cx),
                                 RowAction::Choose { text } => view.choose(text, cx),
@@ -2471,6 +2597,24 @@ impl KeelWindow {
                                                 .and_then(|v| v.as_u64())
                                                 .unwrap_or(0)
                                                 as u32,
+                                            tools: sub
+                                                .get("parts")
+                                                .and_then(|v| v.as_array())
+                                                .map_or(0, |parts| {
+                                                    parts
+                                                        .iter()
+                                                        .filter(|p| {
+                                                            p.get("kind")
+                                                                .and_then(|k| k.as_str())
+                                                                == Some("tool")
+                                                        })
+                                                        .count()
+                                                        as u32
+                                                }),
+                                            created_at: sub
+                                                .get("created_at")
+                                                .and_then(|v| v.as_i64())
+                                                .unwrap_or(0),
                                             duration_ms: sub
                                                 .get("duration_ms")
                                                 .and_then(|v| v.as_u64()),
@@ -2488,6 +2632,7 @@ impl KeelWindow {
                                 })
                                 .collect(),
                         ),
+                        bubble_menu: true,
                         bot_theme,
                         bot_messages: bot_messages.clone(),
                         mention_bots: std::rc::Rc::new(mention_bots),
@@ -2515,7 +2660,6 @@ impl KeelWindow {
                         view.props = Some(super::transcript_list::TranscriptListProps {
                             list_state,
                             items,
-                            items_gen,
                             rc,
                             column,
                             dock_h,

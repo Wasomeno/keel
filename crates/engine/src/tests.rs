@@ -258,6 +258,7 @@ fn command_of(command: &UserCommand) -> Uuid {
         UserCommand::Send { command_id, .. }
         | UserCommand::Steer { command_id, .. }
         | UserCommand::Interrupt { command_id }
+        | UserCommand::StopSubagent { command_id, .. }
         | UserCommand::Answer { command_id, .. } => *command_id,
     }
 }
@@ -709,6 +710,43 @@ async fn watchdog_interrupts_once_and_logs_the_stall() {
         1
     );
     assert_eq!(engine.chat_status(&id).as_deref(), Some("aborted"));
+}
+
+#[tokio::test]
+async fn stopping_one_subagent_reaches_the_run_and_keeps_it_going() {
+    let tmp = Tmp::new("stop-subagent");
+    let clock = Arc::new(ManualClock::new(8_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = chat(&engine);
+    let idle_stop = UserCommand::StopSubagent {
+        command_id: Uuid::new_v4(),
+        subagent_id: "sa-001".into(),
+    };
+    assert_eq!(
+        engine.queue_command(&id, idle_stop).expect("idle stop"),
+        QueueStatus::Rejected,
+        "nothing to stop without a run"
+    );
+    engine.queue_command(&id, send("first")).expect("start");
+    until(&engine, || harness.runs() == 1).await;
+    let stop = UserCommand::StopSubagent {
+        command_id: Uuid::new_v4(),
+        subagent_id: "sa-002".into(),
+    };
+    assert_eq!(
+        engine.queue_command(&id, stop).expect("stop"),
+        QueueStatus::Processed
+    );
+    until(&engine, || harness.observed().len() == 1).await;
+    assert_eq!(
+        harness.observed(),
+        vec![ControlMsg::StopSubagent {
+            id: "sa-002".into()
+        }]
+    );
+    assert_eq!(engine.live_runs(), 1);
+    assert_eq!(engine.chat_status(&id).as_deref(), Some("running"));
 }
 
 #[tokio::test]
@@ -4954,7 +4992,7 @@ async fn main_agent_reply_mentioning_multiple_bots_fans_out_in_parallel() {
     );
 
     engine
-        .queue_command(&chat, send("can you guys say hi to each other?"))
+        .queue_command(&chat, send("bring the bots in and have them say hi to each other"))
         .expect("send");
     until(&engine, || {
         harness.runs() == 3 && engine.chat_status(&chat).as_deref() == Some("idle")
@@ -5082,6 +5120,37 @@ async fn a_bot_model_falls_back_to_its_dm_session_meta() {
 }
 
 #[tokio::test]
+async fn the_main_agent_never_brings_bots_in_unasked() {
+    let tmp = Tmp::new("bot-unasked");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(
+        MockHarness::script(text_reply("main-reply", "@Rivet can you take this?"))
+            .with_bot_script("rivet", text_reply("rivet-reply", "On it.")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
+
+    engine
+        .queue_command(&chat, send("fix these three files in parallel"))
+        .expect("send");
+    until(&engine, || harness.runs() == 1).await;
+    until(&engine, || {
+        engine.chat_status(&chat).as_deref() == Some("idle")
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    assert_eq!(harness.runs(), 1, "the reply's @Rivet started no bot");
+    assert_eq!(
+        harness.main_available_bots(),
+        None,
+        "no roster when the user didn't ask for bots"
+    );
+    assert_eq!(harness.bot(), None);
+}
+
+#[tokio::test]
 async fn a_completed_main_reply_handoffs_its_mention_to_the_bot() {
     let tmp = Tmp::new("bot-handoff");
     let clock = Arc::new(ManualClock::new(0));
@@ -5094,7 +5163,7 @@ async fn a_completed_main_reply_handoffs_its_mention_to_the_bot() {
     write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
 
     engine
-        .queue_command(&chat, send("say hi to rivet"))
+        .queue_command(&chat, send("can you say hi to @Rivet"))
         .expect("send");
     until(&engine, || harness.runs() == 2).await;
     until(&engine, || {
@@ -5118,7 +5187,7 @@ async fn a_completed_main_reply_handoffs_its_mention_to_the_bot() {
     );
     let context = harness.chat_context().expect("bot context");
     assert!(context.contains("Main agent: @Rivet Hi."), "{context}");
-    assert!(context.contains("User: say hi to rivet"), "{context}");
+    assert!(context.contains("User: can you say hi to @Rivet"), "{context}");
 
     let state = engine.lock();
     let view = state.store.session(&chat).expect("session").view();
@@ -5132,6 +5201,66 @@ async fn a_completed_main_reply_handoffs_its_mention_to_the_bot() {
     assert_eq!(replies[0].text, "@Rivet Hi.");
     assert_eq!(replies[1].bot_id.as_deref(), Some("rivet"));
     assert_eq!(replies[1].text, "Hi Kevin.");
+}
+
+#[tokio::test]
+async fn tagged_bot_can_pass_without_a_chat_bubble() {
+    for (prompt, expected_runs) in [
+        ("@Scout, no reply needed.", 1),
+        ("Mention @Scout in passing.", 2),
+    ] {
+        let tmp = Tmp::new("bot-pass");
+        let clock = Arc::new(ManualClock::new(0));
+        let bot_reply = vec![
+            Step::Emit(AgentEvent::Reasoning {
+                message_id: "pass".into(),
+                part_id: "reasoning".into(),
+                delta: "I'm only being mentioned.".into(),
+                subagent: None,
+            }),
+            Step::Emit(AgentEvent::Text {
+                message_id: "pass".into(),
+                part_id: "text".into(),
+                delta: "<no_".into(),
+                subagent: None,
+            }),
+            Step::Emit(AgentEvent::Usage {
+                usage: Default::default(),
+            }),
+            Step::Emit(AgentEvent::Text {
+                message_id: "pass".into(),
+                part_id: "text".into(),
+                delta: "reply/>\n".into(),
+                subagent: None,
+            }),
+            Step::Emit(AgentEvent::Done {
+                status: TurnStatus::Completed {},
+            }),
+        ];
+        let harness = Arc::new(
+            MockHarness::script(text_reply("main", "That's a task for @Scout next week."))
+                .with_bot_script("scout", bot_reply),
+        );
+        let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+        let chat = chat(&engine);
+        write_bot(&tmp.path().join("profile"), "scout", "Scout");
+
+        engine.queue_command(&chat, send(prompt)).expect("send");
+        until(&engine, || {
+            harness.runs() == expected_runs && engine.chat_status(&chat).as_deref() == Some("idle")
+        })
+        .await;
+
+        let state = engine.lock();
+        let view = state.store.session(&chat).expect("session").view();
+        let replies: Vec<_> = view
+            .messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .collect();
+        assert_eq!(replies.len(), expected_runs - 1);
+        assert!(replies.iter().all(|message| message.bot_id.is_none()));
+    }
 }
 
 #[tokio::test]
@@ -5190,7 +5319,7 @@ async fn a_bot_mentioning_itself_does_not_start_another_turn() {
     let chat = chat(&engine);
     write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
 
-    engine.queue_command(&chat, send("say hi")).expect("send");
+    engine.queue_command(&chat, send("ask the bots to say hi")).expect("send");
     until(&engine, || harness.runs() == 2).await;
     until(&engine, || {
         engine.chat_status(&chat).as_deref() == Some("idle")
@@ -5219,7 +5348,7 @@ async fn bot_mentions_stop_at_the_hop_cap() {
     );
 
     engine
-        .queue_command(&chat, send("start the chain"))
+        .queue_command(&chat, send("start the chain with the bot team"))
         .expect("send");
     until(&engine, || harness.runs() == 3).await;
     until(&engine, || {

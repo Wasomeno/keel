@@ -274,6 +274,10 @@ pub enum ControlMsg {
     Steer { text: String },
     Interrupt,
     Answer { answers: Vec<UserInputAnswer> },
+    /// Stop one subagent of the run by its `subagent_id`; the run and the
+    /// other subagents keep going. Drivers without per-subagent control
+    /// ignore it.
+    StopSubagent { id: String },
 }
 
 /// Receiver half. It moves into the child task inside [`Harness::run`].
@@ -424,6 +428,7 @@ pub fn is_spawn_tool(name: &str) -> bool {
             | "invokesubagent"
             | "spawnagent"
             | "spawnsubagent"
+            | "spawnsubagents"
     ) {
         return true;
     }
@@ -432,7 +437,11 @@ pub fn is_spawn_tool(name: &str) -> bool {
         .any(|word| {
             matches!(
                 word,
-                "start_subagent" | "invoke_subagent" | "spawn_agent" | "spawn_subagent"
+                "start_subagent"
+                    | "invoke_subagent"
+                    | "spawn_agent"
+                    | "spawn_subagent"
+                    | "spawn_subagents"
             )
         })
 }

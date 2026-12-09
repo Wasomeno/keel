@@ -551,10 +551,18 @@ pub struct Exit {
     /// Stopped or canceled, rather than answered.
     pub canceled: bool,
     pub reduced: bool,
+    /// The answer folds into its tool call in the transcript (an allowed
+    /// command), so the card leaves without a receipt line: it hands its slot
+    /// straight to the composer.
+    pub fold: bool,
 }
 
 pub const ENTER_MS: f32 = 180.;
 pub const EXIT_MS: f32 = 200.;
+/// An answer that folds into the transcript: shorter, nothing to hand off.
+pub const FOLD_MS: f32 = 160.;
+/// The composer arriving in the slot the card gave back.
+pub const COMPOSER_MS: f32 = 140.;
 pub const CANCEL_MS: f32 = 150.;
 pub const REDUCED_MS: f32 = 120.;
 pub const RECEIPT_H: f32 = 28.;
@@ -565,6 +573,8 @@ impl Exit {
             REDUCED_MS
         } else if self.canceled {
             CANCEL_MS
+        } else if self.fold {
+            FOLD_MS
         } else {
             EXIT_MS
         };
@@ -658,6 +668,20 @@ pub fn part_enter(ms: f32, delay: f32, reduced: bool) -> Look {
     }
 }
 
+/// The composer arriving after the card left: opacity and a 6 px rise over
+/// 140 ms, ease-out. `None` once it has settled. Reduced motion has no
+/// reveal at all.
+pub fn composer_enter(ms: f32, reduced: bool) -> Option<Look> {
+    if reduced || ms >= COMPOSER_MS {
+        return None;
+    }
+    let e = out_quint(span(ms, 0., COMPOSER_MS));
+    Some(Look {
+        opacity: e,
+        dy: 6. * (1. - e),
+    })
+}
+
 /// The card leaving at `ms`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExitFrame {
@@ -669,7 +693,8 @@ pub struct ExitFrame {
     pub chosen: f32,
     /// Card contents' downward drift (stop/cancel).
     pub dy: f32,
-    /// 0 = full card height, 1 = receipt height.
+    /// 0 = full card height, 1 = the slot's rest height (a receipt line, or
+    /// the composer's).
     pub collapse: f32,
     /// Background, border, shadow.
     pub chrome: f32,
@@ -687,7 +712,7 @@ pub fn exit_frame(ms: f32, exit: Exit) -> ExitFrame {
             dy: 0.,
             collapse: 1.,
             chrome: 0.,
-            receipt: x,
+            receipt: if exit.fold { 0. } else { x },
             receipt_dy: 0.,
         };
     }
@@ -705,6 +730,22 @@ pub fn exit_frame(ms: f32, exit: Exit) -> ExitFrame {
             chrome: 1. - collapse,
             receipt,
             receipt_dy: 2. * (1. - receipt),
+        };
+    }
+    if exit.fold {
+        // 160 ms, ease-out throughout: a short beat on the check, the rest
+        // fades and drifts 3 px while the slot closes onto the composer's.
+        let fade = out_quint(span(ms, 20., 80.));
+        let collapse = out_quint(span(ms, 30., 130.));
+        return ExitFrame {
+            check: true,
+            others: 1. - fade,
+            chosen: 1. - out_quint(span(ms, 60., 80.)),
+            dy: 3. * fade,
+            collapse,
+            chrome: 1. - collapse,
+            receipt: 0.,
+            receipt_dy: 0.,
         };
     }
     // 200 ms: a short beat on the check, then fade, collapse, receipt.
@@ -1014,6 +1055,7 @@ mod tests {
         let answered = Exit {
             canceled: false,
             reduced: false,
+            fold: false,
         };
         assert_eq!(answered.phase(Duration::ZERO), Phase::Answered);
         assert_eq!(answered.phase(Duration::from_millis(199)), Phase::Answered);
@@ -1026,6 +1068,7 @@ mod tests {
         let canceled = Exit {
             canceled: true,
             reduced: false,
+            fold: false,
         };
         assert_eq!(canceled.phase(Duration::from_millis(100)), Phase::Canceled);
         assert_eq!(canceled.phase(Duration::from_millis(150)), Phase::Receipt);
@@ -1034,11 +1077,46 @@ mod tests {
         let reduced = Exit {
             canceled: false,
             reduced: true,
+            fold: false,
         };
         assert_eq!(reduced.phase(Duration::from_millis(120)), Phase::Receipt);
         let f = exit_frame(60., reduced);
         assert_eq!((f.collapse, f.dy, f.receipt_dy), (1., 0., 0.));
         assert_eq!(card_enter(60., true).dy, 0.);
+
+        // An allowed command folds into the transcript: shorter, no receipt
+        // line, drift of 3 px at most, and the slot closes by the end.
+        let folded = Exit {
+            canceled: false,
+            reduced: false,
+            fold: true,
+        };
+        assert_eq!(folded.duration(), Duration::from_millis(160));
+        assert_eq!(folded.phase(Duration::from_millis(159)), Phase::Answered);
+        assert_eq!(folded.phase(Duration::from_millis(160)), Phase::Receipt);
+        for ms in (0..=160).step_by(10) {
+            let f = exit_frame(ms as f32, folded);
+            assert!(f.check && f.receipt == 0. && f.dy <= 3. + 1e-3);
+        }
+        let end = exit_frame(160., folded);
+        assert!(end.others == 0. && end.chosen == 0. && (end.collapse - 1.).abs() < 1e-3);
+        assert!(end.chrome.abs() < 1e-3);
+        // Reduced motion never drifts, folded or not.
+        let reduced_fold = Exit {
+            reduced: true,
+            ..folded
+        };
+        assert_eq!(reduced_fold.duration(), Duration::from_millis(120));
+        assert_eq!(exit_frame(60., reduced_fold).dy, 0.);
+
+        // The composer rises 6 px into the slot and is gone from the code
+        // path once settled; reduced motion shows it at once.
+        let first = composer_enter(0., false).unwrap();
+        assert!(first.opacity == 0. && (first.dy - 6.).abs() < 1e-3);
+        let mid = composer_enter(40., false).unwrap();
+        assert!(mid.opacity > 0.3 && mid.dy < 6.);
+        assert!(composer_enter(COMPOSER_MS, false).is_none());
+        assert!(composer_enter(0., true).is_none());
         assert_eq!(part_enter(0., 80., true).opacity, 1.);
         assert!(part_enter(80., 80., false).opacity < 0.01);
     }

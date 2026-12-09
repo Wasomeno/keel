@@ -673,6 +673,51 @@ fn repeats_reply(steps: &[Step]) -> bool {
         )
 }
 
+/// The header over a run of two or more subagents starting at `steps[0]`:
+/// open while any of them runs, unless the user chose (`{id}=1` / `=0`).
+fn subagent_group(
+    message_id: &str,
+    steps: &[Step],
+    expanded: &dyn Fn(&str) -> bool,
+) -> Option<TranscriptBlock> {
+    let states: Vec<&str> = steps
+        .iter()
+        .map_while(|step| match step {
+            Step::Subagent { state, .. } => Some(state.as_str()),
+            _ => None,
+        })
+        .collect();
+    if states.len() < 2 {
+        return None;
+    }
+    let Step::Subagent { subagent_id, .. } = &steps[0] else {
+        return None;
+    };
+    let id = format!("{message_id}#subs-{subagent_id}");
+    let running = states.iter().any(|s| matches!(*s, "" | "running"));
+    let failed = states
+        .iter()
+        .filter(|s| matches!(**s, "error" | "failed" | "errored"))
+        .count();
+    let stopped = states
+        .iter()
+        .filter(|s| matches!(**s, "cancelled" | "interrupted" | "stopped" | "aborted"))
+        .count();
+    let open = match (expanded(&format!("{id}=1")), expanded(&format!("{id}=0"))) {
+        (true, _) => true,
+        (_, true) => false,
+        _ => running,
+    };
+    Some(TranscriptBlock::SubagentGroup {
+        id,
+        count: states.len(),
+        failed,
+        stopped,
+        running,
+        expanded: open,
+    })
+}
+
 pub fn push_rows(
     message_id: &str,
     steps: &[Step],
@@ -696,7 +741,10 @@ pub fn push_rows(
             _ => None,
         })
         .collect();
-    for (_ix, step) in steps.iter().enumerate() {
+    let folded = fold_allowed(steps);
+    // Subagents started together sit under one header; closed, it hides them.
+    let mut subagents_open = true;
+    for (ix, step) in steps.iter().enumerate() {
         match step {
             Step::Text(state) => {
                 let blocks = state.all_blocks();
@@ -745,6 +793,19 @@ pub fn push_rows(
                 state,
                 summary,
             } => {
+                let starts_run = ix == 0 || !matches!(steps[ix - 1], Step::Subagent { .. });
+                if starts_run {
+                    subagents_open = true;
+                    if let Some(group) = subagent_group(message_id, &steps[ix..], expanded) {
+                        if let TranscriptBlock::SubagentGroup { expanded, .. } = &group {
+                            subagents_open = *expanded;
+                        }
+                        out.push(group);
+                    }
+                }
+                if !subagents_open {
+                    continue;
+                }
                 let id = format!("{message_id}#sub-{subagent_id}");
                 out.push(TranscriptBlock::Subagent {
                     id,
@@ -875,6 +936,24 @@ pub fn push_rows(
                 if tools.is_empty() {
                     continue;
                 }
+                // The receipt of an allowed call is folded into the call
+                // itself (tagged below), not a row after the group.
+                if tools.iter().all(|t| folded.receipts.contains(&t.tool_id)) {
+                    continue;
+                }
+                let tagged: Vec<ToolEntry>;
+                let tools = if tools.iter().any(|t| folded.allowed.contains_key(&t.tool_id)) {
+                    tagged = tools
+                        .iter()
+                        .map(|t| ToolEntry {
+                            allowed: folded.allowed.get(&t.tool_id).copied().or(t.allowed),
+                            ..t.clone()
+                        })
+                        .collect();
+                    &tagged
+                } else {
+                    tools
+                };
                 if tools.iter().any(ToolEntry::is_receipt) {
                     let id = format!("{message_id}#receipt-{}", tools[0].tool_id);
                     out.push(TranscriptBlock::ToolGroup {
@@ -937,6 +1016,75 @@ pub fn push_rows(
             }
         }
     }
+}
+
+/// Approvals the user allowed, matched to the calls they cleared.
+#[derive(Default)]
+pub(crate) struct Folded {
+    /// Receipt tool ids that fold into their call: no row of their own.
+    pub receipts: std::collections::HashSet<String>,
+    /// Call tool id -> how it was allowed.
+    pub allowed: std::collections::HashMap<String, keel_proto::Decision>,
+}
+
+/// An allowed command is not a row after its group: its receipt folds into
+/// the call it cleared, which shows "Allowed" in the expanded trace. Denied,
+/// stopped, answered and unmatched receipts keep their row, so an outcome the
+/// user must notice is never hidden.
+///
+/// A receipt matches a call of the same kind (`humanize_title`) whose
+/// target holds the approval's primary argument; failing that, the only
+/// unclaimed call of that kind.
+pub(crate) fn fold_allowed(steps: &[Step]) -> Folded {
+    let norm = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let calls: Vec<&ToolEntry> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Tools(tools) => Some(tools.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|t| !t.is_receipt())
+        .collect();
+    let mut claimed = vec![false; calls.len()];
+    let mut folded = Folded::default();
+    for step in steps {
+        let Step::Tools(tools) = step else { continue };
+        for entry in tools.iter().filter(|t| t.is_receipt()) {
+            let Some(receipt) = keel_proto::Receipt::from_summary(&entry.summary) else {
+                continue;
+            };
+            if !matches!(
+                receipt.decision,
+                keel_proto::Decision::Allowed | keel_proto::Decision::AlwaysAllowed
+            ) {
+                continue;
+            }
+            let Some(ask) = &receipt.tool else { continue };
+            let kind = crate::approval::humanize_title(&ask.name);
+            let same: Vec<usize> = (0..calls.len())
+                .filter(|&ix| !claimed[ix] && crate::approval::humanize_title(&calls[ix].name) == kind)
+                .collect();
+            let wanted = crate::approval::primary_index(&ask.args)
+                .map(|ix| norm(&ask.args[ix].1))
+                .filter(|w| !w.is_empty());
+            let by_target = wanted.and_then(|w| {
+                same.iter().copied().find(|&ix| {
+                    let have = norm(&calls[ix].detail);
+                    !have.is_empty() && (have.contains(&w) || w.contains(&have))
+                })
+            });
+            let pick = by_target.or_else(|| (same.len() == 1).then(|| same[0]));
+            if let Some(ix) = pick {
+                claimed[ix] = true;
+                folded.receipts.insert(entry.tool_id.clone());
+                folded
+                    .allowed
+                    .insert(calls[ix].tool_id.clone(), receipt.decision);
+            }
+        }
+    }
+    folded
 }
 
 /// The id of one trace line inside a tool-group row. Toggles send
@@ -1209,6 +1357,111 @@ mod tests {
         );
     }
 
+    fn receipt_part(id: &str, decision: keel_proto::Decision, name: &str, command: &str) -> serde_json::Value {
+        let receipt = keel_proto::Receipt {
+            decision,
+            tool: Some(keel_proto::ToolAsk {
+                name: name.into(),
+                source: None,
+                description: None,
+                args: vec![("command".into(), command.into())],
+            }),
+            prompt: String::new(),
+            answer: None,
+            choice: None,
+        };
+        serde_json::json!({
+            "kind": "tool", "tool_id": id, "name": keel_proto::RECEIPT_TOOL,
+            "state": "done", "summary": receipt.to_summary()
+        })
+    }
+
+    fn rows_of(parts: serde_json::Value) -> Vec<TranscriptBlock> {
+        let view = serde_json::json!({ "parts": parts });
+        let steps = merge_doc("m", Vec::new(), doc_steps(&view));
+        let mut rows = Vec::new();
+        push_rows("m", &steps, &|_| false, &mut rows);
+        rows
+    }
+
+    fn group_sizes(rows: &[TranscriptBlock]) -> Vec<(usize, usize)> {
+        rows.iter()
+            .filter_map(|r| match r {
+                TranscriptBlock::ToolGroup { tools, .. } => Some((
+                    tools.len(),
+                    tools.iter().filter(|t| t.is_receipt()).count(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_allowed_command_folds_into_its_group_and_never_stands_alone() {
+        use keel_proto::Decision;
+        let cmd = "command -v rsvg-convert || command -v resvg || true";
+        let rows = rows_of(serde_json::json!([
+            {"kind": "tool", "tool_id": "p1", "name": "script", "state": "running", "label": "Inspecting the illustration"},
+            {"kind": "tool", "tool_id": "p1/script/1", "name": "bash", "state": "done", "detail": cmd},
+            receipt_part("receipt-q1", Decision::Allowed, "bash", cmd),
+            {"kind": "tool", "tool_id": "p1/script/2", "name": "bash", "state": "done", "detail": "qlmanage -t pelican.svg"},
+            receipt_part("receipt-q2", Decision::AlwaysAllowed, "bash", "qlmanage -t pelican.svg"),
+        ]));
+        // One group, no receipt row, and both calls say how they were cleared.
+        assert_eq!(group_sizes(&rows), [(3, 0)]);
+        let TranscriptBlock::ToolGroup { tools, .. } = &rows[0] else {
+            panic!("a group first");
+        };
+        let by_id = |id: &str| tools.iter().find(|t| t.tool_id == id).unwrap().allowed;
+        assert_eq!(by_id("p1/script/1"), Some(Decision::Allowed));
+        assert_eq!(by_id("p1/script/2"), Some(Decision::AlwaysAllowed));
+        assert_eq!(by_id("p1"), None);
+    }
+
+    #[test]
+    fn a_receipt_matches_its_own_call_not_the_nearest_one() {
+        use keel_proto::Decision;
+        // The first receipt is for the second call: matched by command.
+        let rows = rows_of(serde_json::json!([
+            {"kind": "tool", "tool_id": "c1", "name": "bash", "state": "done", "detail": "ls -la"},
+            {"kind": "tool", "tool_id": "c2", "name": "bash", "state": "done", "detail": "rm -rf build"},
+            receipt_part("receipt-q1", Decision::Allowed, "bash", "rm -rf build"),
+        ]));
+        let TranscriptBlock::ToolGroup { tools, .. } = &rows[0] else {
+            panic!("a group first");
+        };
+        assert_eq!(tools[0].allowed, None);
+        assert_eq!(tools[1].allowed, Some(Decision::Allowed));
+        assert_eq!(group_sizes(&rows), [(2, 0)]);
+    }
+
+    #[test]
+    fn a_later_tool_joins_the_same_group_after_a_folded_receipt() {
+        use keel_proto::Decision;
+        let rows = rows_of(serde_json::json!([
+            {"kind": "tool", "tool_id": "c1", "name": "bash", "state": "done", "detail": "ls"},
+            receipt_part("receipt-q1", Decision::Allowed, "bash", "ls"),
+            {"kind": "tool", "tool_id": "c2", "name": "read_file", "state": "done", "detail": "a.rs"},
+        ]));
+        assert_eq!(group_sizes(&rows), [(2, 0)]);
+    }
+
+    #[test]
+    fn denied_and_unmatched_receipts_keep_their_row() {
+        use keel_proto::Decision;
+        let rows = rows_of(serde_json::json!([
+            {"kind": "tool", "tool_id": "c1", "name": "bash", "state": "error", "detail": "rm -rf /"},
+            receipt_part("receipt-q1", Decision::Denied, "bash", "rm -rf /"),
+            receipt_part("receipt-q2", Decision::Allowed, "navigate", "https://example.com"),
+        ]));
+        // The call, then the denial and the unmatched approval, each visible.
+        assert_eq!(group_sizes(&rows), [(1, 0), (1, 1), (1, 1)]);
+        let TranscriptBlock::ToolGroup { tools, .. } = &rows[0] else {
+            panic!("a group first");
+        };
+        assert_eq!(tools[0].allowed, None);
+    }
+
     #[test]
     fn a_runnable_shell_block_gets_its_run() {
         let view = serde_json::json!({"parts": [
@@ -1223,6 +1476,52 @@ mod tests {
         let mut rows = Vec::new();
         push_rows("m", &steps, &|_| false, &mut rows);
         assert!(rows.iter().any(|r| matches!(r, TranscriptBlock::Code { run: Some(run), .. } if run.command == "pnpm test:run")));
+    }
+
+    #[test]
+    fn subagents_started_together_sit_under_one_header() {
+        let sub = |id: &str, state: &str| Step::Subagent {
+            subagent_id: id.into(),
+            name: "subagent".into(),
+            state: state.into(),
+            summary: format!("task {id}"),
+        };
+        let shape = |rows: &[TranscriptBlock]| -> Vec<String> {
+            rows.iter()
+                .map(|r| match r {
+                    TranscriptBlock::SubagentGroup {
+                        count,
+                        failed,
+                        running,
+                        expanded,
+                        ..
+                    } => format!("group {count} failed={failed} running={running} open={expanded}"),
+                    TranscriptBlock::Subagent { subagent_id, .. } => format!("sub {subagent_id}"),
+                    _ => "other".into(),
+                })
+                .collect()
+        };
+        // Running: the header and every member show.
+        let live = vec![sub("a", "running"), sub("b", "done"), sub("c", "running")];
+        let mut rows = Vec::new();
+        push_rows("m", &live, &|_| false, &mut rows);
+        assert_eq!(
+            shape(&rows),
+            ["group 3 failed=0 running=true open=true", "sub a", "sub b", "sub c"]
+        );
+        assert_eq!(rows[0].id(), "m#subs-a");
+        // Done: it closes to the header, and opens again on the user's choice.
+        let done = vec![sub("a", "done"), sub("b", "error"), sub("c", "done")];
+        let mut rows = Vec::new();
+        push_rows("m", &done, &|_| false, &mut rows);
+        assert_eq!(shape(&rows), ["group 3 failed=1 running=false open=false"]);
+        let mut rows = Vec::new();
+        push_rows("m", &done, &|id| id == "m#subs-a=1", &mut rows);
+        assert_eq!(rows.len(), 4);
+        // A lone subagent keeps its plain row.
+        let mut rows = Vec::new();
+        push_rows("m", &[sub("solo", "done")], &|_| false, &mut rows);
+        assert_eq!(shape(&rows), ["sub solo"]);
     }
 
     #[test]

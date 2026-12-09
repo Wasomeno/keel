@@ -37,6 +37,8 @@ pub(super) struct QuestionExit {
     pub exit: Exit,
     /// The card's height when it started leaving (window px).
     pub height: f32,
+    /// The height it closes to: the composer's slot, or a receipt line.
+    pub rest: f32,
 }
 
 /// How a row is being drawn: live (entering, then interactive) or leaving.
@@ -252,15 +254,32 @@ impl KeelWindow {
         canceled: bool,
         cx: &mut Context<Self>,
     ) {
+        // An allowed call folds into its tool group in the transcript, so no
+        // receipt line is left behind; a denial or a stop stays visible.
+        let fold = !canceled
+            && receipt.tool.is_some()
+            && matches!(
+                receipt.decision,
+                keel_proto::Decision::Allowed | keel_proto::Decision::AlwaysAllowed
+            );
         let exit = Exit {
             canceled,
             reduced: self.reduced(),
+            fold,
         };
         let started = Instant::now();
-        let height = self
-            .card_height
-            .get()
-            .max(f32::from(zpx(approval::RECEIPT_H)));
+        let receipt_h = f32::from(zpx(approval::RECEIPT_H));
+        let height = self.card_height.get().max(receipt_h);
+        // The slot's rest height is the composer's, less the panel's own
+        // padding (`pt_1` + `pb_4`), so the hand-off moves nothing.
+        let rest = if self.composer_h_last > 1. {
+            (self.composer_h_last - 20.).max(receipt_h)
+        } else {
+            receipt_h
+        };
+        if !exit.reduced {
+            self.composer_reveal = Some((chat.clone(), started + exit.duration()));
+        }
         self.question_exit = Some(QuestionExit {
             chat,
             panel,
@@ -269,6 +288,7 @@ impl KeelWindow {
             started,
             exit,
             height,
+            rest,
         });
         let wait = exit.duration() + std::time::Duration::from_millis(16);
         cx.spawn(async move |this, cx| {
@@ -553,7 +573,7 @@ impl KeelWindow {
             window.request_animation_frame();
         }
         let f = approval::exit_frame(ms, exit.exit);
-        let small = f32::from(zpx(approval::RECEIPT_H));
+        let small = exit.rest;
         let h = exit.height + (small - exit.height) * f.collapse;
         let radius = 18. + (6. - 18.) * f.collapse;
         let rows = self.card_rows(
@@ -760,6 +780,7 @@ impl KeelWindow {
         div()
             .id(ElementId::Name(format!("approval-btn-{epoch}-{ix}").into()))
             .flex_none()
+            .relative()
             .h(zpx(32.))
             .pl(zpx(13.))
             .pr(zpx(if button.key.is_some() || chosen {
@@ -789,6 +810,9 @@ impl KeelWindow {
                         ButtonStyle::Secondary => s.text_color(ink(t, 0.96)),
                     })
                     .hover_fade(hover_tint, Some(press_tint))
+                    // Press: 1 px down, the closest gpui has to scale(0.97) on a
+                    // 32 px button (elements can't scale); instant, like the tint.
+                    .active(|s| s.top(px(1.)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.answer_option(pick, Some(ix), cx)
                     }))

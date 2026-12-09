@@ -462,7 +462,7 @@ impl BotsStore {
     }
 }
 
-/// The first bot explicitly addressed by `@Name` in `text`.
+/// The first bot mentioned by `@Name` in `text`.
 ///
 /// Matching is case-insensitive, requires an `@` boundary before the name and
 /// a word boundary after it, and prefers the longest name at that position
@@ -479,7 +479,7 @@ where
         .map(|(_, bot)| bot)
 }
 
-/// Every bot explicitly addressed by `@Name` in `text`, in text order.
+/// Every bot mentioned by `@Name` in `text`, in text order.
 ///
 /// Each entry carries the byte range of the mention (including its `@`) so a
 /// transcript can draw a chip over exactly that slice. Matching follows
@@ -533,6 +533,105 @@ where
         }
     }
     found
+}
+
+/// Bots addressed at the start of a shared-chat prompt. A mention in the
+/// body ("say hi to @Scout") is a reference for the recipient to interpret.
+pub fn addressed_bots<'a, 'text, I>(
+    text: &'text str,
+    bots: I,
+) -> impl Iterator<Item = &'a Bot> + use<'a, 'text, I>
+where
+    I: IntoIterator<Item = &'a Bot>,
+{
+    let text = crate::command::split_reply(text).map_or(text, |(_, _, body)| body);
+    let mut end = 0;
+    mentioned_bots(text, bots)
+        .into_iter()
+        .take_while(move |(range, _)| {
+            let between = text[end..range.start].trim();
+            let addressed = if end == 0 {
+                between.is_empty()
+            } else {
+                matches!(between, "" | "," | "&" | "and" | ", and")
+            };
+            end = range.end;
+            addressed
+        })
+        .map(|(_, bot)| bot)
+}
+
+/// A shared-chat bot can use this as its entire answer to pass on a turn.
+pub const BOT_NO_REPLY: &str = "<no_reply/>";
+
+/// Whether a human message explicitly asks for created bots: it tags one
+/// with `@Name`, or asks to bring in, add, ask, use ... a bot or the bot
+/// team ("bring in the research bot", "ask the bots", "pakai bot"). Bots
+/// join a chat only on such an ask; the main agent never recruits them on
+/// its own (parallel work goes to fresh subagents instead). Words inside
+/// Markdown code don't count.
+pub fn asks_for_bots<'a, I>(text: &str, bots: I) -> bool
+where
+    I: IntoIterator<Item = &'a Bot>,
+{
+    let text = crate::command::split_reply(text).map_or(text, |(_, _, body)| body);
+    let bots: Vec<&Bot> = bots.into_iter().collect();
+    if !mentioned_bots(text, bots.iter().copied()).is_empty() {
+        return true;
+    }
+    let code = code_ranges(text);
+    let plain: String = text
+        .char_indices()
+        .map(|(at, ch)| {
+            if code.iter().any(|range| range.contains(&at)) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let lower = plain.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let phrase = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+    if phrase("bot", "team") || phrase("bots", "team") || phrase("tim", "bot") {
+        return true;
+    }
+    const NOUNS: &[&str] = &["bot", "bots", "teammate", "teammates"];
+    // A created bot named in plain words counts too ("say hi to rivet").
+    let names: Vec<Vec<String>> = bots
+        .iter()
+        .map(|bot| {
+            bot.name
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    let names_at = |ix: usize| {
+        names.iter().any(|name| {
+            words.len() >= ix + name.len()
+                && name.iter().zip(&words[ix..]).all(|(a, b)| a == b)
+        })
+    };
+    const VERBS: &[&str] = &[
+        "bring", "add", "ask", "invite", "call", "involve", "include", "use", "get", "loop",
+        "pull", "summon", "recruit", "consult", "ping", "tag", "have", "let", "delegate", "hand",
+        // Indonesian
+        "pakai", "gunakan", "panggil", "tanya", "tanyakan", "ajak", "suruh", "minta", "libatkan",
+        "tambah", "tambahkan", "undang", "say", "tell", "greet",
+    ];
+    words.iter().enumerate().any(|(ix, word)| {
+        (NOUNS.contains(word) || names_at(ix))
+            && words[ix.saturating_sub(6)..ix]
+                .iter()
+                .any(|verb| VERBS.contains(verb))
+    })
 }
 
 /// Byte ranges covered by fenced code blocks and inline code spans.
@@ -639,6 +738,28 @@ mod tests {
         assert_eq!(store.bots[1].appearance, BotAppearance::naked_default());
     }
 
+    #[test]
+    fn bots_join_only_on_an_explicit_ask() {
+        let team = [named("rivet", "Rivet"), named("scout", "Code Scout")];
+        let asks = |text: &str| asks_for_bots(text, team.iter());
+        // Tags and plain requests.
+        assert!(asks("@Rivet find the bug"));
+        assert!(asks("can you bring in the bots for this"));
+        assert!(asks("ask a bot to review it"));
+        assert!(asks("use the bot team"));
+        assert!(asks("say hi to rivet"));
+        assert!(asks("tell code scout to map the crate"));
+        assert!(asks("tolong panggil bot buat cek ini"));
+        // Parallel work alone, or a bot named in passing, is not an ask.
+        assert!(!asks("fix these three files in parallel"));
+        assert!(!asks("refactor the login flow and run the tests"));
+        assert!(!asks("rivet the panels together"));
+        assert!(!asks("the bot detection is broken"));
+        // Code doesn't count.
+        assert!(!asks("why does `ask the bots` appear in the log"));
+        assert!(!asks("```\n@Rivet\n```"));
+    }
+
     fn named(id: &str, name: &str) -> Bot {
         Bot {
             id: id.to_string(),
@@ -694,6 +815,35 @@ mod tests {
 
         assert!(mentioned_bots("`@Rivet` and @Rivet", bots).len() == 1);
         assert!(mentioned_bots("email foo@Rivet", bots).is_empty());
+    }
+
+    #[test]
+    fn only_leading_mentions_address_bots() {
+        let scout = named("scout", "Scout");
+        let rivet = named("rivet", "Rivet");
+        let recipients = |text: &str| {
+            addressed_bots(text, [&scout, &rivet])
+                .map(|bot| bot.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert!(recipients("can you say hi to @Scout").is_empty());
+        assert!(recipients("ask @Scout and @Rivet to review").is_empty());
+        assert_eq!(recipients(" @Scout, say hi to @Rivet"), ["scout"]);
+        assert_eq!(recipients("@Scout and @Rivet, say hi"), ["scout", "rivet"]);
+    }
+
+    #[test]
+    fn quoted_reply_routes_using_only_the_new_text() {
+        let scout = named("scout", "Scout");
+        let rivet = named("rivet", "Rivet");
+        let quote = "> Replying to Main agent\n>\n> Ask @Scout to check this.";
+        let follow_up = format!("{quote}\n\nWhat did you find?");
+        assert!(!asks_for_bots(&follow_up, [&scout, &rivet]));
+        let to_bots = format!("{quote}\n\n@Scout @Rivet what did you find?");
+        let ids: Vec<_> = addressed_bots(&to_bots, [&scout, &rivet])
+            .map(|bot| bot.id.as_str())
+            .collect();
+        assert_eq!(ids, ["scout", "rivet"]);
     }
 
     #[test]

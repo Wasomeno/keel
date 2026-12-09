@@ -36,7 +36,7 @@ use crate::files::{FileKind, FileRef};
 use crate::icons::Icon;
 use crate::markdown::TranscriptBlock;
 use crate::markdown::{ColumnAlign, ImageRef, Inline, InlineSpan, ToolEntry};
-use crate::style::{COLUMN_PAD, KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, READING, c};
+use crate::style::{KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, READING, c};
 
 /// Height memo key: row, content length, container width, and the prose measure.
 /// The measure is design pixels (`prose_max_w()`). A narrower reading column wraps
@@ -847,7 +847,9 @@ impl TranscriptState {
                 } else {
                     0.0
                 }),
-            TranscriptBlock::Subagent { .. } => px(crate::trace_view::LINE_H),
+            TranscriptBlock::Subagent { .. } | TranscriptBlock::SubagentGroup { .. } => {
+                px(crate::trace_view::LINE_H)
+            }
             TranscriptBlock::Chart { chart, .. } => {
                 let head = 40.0;
                 let headline = if chart.headline.is_some() { 32.0 } else { 0.0 };
@@ -940,6 +942,10 @@ pub enum RowAction {
     OpenSubagent {
         subagent_id: String,
     },
+    /// A running subagent's stop control: stop that one, not the turn.
+    StopSubagent {
+        subagent_id: String,
+    },
     /// Open the Bot Customizer modal for a bot (e.g. from a "Bot Hatched" card).
     CustomizeBot {
         bot_id: String,
@@ -952,11 +958,10 @@ pub enum RowAction {
         row_id: String,
         content: String,
     },
-    BotBubbleMenu {
+    BubbleMenu {
         position: gpui::Point<gpui::Pixels>,
-        from_user: bool,
-        text: Option<String>,
-        image: Option<String>,
+        row_id: String,
+        keyboard: bool,
     },
     /// A diagram's expand button: show it full window, to pan and zoom.
     OpenDiagram {
@@ -1156,6 +1161,8 @@ pub struct RowContext {
     /// column. Caps user, bot, and generic user bubbles, file chips, and
     /// mermaid/tables inside a bubble.
     pub bubble_max_w: Option<f32>,
+    /// The main chat handles right-click actions on message bubbles.
+    pub bubble_menu: bool,
     /// Debug trace: records a code block's or tool row's painted box.
     pub probe: Option<std::rc::Rc<dyn Fn(RowProbe) -> Option<AnyElement>>>,
     /// The open chat is running, so a plan with no saved phase is streaming.
@@ -1195,6 +1202,10 @@ pub struct SubagentInlineInfo {
     pub description: String,
     pub active_tool: String,
     pub turns: u32,
+    /// Tool calls it has made so far.
+    pub tools: u32,
+    /// Start (wall-clock ms), for the live elapsed time.
+    pub created_at: i64,
     pub duration_ms: Option<u64>,
     pub read_only: bool,
     pub worktree_branch: Option<String>,
@@ -5015,23 +5026,33 @@ pub fn bar_button(
         .when(!label.is_empty(), |d| d.child(label))
 }
 
-/// Zero-alloc check matching [`message_text`]: true when `items[ix]` ends a
-/// message that has at least one non-leaving block with markdown text.
-pub fn has_message_text(items: &[TranscriptRowItem], ix: usize) -> bool {
-    let Some(item) = items.get(ix) else {
-        return false;
-    };
+fn message_rows(items: &[TranscriptRowItem], ix: usize) -> Option<&[TranscriptRowItem]> {
+    let item = items.get(ix)?;
     let id = &item.message_id;
     if items.get(ix + 1).is_some_and(|next| next.message_id == *id) {
-        return false;
+        return None;
     }
     let start = items[..ix]
         .iter()
         .rposition(|r| r.message_id != *id)
         .map_or(0, |p| p + 1);
-    items[start..=ix]
+    Some(&items[start..=ix])
+}
+
+pub(crate) fn has_message_actions(items: &[TranscriptRowItem], ix: usize) -> bool {
+    message_rows(items, ix).is_some_and(|rows| {
+        rows.iter().any(|r| {
+            r.leaving.is_none()
+                && (block_has_markdown(&r.block) || bubble_image(&r.block).is_some())
+        })
+    })
+}
+
+pub(crate) fn message_image(items: &[TranscriptRowItem], ix: usize) -> Option<String> {
+    message_rows(items, ix)?
         .iter()
-        .any(|r| r.leaving.is_none() && block_has_markdown(&r.block))
+        .filter(|r| r.leaving.is_none())
+        .find_map(|r| bubble_image(&r.block))
 }
 
 fn block_has_markdown(block: &TranscriptBlock) -> bool {
@@ -5053,15 +5074,7 @@ fn block_has_markdown(block: &TranscriptBlock) -> bool {
 /// The text of the message `items[ix]` ends, as Markdown; `None` when the
 /// next row is still the same message or it has no text (tools, images).
 pub fn message_text(items: &[TranscriptRowItem], ix: usize) -> Option<String> {
-    let id = &items.get(ix)?.message_id;
-    if items.get(ix + 1).is_some_and(|next| next.message_id == *id) {
-        return None;
-    }
-    let start = items[..ix]
-        .iter()
-        .rposition(|r| r.message_id != *id)
-        .map_or(0, |p| p + 1);
-    let parts: Vec<String> = items[start..=ix]
+    let parts: Vec<String> = message_rows(items, ix)?
         .iter()
         .filter(|r| r.leaving.is_none())
         .filter_map(|r| block_markdown(&r.block))
@@ -5069,7 +5082,7 @@ pub fn message_text(items: &[TranscriptRowItem], ix: usize) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
-fn block_markdown(block: &TranscriptBlock) -> Option<String> {
+pub(crate) fn block_markdown(block: &TranscriptBlock) -> Option<String> {
     let row = |cells: &[Inline]| {
         format!(
             "| {} |",
@@ -5135,102 +5148,6 @@ fn block_markdown(block: &TranscriptBlock) -> Option<String> {
         TranscriptBlock::Interim(_) => return None,
         _ => return None,
     })
-}
-
-/// The Copy button under a message; computes markdown lazily on click via [`message_text`].
-/// In the agent transcript it keeps its room while hidden. In a bubble it is
-/// absolutely positioned and takes no layout space; `opacity` is the hover
-/// reveal (already eased by the copy view, including reduced motion).
-pub fn message_copy(
-    item: &TranscriptRowItem,
-    items: std::rc::Rc<Vec<TranscriptRowItem>>,
-    ix: usize,
-    shown: bool,
-    rc: &RowContext,
-) -> AnyElement {
-    message_copy_parts(
-        item,
-        items,
-        ix,
-        shown,
-        rc.copied.as_deref(),
-        rc.tokens,
-        rc.on_action.clone(),
-        if shown { 1. } else { 0. },
-    )
-}
-
-/// Renders the hover-revealed Copy button from the minimal copy inputs so a
-/// per-message `Entity` can own hover updates without rebuilding the list view.
-pub fn message_copy_parts(
-    item: &TranscriptRowItem,
-    items: std::rc::Rc<Vec<TranscriptRowItem>>,
-    ix: usize,
-    shown: bool,
-    copied_row: Option<&str>,
-    tokens: Tokens,
-    on_action: OnRowAction,
-    opacity: f32,
-) -> AnyElement {
-    let key = format!("{}#message", item.message_id);
-    let copied = copied_row == Some(key.as_str());
-    let can_copy = has_message_text(&items, ix);
-    let button = if copied {
-        div()
-            .id(ElementId::Name(format!("copy-{key}").into()))
-            .h(zpx(22.))
-            .px_2()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .rounded_full()
-            .text_color(c(tokens.success))
-            .t_caption()
-            .child(Icon::Check.el(zpx(11.)))
-            .child("Copied")
-    } else {
-        bar_button(
-            format!("copy-{key}"),
-            Icon::Copy,
-            "Copy",
-            tokens.text_faint,
-            tokens,
-        )
-        .t_caption()
-        .on_click(move |_, _, cx| {
-            if let Some(content) = message_text(&items, ix) {
-                on_action(
-                    RowAction::Copy {
-                        row_id: key.clone(),
-                        content,
-                    },
-                    cx,
-                );
-            }
-        })
-    };
-    let bubble = is_bubble_copy_item(item);
-    if bubble {
-        return div()
-            .absolute()
-            .top_full()
-            .pt(zpx(2.))
-            .when(item.role == "user", |d| d.right(zpx(COLUMN_PAD)))
-            .when(item.role != "user", |d| d.left(zpx(COLUMN_PAD)))
-            .opacity(opacity)
-            .when(opacity < 0.01 && !copied, |d| d.invisible())
-            .children(can_copy.then_some(button))
-            .into_any_element();
-    }
-    div()
-        .w_full()
-        .px_4()
-        .flex()
-        .when(item.role == "user", |d| d.justify_end())
-        .when(!shown && !copied, |d| d.invisible())
-        .children(can_copy.then_some(button))
-        .into_any_element()
 }
 
 /// "Copied" key for a diagram's image copy; its code copy uses the row id.
@@ -5950,7 +5867,8 @@ fn flow(block: &TranscriptBlock) -> Flow {
         | TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
         | TranscriptBlock::TurnSummary { .. }
-        | TranscriptBlock::Subagent { .. } => Flow::Trace,
+        | TranscriptBlock::Subagent { .. }
+        | TranscriptBlock::SubagentGroup { .. } => Flow::Trace,
         TranscriptBlock::Interim(_) => Flow::Note,
         _ => Flow::Block,
     }
@@ -5970,20 +5888,16 @@ pub const BUBBLE_MAX_FRAC: f32 = 0.84;
 /// Horizontal padding inside a bot / bot-DM bubble (`px_3p5`).
 const BUBBLE_PAD_X: f32 = 14.;
 
-/// Detect the quote header written by the bot reply composer. Read the raw
+/// Detect the quote header written by the reply composer. Read the raw
 /// message because the Markdown block flattens the header and quoted text.
-fn compact_bot_reply_quote(text: &str) -> Option<(&str, String)> {
+fn compact_reply_quote(text: &str) -> Option<(&str, String)> {
     use pulldown_cmark::{Event, Parser, TagEnd};
 
     const MAX_CHARS: usize = 240;
-    let mut lines = text.lines();
-    let author = lines.next()?.strip_prefix("> Replying to ")?.trim();
-    if author.is_empty() || lines.next()?.trim_end() != ">" {
-        return None;
-    }
-    let quote = lines
-        .map_while(|line| line.strip_prefix('>'))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+    let (author, quote, _) = keel_proto::command::split_reply(text)?;
+    let quote = quote
+        .lines()
+        .map(|line| line.strip_prefix("> ").unwrap_or_default())
         .collect::<Vec<_>>()
         .join("\n");
     if quote.trim().is_empty() {
@@ -6015,48 +5929,125 @@ fn compact_bot_reply_quote(text: &str) -> Option<(&str, String)> {
     Some((author, preview))
 }
 
-fn bot_bubble_actions(
-    bubble: gpui::Div,
+pub(crate) fn bubble_image(block: &TranscriptBlock) -> Option<String> {
+    let blocks = match block {
+        TranscriptBlock::UserMessage { blocks, .. } => blocks.as_slice(),
+        _ => std::slice::from_ref(block),
+    };
+    blocks.iter().find_map(|block| match block {
+        TranscriptBlock::Images { items, .. } => {
+            items.iter().find_map(|image| image.path.clone())
+        }
+        _ => None,
+    })
+}
+
+pub(crate) const MESSAGE_ACTIONS_IN: std::time::Duration = std::time::Duration::from_millis(140);
+pub(crate) const MESSAGE_ACTIONS_OUT: std::time::Duration = std::time::Duration::from_millis(100);
+
+pub(crate) fn message_actions_button(
+    row_id: String,
+    t: Tokens,
+    action: OnRowAction,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("bubble-actions")
+        .size(zpx(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(RADIUS_MD)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .text_color(c(t.text_muted))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
+        .active(|s| s.bg(c(t.selected)))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(|s| s.opacity(1.).border_color(c(t.accent)))
+        .aria_label("Message actions")
+        .tooltip(move |_, cx| {
+            cx.new(|_| crate::view::Tip::new("Message actions", t))
+                .into()
+        })
+        .tooltip_show_delay(crate::view::tooltip::delay())
+        .on_click(move |event, _, cx| {
+            cx.stop_propagation();
+            action(
+                RowAction::BubbleMenu {
+                    position: event.position(),
+                    row_id: row_id.clone(),
+                    keyboard: matches!(event, gpui::ClickEvent::Keyboard(_)),
+                },
+                cx,
+            );
+        })
+        .child(Icon::Ellipsis.el(zpx(14.)))
+}
+
+fn message_context_menu(
+    row: gpui::Stateful<gpui::Div>,
     item: &TranscriptRowItem,
     rc: &RowContext,
 ) -> gpui::Stateful<gpui::Div> {
-    bubble
-        .id(ElementId::Name(
-            format!("bot-actions-{}", item.row_id()).into(),
-        ))
-        .when(rc.bot_theme.is_some() && item.leaving.is_none(), |d| {
-            let action = rc.on_action.clone();
-            let block = item.block.clone();
-            let from_user = item.role == "user";
-            d.on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
-                let text = block_markdown(&block).filter(|text| !text.trim().is_empty());
-                let image = match &block {
-                    TranscriptBlock::UserMessage { blocks, .. } => blocks.iter().find_map(|b| {
-                        if let TranscriptBlock::Images { items, .. } = b {
-                            items.iter().find_map(|image| image.path.clone())
-                        } else {
-                            None
-                        }
-                    }),
-                    _ => None,
-                };
-                if text.is_some() || image.is_some() {
-                    cx.stop_propagation();
-                    action(
-                        RowAction::BotBubbleMenu {
-                            position: event.position,
-                            from_user,
-                            text,
-                            image,
-                        },
-                        cx,
-                    );
-                }
-            })
-        })
+    let action = rc.on_action.clone();
+    let row_id = item.row_id().to_string();
+    row.on_mouse_down(gpui::MouseButton::Right, move |event, _, cx| {
+        cx.stop_propagation();
+        action(
+            RowAction::BubbleMenu {
+                position: event.position,
+                row_id: row_id.clone(),
+                keyboard: false,
+            },
+            cx,
+        );
+    })
 }
 
-fn bubble_cap(d: gpui::Div, rc: &RowContext) -> gpui::Div {
+fn bubble_actions(
+    bubble: gpui::Div,
+    item: &TranscriptRowItem,
+    rc: &RowContext,
+) -> AnyElement {
+    if !rc.bubble_menu || item.leaving.is_some() {
+        return bubble_cap(bubble, rc).into_any_element();
+    }
+    let bubble = message_context_menu(bubble.id("message-bubble"), item, rc);
+    if !block_has_markdown(&item.block) && bubble_image(&item.block).is_none() {
+        return bubble_cap(bubble, rc).into_any_element();
+    }
+
+    let group = "bubble-actions-hover";
+    let button = message_actions_button(item.row_id().to_string(), rc.tokens, rc.on_action.clone());
+    let user = item.role == "user";
+    let reveal = reveal_on_hover_curved(
+        "bubble-actions-reveal",
+        group,
+        0.,
+        1.,
+        MESSAGE_ACTIONS_IN,
+        MESSAGE_ACTIONS_OUT,
+        button,
+    )
+    .animated_in_list();
+    bubble_cap(div().relative().flex().flex_col(), rc)
+        .id("bubble-with-actions")
+        .hover_probe_outset(group, zpx(28.), px(0.))
+        .child(bubble)
+        .child(
+            div()
+                .absolute()
+                .top(zpx(6.))
+                .when(user, |d| d.right(relative(1.)).pr(zpx(4.)))
+                .when(!user, |d| d.left(relative(1.)).pl(zpx(4.)))
+                .child(reveal),
+        )
+        .into_any_element()
+}
+
+fn bubble_cap<D: Styled>(d: D, rc: &RowContext) -> D {
     match rc.bubble_max_w {
         Some(w) => d.max_w(px(w)),
         None => d.max_w(relative(BUBBLE_MAX_FRAC)),
@@ -6126,12 +6117,6 @@ fn accent_bubble_tokens(t: Tokens, accent: u32) -> Tokens {
     }
 }
 
-/// The Copy control sits in a bubble (user or bot reply), not in the
-/// agent-session reading column.
-pub(crate) fn is_bubble_copy_item(item: &TranscriptRowItem) -> bool {
-    matches!(item.block, TranscriptBlock::UserMessage { .. })
-}
-
 /// Slack in a prose row's pre-layout height: the gap above it plus the row's
 /// own padding. Tracks the paragraph rhythm so an entrance isn't short.
 const PROSE_HEIGHT_FUDGE: f32 = 19.;
@@ -6188,6 +6173,14 @@ fn bot_head_for(
     prev_message != Some(message) || prev_role != Some(role)
 }
 
+pub(crate) fn is_main_agent_reply(item: &TranscriptRowItem, rc: &RowContext) -> bool {
+    rc.bubble_menu
+        && item.role == "assistant"
+        && item.leaving.is_none()
+        && rc.bot_theme.is_none()
+        && !rc.bot_messages.contains_key(&item.message_id)
+}
+
 pub fn render_row(
     ix: usize,
     item: &TranscriptRowItem,
@@ -6215,7 +6208,13 @@ pub fn render_row(
         &item.message_id,
         &item.role,
     );
-    let row = render_row_body_with_head(item, rc, bot_head).pt(zpx(gap));
+    let row = render_row_body_with_head(item, rc, bot_head)
+        .pt(zpx(gap))
+        .when(
+            is_main_agent_reply(item, rc)
+                && (block_has_markdown(&item.block) || bubble_image(&item.block).is_some()),
+            |row| message_context_menu(row, item, rc),
+        );
     // The live header continues the waiting loader's line. Its words already
     // animate via StepSwap; a second row entrance would dim and shift both.
     if matches!(item.block, TranscriptBlock::TurnSummary { live: true, .. }) {
@@ -6535,11 +6534,7 @@ fn render_row_body_inner(
     };
     let content_elem = match &item.block {
         TranscriptBlock::UserMessage { text, blocks, .. } => {
-            let mut reply = if role_is_user && rc.bot_theme.is_some() {
-                compact_bot_reply_quote(text)
-            } else {
-                None
-            };
+            let mut reply = role_is_user.then(|| compact_reply_quote(text)).flatten();
             div()
                 .min_w_0()
                 .flex()
@@ -6549,7 +6544,11 @@ fn render_row_body_inner(
                     if matches!(block, TranscriptBlock::Quote { .. })
                         && let Some((author, preview)) = reply.take()
                     {
-                        let ink = c(t.text_on_accent);
+                        let ink = c(if rc.bot_theme.is_some() {
+                            t.text_on_accent
+                        } else {
+                            t.text_muted
+                        });
                         return div()
                             .min_w_0()
                             .flex()
@@ -6851,6 +6850,16 @@ fn render_row_body_inner(
             summary,
             ..
         } => crate::trace_view::render_subagent(item, subagent_id, name, state, summary, rc),
+        TranscriptBlock::SubagentGroup {
+            count,
+            failed,
+            stopped,
+            running,
+            expanded,
+            ..
+        } => crate::trace_view::render_subagent_group(
+            item, *count, *failed, *stopped, *running, *expanded, rc,
+        ),
         TranscriptBlock::Reasoning {
             content, expanded, ..
         } => crate::trace_view::render_reasoning(item, content, *expanded, rc),
@@ -6998,7 +7007,7 @@ fn render_row_body_inner(
                 .flex_col()
                 .items_end()
                 .child(
-                    bubble_cap(
+                    bubble_actions(
                         div()
                             .min_w_0()
                             .overflow_hidden()
@@ -7008,11 +7017,11 @@ fn render_row_body_inner(
                             .rounded_br(zpx(4.))
                             .bg(accent)
                             .text_color(c(t.text_on_accent))
-                            .shadow_sm(),
+                            .shadow_sm()
+                            .child(with_bot_head(content_elem.into_any_element())),
+                        item,
                         rc,
-                    )
-                    .map(|bubble| bot_bubble_actions(bubble, item, rc))
-                    .child(with_bot_head(content_elem.into_any_element())),
+                    ),
                 );
         }
         let is_trace_row = matches!(
@@ -7022,6 +7031,7 @@ fn render_row_body_inner(
                 | TranscriptBlock::Reasoning { .. }
                 | TranscriptBlock::Plan { .. }
                 | TranscriptBlock::Subagent { .. }
+                | TranscriptBlock::SubagentGroup { .. }
                 | TranscriptBlock::Files { .. }
         );
         if !role_is_error && !is_trace_row {
@@ -7033,7 +7043,7 @@ fn render_row_body_inner(
                 .flex_col()
                 .items_start()
                 .child(
-                    bubble_cap(
+                    bubble_actions(
                         div()
                             .min_w_0()
                             .overflow_hidden()
@@ -7043,11 +7053,11 @@ fn render_row_body_inner(
                             .rounded_bl(zpx(4.))
                             .bg(c(t.surface))
                             .border_1()
-                            .border_color(accent.opacity(0.22)),
+                            .border_color(accent.opacity(0.22))
+                            .child(with_bot_head(content_elem.into_any_element())),
+                        item,
                         rc,
-                    )
-                    .map(|bubble| bot_bubble_actions(bubble, item, rc))
-                    .child(with_bot_head(content_elem.into_any_element())),
+                    ),
                 );
         }
         if !role_is_error && is_trace_row {
@@ -7067,6 +7077,31 @@ fn render_row_body_inner(
         }
     }
 
+    let content = div()
+        .when(role_is_user, |s| {
+            s.min_w_0()
+                .overflow_hidden()
+                .px_3()
+                .py_2()
+                .rounded(RADIUS_LG)
+                .bg(c(t.surface))
+        })
+        .when(!role_is_user, |s| s.w_full())
+        .when(role_is_error, |s| {
+            s.px_3()
+                .py_2()
+                .rounded(RADIUS_MD)
+                .border_l_2()
+                .border_color(c(t.danger))
+                .bg(c(t.surface))
+                .text_color(c(t.danger))
+        })
+        .child(content_elem);
+    let content = if role_is_user {
+        bubble_actions(content, item, rc)
+    } else {
+        content.into_any_element()
+    };
     row.w_full()
         .px_4()
         .pb(zpx(2.))
@@ -7074,29 +7109,7 @@ fn render_row_body_inner(
         .flex_col()
         .when(role_is_user, |s| s.items_end().pt_3())
         .when(!role_is_user, |s| s.items_start())
-        .child(
-            div()
-                .when(role_is_user, |s| {
-                    bubble_cap(s, rc)
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3()
-                        .py_2()
-                        .rounded(RADIUS_LG)
-                        .bg(c(t.surface))
-                })
-                .when(!role_is_user, |s| s.w_full())
-                .when(role_is_error, |s| {
-                    s.px_3()
-                        .py_2()
-                        .rounded(RADIUS_MD)
-                        .border_l_2()
-                        .border_color(c(t.danger))
-                        .bg(c(t.surface))
-                        .text_color(c(t.danger))
-                })
-                .child(content_elem),
-        )
+        .child(content)
 }
 
 /// In Bot DMs and for `@Bot` replies in shared chats, hide coding-agent thinking/tool/trace
@@ -7108,6 +7121,7 @@ pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
         | TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
         | TranscriptBlock::Subagent { .. }
+        | TranscriptBlock::SubagentGroup { .. }
         | TranscriptBlock::FileChanges { .. } => true,
         TranscriptBlock::ToolGroup { tools, .. } => !tools.iter().any(|t| {
             t.name == "create_bot" && t.state == "done" && !t.output_tail.trim().is_empty()
@@ -10250,23 +10264,23 @@ mod tests {
     }
 
     #[test]
-    fn sent_bot_reply_includes_body_text_and_limits_excerpt() {
+    fn sent_reply_includes_body_text_and_limits_excerpt() {
         let text = "> Replying to Scout\n>\n> ## Recent news\n> More details\n\nElaborate.";
         assert_eq!(
-            compact_bot_reply_quote(text),
+            compact_reply_quote(text),
             Some(("Scout", "Recent news More details".into()))
         );
         let short = "> Replying to Scout\n>\n> **Short quote**\n\nThanks.";
         assert_eq!(
-            compact_bot_reply_quote(short),
+            compact_reply_quote(short),
             Some(("Scout", "Short quote".into()))
         );
         let long = format!("> Replying to Scout\n>\n> {}\n\nThanks.", "界".repeat(241));
         assert_eq!(
-            compact_bot_reply_quote(&long),
+            compact_reply_quote(&long),
             Some(("Scout", format!("{}…", "界".repeat(240))))
         );
-        assert_eq!(compact_bot_reply_quote("> An ordinary quote"), None);
+        assert_eq!(compact_reply_quote("> An ordinary quote"), None);
     }
 
     #[test]
@@ -11344,7 +11358,7 @@ mod tests {
     }
 
     #[test]
-    fn has_message_text_matches_message_text_across_blocks() {
+    fn message_actions_match_copyable_text_across_blocks() {
         let rows = vec![
             TranscriptRowItem::new("m1", "assistant", para("m1#0", "first")),
             TranscriptRowItem::new("m1", "assistant", para("m1#1", "second")),
@@ -11362,7 +11376,7 @@ mod tests {
         ];
         for ix in 0..rows.len() {
             assert_eq!(
-                has_message_text(&rows, ix),
+                has_message_actions(&rows, ix),
                 message_text(&rows, ix).is_some(),
                 "mismatch at row {ix}"
             );

@@ -156,6 +156,31 @@ impl KeelWindow {
                 self.handle_primary_button(window, cx);
                 "ok"
             }
+            "folder" => {
+                self.close_pages();
+                self.use_folder_for_new_chat(arg.to_string(), cx);
+                "ok"
+            }
+            "subagents" => {
+                let rows: Vec<serde_json::Value> = self
+                    .subagents
+                    .iter()
+                    .map(|(id, sub)| {
+                        serde_json::json!({
+                            "id": id,
+                            "status": sub.get("status"),
+                            "description": sub.get("description"),
+                            "active_tool": sub.get("active_tool"),
+                        })
+                    })
+                    .collect();
+                return serde_json::Value::Array(rows).to_string();
+            }
+            // The same method the row's stop button calls.
+            "stop_subagent" => {
+                self.stop_subagent(arg, cx);
+                "ok"
+            }
             "model" => {
                 let known = self
                     .models

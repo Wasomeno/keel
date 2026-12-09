@@ -118,20 +118,23 @@ fn group_bot_reply_rows(head: &str, rows: Vec<TranscriptBlock>) -> Vec<Transcrip
     out
 }
 
-struct BotBubbleMenu {
+struct BubbleMenu {
     position: gpui::Point<gpui::Pixels>,
+    focus_return: Option<gpui::FocusHandle>,
     author: String,
+    bot_id: Option<String>,
     text: Option<String>,
     image: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct BotReplyDraft {
+struct ReplyDraft {
     author: String,
     excerpt: String,
+    bot_id: Option<String>,
 }
 
-impl BotReplyDraft {
+impl ReplyDraft {
     fn with_message(&self, message: &str) -> String {
         let author = self.author.split_whitespace().collect::<Vec<_>>().join(" ");
         let quoted = self
@@ -258,6 +261,11 @@ pub struct KeelWindow {
     question_exit: Option<question::QuestionExit>,
     /// The live card's height, measured each frame, for the exit fold.
     card_height: std::rc::Rc<std::cell::Cell<f32>>,
+    /// The floating composer's last measured height, so a leaving card can
+    /// close onto the slot it is about to give back.
+    composer_h_last: f32,
+    /// The composer arriving after a card left: `(chat, when it starts)`.
+    composer_reveal: Option<(String, std::time::Instant)>,
     /// Chats whose waiting card was stopped; the slot stays the composer's
     /// until the turn ends, even while the status still says waiting.
     question_stopped: std::collections::HashSet<String>,
@@ -711,10 +719,11 @@ pub struct KeelWindow {
     lightbox_fx: crate::motion::Presence,
     /// Currently open diagram copy dropdown (row_id).
     pub diagram_menu: Option<String>,
-    bot_bubble_menu: Option<BotBubbleMenu>,
-    bot_reply: Option<BotReplyDraft>,
-    bot_reply_snapshot: Option<BotReplyDraft>,
-    bot_reply_presence: crate::motion::Presence,
+    bubble_menu: Option<BubbleMenu>,
+    bubble_copy_focus: gpui::FocusHandle,
+    reply_draft: Option<ReplyDraft>,
+    reply_snapshot: Option<ReplyDraft>,
+    reply_presence: crate::motion::Presence,
     pub diagram_menu_ix: usize,
     pub diagram_menu_keyboard: bool,
     /// Shells and right-side workspace tabs.
@@ -1578,6 +1587,8 @@ impl KeelWindow {
             question_input,
             focus_question: false,
             question_exit: None,
+            composer_h_last: 0.,
+            composer_reveal: None,
             card_height: Default::default(),
             question_stopped: Default::default(),
             mr_merges: HashMap::new(),
@@ -1843,10 +1854,11 @@ impl KeelWindow {
                 std::time::Duration::from_millis(150),
             ),
             diagram_menu: None,
-            bot_bubble_menu: None,
-            bot_reply: None,
-            bot_reply_snapshot: None,
-            bot_reply_presence: crate::motion::Presence::hidden()
+            bubble_menu: None,
+            bubble_copy_focus: cx.focus_handle().tab_stop(true),
+            reply_draft: None,
+            reply_snapshot: None,
+            reply_presence: crate::motion::Presence::hidden()
                 .with_durations(crate::motion::BASE, crate::motion::FAST),
             diagram_menu_ix: 0,
             diagram_menu_keyboard: false,
@@ -2489,10 +2501,10 @@ impl KeelWindow {
         self.loader_bot = None;
         self.bot_loader_presence.cut();
         self.bot_loader_reply = None;
-        self.bot_bubble_menu = None;
-        self.bot_reply = None;
-        self.bot_reply_snapshot = None;
-        self.bot_reply_presence.cut();
+        self.bubble_menu = None;
+        self.reply_draft = None;
+        self.reply_snapshot = None;
+        self.reply_presence.cut();
         self.invalidate_suggestion();
         self.subagents.clear();
         self.subagent_open = None;
@@ -3148,6 +3160,11 @@ impl KeelWindow {
                 self.kick_motion(cx);
             }
             SubscribeEvent::Live { agent_event } => match agent_event {
+                // A subagent's words belong to its own transcript (the engine
+                // pushes that record); here they would land in the parent's reply.
+                AgentEvent::Text {
+                    subagent: Some(_), ..
+                } => {}
                 AgentEvent::Text {
                     message_id, delta, ..
                 } => {
@@ -3240,7 +3257,10 @@ impl KeelWindow {
                     if let Some(chat) = self.current_chat.clone() {
                         self.question_stopped.remove(&chat);
                         if self.question_exit.as_ref().is_some_and(|e| e.chat == chat) {
+                            // A new card cuts the old one's exit short; the
+                            // composer has nothing to reveal.
                             self.question_exit = None;
+                            self.composer_reveal = None;
                         }
                         if !self
                             .question_panels
@@ -3376,6 +3396,9 @@ impl KeelWindow {
                         self.record_chat_summary_on_turn_end(&chat);
                     }
                 }
+                AgentEvent::Reasoning {
+                    subagent: Some(_), ..
+                } => {}
                 AgentEvent::Reasoning {
                     message_id, delta, ..
                 } => {
@@ -4596,7 +4619,8 @@ impl KeelWindow {
         }
         let live: Vec<MentionItem> = self.live_refs().cloned().collect();
         let text = with_refs(self.composer.read(cx).value().trim(), &live);
-        let target_bot = send_target(&text, &live, &self.bots.store);
+        let reply_bot = self.reply_draft.as_ref().and_then(|reply| reply.bot_id.as_deref());
+        let target_bot = send_target(&text, &self.bots.store, reply_bot);
         if self.attaching > 0 {
             return; // an image is still being stored; sending now would drop it
         }
@@ -4619,6 +4643,7 @@ impl KeelWindow {
             .map(|c| c.harness.clone())
             .unwrap_or_default();
         if !is_running
+            && self.reply_draft.is_none()
             && (!text.is_empty() || has_images)
             && !chat_harness.is_empty()
             && !self.selected_harness.is_empty()
@@ -4633,7 +4658,7 @@ impl KeelWindow {
         match compute_button_action(is_running, has_content) {
             PrimaryButtonAction::Send if !has_content => {}
             PrimaryButtonAction::Send | PrimaryButtonAction::Queue => {
-                let text = match self.bot_reply.take() {
+                let text = match self.reply_draft.take() {
                     Some(reply) => reply.with_message(&text),
                     None => text,
                 };
@@ -4646,7 +4671,7 @@ impl KeelWindow {
     }
 
     fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.bot_reply = None;
+        self.reply_draft = None;
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         // The cards fold away, as with each one's ×.
@@ -5136,7 +5161,7 @@ impl KeelWindow {
             pending.push(bot_id);
         } else if self.active_bot().is_none() {
             let created = self.bots.store.bots.iter().filter(|b| !b.builtin);
-            for (_, bot) in keel_proto::bots::mentioned_bots(text, created) {
+            for bot in keel_proto::bots::addressed_bots(text, created) {
                 if !pending.iter().any(|id| id == &bot.id) {
                     pending.push(bot.id.clone());
                 }
@@ -5441,6 +5466,22 @@ impl KeelWindow {
         }
         let cmd = keel_proto::UserCommand::Interrupt {
             command_id: new_command_id(),
+        };
+        cx.spawn(async move |_, _| {
+            let _ = client.queue_command(&chat_id, cmd).await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Stop one running subagent; the turn and its other subagents go on.
+    pub(super) fn stop_subagent(&mut self, subagent_id: &str, cx: &mut Context<Self>) {
+        let (Some(chat_id), Some(client)) = (self.current_chat.clone(), self.client.clone()) else {
+            return;
+        };
+        let cmd = keel_proto::UserCommand::StopSubagent {
+            command_id: new_command_id(),
+            subagent_id: subagent_id.to_string(),
         };
         cx.spawn(async move |_, _| {
             let _ = client.queue_command(&chat_id, cmd).await;
@@ -7388,32 +7429,24 @@ impl MentionItem {
 
 /// Direct single-bot target for a send.
 ///
-/// When exactly one unique bot is addressed (via picked cards or inline `@Name`),
-/// returns that bot's id so it answers directly. When two or more unique bots are
-/// addressed, returns `None` so the main agent coordinates them in parallel.
+/// Explicit recipients take precedence over the author of a quoted bot reply.
+/// The engine fans out when there are several explicitly addressed bots.
 fn send_target(
     text: &str,
-    refs: &[MentionItem],
     bots: &keel_proto::bots::BotsStore,
+    reply_bot: Option<&str>,
 ) -> Option<String> {
-    let mut ids: Vec<String> = Vec::new();
-    for item in refs {
-        if let MentionItem::Bot(bot) = item
-            && !ids.iter().any(|id| id == &bot.id)
-        {
-            ids.push(bot.id.clone());
-        }
-    }
     let created = bots.bots.iter().filter(|bot| !bot.builtin);
-    for (_, bot) in keel_proto::bots::mentioned_bots(text, created) {
-        if !ids.iter().any(|id| id == &bot.id) {
-            ids.push(bot.id.clone());
-        }
-    }
-    match ids.as_slice() {
-        [only] => Some(only.clone()),
-        _ => None,
-    }
+    let mut addressed = keel_proto::bots::addressed_bots(text, created);
+    let Some(first) = addressed.next() else {
+        return reply_bot
+            .and_then(|id| bots.by_id(id))
+            .filter(|bot| !bot.builtin)
+            .map(|bot| bot.id.clone());
+    };
+    addressed
+        .all(|bot| bot.id == first.id)
+        .then(|| first.id.clone())
 }
 
 /// The run of consecutive messages around `pos` that `same` accepts:
@@ -7591,6 +7624,35 @@ fn turn_span(order: &[String], pos: usize, same: impl Fn(&String) -> bool) -> (u
 #[cfg(test)]
 mod turn_tests {
     use super::turn_span;
+
+    #[test]
+    fn live_status_names_fresh_subagents_by_count_not_as_a_bot() {
+        use super::TranscriptBlock;
+        let sub = |id: &str, name: &str, state: &str| TranscriptBlock::Subagent {
+            id: format!("m#sub-{id}"),
+            subagent_id: id.into(),
+            name: name.into(),
+            state: state.into(),
+            summary: String::new(),
+        };
+        let one = vec![sub("a", "subagent", "running")];
+        assert_eq!(super::current_step_at(&one, 1_000).0, "Running subagent");
+        let two = vec![
+            sub("a", "subagent", "running"),
+            sub("b", "subagent", "running"),
+            sub("c", "subagent", "done"),
+        ];
+        assert_eq!(
+            super::current_step_at(&two, 1_000).0,
+            "Waiting on 2 subagents"
+        );
+        // Other agents keep their own wording.
+        let named = vec![sub("a", "explore", "running")];
+        assert_eq!(
+            super::current_step_at(&named, 1_000).0,
+            "Running explore agent"
+        );
+    }
 
     #[test]
     fn multiline_user_prompt_has_one_transcript_row_after_echo_and_reload() {
@@ -8827,9 +8889,10 @@ mod refs_tests {
 
     #[test]
     fn bot_reply_quotes_context_without_quoting_the_new_message() {
-        let reply = BotReplyDraft {
+        let reply = ReplyDraft {
             author: "Scout".into(),
             excerpt: "First line\n\nSecond line".into(),
+            bot_id: None,
         };
         assert_eq!(
             reply.with_message("Can you expand on that?"),
@@ -8914,24 +8977,30 @@ mod refs_tests {
         store.bots.push(bot);
         store.bots.push(rivet);
         assert_eq!(
-            send_target("look here", &refs, &store).as_deref(),
+            send_target("@Scout look here", &store, None).as_deref(),
+            Some("scout")
+        );
+        assert_eq!(send_target("can you say hi to @Scout", &store, None), None);
+        assert_eq!(send_target("ask @Scout to look", &store, None), None);
+        // The engine fans out to multiple directly addressed bots.
+        assert_eq!(send_target("@Scout @Rivet audit this", &store, None), None);
+        assert_eq!(
+            send_target("`@Scout` is code", &store, None).as_deref(),
+            None
+        );
+        assert_eq!(send_target("no bot here", &store, None).as_deref(), None);
+        assert_eq!(
+            send_target("Can you expand?", &store, Some("scout")).as_deref(),
             Some("scout")
         );
         assert_eq!(
-            send_target("ask @Scout to look", &[], &store).as_deref(),
-            Some("scout")
-        );
-        // Two or more bots route to the main agent as parallel coordinator.
-        assert_eq!(send_target("audit this", &multi, &store), None);
-        assert_eq!(
-            send_target("@Scout @Rivet audit this", &[], &store),
-            None
+            send_target("@Rivet, can you expand?", &store, Some("scout")).as_deref(),
+            Some("rivet")
         );
         assert_eq!(
-            send_target("`@Scout` is code", &[], &store).as_deref(),
+            send_target("@Scout @Rivet audit this", &store, Some("scout")),
             None
         );
-        assert_eq!(send_target("no bot here", &[], &store).as_deref(), None);
     }
 }
 
@@ -9419,7 +9488,8 @@ fn is_step_row(row: &TranscriptBlock) -> bool {
         TranscriptBlock::ToolGroup { tools, .. } => !(tools.len() == 1 && tools[0].is_receipt()),
         TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
-        | TranscriptBlock::Subagent { .. } => true,
+        | TranscriptBlock::Subagent { .. }
+        | TranscriptBlock::SubagentGroup { .. } => true,
         TranscriptBlock::Shots { id, .. } => id.contains("#tools"),
         _ => false,
     }
@@ -9488,7 +9558,19 @@ fn worked_summary_at(
                     | TranscriptBlock::Subagent { .. }
             )
         })
-        .count();
+        .count()
+        // A closed group hides its subagents: it stands for all of them.
+        + rows
+            .iter()
+            .map(|r| match r {
+                TranscriptBlock::SubagentGroup {
+                    count,
+                    expanded: false,
+                    ..
+                } => *count,
+                _ => 0,
+            })
+            .sum::<usize>();
     let count = (tools.len() + other_steps).max(1);
 
     let started = tools.iter().filter_map(|t| t.started_ms).min();
@@ -9621,6 +9703,7 @@ pub(super) fn settle_stale_live_rows(rows: &mut [TranscriptBlock]) {
             TranscriptBlock::Subagent { state, .. } if state == "running" => {
                 *state = "stopped".into();
             }
+            TranscriptBlock::SubagentGroup { running, .. } => *running = false,
             _ => {}
         }
     }
@@ -9633,6 +9716,7 @@ fn turn_is_busy(rows: &[TranscriptBlock]) -> bool {
             .any(|tool| tool.is_live() && !tool.is_receipt()),
         TranscriptBlock::Plan { live, .. } => *live,
         TranscriptBlock::Subagent { state, .. } => state == "running",
+        TranscriptBlock::SubagentGroup { running, .. } => *running,
         _ => false,
     })
 }
@@ -9726,7 +9810,22 @@ fn current_step_at(rows: &[TranscriptBlock], now_ms: i64) -> (String, bool) {
                 hold(&mut now, title, false, true);
             }
             TranscriptBlock::Subagent { name, state, .. } if state == "running" => {
-                hold(&mut now, subagent_running(name), false, true);
+                // Fresh subagents started together read as a count.
+                let fresh_running = rows
+                    .iter()
+                    .filter(|r| {
+                        matches!(r, TranscriptBlock::Subagent { name, state, .. }
+                            if state == "running" && name.trim() == "subagent")
+                    })
+                    .count();
+                // The group row below says "Running N subagents"; this line
+                // is the turn's own status, so it words it differently.
+                let title = if name.trim() == "subagent" && fresh_running > 1 {
+                    format!("Waiting on {fresh_running} subagents")
+                } else {
+                    subagent_running(name)
+                };
+                hold(&mut now, title, false, true);
             }
             TranscriptBlock::Reasoning { .. } => {
                 let in_hysteresis = live_tools == 0
@@ -9864,7 +9963,9 @@ fn subagent_running(name: &str) -> String {
     let name = name.trim();
     if let Some(bot_id) = keel_proto::bots::bot_id_from_subagent(name) {
         format!("Running {bot_id}")
-    } else if name.is_empty() || name == "subagent" {
+    } else if name == "subagent" {
+        "Running subagent".to_string()
+    } else if name.is_empty() {
         "Running bot".to_string()
     } else if name.ends_with("agent") {
         format!("Running {name}")

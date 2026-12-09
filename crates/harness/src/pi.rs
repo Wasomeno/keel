@@ -2260,6 +2260,8 @@ impl ProcessActor {
                                 let _ = write_raw(&mut self.stdin, &extension_line(answer)).await;
                             }
                         }
+                        // Pi has no per-subagent control; fresh subagents are native-only.
+                        Some(ControlMsg::StopSubagent { .. }) => {}
                         None => controls_open = false,
                     }
                 }

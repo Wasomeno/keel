@@ -219,12 +219,17 @@ struct Live {
     /// The bot answering this turn in a shared chat (`@Bot`), if any. Its
     /// assistant messages carry this attribution; the chat's main runs do not.
     bot_id: Option<String>,
+    pending_bot_reply: Option<PendingBotReply>,
     assistant_id: Option<String>,
     /// Splits text and thinking into one part per run between other events.
     segments: Segments,
     /// The turn's assistant messages, in the order they began. A harness
     /// may start one after each tool call.
     turn_messages: Vec<String>,
+    /// The human asked for bots this turn (an `@Bot` tag or "bring in a
+    /// bot"). Only then does the agent see the bot roster, and only then do
+    /// `@Name` mentions in its reply start bots.
+    bots_requested: bool,
     /// Steers marked processed whose control send failed because the run was
     /// already ending. They become the next prompt at the turn boundary.
     carry: Vec<keel_doc::CommandView>,
@@ -1403,9 +1408,9 @@ impl Engine {
                 run_id,
                 mut event,
             } => {
-                if !current(state, &chat_id, &run_id) {
+                let Some(live) = state.live_run_mut(&chat_id, &run_id) else {
                     return Vec::new();
-                }
+                };
                 // Drivers may reuse a message id every turn (Pi has none, the
                 // mock uses "m"); scope it to the run so turns never merge.
                 // A subagent's own message ids are scoped to it as well.
@@ -1427,10 +1432,29 @@ impl Engine {
                     }
                     _ => {}
                 }
-                if let Some(live) = state.live_run_mut(&chat_id, &run_id) {
-                    live.segments.apply(&mut event);
+                live.last_event_ms = now;
+                if let Some(reply) = live.pending_bot_reply.as_mut()
+                    && reply.hold(&event)
+                {
+                    reply.events.push(event);
+                    return Vec::new();
                 }
-                self.on_agent(state, &chat_id, &run_id, event, now)
+                let pending = if matches!(event, AgentEvent::Usage { .. }) {
+                    Vec::new()
+                } else {
+                    live.pending_bot_reply
+                        .take()
+                        .map(|reply| reply.release(&event))
+                        .unwrap_or_default()
+                };
+                let mut starts = Vec::new();
+                for mut event in pending.into_iter().chain(std::iter::once(event)) {
+                    if let Some(live) = state.live_run_mut(&chat_id, &run_id) {
+                        live.segments.apply(&mut event);
+                    }
+                    starts.extend(self.on_agent(state, &chat_id, &run_id, event, now));
+                }
+                starts
             }
             RunEvent::Failed {
                 chat_id,
@@ -2295,9 +2319,15 @@ impl Engine {
         self.flush_folds(state, chat_id, now, true);
         // Capture the turn before the live entry is cleared and removed: a
         // completed reply's mention may sit in an earlier assistant message.
-        let (from_bot, turn_messages) = state
+        let (from_bot, turn_messages, bots_requested) = state
             .live_run(chat_id, run_id)
-            .map(|live| (live.bot_id.clone(), live.turn_messages.clone()))
+            .map(|live| {
+                (
+                    live.bot_id.clone(),
+                    live.turn_messages.clone(),
+                    live.bots_requested,
+                )
+            })
             .unwrap_or_default();
         if matches!(status, TurnStatus::Interrupted {} | TurnStatus::Aborted {}) {
             let messages = state
@@ -2372,7 +2402,8 @@ impl Engine {
         // If the human queued nothing, a completed reply that names one or more
         // bots starts their turns directly in this chat (multiple mentions run
         // in parallel). The hop cap bounds bot-to-bot chains.
-        if completed && starts.is_empty() {
+        // Only when the human asked for bots this turn.
+        if completed && starts.is_empty() && bots_requested {
             starts.extend(self.auto_bot_starts(
                 state,
                 chat_id,
@@ -2439,10 +2470,9 @@ impl Engine {
             .and_then(|id| bots.by_id(id))
             .map(|bot| bot.name.trim())
             .filter(|name| !name.is_empty())
-            .map(|name| format!("{name} addressed you"))
-            .unwrap_or_else(|| "The main agent addressed you".to_string());
+            .unwrap_or("The main agent");
         let prompt = format!(
-            "{from} in this chat:\n\n{}\n\nReply to that message.",
+            "{from} mentioned you in this chat:\n\n{}",
             clip_context(&text)
         );
         let mut starts = Vec::with_capacity(targets.len());
@@ -3021,8 +3051,13 @@ impl Engine {
                         steer_text
                     };
                     let mut sent = false;
-                    if let Some(runs) = state.live.get(chat_id) {
-                        for run in runs {
+                    let steer_asks_for_bots = keel_proto::bots::asks_for_bots(
+                        &command.text,
+                        self.bots().bots.iter().filter(|bot| !bot.builtin),
+                    );
+                    if let Some(runs) = state.live.get_mut(chat_id) {
+                        for run in runs.iter_mut() {
+                            run.bots_requested |= steer_asks_for_bots;
                             if run
                                 .control
                                 .send(ControlMsg::Steer {
@@ -3112,7 +3147,19 @@ impl Engine {
                     self.set_status(state, chat_id, ChatStatus::Running);
                     status = QueueStatus::Processed;
                 }
-                "interrupt" => {
+                // One subagent's stop control: every run of the chat gets it;
+                // the one that owns the subagent stops it, the rest ignore it.
+                "stop_subagent" if live => {
+                    self.mark_committed(state, chat_id, command_id, Outcome::Processed, now);
+                    let id = command.text.trim().to_string();
+                    if let Some(runs) = state.live.get_mut(chat_id) {
+                        for run in runs.iter_mut() {
+                            let _ = run.control.send(ControlMsg::StopSubagent { id: id.clone() });
+                        }
+                    }
+                    status = QueueStatus::Processed;
+                }
+                "interrupt" | "stop_subagent" => {
                     self.mark(state, chat_id, command_id, Outcome::Rejected, now);
                     status = QueueStatus::Rejected;
                 }
@@ -3169,7 +3216,7 @@ impl Engine {
         if dm_bot.is_none() && explicit.is_none() {
             let created = bots.bots.iter().filter(|bot| !bot.builtin);
             let mut unique: Vec<String> = Vec::new();
-            for (_, bot) in keel_proto::bots::mentioned_bots(&command.text, created) {
+            for bot in keel_proto::bots::addressed_bots(&command.text, created) {
                 if !unique.iter().any(|id| id == &bot.id) {
                     unique.push(bot.id.clone());
                 }
@@ -3217,7 +3264,8 @@ impl Engine {
                 Some(id) => Some(id.to_string()),
                 None => {
                     let created = bots.bots.iter().filter(|bot| !bot.builtin);
-                    keel_proto::bots::mentioned_bot(&command.text, created)
+                    keel_proto::bots::addressed_bots(&command.text, created)
+                        .next()
                         .map(|bot| bot.id.clone())
                 }
             }
@@ -3230,6 +3278,11 @@ impl Engine {
             .filter(|bot| !bot.builtin)
             .cloned();
         let tagged_bot_id = target_bot.as_ref().map(|b| b.id.clone());
+        let bots_requested = tagged_bot_id.is_some()
+            || keel_proto::bots::asks_for_bots(
+                &command.text,
+                bots.bots.iter().filter(|bot| !bot.builtin),
+            );
         let bot_error = requested_bot.as_deref().and_then(|id| {
             target_bot.is_none().then(|| {
                 format!(
@@ -3340,21 +3393,17 @@ impl Engine {
                 interrupt_sent: false,
                 interrupt_at: None,
                 watchdog: false,
-                bot_id: None,
+                bot_id: tagged_bot_id.clone(),
+                pending_bot_reply: tagged_bot_id.as_ref().map(|_| PendingBotReply::default()),
                 assistant_id: None,
                 segments: Segments::default(),
                 turn_messages: Vec::new(),
+                bots_requested,
                 carry: Vec::new(),
                 asked: Vec::new(),
                 asked_id: None,
             },
         );
-        if dm_bot.is_none()
-            && let Some(bot) = target_bot.as_ref()
-            && let Some(live) = state.live_run_mut(chat_id, &run_id)
-        {
-            live.bot_id = Some(bot.id.clone());
-        }
         self.set_status(state, chat_id, ChatStatus::Running);
         if command.shown {
             self.title_untitled(state, chat_id, &command.text, harness_id, &meta.model);
@@ -3506,8 +3555,9 @@ impl Engine {
             .browser
             .set_root(chat_id, PathBuf::from(&meta.cwd));
         let bot = dm_bot.clone().or_else(|| target_bot.clone());
-        let available_bots = dm_bot
-            .is_none()
+        // The roster only when the human asked for bots: the main agent
+        // never brings bots in on its own initiative.
+        let available_bots = (dm_bot.is_none() && bots_requested)
             .then(|| available_bots_block(&bots, tagged_bot_id.as_deref()))
             .flatten();
         // Bots are first-class chat participants addressed via `@Name` messages,
@@ -8999,12 +9049,52 @@ fn available_bots_block(
         return None;
     }
     Some(format!(
-        "Created bots in this chat you can bring in by mentioning their @Name in your reply:\n{}\n\
+        "The user asked for bots this turn. Created bots you can bring in by mentioning their @Name in your reply:\n{}\n\
          Mentioning one or more bots starts their turns directly in this chat (multiple @Name \
-         mentions run in parallel). Do not answer on their behalf or impersonate them; their \
-         replies follow yours.",
+         mentions run in parallel). Speak as yourself. If the user asks you to greet or talk to a bot, \
+         address it directly in your reply. Refer to bots by plain name in other prose. Tagged bots \
+         can choose to stay silent.",
         lines.join("\n")
     ))
+}
+
+/// Hold a tagged bot's opening output until it either speaks or passes.
+/// The pass marker and any preceding reasoning never enter the chat journal.
+#[derive(Default)]
+struct PendingBotReply {
+    events: Vec<AgentEvent>,
+    text: String,
+}
+
+impl PendingBotReply {
+    fn hold(&mut self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::Reasoning { subagent: None, .. } => true,
+            AgentEvent::Text {
+                delta,
+                subagent: None,
+                ..
+            } => {
+                self.text.push_str(delta);
+                let marker = keel_proto::bots::BOT_NO_REPLY;
+                marker.starts_with(self.text.trim_start()) || self.text.trim() == marker
+            }
+            _ => false,
+        }
+    }
+
+    fn release(self, event: &AgentEvent) -> Vec<AgentEvent> {
+        if matches!(
+            event,
+            AgentEvent::Done {
+                status: TurnStatus::Completed {}
+            }
+        ) && self.text.trim() == keel_proto::bots::BOT_NO_REPLY
+        {
+            return Vec::new();
+        }
+        self.events
+    }
 }
 
 /// The other participants' messages a shared-chat participant missed since
@@ -9189,6 +9279,7 @@ fn command_id_of(command: &UserCommand) -> Uuid {
         UserCommand::Send { command_id, .. }
         | UserCommand::Steer { command_id, .. }
         | UserCommand::Interrupt { command_id }
+        | UserCommand::StopSubagent { command_id, .. }
         | UserCommand::Answer { command_id, .. } => *command_id,
     }
 }

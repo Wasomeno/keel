@@ -5,6 +5,21 @@ use uuid::Uuid;
 
 use crate::question::UserInputAnswer;
 
+/// Read the author, quoted Markdown, and new text of a composer reply.
+pub fn split_reply(text: &str) -> Option<(&str, &str, &str)> {
+    let (author, rest) = text.strip_prefix("> Replying to ")?.split_once("\n>\n")?;
+    let (quote, body) = rest.split_once("\n\n").unwrap_or((rest, ""));
+    let author = author.trim();
+    if author.is_empty()
+        || author.contains('\n')
+        || quote.is_empty()
+        || !quote.lines().all(|line| line.starts_with("> ") || line == ">")
+    {
+        return None;
+    }
+    Some((author, quote, body))
+}
+
 /// An image attached to a send. The bytes live on the host device under
 /// `{profile}/attachments/{id}`; `id` is their sha256 in lowercase hex.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,5 +76,10 @@ pub enum UserCommand {
         command_id: Uuid,
         question_id: String,
         answers: Vec<UserInputAnswer>,
+    },
+    /// Stop one running subagent of the chat's run; the run goes on.
+    StopSubagent {
+        command_id: Uuid,
+        subagent_id: String,
     },
 }

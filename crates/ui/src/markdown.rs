@@ -242,6 +242,10 @@ pub struct ToolEntry {
     pub diff: Option<ToolDiffView>,
     /// Last streamed output. Empty when the session didn't store one.
     pub output_tail: String,
+    /// The user allowed this call at an approval card. Set where the
+    /// transcript is assembled (`turn::fold_allowed`), which folds that
+    /// card's receipt row into this call.
+    pub allowed: Option<keel_proto::Decision>,
 }
 
 fn is_known_image_file(path: &str) -> bool {
@@ -317,6 +321,7 @@ impl ToolEntry {
             ended_ms: ms("ended_ms"),
             diff: parse_diff(t.get("diff")),
             output_tail: s("output_tail"),
+            allowed: None,
         }
     }
 
@@ -452,6 +457,17 @@ pub enum TranscriptBlock {
         expanded: bool,
         live: bool,
     },
+    /// Header over subagents started together: "Running 3 subagents" while
+    /// any runs, "3 subagents done" after. Its members follow as `Subagent`
+    /// rows only while `expanded`.
+    SubagentGroup {
+        id: String,
+        count: usize,
+        failed: usize,
+        stopped: usize,
+        running: bool,
+        expanded: bool,
+    },
     /// A spawned subagent: one clickable indicator row.
     Subagent {
         id: String,
@@ -538,6 +554,7 @@ impl TranscriptBlock {
             | Self::Shots { id, .. }
             | Self::Files { id, .. }
             | Self::Subagent { id, .. }
+            | Self::SubagentGroup { id, .. }
             | Self::Chart { id, .. }
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
@@ -570,6 +587,7 @@ impl TranscriptBlock {
             | Self::Shots { id, .. }
             | Self::Files { id, .. }
             | Self::Subagent { id, .. }
+            | Self::SubagentGroup { id, .. }
             | Self::Chart { id, .. }
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
@@ -649,6 +667,14 @@ impl TranscriptBlock {
                 state,
                 ..
             } => name.len() + summary.len() + state.len(),
+            Self::SubagentGroup {
+                count,
+                failed,
+                stopped,
+                running,
+                expanded,
+                ..
+            } => count + failed + stopped + usize::from(*running) * 2 + usize::from(*expanded) * 4 + 1,
             Self::Chart { chart, .. } => chart.content_len(),
             Self::Choices { choices, .. } => choices.content_len(),
             Self::Tests { run, .. } => run.content_len(),

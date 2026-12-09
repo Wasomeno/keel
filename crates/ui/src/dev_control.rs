@@ -9,7 +9,9 @@
 //!
 //! Commands: `state`, `chats`, `open <chat id>`, `new`, `type <text>` (`\n`
 //! for a newline), `send`, `model <id>`, `picker model|branch|folder|repo|none`,
-//! `settings`, `skills` (open the skills page; `skills <pack>` folds that pack),
+//! `folder <path>` (the new chat's folder), `subagents` (the chat's subagent
+//! records), `stop_subagent <id>` (the row's stop button), `settings`, `skills` (open the
+//! skills page; `skills <pack>` folds that pack),
 //! `scroll <px>` (the transcript, like the wheel: positive moves
 //! up), `redraw` (one fresh frame, for a screenshot).
 

@@ -17,7 +17,7 @@ use futures::{Stream, stream};
 use keel_bot_harness::{BotEvent, BotHarness, BotHarnessConfig, BotProfile, NapEvent, NapMode};
 use keel_core::store::{SessionLog, SessionMeta, new_id as new_session_id};
 use keel_core::{
-    AGENT_TOOL_NAME, Harness as CoreHarness, HookConfig, ProjectInstructions, RunEvent, RunStop,
+    AGENT_TOOL_NAME, SPAWN_TOOL_NAME, SubagentStopper, Harness as CoreHarness, HookConfig, ProjectInstructions, RunEvent, RunStop,
     Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentDefinition, SubagentEvent,
     SubagentSource, ToolMode, WorkspaceIsolation, build_openai_codex_route, build_route,
 };
@@ -840,6 +840,7 @@ async fn run_session(
     };
 
     let scratch_cwd = spec.scratch.then(|| spec.cwd.clone());
+    let stopper: Arc<Mutex<Option<SubagentStopper>>> = Arc::default();
     let router_task = tokio::spawn(control_router(
         controls.inbound,
         perm_rx,
@@ -849,6 +850,7 @@ async fn run_session(
         spec.permission,
         spec.plan_mode,
         scratch_cwd,
+        Arc::clone(&stopper),
     ));
 
     let hooks = if env_flag("KEEL_HOOKS") {
@@ -857,8 +859,10 @@ async fn run_session(
         HookConfig::empty()
     };
 
-    let subagent_config = build_bot_team_catalog(&spec.team_bots).map(|catalog| {
-        let mut cfg = SubagentConfig::new(catalog)
+    // Fresh subagents are always on for the main agent; the bot team only
+    // joins the catalog when the user asked for it (see `team_bots`).
+    let subagent_config = {
+        let mut cfg = main_subagent_config(&spec.team_bots)
             .with_model_catalog(Arc::new(load_catalog().catalog))
             .with_log_dir(log_arc.subagent_dir())
             .with_allow_worktree(!spec.scratch);
@@ -870,7 +874,7 @@ async fn run_session(
             );
         }
         cfg
-    });
+    };
 
     let ui_native_tools: Vec<String> = registry
         .names()
@@ -890,9 +894,8 @@ async fn run_session(
         .with_sandbox(env_flag("KEEL_SANDBOX"))
         .with_tool_mode(tool_mode)
         .with_native_tools(ui_native_tools);
-    if let Some(subagent_config) = subagent_config {
-        harness = harness.with_subagents(subagent_config);
-    }
+    harness = harness.with_subagents(subagent_config);
+    *stopper.lock().unwrap_or_else(|p| p.into_inner()) = harness.subagent_stopper();
     if let Some(plan_prompt) =
         keel_plan_mode_prompt(has_ui_tools, keel_tools::plan_sandbox_supported())
     {
@@ -1041,6 +1044,7 @@ async fn run_bot_session(
     };
 
     let scratch_cwd = spec.scratch.then(|| spec.cwd.clone());
+    let stopper: Arc<Mutex<Option<SubagentStopper>>> = Arc::default();
     let router_task = tokio::spawn(control_router(
         controls.inbound,
         perm_rx,
@@ -1050,6 +1054,7 @@ async fn run_bot_session(
         spec.permission,
         spec.plan_mode,
         scratch_cwd,
+        Arc::clone(&stopper),
     ));
 
     let hooks = if env_flag("KEEL_HOOKS") {
@@ -1130,6 +1135,16 @@ async fn run_bot_session(
     push_team_dispatch(bot_harness.session_mut(), spec.team_dispatch.as_deref());
     push_sidechat_context(bot_harness.session_mut(), spec.sidechat_context.as_deref());
     push_chat_context(bot_harness.session_mut(), spec.chat_context.as_deref());
+    if !spec.allow_external_paths {
+        bot_harness.session_mut().push_message(Message::user(format!(
+            "<shared_chat>\nYou are participating in a shared chat. Before replying or using tools, \
+             decide whether the latest message actually asks you for something, greets you, or \
+             otherwise calls for a contribution from you. A tag can simply refer to you. \
+             If the message is for someone else or needs no response from you, output only {} \
+             and end the turn without using tools. If you reply, respond as yourself.\n</shared_chat>",
+            keel_proto::bots::BOT_NO_REPLY
+        )));
+    }
 
     let (inline_imgs, unread_imgs) = crate::inline_images(&spec.attachments);
     if !inline_imgs.is_empty() {
@@ -1251,6 +1266,7 @@ async fn control_router(
     permission: PermissionMode,
     plan_mode: bool,
     scratch_cwd: Option<PathBuf>,
+    stopper: Arc<Mutex<Option<SubagentStopper>>>,
 ) {
     let mut pending_questions: HashMap<String, oneshot::Sender<PermissionDecision>> =
         HashMap::new();
@@ -1290,6 +1306,12 @@ async fn control_router(
                         };
                         let _ = tx.send(decision);
                     }
+                }
+            }
+            ControlSelect::Inbound(Some(ControlMsg::StopSubagent { id })) => {
+                let stopper = stopper.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                if let Some(stopper) = stopper {
+                    stopper.stop(&id);
                 }
             }
             ControlSelect::Inbound(Some(ControlMsg::Steer { text })) => {
@@ -1381,7 +1403,7 @@ fn auto_permission(
         let allow = crate::plan_mode_allows(&req.tool)
             || matches!(
                 base.as_str(),
-                "view_image" | "skill" | "browser_open_pane" | AGENT_TOOL_NAME
+                "view_image" | "skill" | "browser_open_pane" | AGENT_TOOL_NAME | SPAWN_TOOL_NAME
             );
         return Some(if allow {
             PermissionDecision::Allow
@@ -1408,6 +1430,7 @@ fn auto_permission(
             | "web_search"
             | "web_fetch"
             | AGENT_TOOL_NAME
+            | SPAWN_TOOL_NAME
     ) || keel_proto::is_ui_tool(&req.tool)
         || (crate::is_browser_tool(&req.tool)
             && (crate::plan_mode_allows(&req.tool) || base == "browser_open_pane"))
@@ -1590,7 +1613,7 @@ impl EventTranslator {
             } => {
                 // `agent` calls render as dedicated `PartView::Subagent` rows via
                 // `SubagentEvent::Started`; suppress the redundant parent tool row.
-                if name == AGENT_TOOL_NAME {
+                if name == AGENT_TOOL_NAME || name == SPAWN_TOOL_NAME {
                     self.pending_agent_calls.insert(call_id.to_owned());
                     return;
                 }
@@ -3222,6 +3245,25 @@ fn try_resume_session(
             None
         }
     }
+}
+
+/// Most fresh subagents running at once across a run.
+pub(crate) const SUBAGENT_MAX_CONCURRENT: usize = keel_core::DEFAULT_MAX_CONCURRENT;
+/// Wall clock one subagent gets (always within the run's own deadline).
+pub(crate) const SUBAGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The main agent's subagents: `spawn_subagents` for fresh, persona-less
+/// parallel work, always; subagents can't spawn subagents (depth 1), at most
+/// [`SUBAGENT_MAX_CONCURRENT`] run at once, each within [`SUBAGENT_TIMEOUT`].
+/// Created bots join as `agent` profiles only when the turn's `team_bots`
+/// carries them.
+fn main_subagent_config(team_bots: &[crate::TeamBotSpec]) -> SubagentConfig {
+    let catalog = build_bot_team_catalog(team_bots).unwrap_or_else(SubagentCatalog::empty);
+    SubagentConfig::new(catalog)
+        .with_fresh(true)
+        .with_max_depth(1)
+        .with_max_concurrent(SUBAGENT_MAX_CONCURRENT)
+        .with_timeout(SUBAGENT_TIMEOUT)
 }
 
 /// Build the parallel Bot Team subagent catalog from created Keel bots.
@@ -9067,6 +9109,85 @@ mod tests {
             keel_core::PLAN_MODE_OFF_NOTICE
         )));
         assert!(!history_ends_in_plan_mode(&history));
+    }
+
+    #[test]
+    fn main_agent_always_gets_fresh_subagents_with_limits() {
+        let cfg = main_subagent_config(&[]);
+        assert!(cfg.fresh);
+        assert!(cfg.catalog.is_empty(), "no bots unless the turn carries a team");
+        assert_eq!(cfg.max_depth, 1);
+        assert_eq!(cfg.max_concurrent, SUBAGENT_MAX_CONCURRENT);
+        assert_eq!(SUBAGENT_MAX_CONCURRENT, 4);
+        assert_eq!(cfg.default_timeout, SUBAGENT_TIMEOUT);
+        // Spawning itself never asks; the subagents' own tools still do.
+        assert!(crate::is_spawn_tool(SPAWN_TOOL_NAME));
+    }
+
+    #[test]
+    fn system_prompt_defaults_parallel_work_to_subagents_and_gates_bots() {
+        let p = crate::keel::KEEL_SYSTEM_PROMPT;
+        assert!(p.contains("hand them to fresh subagents with `spawn_subagents`"));
+        assert!(p.contains("all in one call, each subagent with its own files"));
+        assert!(p.contains("only when the user explicitly asks for them this turn"));
+        assert!(p.contains("Never recruit bots on your own initiative"));
+        // The old opt-in rule ("only when the user explicitly asks to use
+        // subagents") is gone.
+        assert!(!p.contains("Spawn or resume subagents only when the user explicitly asks"));
+    }
+
+    #[test]
+    fn spawn_calls_render_as_subagent_rows_not_a_tool_row() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tr = EventTranslator::new(
+            tx,
+            "grok/grok-4.20".into(),
+            200_000,
+            PathBuf::from("/tmp"),
+            false,
+        );
+        tr.on_event(RunEvent::ToolStarted {
+            call_id: "call-9",
+            name: SPAWN_TOOL_NAME,
+            summary: "2 subagents",
+            arguments: r#"{"tasks":[{"brief":"a","title":"A"},{"brief":"b","title":"B"}]}"#,
+        });
+        for (id, title) in [("sa-001", "A"), ("sa-002", "B")] {
+            tr.on_event(RunEvent::Subagent(&SubagentEvent::Started {
+                id: id.into(),
+                parent_call_id: Some("call-9".into()),
+                agent: "subagent".into(),
+                description: title.into(),
+                depth: 1,
+                model: "grok/grok-4.20".into(),
+                read_only: false,
+                resumed: false,
+                worktree: None,
+                worktree_branch: None,
+            }));
+        }
+        let mut events = Vec::new();
+        while let Ok(Ok(ev)) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolStarted { subagent: None, .. })),
+            "the spawn call itself is not a row"
+        );
+        let started: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SubagentStarted {
+                    tool_id,
+                    subagent_id,
+                    ..
+                } => Some((tool_id.as_str(), subagent_id.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [("call-9", "sa-001"), ("call-9", "sa-002")]);
     }
 
     #[test]

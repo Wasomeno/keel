@@ -2197,6 +2197,7 @@ impl KeelWindow {
             plan_running: is_running,
             plan_cards: Default::default(),
             subagent_info: Default::default(),
+            bubble_menu: false,
             bot_theme: None,
             bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
             mention_bots: std::rc::Rc::new(Vec::new()),

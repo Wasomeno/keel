@@ -643,6 +643,7 @@ impl KeelWindow {
             plan_running: false,
             plan_cards: std::rc::Rc::new(std::collections::HashMap::new()),
             subagent_info: Default::default(),
+            bubble_menu: false,
             bot_theme: None,
             bot_messages: Rc::new(std::collections::HashMap::new()),
             mention_bots: Rc::new(Vec::new()),

@@ -529,7 +529,7 @@ impl KeelWindow {
             .t_reading()
             .child(self.composer.clone());
         let input = self.ease_input_height(input, false, window);
-        let reply = self.render_bot_reply_preview(t, accent, window, cx);
+        let reply = self.render_reply_preview(t, accent, window, cx);
         let pending_images = self.render_pending_images(t, false, cx);
 
         let bottom_bar = div()
@@ -609,7 +609,7 @@ impl KeelWindow {
             )
     }
 
-    fn render_bot_reply_preview(
+    fn render_reply_preview(
         &mut self,
         t: Tokens,
         accent: gpui::Hsla,
@@ -618,37 +618,37 @@ impl KeelWindow {
     ) -> Option<AnyElement> {
         const ROW_H: f32 = 34.;
         const GAP: f32 = 8.;
-        let active = self.bot_reply.is_some();
+        let active = self.reply_draft.is_some();
         let reduced = self.reduced();
         let now = std::time::Instant::now();
-        self.bot_reply_presence.set(active, now, reduced);
-        if let Some(reply) = &self.bot_reply
-            && self.bot_reply_snapshot.as_ref() != Some(reply)
+        self.reply_presence.set(active, now, reduced);
+        if let Some(reply) = &self.reply_draft
+            && self.reply_snapshot.as_ref() != Some(reply)
         {
-            self.bot_reply_snapshot = Some(reply.clone());
+            self.reply_snapshot = Some(reply.clone());
         }
-        if (!active && reduced) || !self.bot_reply_presence.mounted(now) {
-            self.bot_reply_snapshot = None;
+        if (!active && reduced) || !self.reply_presence.mounted(now) {
+            self.reply_snapshot = None;
             return None;
         }
-        if !reduced && self.bot_reply_presence.animating(now) {
+        if !reduced && self.reply_presence.animating(now) {
             window.request_animation_frame();
         }
-        let reply = self.bot_reply_snapshot.as_ref()?;
-        let look = self.bot_reply_presence.look_at(now);
+        let reply = self.reply_snapshot.as_ref()?;
+        let look = self.reply_presence.look_at(now);
         let opacity = if reduced { 1. } else { look.opacity };
         let lift = if reduced { 0. } else { -0.7 * look.dy };
         let preview = super::bots::bot_preview_line(&reply.excerpt);
-        let cancel = icon_chip("bot-reply-cancel", Icon::Close, t).when(active, |button| {
+        let cancel = icon_chip("reply-cancel", Icon::Close, t).when(active, |button| {
             button
                 .tooltip(move |_, cx| cx.new(|_| Tip::new("Cancel reply", t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.bot_reply = None;
+                    this.reply_draft = None;
                     cx.notify();
                 }))
         });
         let row = div()
-            .id("bot-reply-preview")
+            .id("reply-preview")
             .relative()
             .top(zpx(lift))
             .opacity(opacity)
@@ -993,6 +993,9 @@ impl KeelWindow {
                     .size_full(),
                 )
             });
+        let reply = (!hero)
+            .then(|| self.render_reply_preview(t, c(t.accent), window, cx))
+            .flatten();
         let pending_images = self.render_pending_images(t, hero, cx);
         let (todo_tray, todo_expand_h) = (!hero)
             .then(|| self.render_composer_todo(t, window, cx))
@@ -1069,6 +1072,11 @@ impl KeelWindow {
                     .child(div().flex_1())
                     .child(cluster);
 
+                let input = if let Some(reply) = reply {
+                    div().w_full().child(reply).child(input).into_any_element()
+                } else {
+                    input.into_any_element()
+                };
                 d.when_some(todo_tray, |d, tray| d.child(tray))
                     .child(docked_composer_body(t, pending_images, input, bottom_bar))
             }

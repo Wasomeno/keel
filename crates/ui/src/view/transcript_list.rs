@@ -23,134 +23,83 @@ use gpui::{
 use keel_theme::Tokens;
 
 use super::main_pane::{InlineLoader, TAIL_ROOM};
-use crate::hover_fade::Fade;
 use crate::style::{HEADER_HEIGHT, zpx};
 use crate::transcript::{OnRowAction, RowContext, TranscriptRowItem, TranscriptState, render_row};
 
-/// Isolated Copy button entity per message so hovering across rows notifies
-/// only the 1–2 affected copy views instead of rebuilding `TranscriptListView`.
-pub(super) struct MessageCopyView {
-    item: TranscriptRowItem,
-    items: Rc<Vec<TranscriptRowItem>>,
-    items_gen: u64,
-    ix: usize,
+/// Keep the hover fade local to the message's control instead of redrawing the list.
+struct MessageActionsView {
+    row_id: String,
     shown: bool,
-    copied: Option<String>,
     tokens: Tokens,
     on_action: OnRowAction,
     reduced: bool,
-    fade: Fade,
+    fade: crate::hover_fade::Fade,
 }
 
-fn copy_reveal_on(shown: bool, copied: Option<&str>, item: &TranscriptRowItem) -> bool {
-    shown || copied.is_some_and(|k| k == format!("{}#message", item.message_id))
-}
-
-impl MessageCopyView {
-    fn sync(
-        &mut self,
-        item: TranscriptRowItem,
-        items: Rc<Vec<TranscriptRowItem>>,
-        items_gen: u64,
-        ix: usize,
-        shown: bool,
-        copied: Option<String>,
-        tokens: Tokens,
-        on_action: OnRowAction,
-        reduced: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.items_gen == items_gen
-            && self.ix == ix
-            && self.shown == shown
-            && self.copied == copied
-            && self.tokens == tokens
-            && self.reduced == reduced
-        {
-            return;
-        }
-        let now = Instant::now();
-        self.item = item;
-        self.items = items;
-        self.items_gen = items_gen;
-        self.ix = ix;
-        self.shown = shown;
-        self.copied = copied;
-        self.tokens = tokens;
-        self.on_action = on_action;
-        self.reduced = reduced;
-        self.fade
-            .set(copy_reveal_on(shown, self.copied.as_deref(), &self.item), now, reduced);
-        cx.notify();
-    }
-
+impl MessageActionsView {
     fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         if self.shown != shown {
             self.shown = shown;
-            self.fade.set(
-                copy_reveal_on(shown, self.copied.as_deref(), &self.item),
-                Instant::now(),
-                self.reduced,
-            );
             cx.notify();
         }
     }
 }
 
-impl Render for MessageCopyView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for MessageActionsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let on = copy_reveal_on(self.shown, self.copied.as_deref(), &self.item);
-        self.fade.set(on, now, self.reduced);
-        let (opacity, moving) = self.fade.value(now);
-        if moving {
-            window.request_animation_frame();
-        }
-        crate::hover_fade::in_list_scope(|| {
-            crate::transcript::message_copy_parts(
-                &self.item,
-                self.items.clone(),
-                self.ix,
-                self.shown,
-                self.copied.as_deref(),
+        let reduced = self.reduced || cx.reduce_motion();
+        self.fade.set(self.shown, now, reduced);
+        let opacity = if reduced {
+            if self.shown { 1. } else { 0. }
+        } else {
+            let (opacity, moving) = self.fade.value(now);
+            if moving {
+                window.request_animation_frame();
+            }
+            opacity
+        };
+        div().w_full().px_4().child(
+            crate::transcript::message_actions_button(
+                self.row_id.clone(),
                 self.tokens,
                 self.on_action.clone(),
-                opacity,
             )
-        })
+            .opacity(opacity),
+        )
     }
 }
 
-/// Tracks which transcript row/message is under the pointer for the `Copy` action.
+/// Tracks the message under the pointer so its action stays visible across all its rows.
 #[derive(Default)]
 pub(super) struct RowHover {
     row: Cell<Option<usize>>,
     msg_id: RefCell<Option<String>>,
-    copy_views: RefCell<HashMap<String, WeakEntity<MessageCopyView>>>,
+    action_views: RefCell<HashMap<String, WeakEntity<MessageActionsView>>>,
 }
 
 impl RowHover {
     pub(super) fn clear(&self) {
         self.row.set(None);
         *self.msg_id.borrow_mut() = None;
-        self.copy_views.borrow_mut().clear();
+        self.action_views.borrow_mut().clear();
     }
 
     pub(super) fn is_msg_hovered(&self, message_id: &str) -> bool {
         self.msg_id.borrow().as_deref() == Some(message_id)
     }
 
-    fn register_copy(&self, msg_id: &str, view: &Entity<MessageCopyView>) {
-        let mut views = self.copy_views.borrow_mut();
+    fn register_actions(&self, msg_id: &str, view: &Entity<MessageActionsView>) {
+        let mut views = self.action_views.borrow_mut();
         views.insert(msg_id.to_string(), view.downgrade());
     }
 
-    fn prune_copy_views(&self, items: &[TranscriptRowItem]) {
+    fn prune_action_views(&self, items: &[TranscriptRowItem]) {
         if items.is_empty() {
-            self.copy_views.borrow_mut().clear();
+            self.action_views.borrow_mut().clear();
             return;
         }
-        let mut views = self.copy_views.borrow_mut();
+        let mut views = self.action_views.borrow_mut();
         if views.len() > items.len().saturating_add(16) {
             views.retain(|_, v| v.upgrade().is_some());
         }
@@ -158,7 +107,7 @@ impl RowHover {
 
     fn notify_message(&self, msg_id: Option<&str>, shown: bool, cx: &mut gpui::App) {
         let Some(msg_id) = msg_id else { return };
-        let weak = self.copy_views.borrow().get(msg_id).cloned();
+        let weak = self.action_views.borrow().get(msg_id).cloned();
         if let Some(weak) = weak {
             let _ = weak.update(cx, |view, cx| view.set_shown(shown, cx));
         }
@@ -208,7 +157,6 @@ impl RowHover {
 pub(super) struct TranscriptListProps {
     pub(super) list_state: ListState,
     pub(super) items: Rc<Vec<TranscriptRowItem>>,
-    pub(super) items_gen: u64,
     pub(super) rc: Rc<RowContext>,
     pub(super) column: Pixels,
     pub(super) dock_h: f32,
@@ -220,7 +168,7 @@ pub(super) struct TranscriptListProps {
 pub(super) struct TranscriptListView {
     pub(super) props: Option<TranscriptListProps>,
     hovered_row: Rc<RowHover>,
-    copy_views: Rc<RefCell<HashMap<String, Entity<MessageCopyView>>>>,
+    action_views: Rc<RefCell<HashMap<String, Entity<MessageActionsView>>>>,
     timeline_id: EntityId,
     timeline_scroll_until: Rc<Cell<Option<Instant>>>,
     stick_flag: Rc<Cell<bool>>,
@@ -285,7 +233,7 @@ impl TranscriptListView {
         Self {
             props: None,
             hovered_row,
-            copy_views: Rc::new(RefCell::new(HashMap::new())),
+            action_views: Rc::new(RefCell::new(HashMap::new())),
             timeline_id,
             timeline_scroll_until,
             stick_flag,
@@ -331,7 +279,6 @@ impl Render for TranscriptListView {
         };
 
         let items = props.items.clone();
-        let items_gen = props.items_gen;
         let now = Instant::now();
         let now_ms = crate::trace_view::now_ms();
         if Self::is_animating(props, now, now_ms)
@@ -350,14 +297,14 @@ impl Render for TranscriptListView {
         let handoff_row = props.handoff_row;
         let hover_cell = self.hovered_row.clone();
         if items.is_empty() {
-            self.copy_views.borrow_mut().clear();
-        } else if self.copy_views.borrow().len() > items.len().saturating_add(16) {
-            self.copy_views
+            self.action_views.borrow_mut().clear();
+        } else if self.action_views.borrow().len() > items.len().saturating_add(16) {
+            self.action_views
                 .borrow_mut()
                 .retain(|id, _| items.iter().any(|r| r.message_id == *id));
         }
-        hover_cell.prune_copy_views(&items);
-        let copy_views = self.copy_views.clone();
+        hover_cell.prune_action_views(&items);
+        let action_views = self.action_views.clone();
 
         div()
             .id("transcript-list-host")
@@ -398,57 +345,45 @@ impl Render for TranscriptListView {
                         Some(item) => {
                             let loader =
                                 loader.as_ref().filter(|_| loader_row == Some(ix)).cloned();
-                            let has_copy = rc.bot_theme.is_none()
-                                && crate::transcript::has_message_text(&items, ix);
-                            let shown = hover_cell.is_msg_hovered(&item.message_id);
-                            let copy_el: Option<AnyElement> = if has_copy {
-                                let existing = copy_views.borrow().get(&item.message_id).cloned();
+                            let has_actions = crate::transcript::is_main_agent_reply(item, &rc)
+                                && crate::transcript::has_message_actions(&items, ix);
+                            let actions_el: Option<AnyElement> = if has_actions {
+                                let shown = hover_cell.is_msg_hovered(&item.message_id);
+                                let row_id = item.row_id();
+                                let existing = action_views.borrow().get(&item.message_id).cloned();
                                 let entity = if let Some(entity) = existing {
-                                    let needs_sync = {
-                                        let cur = entity.read(cx);
-                                        cur.items_gen != items_gen
-                                            || cur.ix != ix
-                                            || cur.shown != shown
-                                            || cur.copied != rc.copied
-                                            || cur.tokens != rc.tokens
-                                            || cur.reduced != rc.reduced
-                                    };
-                                    if needs_sync {
-                                        entity.update(cx, |v, cx| {
-                                            v.sync(
-                                                item.clone(),
-                                                items.clone(),
-                                                items_gen,
-                                                ix,
-                                                shown,
-                                                rc.copied.clone(),
-                                                rc.tokens,
-                                                rc.on_action.clone(),
-                                                rc.reduced,
-                                                cx,
-                                            );
+                                    let view = entity.read(cx);
+                                    if view.row_id != row_id
+                                        || view.shown != shown
+                                        || view.tokens != rc.tokens
+                                        || view.reduced != rc.reduced
+                                    {
+                                        entity.update(cx, |view, cx| {
+                                            view.row_id = row_id.to_string();
+                                            view.shown = shown;
+                                            view.tokens = rc.tokens;
+                                            view.on_action = rc.on_action.clone();
+                                            view.reduced = rc.reduced;
+                                            cx.notify();
                                         });
                                     }
                                     entity
                                 } else {
-                                    let entity = cx.new(|_| MessageCopyView {
-                                        item: item.clone(),
-                                        items: items.clone(),
-                                        items_gen,
-                                        ix,
+                                    let entity = cx.new(|_| MessageActionsView {
+                                        row_id: row_id.to_string(),
                                         shown,
-                                        copied: rc.copied.clone(),
                                         tokens: rc.tokens,
                                         on_action: rc.on_action.clone(),
                                         reduced: rc.reduced,
-                                        fade: Fade::new(copy_reveal_on(
-                                            shown,
-                                            rc.copied.as_deref(),
-                                            item,
-                                        )),
+                                        fade: crate::hover_fade::Fade::new_with(
+                                            false,
+                                            crate::transcript::MESSAGE_ACTIONS_IN,
+                                            crate::transcript::MESSAGE_ACTIONS_OUT,
+                                            true,
+                                        ),
                                     });
-                                    hover_cell.register_copy(&item.message_id, &entity);
-                                    copy_views
+                                    hover_cell.register_actions(&item.message_id, &entity);
+                                    action_views
                                         .borrow_mut()
                                         .insert(item.message_id.clone(), entity.clone());
                                     entity
@@ -518,30 +453,18 @@ impl Render for TranscriptListView {
                                             .w_full()
                                             .relative()
                                             .child(row)
-                                            .children(copy_el)
+                                            .children(actions_el)
                                             .into_any()
                                     }
-                                } else if loader.is_none() && copy_el.is_none() {
+                                } else if loader.is_none() && actions_el.is_none() {
                                     render_row(ix, item, prev, &rc)
-                                } else if crate::transcript::is_bubble_copy_item(item) {
-                                    // Absolute Copy is positioned against this wrapper
-                                    // and must not reserve a 22px row under the bubble.
-                                    div()
-                                        .w_full()
-                                        .relative()
-                                        .child(render_row(ix, item, prev, &rc))
-                                        .children(copy_el)
-                                        .children(
-                                            loader.map(|loader| loader.render(rc.clock_epoch)),
-                                        )
-                                        .into_any()
                                 } else {
                                     div()
                                         .w_full()
                                         .flex()
                                         .flex_col()
                                         .child(render_row(ix, item, prev, &rc))
-                                        .children(copy_el)
+                                        .children(actions_el)
                                         .children(
                                             loader.map(|loader| loader.render(rc.clock_epoch)),
                                         )
@@ -568,16 +491,17 @@ impl Render for TranscriptListView {
                             .w_full()
                             .flex()
                             .justify_center()
-                            .on_hover(move |hovered: &bool, _window, cx| {
-                                if *hovered {
-                                    hover.enter_and_notify(ix, row_msg_id.as_deref(), cx);
-                                } else {
-                                    hover.leave_and_notify(ix, cx);
-                                }
-                            })
                             .when_some(head_pad, |d, pad| d.pt(pad))
                             .when_some(tail_pad, |d, pad| d.pb(pad))
-                            .child(content)
+                            .child(content.id("transcript-row-content").on_hover(
+                                move |hovered: &bool, _window, cx| {
+                                    if *hovered {
+                                        hover.enter_and_notify(ix, row_msg_id.as_deref(), cx);
+                                    } else {
+                                        hover.leave_and_notify(ix, cx);
+                                    }
+                                },
+                            ))
                             .into_any(),
                         None => div()
                             .relative()
@@ -662,6 +586,7 @@ mod tests {
             plan_running: false,
             plan_cards: std::rc::Rc::new(HashMap::new()),
             subagent_info: std::rc::Rc::new(HashMap::new()),
+            bubble_menu: false,
             bot_theme: None,
             bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
             mention_bots: std::rc::Rc::new(Vec::new()),
@@ -672,7 +597,6 @@ mod tests {
         let props = super::TranscriptListProps {
             list_state: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(400.)),
             items: std::rc::Rc::new(Vec::new()),
-            items_gen: 1,
             rc,
             column: gpui::px(720.),
             dock_h: 80.,

@@ -1358,6 +1358,7 @@ impl KeelWindow {
             plan_running: running,
             plan_cards: Default::default(),
             subagent_info: Default::default(),
+            bubble_menu: false,
             bot_theme: None,
             bot_messages: Default::default(),
             mention_bots: Default::default(),
