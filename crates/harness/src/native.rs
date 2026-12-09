@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ use keel_core::{
     Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentDefinition, SubagentEvent,
     SubagentSource, ToolMode, WorkspaceIsolation, build_openai_codex_route, build_route,
 };
-use keel_llm_catalog::{AuthSpec, Catalog, LoadedCatalog, ModelSpec, Provider};
+use keel_llm_catalog::{AuthSpec, Catalog, CompatOverrides, LoadedCatalog, ModelSpec, Provider};
 use keel_llm_route::{
     CacheProbe, Client, CredentialRef, CredentialStore, EnvResolver, GROK_DEFAULT_CLIENT_ID,
     GROK_TOKEN_URL, OAuthError, OAuthProviderConfig, OAuthTokenSet, OPENAI_DEFAULT_CLIENT_ID,
@@ -48,8 +48,8 @@ use tokio_util::sync::CancellationToken;
 use crate::keel::{KEEL_SYSTEM_PROMPT, KeelProfile, PiProfile};
 use crate::{
     AuthAccount, BotSessionSpec, ControlMsg, CustomEndpoint, CustomProtocol, Harness, HarnessError,
-    McpServer, Model, ModelId, NativeSessionId, ProbedModels, ReasoningLevel, RunControls,
-    SavedCustomEndpoint, SessionSpec, SignInEvent,
+    McpServer, Model, ModelId, ModelMetadata, NativeSessionId, ProbedModels, ReasoningLevel,
+    RunControls, SavedCustomEndpoint, SessionSpec, SignInEvent,
 };
 
 /// Concise one-line description injected into tool schemas. The rule and
@@ -257,6 +257,15 @@ impl Harness for PiHarness {
         }
         let store = credential_store();
         Ok(list_models_for(&loaded.catalog, store.as_ref()))
+    }
+
+    async fn models_with_metadata(&self) -> Result<Vec<ModelMetadata>, HarnessError> {
+        let loaded = load_catalog();
+        for warning in &loaded.warnings {
+            tracing::warn!(target: "keel_harness::native", warning = %warning, "catalog overlay warning");
+        }
+        let store = credential_store();
+        Ok(list_models_metadata_for(&loaded.catalog, store.as_ref()))
     }
 
     async fn reasoning_levels(&self, model: &ModelId) -> Result<Vec<ReasoningLevel>, HarnessError> {
@@ -519,7 +528,7 @@ impl Harness for PiHarness {
         controls: RunControls,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<AgentEvent, HarnessError>> + Send>>, HarnessError>
     {
-        let catalog = load_catalog().catalog;
+        let catalog = Arc::new(load_catalog().catalog);
         let store = credential_store();
         let resolver = secret_resolver();
         let (provider, model_spec) =
@@ -574,6 +583,7 @@ impl Harness for PiHarness {
             if let Err(err) = run_session(
                 spec,
                 controls,
+                catalog,
                 provider,
                 model_spec,
                 route,
@@ -600,6 +610,7 @@ impl Harness for PiHarness {
 async fn run_session(
     spec: SessionSpec,
     controls: RunControls,
+    catalog: Arc<Catalog>,
     provider: Provider,
     model_spec: ModelSpec,
     route: keel_llm_route::Route,
@@ -683,6 +694,7 @@ async fn run_session(
             spec,
             bot_spec,
             controls,
+            catalog,
             provider,
             model_spec,
             session,
@@ -863,7 +875,7 @@ async fn run_session(
     // joins the catalog when the user asked for it (see `team_bots`).
     let subagent_config = {
         let mut cfg = main_subagent_config(&spec.team_bots)
-            .with_model_catalog(Arc::new(load_catalog().catalog))
+            .with_model_catalog(Arc::clone(&catalog))
             .with_log_dir(log_arc.subagent_dir())
             .with_allow_worktree(!spec.scratch);
         if let Some(dir) = data_dir {
@@ -971,6 +983,7 @@ async fn run_bot_session(
     spec: SessionSpec,
     bot_spec: BotSessionSpec,
     controls: RunControls,
+    catalog: Arc<Catalog>,
     provider: Provider,
     model_spec: ModelSpec,
     session: Session,
@@ -1062,9 +1075,9 @@ async fn run_bot_session(
     } else {
         HookConfig::empty()
     };
-    let subagent_config = build_bot_team_catalog(&spec.team_bots).map(|catalog| {
-        let mut cfg = SubagentConfig::new(catalog)
-            .with_model_catalog(Arc::new(load_catalog().catalog))
+    let subagent_config = build_bot_team_catalog(&spec.team_bots).map(|bot_catalog| {
+        let mut cfg = SubagentConfig::new(bot_catalog)
+            .with_model_catalog(Arc::clone(&catalog))
             .with_log_dir(sessions_dir.join(format!("{session_id}.subagents")))
             .with_allow_worktree(!spec.scratch);
         if let Some(dir) = data_dir {
@@ -3625,16 +3638,27 @@ fn ui_provider_id(id: &str) -> &str {
     }
 }
 
-fn load_catalog() -> LoadedCatalog {
-    let embedded = Catalog::builtin();
-    let (mut catalog, mut warnings) =
+/// Static builtin catalog merged with the bundled app overlay, parsed once per
+/// process so `load_catalog()` avoids re-parsing thousands of lines of TOML on
+/// every model query or turn.
+fn base_catalog() -> &'static (Catalog, Vec<String>) {
+    static BASE: OnceLock<(Catalog, Vec<String>)> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let embedded = Catalog::builtin();
         match embedded.with_overlay_and_warnings(KEEL_APP_CATALOG_OVERLAY) {
             Ok(res) => res,
             Err(err) => (
                 embedded.clone(),
                 vec![format!("bundled app catalog overlay failed: {err}")],
             ),
-        };
+        }
+    })
+}
+
+fn load_catalog() -> LoadedCatalog {
+    let (base, base_warnings) = base_catalog();
+    let mut catalog = base.clone();
+    let mut warnings = base_warnings.clone();
     let runtime = Catalog::load();
     let runtime_applied = if runtime.source.is_some() {
         warnings.extend(runtime.warnings);
@@ -3827,11 +3851,29 @@ fn list_models_for(catalog: &Catalog, store: Option<&CredentialStore>) -> Vec<Mo
     list_models_for_with(catalog, store, &|var| std::env::var(var).ok())
 }
 
+fn list_models_metadata_for(
+    catalog: &Catalog,
+    store: Option<&CredentialStore>,
+) -> Vec<ModelMetadata> {
+    list_models_metadata_for_with(catalog, store, &|var| std::env::var(var).ok())
+}
+
 fn list_models_for_with(
     catalog: &Catalog,
     store: Option<&CredentialStore>,
     env_get: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<Model> {
+    list_models_metadata_for_with(catalog, store, env_get)
+        .into_iter()
+        .map(|entry| entry.model)
+        .collect()
+}
+
+fn list_models_metadata_for_with(
+    catalog: &Catalog,
+    store: Option<&CredentialStore>,
+    env_get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<ModelMetadata> {
     let disabled_env = load_disabled_env(store);
     let openai_oauth = openai_uses_oauth(store);
     catalog
@@ -3846,9 +3888,17 @@ fn list_models_for_with(
             provider_is_connected_with_disabled(provider, store, &disabled_env, env_get)
                 && keel_llm_protocol::for_protocol(model.protocol, model.compat()).is_some()
         })
-        .map(|(provider, model)| Model {
-            id: ModelId(format!("{}/{}", ui_provider_id(&provider.id), model.id)),
-            name: model.name.clone(),
+        .map(|(provider, model)| ModelMetadata {
+            model: Model {
+                id: ModelId(format!("{}/{}", ui_provider_id(&provider.id), model.id)),
+                name: model.name.clone(),
+            },
+            reasoning_levels: model
+                .effective_reasoning_levels()
+                .into_iter()
+                .map(|level| ReasoningLevel(level.as_str().to_string()))
+                .collect(),
+            context_window: (model.context_window > 0).then_some(model.context_window),
         })
         .collect()
 }
@@ -4394,14 +4444,22 @@ fn parse_custom_models(
             && seen.insert(id.to_string())
         {
             if let Some(cw) = [
+                "loaded_context_length",
                 "context_length",
                 "max_model_len",
                 "context_window",
+                "max_input_tokens",
                 "input_token_limit",
                 "max_context_length",
+                "num_ctx",
             ]
             .iter()
             .find_map(|k| item.get(*k).and_then(Value::as_u64))
+            .or_else(|| {
+                item.get("top_provider")
+                    .and_then(|tp| tp.get("context_length"))
+                    .and_then(Value::as_u64)
+            })
             .filter(|&n| n > 0)
             {
                 windows.insert(id.to_string(), cw.min(u64::from(u32::MAX)) as u32);
@@ -4767,9 +4825,26 @@ fn upsert_custom_endpoint(
     };
     let moved_host = index
         .is_some_and(|i| custom_origin(&endpoints[i].base_url) != custom_origin(&cleaned.base_url));
+    // Preserve previously probed context windows when updating an endpoint on
+    // the same host without re-probing (e.g. renaming or editing the key).
+    let model_context_windows = if cleaned.model_context_windows.is_empty()
+        && !moved_host
+        && let Some(i) = index
+    {
+        let kept: HashSet<&str> = cleaned.models.iter().map(String::as_str).collect();
+        endpoints[i]
+            .model_context_windows
+            .iter()
+            .filter(|(k, v)| **v > 0 && kept.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    } else {
+        cleaned.model_context_windows
+    };
     let saved = CustomEndpoint {
         id: id.clone(),
         name: Some(name),
+        model_context_windows,
         ..cleaned
     };
     match api_key.map(str::trim).filter(|k| !k.is_empty()) {
@@ -4806,54 +4881,110 @@ fn delete_custom_endpoint(store: &CredentialStore, id: &str) -> Result<(), Harne
 /// inherit context window, output caps, and capabilities from the catalog so
 /// compaction, context meters, and reasoning caps work automatically.
 fn apply_custom_endpoints(catalog: &mut Catalog, endpoints: &[CustomEndpoint]) {
+    if endpoints.is_empty() {
+        return;
+    }
     let Some(template) = catalog.provider(CUSTOM_PROVIDER).cloned() else {
         return;
     };
-    let reference = catalog.clone();
+    let index = KnownModelIndex::build(catalog);
+    let mut additions = Vec::new();
     for endpoint in endpoints {
         if catalog.provider(&endpoint.id).is_none() {
-            catalog
-                .providers
-                .push(custom_endpoint_provider(&template, &reference, endpoint));
+            additions.push(custom_endpoint_provider(&template, &index, endpoint));
         }
+    }
+    catalog.providers.extend(additions);
+}
+
+/// Pre-indexed lookup over non-custom catalog models so resolving hundreds of
+/// custom models (e.g. OpenRouter / LiteLLM) is O(M + C) instead of O(M * C)
+/// and avoids cloning the entire catalog.
+struct KnownModelIndex<'a> {
+    by_protocol: HashMap<(ProtocolId, String), &'a ModelSpec>,
+    any_protocol: HashMap<String, &'a ModelSpec>,
+}
+
+impl<'a> KnownModelIndex<'a> {
+    fn build(catalog: &'a Catalog) -> Self {
+        let mut by_protocol = HashMap::new();
+        let mut any_protocol = HashMap::new();
+        for (provider, spec) in catalog.models() {
+            if is_custom_provider(&provider.id) {
+                continue;
+            }
+            let key = spec.id.to_ascii_lowercase();
+            by_protocol.entry((spec.protocol, key.clone())).or_insert(spec);
+            any_protocol.entry(key).or_insert(spec);
+        }
+        Self {
+            by_protocol,
+            any_protocol,
+        }
+    }
+
+    /// Look up a known catalog model matching a custom endpoint model id:
+    /// exact match, bare name after `/`, stripped `:tag` suffix (OpenRouter /
+    /// Ollama), and stripped deployment/quantization suffixes. Prefers a match
+    /// that speaks `preferred_protocol`.
+    fn lookup(&self, raw_id: &str, preferred_protocol: ProtocolId) -> Option<&'a ModelSpec> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let mut candidates: Vec<&str> = vec![lower.as_str()];
+        if let Some((_, tail)) = lower.rsplit_once('/')
+            && !tail.is_empty()
+        {
+            candidates.push(tail);
+        }
+        let mut without_tag = Vec::new();
+        for &c in &candidates {
+            if let Some((base, _)) = c.split_once(':')
+                && !base.is_empty()
+            {
+                without_tag.push(base);
+            }
+        }
+        candidates.extend(without_tag);
+
+        let mut stripped = Vec::new();
+        for &c in &candidates {
+            for suffix in [
+                "-flex", "-fast", "-speed", "-turbo", "-fp8", "-fp4", "-bf16", "-awq", "-gptq",
+            ] {
+                if let Some(base) = c.strip_suffix(suffix)
+                    && !base.is_empty()
+                {
+                    stripped.push(base);
+                }
+            }
+        }
+        candidates.extend(stripped);
+
+        for &candidate in &candidates {
+            if let Some(spec) = self
+                .by_protocol
+                .get(&(preferred_protocol, candidate.to_string()))
+            {
+                return Some(*spec);
+            }
+        }
+        for &candidate in &candidates {
+            if let Some(spec) = self.any_protocol.get(candidate) {
+                return Some(*spec);
+            }
+        }
+        None
     }
 }
 
-/// Look up a known catalog model matching a custom endpoint model id (exact
-/// match, stripped `-flex`/`-fast`/`-speed`/`-turbo` suffix, or the bare name
-/// after `/`).
-fn lookup_known_model_spec<'a>(catalog: &'a Catalog, raw_id: &str) -> Option<&'a ModelSpec> {
-    let trimmed = raw_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut candidates = vec![trimmed];
-    if let Some((_, tail)) = trimmed.rsplit_once('/')
-        && !tail.is_empty()
-    {
-        candidates.push(tail);
-    }
-    let mut stripped = Vec::new();
-    for c in &candidates {
-        for suffix in ["-flex", "-fast", "-speed", "-turbo"] {
-            if let Some(base) = c.strip_suffix(suffix)
-                && !base.is_empty()
-            {
-                stripped.push(base);
-            }
-        }
-    }
-    candidates.extend(stripped);
-
-    for candidate in candidates {
-        if let Some((_, spec)) = catalog
-            .models()
-            .find(|(p, m)| !is_custom_provider(&p.id) && m.id.eq_ignore_ascii_case(candidate))
-        {
-            return Some(spec);
-        }
-    }
-    None
+/// Safe `max_output_tokens` strictly below `context_window` so compaction
+/// thresholds never degenerate, even for small local windows (e.g. 4096).
+fn bounded_output_tokens(context_window: u32) -> u32 {
+    let quarter = (context_window / 4).clamp(1024, 32768);
+    quarter.min((context_window / 2).max(1))
 }
 
 /// The endpoint as a provider: its id (the credential store key), its name,
@@ -4862,7 +4993,7 @@ fn lookup_known_model_spec<'a>(catalog: &'a Catalog, raw_id: &str) -> Option<&'a
 /// `default` (enriched with catalog or probed metadata when known).
 fn custom_endpoint_provider(
     template: &Provider,
-    reference: &Catalog,
+    index: &KnownModelIndex<'_>,
     endpoint: &CustomEndpoint,
 ) -> Provider {
     let (auth, protocol) = match endpoint.protocol {
@@ -4886,18 +5017,19 @@ fn custom_endpoint_provider(
             .models
             .iter()
             .map(|id| {
-                let mut spec = if let Some(known) = lookup_known_model_spec(reference, id) {
+                let mut spec = if let Some(known) = index.lookup(id, protocol) {
                     let mut inherited = known.clone();
                     inherited.id = id.clone();
                     inherited.name = id.clone();
-                    // Keep max_output_tokens strictly below context_window so
-                    // compaction thresholds never degenerate.
-                    if inherited.context_window > 0
-                        && (inherited.max_output_tokens == 0
-                            || inherited.max_output_tokens >= inherited.context_window)
-                    {
-                        inherited.max_output_tokens =
-                            (inherited.context_window / 4).clamp(4096, 32768);
+                    // Never leak a built-in provider's custom URL path override
+                    // or deprecation flag onto a user's custom endpoint.
+                    inherited.path = None;
+                    inherited.deprecated = false;
+                    // Protocol-specific compat overrides (e.g. OpenAI Responses
+                    // max_completion_tokens or Anthropic adaptive thinking) do
+                    // not apply when routed over a different wire protocol.
+                    if inherited.protocol != protocol {
+                        inherited.compat = CompatOverrides::default();
                     }
                     inherited
                 } else {
@@ -4907,14 +5039,17 @@ fn custom_endpoint_provider(
                         ..placeholder.clone()
                     }
                 };
-                if spec.context_window == 0
-                    && let Some(&probed_cw) = endpoint.model_context_windows.get(id)
+                if let Some(&probed_cw) = endpoint.model_context_windows.get(id)
                     && probed_cw > 0
+                    && (spec.context_window == 0 || probed_cw < spec.context_window)
                 {
                     spec.context_window = probed_cw;
-                    if spec.max_output_tokens == 0 || spec.max_output_tokens >= probed_cw {
-                        spec.max_output_tokens = (probed_cw / 4).clamp(4096, 32768);
-                    }
+                }
+                if spec.context_window > 0
+                    && (spec.max_output_tokens == 0
+                        || spec.max_output_tokens >= spec.context_window)
+                {
+                    spec.max_output_tokens = bounded_output_tokens(spec.context_window);
                 }
                 spec
             })
@@ -10109,13 +10244,107 @@ mod tests {
         let body = r#"{"data":[
             {"id":"model-a","context_length":131072},
             {"id":"model-b","max_model_len":65536},
-            {"id":"model-c"}
+            {"id":"model-c"},
+            {"id":"lm-studio-loaded","loaded_context_length":16384,"max_context_length":131072},
+            {"id":"openrouter-nested","top_provider":{"context_length":200000}},
+            {"id":"anthropic-gw","max_input_tokens":200000},
+            {"id":"ollama-local","num_ctx":32768}
         ]}"#;
         let (ids, windows) = parse_custom_models(body).expect("parses");
-        assert_eq!(ids, vec!["model-a", "model-b", "model-c"]);
+        assert_eq!(
+            ids,
+            vec![
+                "model-a",
+                "model-b",
+                "model-c",
+                "lm-studio-loaded",
+                "openrouter-nested",
+                "anthropic-gw",
+                "ollama-local",
+            ]
+        );
         assert_eq!(windows.get("model-a"), Some(&131_072));
         assert_eq!(windows.get("model-b"), Some(&65_536));
         assert!(!windows.contains_key("model-c"));
+        assert_eq!(windows.get("lm-studio-loaded"), Some(&16_384));
+        assert_eq!(windows.get("openrouter-nested"), Some(&200_000));
+        assert_eq!(windows.get("anthropic-gw"), Some(&200_000));
+        assert_eq!(windows.get("ollama-local"), Some(&32_768));
+    }
+
+    #[test]
+    fn custom_endpoint_strips_tags_clears_cross_protocol_overrides_and_respects_smaller_probed_window()
+    {
+        let mut catalog = base_catalog().0.clone();
+        let mut windows = std::collections::BTreeMap::new();
+        // Local server hosting a known model at a smaller 32K context window.
+        windows.insert("anthropic/claude-sonnet-4-5:free".to_string(), 32_768);
+        let endpoint = CustomEndpoint {
+            id: "custom-or-test".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            protocol: CustomProtocol::OpenAi,
+            name: Some("OR Test".to_string()),
+            models: vec![
+                "anthropic/claude-sonnet-4-5:free".to_string(),
+                "qwen-3.8-27b-fp8".to_string(),
+            ],
+            model_context_windows: windows,
+        };
+        apply_custom_endpoints(&mut catalog, &[endpoint]);
+
+        let (_, tagged) = catalog
+            .find("custom-or-test", "anthropic/claude-sonnet-4-5:free")
+            .expect("tagged model registered");
+        assert_eq!(tagged.protocol, ProtocolId::OpenAiChat);
+        assert!(tagged.path.is_none());
+        assert!(!tagged.deprecated);
+        // Smaller probed window wins over larger catalog window.
+        assert_eq!(tagged.context_window, 32_768);
+        assert!(tagged.max_output_tokens > 0 && tagged.max_output_tokens < 32_768);
+        // Cross-protocol compat overrides were cleared (OpenAiChat default max_tokens_field).
+        assert!(tagged.compat.supports_adaptive_thinking.is_none());
+
+        let (_, quant) = catalog
+            .find("custom-or-test", "qwen-3.8-27b-fp8")
+            .expect("quantized model registered");
+        assert!(
+            quant.context_window > 0,
+            "qwen-3.8-27b-fp8 should inherit catalog context_window"
+        );
+    }
+
+    #[test]
+    fn upsert_preserves_probed_context_windows_on_same_host_rename() {
+        let tmp = TmpDir::new("custom-preserve-cw");
+        let store = CredentialStore::at(tmp.path().join("credentials.json"));
+        let catalog = base_catalog().0.clone();
+
+        let mut windows = BTreeMap::new();
+        windows.insert("local-a".to_string(), 32_768);
+        let initial = CustomEndpoint {
+            id: String::new(),
+            base_url: "http://localhost:1234/v1".to_string(),
+            protocol: CustomProtocol::OpenAi,
+            name: Some("Local".to_string()),
+            models: vec!["local-a".to_string()],
+            model_context_windows: windows,
+        };
+        let created = upsert_custom_endpoint(&store, &catalog, None, &initial, None)
+            .expect("initial save succeeds");
+        assert_eq!(created.model_context_windows.get("local-a"), Some(&32_768));
+
+        // Rename without re-probing (empty model_context_windows passed).
+        let renamed = CustomEndpoint {
+            id: created.id.clone(),
+            base_url: "http://localhost:1234/v1".to_string(),
+            protocol: CustomProtocol::OpenAi,
+            name: Some("Local Renamed".to_string()),
+            models: vec!["local-a".to_string()],
+            model_context_windows: BTreeMap::new(),
+        };
+        let updated = upsert_custom_endpoint(&store, &catalog, Some(&created.id), &renamed, None)
+            .expect("rename succeeds");
+        assert_eq!(updated.model_context_windows.get("local-a"), Some(&32_768));
     }
 
     #[test]

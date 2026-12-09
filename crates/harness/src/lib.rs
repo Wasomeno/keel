@@ -215,6 +215,15 @@ pub struct Model {
     pub name: String,
 }
 
+/// A model together with its reasoning levels and optional context window,
+/// returned in a single pass so callers avoid per-model catalog reloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelMetadata {
+    pub model: Model,
+    pub reasoning_levels: Vec<ReasoningLevel>,
+    pub context_window: Option<u32>,
+}
+
 /// Reasoning level name. Empty means the driver default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReasoningLevel(pub String);
@@ -1474,6 +1483,26 @@ pub trait Harness: Send + Sync {
 
     async fn models(&self) -> Result<Vec<Model>, HarnessError>;
     async fn reasoning_levels(&self, model: &ModelId) -> Result<Vec<ReasoningLevel>, HarnessError>;
+
+    /// All models with their reasoning levels and optional context windows in
+    /// one pass. Drivers that resolve models from a catalog should override
+    /// this to avoid O(N) reloads.
+    async fn models_with_metadata(&self) -> Result<Vec<ModelMetadata>, HarnessError> {
+        let models = self.models().await?;
+        let mut out = Vec::with_capacity(models.len());
+        for model in models {
+            let reasoning_levels = self
+                .reasoning_levels(&model.id)
+                .await
+                .unwrap_or_default();
+            out.push(ModelMetadata {
+                model,
+                reasoning_levels,
+                context_window: None,
+            });
+        }
+        Ok(out)
+    }
 
     /// One line on what this agent is, for Settings.
     fn description(&self) -> &'static str {

@@ -188,11 +188,17 @@ pub(in crate::view) struct CustomEndpointUi {
     pub leaving: Option<String>,
     /// The endpoint that just saved and the generation of its entrance.
     pub landed: Option<(String, u64)>,
+    /// Endpoint id currently re-probing its models via one-click Refresh.
+    pub refreshing: Option<String>,
+    /// Last refresh error `(endpoint_id, message)` shown quietly under the row.
+    pub refresh_error: Option<(String, String)>,
     pub check: CustomCheck,
     /// Names the model list's fade-in; bumped by each finished check.
     pub check_seq: u64,
     /// The URL and key text the current `check` answered for.
     pub checked_input: Option<(String, String)>,
+    /// When true, the user is specifying or curating model ids manually.
+    pub manual_models: bool,
     pub saving: bool,
     pub save_error: Option<String>,
     pub revealed: bool,
@@ -257,8 +263,23 @@ pub(in crate::view) enum CustomCheck {
     Ok {
         base_url: String,
         models: Vec<String>,
+        model_context_windows: std::collections::BTreeMap<String, u32>,
     },
     Error(String),
+}
+
+/// Parse `{ "model-id": 131072, ... }` context window maps from engine RPCs.
+pub(crate) fn parse_context_windows(v: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
+    v.as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, val)| {
+                    let cw = val.as_u64().filter(|&n| n > 0)?;
+                    Some((k.clone(), cw.min(u64::from(u32::MAX)) as u32))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One saved custom endpoint as `custom_endpoints` lists it.
@@ -269,6 +290,7 @@ pub(in crate::view) struct SavedEndpoint {
     pub base_url: String,
     pub protocol: CustomProtocolUi,
     pub models: Vec<String>,
+    pub model_context_windows: std::collections::BTreeMap<String, u32>,
     pub has_key: bool,
 }
 
@@ -297,6 +319,7 @@ impl SavedEndpoint {
                         .collect()
                 })
                 .unwrap_or_default(),
+            model_context_windows: parse_context_windows(&v["model_context_windows"]),
             has_key: v["has_key"].as_bool().unwrap_or(false),
             base_url,
         })

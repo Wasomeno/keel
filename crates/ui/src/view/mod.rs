@@ -551,6 +551,7 @@ pub struct KeelWindow {
     custom_name_input: Entity<InputState>,
     custom_url_input: Entity<InputState>,
     custom_key_input: Entity<InputState>,
+    custom_models_input: Entity<InputState>,
     mcp: settings::McpUi,
     mcp_name_input: Entity<InputState>,
     mcp_command_input: Entity<InputState>,
@@ -931,6 +932,8 @@ impl KeelWindow {
                 .placeholder("Optional")
                 .masked(true)
         });
+        let custom_models_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. qwen3-coder, llama-3.3-70b"));
         let mcp_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. GitHub"));
         let mcp_command_input = cx.new(|cx| InputState::new(window, cx).placeholder("npx"));
         let mcp_args_input = cx.new(|cx| {
@@ -1148,6 +1151,16 @@ impl KeelWindow {
                     InputEvent::PressEnter { .. } => this.check_custom_endpoint(cx),
                     InputEvent::Change => this.custom_inputs_changed(cx),
                     _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &custom_models_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
+                        this.custom.save_error = None;
+                        cx.notify();
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -1758,6 +1771,7 @@ impl KeelWindow {
             custom_name_input,
             custom_url_input,
             custom_key_input,
+            custom_models_input,
             mcp: Default::default(),
             mcp_name_input,
             mcp_command_input,

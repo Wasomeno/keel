@@ -923,7 +923,10 @@ impl Engine {
             .and_then(|id| self.inner.harnesses.iter().find(|h| h.id() == id).cloned())
             .ok_or_else(|| EngineError::BadParams(format!("unknown harness {harness}")))?;
         let fetch = async move {
-            let models = driver.models().await.map_err(|e| e.to_string())?;
+            let models = driver
+                .models_with_metadata()
+                .await
+                .map_err(|e| e.to_string())?;
             // Each of the user's own endpoints is listed under its own name.
             let custom: Vec<keel_harness::CustomEndpoint> = driver
                 .custom_endpoints()
@@ -932,26 +935,29 @@ impl Engine {
                 .into_iter()
                 .map(|saved| saved.endpoint)
                 .collect();
-            let mut rows = Vec::new();
-            for model in &models {
-                let levels = driver
-                    .reasoning_levels(&model.id)
-                    .await
-                    .map(|levels| levels.into_iter().map(|l| l.0).collect::<Vec<_>>())
-                    .unwrap_or_default();
+            let mut rows = Vec::with_capacity(models.len());
+            for entry in &models {
+                let levels: Vec<String> = entry
+                    .reasoning_levels
+                    .iter()
+                    .map(|l| l.0.clone())
+                    .collect();
                 let mut row = serde_json::json!({
-                    "id": model.id.0,
-                    "name": model.name,
+                    "id": entry.model.id.0,
+                    "name": entry.model.name,
                     "reasoning_levels": levels,
                 });
-                if let Some(label) = keel_harness::custom_model_label(&model.id.0, &custom) {
+                if let Some(cw) = entry.context_window {
+                    row["context_window"] = Value::Number(cw.into());
+                }
+                if let Some(label) = keel_harness::custom_model_label(&entry.model.id.0, &custom) {
                     row["provider"] = Value::String(label);
                 }
                 rows.push(row);
             }
             let mut body = serde_json::json!({ "models": rows });
             if let Some(first) = models.first() {
-                body["default_model"] = Value::String(first.id.0.clone());
+                body["default_model"] = Value::String(first.model.id.0.clone());
             }
             Ok::<Value, String>(body)
         };
@@ -4656,6 +4662,18 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        let passed_context_windows: std::collections::BTreeMap<String, u32> =
+            params["model_context_windows"]
+                .as_object()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(k, v)| {
+                            let cw = v.as_u64().filter(|&n| n > 0)?;
+                            Some((k.clone(), cw.min(u64::from(u32::MAX)) as u32))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         let Some(harness) = self.keel_driver() else {
             return failure(
                 id,
@@ -4675,7 +4693,7 @@ impl Engine {
                     .await?;
                 (probed.base_url, probed.models, probed.model_context_windows)
             } else {
-                (base_url, models, std::collections::BTreeMap::new())
+                (base_url, models, passed_context_windows)
             };
             let endpoint = keel_harness::CustomEndpoint {
                 id: String::new(),
@@ -4696,6 +4714,69 @@ impl Engine {
             }
             Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
             None => failure(id, RpcErrorCode::Internal, "saving the endpoint timed out"),
+        }
+    }
+
+    /// Re-probe a saved custom endpoint's models and context windows in place,
+    /// keeping its name, protocol, and stored key, then drop cached models.
+    // ponytail: blocks this RPC up to ~15 s on the network, like probe_custom_models.
+    fn rpc_refresh_custom_endpoint(&self, id: &str, params: &Value) -> String {
+        let Some(endpoint_id) = trimmed_param(params, "id") else {
+            return failure(id, RpcErrorCode::BadParams, "endpoint id is required");
+        };
+        let Some(harness) = self.keel_driver() else {
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel's harness is not available",
+            );
+        };
+        let refresh = async move {
+            let saved = harness
+                .custom_endpoints()
+                .await?
+                .into_iter()
+                .find(|s| s.endpoint.id == endpoint_id)
+                .ok_or_else(|| {
+                    keel_harness::HarnessError::Failed(format!(
+                        "no custom endpoint `{endpoint_id}`"
+                    ))
+                })?;
+            let probed = harness
+                .probe_custom_models(
+                    &saved.endpoint.base_url,
+                    None,
+                    saved.endpoint.protocol,
+                    Some(&endpoint_id),
+                )
+                .await?;
+            let updated = keel_harness::CustomEndpoint {
+                id: saved.endpoint.id.clone(),
+                base_url: probed.base_url,
+                protocol: saved.endpoint.protocol,
+                name: Some(saved.endpoint.label()),
+                models: probed.models,
+                model_context_windows: probed.model_context_windows,
+            };
+            let endpoint = harness
+                .save_custom_endpoint(Some(&endpoint_id), &updated, None)
+                .await?;
+            Ok::<_, keel_harness::HarnessError>(keel_harness::SavedCustomEndpoint {
+                endpoint,
+                has_key: saved.has_key,
+            })
+        };
+        match block_on_timeout(refresh, Duration::from_secs(20)) {
+            Some(Ok(saved)) => {
+                self.clear_models_cache();
+                success(id, serde_json::json!({ "endpoint": saved }))
+            }
+            Some(Err(err)) => failure(id, RpcErrorCode::BadParams, &err.to_string()),
+            None => failure(
+                id,
+                RpcErrorCode::Internal,
+                "The endpoint didn't answer in time",
+            ),
         }
     }
 
@@ -7984,6 +8065,9 @@ impl EngineHost for Engine {
             "custom_endpoints" => self.rpc_custom_endpoints(&request.id),
             "probe_custom_models" => self.rpc_probe_custom_models(&request.id, &request.params),
             "set_custom_endpoint" => self.rpc_set_custom_endpoint(&request.id, &request.params),
+            "refresh_custom_endpoint" => {
+                self.rpc_refresh_custom_endpoint(&request.id, &request.params)
+            }
             "remove_custom_endpoint" => {
                 self.rpc_remove_custom_endpoint(&request.id, &request.params)
             }

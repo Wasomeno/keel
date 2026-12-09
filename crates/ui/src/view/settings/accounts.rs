@@ -8,7 +8,7 @@ use super::super::KeelWindow;
 use super::controls::{ButtonKind, button, card_group_header, icon_button, settings_card};
 use super::{
     Account, ApiKeyEditState, CustomCheck, CustomFormTarget, CustomProtocolUi, HarnessStatus,
-    SavedEndpoint, SignInUi,
+    SavedEndpoint, SignInUi, parse_context_windows,
 };
 use crate::icons::Icon;
 use crate::style::{INPUT_H, KeelStyled, MONO, c, r_md, zpx};
@@ -39,6 +39,20 @@ pub(super) fn is_http_url(text: &str) -> bool {
 pub(super) fn chip_split(models: &[String], cap: usize) -> (&[String], usize) {
     let shown = models.len().min(cap);
     (&models[..shown], models.len() - shown)
+}
+
+/// Split a comma-, semicolon-, or newline-separated model list into trimmed,
+/// deduplicated model ids while keeping order.
+pub(super) fn parse_manual_models(text: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in text.split([',', ';', '\n']) {
+        let id = raw.trim();
+        if !id.is_empty() && seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    out
 }
 
 /// Why Save is off for `name`, if it is: empty (no message), or a name
@@ -553,12 +567,14 @@ impl KeelWindow {
         custom.saving = false;
         custom.save_error = None;
         custom.revealed = false;
+        custom.manual_models = false;
         // A saved endpoint opens already checked, so renaming needs no re-check.
         match saved.filter(|s| !s.models.is_empty()) {
             Some(s) => {
                 custom.check = CustomCheck::Ok {
                     base_url: s.base_url,
                     models: s.models,
+                    model_context_windows: s.model_context_windows,
                 };
                 custom.checked_input = Some((url.clone(), String::new()));
             }
@@ -583,6 +599,8 @@ impl KeelWindow {
         });
         self.custom_url_input
             .update(cx, |input, cx| input.set_value(url, window, cx));
+        self.custom_models_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
@@ -592,6 +610,7 @@ impl KeelWindow {
         };
         self.custom.check = CustomCheck::Idle;
         self.custom.checked_input = None;
+        self.custom.manual_models = false;
         self.custom.saving = false;
         self.custom.save_error = None;
         if let Some(window) = window {
@@ -599,8 +618,39 @@ impl KeelWindow {
                 input.set_value("", window, cx);
                 input.set_masked(true, window, cx);
             });
+            self.custom_models_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.start_custom_exit(target, cx);
+        cx.notify();
+    }
+
+    /// Toggle manual / curated model id entry. When turning it on after a
+    /// successful check, pre-fill the input with the discovered models so the
+    /// user can trim a large gateway list down to the models they want.
+    fn toggle_custom_manual_models(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.custom.manual_models = !self.custom.manual_models;
+        self.custom.save_error = None;
+        if self.custom.manual_models {
+            let current = self.custom_models_input.read(cx).value().trim().to_string();
+            let prefill = if current.is_empty()
+                && let CustomCheck::Ok { models, .. } = &self.custom.check
+            {
+                Some(models.join(", "))
+            } else {
+                None
+            };
+            self.custom_models_input.update(cx, |input, cx| {
+                if let Some(list) = prefill {
+                    input.set_value(list, window, cx);
+                }
+                input.focus(window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -722,10 +772,16 @@ impl KeelWindow {
                             })
                             .unwrap_or_default();
                         let base_url = v["base_url"].as_str().unwrap_or_default().to_string();
+                        let model_context_windows =
+                            parse_context_windows(&v["model_context_windows"]);
                         if models.is_empty() || base_url.is_empty() {
                             CustomCheck::Error("The endpoint listed no models".into())
                         } else {
-                            CustomCheck::Ok { base_url, models }
+                            CustomCheck::Ok {
+                                base_url,
+                                models,
+                                model_context_windows,
+                            }
                         }
                     }
                     Err(err) => CustomCheck::Error(one_line(&err)),
@@ -737,17 +793,45 @@ impl KeelWindow {
         .detach();
     }
 
-    /// Create or update the form's endpoint with the models its check listed.
+    /// Create or update the form's endpoint with the models its check listed,
+    /// or with the manually entered / curated model list.
     fn save_custom_endpoint(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(target) = self.custom.form.clone() else {
-            return;
-        };
-        let CustomCheck::Ok { base_url, models } = self.custom.check.clone() else {
             return;
         };
         if self.custom.saving {
             return;
         }
+        let (base_url, models, model_context_windows) = if self.custom.manual_models {
+            let url = self.custom_url_input.read(cx).value().trim().to_string();
+            let manual = parse_manual_models(&self.custom_models_input.read(cx).value());
+            if !is_http_url(&url) || manual.is_empty() {
+                return;
+            }
+            let (resolved_base, existing_windows) = match &self.custom.check {
+                CustomCheck::Ok {
+                    base_url,
+                    model_context_windows,
+                    ..
+                } => (base_url.clone(), model_context_windows.clone()),
+                _ => (url, std::collections::BTreeMap::new()),
+            };
+            let kept_windows: std::collections::BTreeMap<String, u32> = existing_windows
+                .into_iter()
+                .filter(|(k, _)| manual.contains(k))
+                .collect();
+            (resolved_base, manual, kept_windows)
+        } else {
+            let CustomCheck::Ok {
+                base_url,
+                models,
+                model_context_windows,
+            } = self.custom.check.clone()
+            else {
+                return;
+            };
+            (base_url, models, model_context_windows)
+        };
         let name = self.custom_name_input.read(cx).value().trim().to_string();
         if custom_name_issue(&name, &self.custom.saved, target.id()).is_some() {
             return;
@@ -762,6 +846,9 @@ impl KeelWindow {
             "models": models,
             "protocol": self.custom.protocol.as_str(),
         });
+        if !model_context_windows.is_empty() {
+            params["model_context_windows"] = serde_json::json!(model_context_windows);
+        }
         if let Some(id) = target.id() {
             params["id"] = serde_json::Value::String(id.to_string());
         }
@@ -802,6 +889,53 @@ impl KeelWindow {
                         this.refresh_models(cx);
                     }
                     Err(err) => this.custom.save_error = Some(one_line(&err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-probe a saved custom endpoint's models and context windows in place.
+    fn refresh_custom_endpoint(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.custom.refreshing.is_some()
+            || self.account_busy.as_deref() == Some(id.as_str())
+        {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self
+            .custom
+            .refresh_error
+            .as_ref()
+            .is_some_and(|(eid, _)| *eid == id)
+        {
+            self.custom.refresh_error = None;
+        }
+        self.custom.refreshing = Some(id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = client
+                .call("refresh_custom_endpoint", serde_json::json!({ "id": id }))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.custom.refreshing.as_deref() == Some(id.as_str()) {
+                    this.custom.refreshing = None;
+                }
+                match res {
+                    Ok(v) => {
+                        if let Some(updated) = SavedEndpoint::parse(&v["endpoint"])
+                            && let Some(row) = this.custom.saved.iter_mut().find(|s| s.id == id)
+                        {
+                            *row = updated;
+                        }
+                        this.refresh_models(cx);
+                    }
+                    Err(err) => {
+                        this.custom.refresh_error = Some((id, one_line(&err)));
+                    }
                 }
                 cx.notify();
             });
@@ -1038,6 +1172,12 @@ impl KeelWindow {
             _ => None,
         };
         let busy = self.account_busy.as_deref() == Some(id.as_str());
+        let refreshing = custom.refreshing.as_deref() == Some(id.as_str());
+        let refresh_err = custom
+            .refresh_error
+            .as_ref()
+            .filter(|(eid, _)| *eid == id)
+            .map(|(_, msg)| msg.clone());
         let confirming = self
             .account_confirm
             .as_ref()
@@ -1045,7 +1185,7 @@ impl KeelWindow {
 
         let rhs: AnyElement = if editing {
             div().into_any_element()
-        } else if busy {
+        } else if busy || refreshing {
             div()
                 .flex()
                 .flex_row()
@@ -1058,7 +1198,11 @@ impl KeelWindow {
                     ElementId::Name(format!("custom-busy-{id}").into()),
                     reduced,
                 ))
-                .child("Removing…")
+                .child(if refreshing {
+                    "Refreshing…"
+                } else {
+                    "Removing…"
+                })
                 .into_any_element()
         } else if confirming {
             let confirm_id = id.clone();
@@ -1102,13 +1246,21 @@ impl KeelWindow {
                 )
                 .into_any_element()
         } else {
+            let refresh_id = id.clone();
             let edit_id = id.clone();
             let remove_id = id.clone();
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(zpx(8.))
+                .gap(zpx(6.))
+                .child(
+                    icon_button(format!("custom-refresh-{id}"), Icon::Reload, t)
+                        .size(zpx(26.))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.refresh_custom_endpoint(refresh_id.clone(), cx)
+                        })),
+                )
                 .child(
                     button(
                         format!("custom-edit-{id}"),
@@ -1157,6 +1309,21 @@ impl KeelWindow {
                 rhs,
                 t,
             ))
+            .when_some(refresh_err.filter(|_| !open), |d, err| {
+                d.child(
+                    div()
+                        .pl(zpx(40.))
+                        .pt(zpx(6.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(6.))
+                        .t_small()
+                        .text_color(c(t.danger))
+                        .child(Icon::Alert.el(zpx(12.)))
+                        .child(err),
+                )
+            })
             .when(open, |d| {
                 let (seq, closing) = match closing_seq {
                     Some(seq) => (seq, true),
@@ -1236,6 +1403,8 @@ impl KeelWindow {
             matches!(custom.check, CustomCheck::Error(_)) || (!url_text.is_empty() && !url_ok);
         let checking = custom.check == CustomCheck::Checking;
         let checked = matches!(custom.check, CustomCheck::Ok { .. });
+        let manual_list = parse_manual_models(&self.custom_models_input.read(cx).value());
+        let manual_ready = custom.manual_models && url_ok && !manual_list.is_empty();
 
         let standard = div().flex().flex_row().child(self.render_segmented_control(
             "custom-standard",
@@ -1291,11 +1460,37 @@ impl KeelWindow {
             )
             .child(eye);
 
+        let models_box = input_box(false).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(MONO)
+                .t_small()
+                .child(self.custom_models_input.clone()),
+        );
+        let manual_toggle_label = if custom.manual_models {
+            "Use discovered models"
+        } else if checked {
+            "Filter models"
+        } else {
+            "Enter models manually"
+        };
+        let manual_btn = button(
+            "custom-manual-models",
+            manual_toggle_label,
+            ButtonKind::Ghost,
+            !custom.saving,
+            t,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.toggle_custom_manual_models(window, cx)
+        }));
+
         let can_check = url_ok && !checking && !custom.saving;
         let check_btn = button(
             "custom-check",
             if checking { "Checking…" } else { "Check" },
-            if checked {
+            if checked || manual_ready {
                 ButtonKind::Secondary
             } else {
                 ButtonKind::Primary
@@ -1310,12 +1505,12 @@ impl KeelWindow {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.close_custom_form(Some(window), cx)
             }));
-        let can_save = checked && !custom.saving && name_issue.is_none();
+        let can_save = (checked || manual_ready) && !custom.saving && name_issue.is_none();
         let save_btn =
             button(
                 "custom-save",
                 if custom.saving { "Saving…" } else { "Save" },
-                if checked {
+                if checked || manual_ready {
                     ButtonKind::Primary
                 } else {
                     ButtonKind::Secondary
@@ -1347,7 +1542,9 @@ impl KeelWindow {
                     .child("Asking the endpoint for its models")
                     .into_any_element(),
             ),
-            CustomCheck::Ok { base_url, models } => {
+            CustomCheck::Ok {
+                base_url, models, ..
+            } => {
                 let (shown, more) = chip_split(models, CUSTOM_CHIPS);
                 let chip = |text: String| {
                     div()
@@ -1426,6 +1623,12 @@ impl KeelWindow {
             .child(field("Standard", standard.into_any_element()))
             .child(field("Base URL", url_box.into_any_element()))
             .child(field("API key", key_box.into_any_element()))
+            .when(custom.manual_models, |d| {
+                d.child(field(
+                    "Models (comma-separated)",
+                    models_box.into_any_element(),
+                ))
+            })
             .child(
                 div()
                     .flex()
@@ -1433,6 +1636,7 @@ impl KeelWindow {
                     .items_center()
                     .gap(zpx(8.))
                     .child(check_btn)
+                    .child(manual_btn)
                     .child(div().flex_1())
                     .child(cancel_btn)
                     .child(save_btn),
@@ -2145,5 +2349,30 @@ mod custom_endpoint_tests {
             one_line("The endpoint rejected the key (401).\ndetails"),
             "The endpoint rejected the key (401)"
         );
+    }
+
+    #[test]
+    fn manual_models_split_trim_and_deduplicate_in_order() {
+        assert_eq!(
+            super::parse_manual_models(" qwen3-coder, llama-3.3-70b ; qwen3-coder\n deepseek-r1 , "),
+            vec!["qwen3-coder", "llama-3.3-70b", "deepseek-r1"]
+        );
+        assert!(super::parse_manual_models(" , ; \n ").is_empty());
+    }
+
+    #[test]
+    fn saved_endpoint_preserves_probed_context_windows() {
+        let ep = SavedEndpoint::parse(&serde_json::json!({
+            "id": "custom-local",
+            "name": "Local",
+            "protocol": "openai",
+            "base_url": "http://localhost:1234/v1",
+            "models": ["qwen", "llama"],
+            "model_context_windows": { "qwen": 32768, "zero": 0 },
+            "has_key": false
+        }))
+        .expect("parses");
+        assert_eq!(ep.model_context_windows.get("qwen"), Some(&32768));
+        assert!(!ep.model_context_windows.contains_key("zero"));
     }
 }
