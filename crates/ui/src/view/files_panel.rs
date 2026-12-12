@@ -1,7 +1,7 @@
 //! Files pane: what the chat's agent changed (every diff in one scrolling
 //! stack, beside the changed files as a list or a tree) and the chat's folder
 //! as a tree, with a viewer for any file in it: an editor for text, rendered
-//! Markdown, and images. It slides in from the right like the browser pane,
+//! Markdown, images, PDFs, documents, and PowerPoint. It slides in from the right like the browser pane,
 //! in the same slot (one or the other).
 //!
 //! Kept light: nothing is read until the pane is open, folders load one level
@@ -23,12 +23,15 @@ use gpui_base::input::{EditorState, InputEvent, RopeExt as _};
 use keel_theme::Tokens;
 
 use super::{KeelWindow, icon_button};
+use crate::files::{is_pdf, is_quick_look};
 use crate::icons::Icon;
 use crate::motion::{BASE, appear};
 use crate::style::{HEADER_HEIGHT, KeelStyled, MONO, RADIUS_MD, c, zpx};
 use crate::syntax::SyntaxKind;
 
 pub(super) mod fold;
+mod pdf;
+mod quick_look;
 mod stack;
 mod viewer;
 
@@ -553,6 +556,9 @@ impl KeelWindow {
         if !self.browser_allowed() {
             return;
         }
+        let path = crate::files::document_link_path(&path)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or(path);
         let path = self.projects.map_path(
             self.current_chat.as_deref().or(self.files.chat.as_deref()),
             &path,
@@ -567,10 +573,14 @@ impl KeelWindow {
         } else {
             path
         };
-        let rel = rel
-            .trim_start_matches("./")
-            .trim_start_matches('/')
-            .to_string();
+        let local = std::path::Path::new(&rel);
+        let rel = if local.is_absolute() && (is_pdf(local) || is_quick_look(local)) {
+            rel
+        } else {
+            rel.trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_string()
+        };
 
         if self.files.dirty() && self.files.file.as_ref().is_some_and(|f| f.path != rel) {
             if let Some(file) = &mut self.files.file {
@@ -581,15 +591,17 @@ impl KeelWindow {
             return;
         }
 
-        let mut dir_accum = String::new();
-        let parts: Vec<&str> = rel.split('/').collect();
-        if parts.len() > 1 {
-            for comp in &parts[..parts.len() - 1] {
-                if !dir_accum.is_empty() {
-                    dir_accum.push('/');
+        if !std::path::Path::new(&rel).is_absolute() {
+            let mut dir_accum = String::new();
+            let parts: Vec<&str> = rel.split('/').collect();
+            if parts.len() > 1 {
+                for comp in &parts[..parts.len() - 1] {
+                    if !dir_accum.is_empty() {
+                        dir_accum.push('/');
+                    }
+                    dir_accum.push_str(comp);
+                    self.files.expanded.insert(dir_accum.clone());
                 }
-                dir_accum.push_str(comp);
-                self.files.expanded.insert(dir_accum.clone());
             }
         }
 
@@ -635,7 +647,7 @@ impl KeelWindow {
         f.tree_cache = None;
         f.selected = None;
         f.stack.clear();
-        f.viewer.clear();
+        f.viewer.clear(cx);
         f.file = None;
         f.opening = None;
         cx.notify();
@@ -733,6 +745,9 @@ impl KeelWindow {
                     old
                 };
                 this.files_reconcile_docs(old, cx);
+                // Quick Look does not watch the disk: reopen the selected
+                // document only after its bytes actually moved.
+                this.files_refresh_quick_look(cx);
                 if let Some(file) = &this.files.file
                     && !file.dirty
                     && !file.saving
@@ -849,8 +864,7 @@ impl KeelWindow {
         cx.notify();
     }
 
-    /// Show a file in the viewer: an image as itself, anything else in the
-    /// editor (Markdown can switch to its rendered preview).
+    /// Show the file in its preview or editor.
     fn files_select(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.files.dirty() && self.files.file.as_ref().is_some_and(|f| f.path != path) {
             // Unsaved edits elsewhere: stay on them (the header offers save/discard).
@@ -864,7 +878,13 @@ impl KeelWindow {
         self.files.viewer.actual = false;
         // Picking a file ends a narrow-panel reveal: show the file.
         self.files.viewer.reveal = None;
-        if viewer::is_image(&path) {
+        self.files.viewer.clear_quick_look(cx);
+        if is_pdf(std::path::Path::new(&path)) {
+            self.reopen_pdf(&path, window, cx);
+        } else if is_quick_look(std::path::Path::new(&path)) {
+            // The Quick Look preview renders from the selection itself; it
+            // must never be read into the text editor as bytes.
+        } else if viewer::is_image(&path) {
             self.files_locate(path, cx);
         } else {
             self.files_open_file(path, window, cx);
@@ -874,7 +894,10 @@ impl KeelWindow {
 
     /// Read `path` into the editor (a fresh one, so undo starts here).
     fn files_open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.files.file.as_ref().is_some_and(|f| f.path == path) {
+        if is_pdf(std::path::Path::new(&path))
+            || is_quick_look(std::path::Path::new(&path))
+            || self.files.file.as_ref().is_some_and(|f| f.path == path)
+        {
             return;
         }
         let (Some(chat), Some(client)) = (self.files.chat.clone(), self.client.clone()) else {
@@ -1121,6 +1144,7 @@ impl KeelWindow {
 
     /// Re-reads open directories and reloads all diffs in the right-panel files/changes tabs.
     pub(super) fn files_refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.files_force_refresh_quick_look(cx);
         let open: Vec<String> = self.files.dirs.keys().cloned().collect();
         for rel in open {
             self.files_load_dir(rel, cx);
@@ -1211,12 +1235,27 @@ impl KeelWindow {
         self.files.viewer.narrow = stacked;
         let showing =
             self.files.selected.is_some() && !(stacked && self.files.viewer.reveal.is_some());
-        let list = (!stacked || !showing).then(|| {
-            div()
+        let list_width = zpx(LIST_W);
+        let animated_list_width = if showing
+            && self
+                .files
+                .selected
+                .as_deref()
+                .is_some_and(|path| is_pdf(std::path::Path::new(path)))
+            && self.right_panel_expanding()
+            && self.right_panel_width(window) < STACK_BELOW
+            && f32::from(window.viewport_size().width) >= STACK_BELOW
+        {
+            Some(list_width * self.right_panel_expanded_fraction())
+        } else {
+            None
+        };
+        let list = (animated_list_width.is_some() || !stacked || !showing).then(|| {
+            let tree = div()
                 .flex_none()
-                .when(stacked, |d| d.flex_1())
-                .when(!stacked, |d| {
-                    d.w(zpx(LIST_W)).border_r_1().border_color(c(t.border))
+                .when(stacked && animated_list_width.is_none(), |d| d.flex_1())
+                .when(!stacked || animated_list_width.is_some(), |d| {
+                    d.w(list_width)
                 })
                 .h_full()
                 .flex()
@@ -1242,13 +1281,26 @@ impl KeelWindow {
                         )
                         .child(self.render_files_refresh_btn(t, cx)),
                 )
-                .child(self.render_tree(t, window, cx))
+                .child(self.render_tree(t, window, cx));
+            if let Some(width) = animated_list_width {
+                // Reveal a fixed-width tree while the same panel clock moves
+                // the document boundary. Tree rows never reflow mid-transition.
+                div()
+                    .flex_none()
+                    .h_full()
+                    .w(width)
+                    .overflow_hidden()
+                    .when(width > px(0.), |d| d.border_r_1().border_color(c(t.border)))
+                    .child(tree)
+                    .into_any_element()
+            } else {
+                tree.when(!stacked, |d| d.border_r_1().border_color(c(t.border)))
+                    .into_any_element()
+            }
         });
-        let content_w = if stacked {
-            width
-        } else {
-            width - f32::from(zpx(LIST_W))
-        };
+        let visible_list_width =
+            animated_list_width.unwrap_or(if stacked { px(0.) } else { list_width });
+        let content_w = width - f32::from(visible_list_width);
         let content = (!stacked || showing)
             .then(|| self.render_files_content(content_w, stacked, t, window, cx));
         div()
@@ -1709,7 +1761,12 @@ impl KeelWindow {
             return div()
                 .flex_1()
                 .flex()
-                .child(empty_state(Icon::FileText, "Nothing selected", "Pick a file to read or edit it. Markdown renders and images show as themselves.", t))
+                .child(empty_state(
+                    Icon::FileText,
+                    "Nothing selected",
+                    "Pick a file to preview or edit it.",
+                    t,
+                ))
                 .into_any_element();
         };
         let reduced = self.reduced();
@@ -1726,6 +1783,7 @@ impl KeelWindow {
             .filter(|at| at.elapsed() < SAVED_FOR)
             .is_some();
         let preview = markdown && loaded && !self.files.viewer.md_source;
+        let quick_look = is_quick_look(std::path::Path::new(&path));
         let (dir, name) = path
             .rsplit_once('/')
             .map_or(("", path.as_str()), |(d, n)| (d, n));
@@ -1744,6 +1802,7 @@ impl KeelWindow {
                 d.child(
                     icon_button("files-back", Icon::Back, t).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
+                            this.files.viewer.clear_quick_look(cx);
                             this.files.selected = None;
                             cx.notify();
                         },
@@ -1875,7 +1934,8 @@ impl KeelWindow {
                             ),
                         ),
                 )
-            });
+            })
+            .children(self.quick_look_open_button(&path, t));
         // The agent (or anyone) wrote the file since it was opened.
         let banner =
             conflict.then(|| {
@@ -1944,7 +2004,24 @@ impl KeelWindow {
                 .child(Icon::Alert.el(zpx(12.)))
                 .child(e)
         });
-        let body = self.render_file_view_body(&path, width, t, window, cx);
+        let body = if quick_look {
+            self.render_quick_look(&path, t, window, cx)
+        } else {
+            self.render_file_view_body(&path, width, t, window, cx)
+        };
+        let body = div().flex_1().min_h_0().flex().flex_col().child(body);
+        let body = if quick_look {
+            body.into_any_element()
+        } else {
+            appear(
+                body,
+                ("files-content-in", hash_key(&path, preview)),
+                BASE,
+                4.,
+                reduced,
+            )
+            .into_any_element()
+        };
         div()
             .flex_1()
             .min_w_0()
@@ -1957,13 +2034,7 @@ impl KeelWindow {
             // A short settle when another file (or view) comes up, so the
             // swap reads as a change rather than a flicker. Keyed by file and
             // view: a refresh of the same file doesn't replay it.
-            .child(appear(
-                div().flex_1().min_h_0().flex().flex_col().child(body),
-                ("files-content-in", hash_key(&path, preview)),
-                BASE,
-                4.,
-                reduced,
-            ))
+            .child(body)
             .into_any_element()
     }
 
@@ -1981,7 +2052,24 @@ impl KeelWindow {
         let file = self.files.file.as_ref().filter(|f| f.path == path);
         let loaded = file.is_some();
         let preview = markdown && loaded && !self.files.viewer.md_source;
-        if image {
+        if is_pdf(std::path::Path::new(path)) {
+            self.render_pdf_view(path, width, t, window, cx)
+        } else if is_quick_look(std::path::Path::new(path)) {
+            let path = path.to_owned();
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    text_button("files-open-presentation", "Preview in Files", t).on_click(
+                        cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.show_file(path.clone(), window, cx);
+                        }),
+                    ),
+                )
+                .into_any_element()
+        } else if image {
             self.render_image_view(path, width, t, window, cx)
         } else if preview {
             self.render_md_preview(path, width, t, window, cx)
@@ -2171,6 +2259,19 @@ fn empty_state(
     body: impl Into<SharedString>,
     t: Tokens,
 ) -> AnyElement {
+    empty_state_with_action(icon, title, body, t, None)
+}
+
+/// [`empty_state`] with one action under the sentence, for a dead end that
+/// still has a way out (a preview the system cannot draw, but a file it can
+/// open).
+fn empty_state_with_action(
+    icon: Icon,
+    title: &'static str,
+    body: impl Into<SharedString>,
+    t: Tokens,
+    action: Option<AnyElement>,
+) -> AnyElement {
     div()
         .flex_1()
         .size_full()
@@ -2201,6 +2302,7 @@ fn empty_state(
                 .text_color(c(t.text_faint))
                 .child(body.into()),
         )
+        .children(action)
         .into_any_element()
 }
 

@@ -2918,7 +2918,7 @@ impl KeelWindow {
     pub(super) fn render_bots_page(
         &mut self,
         t: Tokens,
-        show_question: bool,
+        question_dock: super::question::DockFrame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2946,7 +2946,7 @@ impl KeelWindow {
 
         let left_pane = self.render_bots_list_pane(creator.clone(), &hatched, t, cx);
         let right_pane = match selected_bot {
-            Some(bot) => self.render_bots_split_chat(bot, show_question, t, window, cx),
+            Some(bot) => self.render_bots_split_chat(bot, question_dock, t, window, cx),
             None => self.render_bots_split_empty(creator, &hatched, t, cx),
         };
 
@@ -3348,7 +3348,7 @@ impl KeelWindow {
     fn render_bots_split_chat(
         &mut self,
         bot: Bot,
-        show_question: bool,
+        question_dock: super::question::DockFrame,
         t: Tokens,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3396,41 +3396,30 @@ impl KeelWindow {
 
         if chat_bound || bot.chat_id.is_none() {
             self.sync_chat_timeline(t, cx);
-            if chat_bound && show_question {
-                self.dock_h.set(0.);
-                pane = pane
-                    .child(self.render_question_panel(t, window, cx).into_any_element())
-                    .child(self.timeline_view.clone());
+            let composer =
+                (!chat_bound || !question_dock.show_card || question_dock.moving).then(|| {
+                    self.render_bot_composer(&bot, t, window, cx)
+                        .into_any_element()
+                });
+            if chat_bound {
+                pane = pane.child(self.render_chat_dock(
+                    question_dock,
+                    composer,
+                    false,
+                    t,
+                    window,
+                    cx,
+                ));
             } else {
-                let composer = self
-                    .render_bot_composer(&bot, t, window, cx)
-                    .into_any_element();
-                let dock_h = self.dock_h.clone();
-                pane = pane
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .child(composer)
-                            .children(super::dev::GeoTrace::probe(&self.geo_trace, |g| &g.dock))
-                            .child(
-                                gpui::canvas(
-                                    move |bounds, window, _| {
-                                        let h = f32::from(bounds.size.height);
-                                        if (dock_h.get() - h).abs() > 0.5 {
-                                            dock_h.set(h);
-                                            window.refresh();
-                                        }
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            ),
-                    )
-                    .child(self.timeline_view.clone());
+                pane = pane.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .children(composer),
+                )
+                .child(self.timeline_view.clone());
             }
         }
 

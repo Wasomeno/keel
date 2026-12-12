@@ -64,9 +64,6 @@ pub const MEMORY_UNAVAILABLE: &str = "Memory is unavailable this turn.";
 /// Must equal `keel_rpc::PROTO_VERSION` (checked by engine tests).
 pub const MEMORY_PROTO: u32 = 1;
 
-/// Bundled skill for natural Bahasa Indonesia prose, loaded on demand via `skill`.
-pub const INDONESIAN_SKILL: &str = include_str!("../../../prompts/indonesian.md");
-
 /// System prompt for Dr. Keelee, Keel's built-in bot creator & fleet auditor.
 pub const DR_KEELEE_SYSTEM_PROMPT: &str =
     include_str!("../../../prompts/dr-keelee.md").trim_ascii_end();
@@ -623,7 +620,7 @@ async fn run_session(
 ) -> Result<(), HarnessError> {
     let data_dir = spec.data_dir.as_deref();
     if let Some(dir) = data_dir {
-        ensure_builtin_skills(dir);
+        crate::builtin_skills::ensure_builtin_skills(dir);
     }
 
     let mut registry = build_builtin_registry();
@@ -844,12 +841,7 @@ async fn run_session(
     }
 
     let steers = Arc::new(Mutex::new(VecDeque::<String>::new()));
-    let (gate, perm_rx) = if spec.permission == PermissionMode::FullAccess && !spec.plan_mode {
-        (PermissionGate::AllowAll, None)
-    } else {
-        let (gate, rx) = PermissionGate::ask();
-        (gate, Some(rx))
-    };
+    let (gate, perm_rx) = PermissionGate::ask();
 
     let scratch_cwd = spec.scratch.then(|| spec.cwd.clone());
     let stopper: Arc<Mutex<Option<SubagentStopper>>> = Arc::default();
@@ -1049,12 +1041,7 @@ async fn run_bot_session(
         .with_anti_jobs(bot_spec.anti_jobs);
 
     let steers = Arc::new(Mutex::new(VecDeque::<String>::new()));
-    let (gate, perm_rx) = if spec.permission == PermissionMode::FullAccess && !spec.plan_mode {
-        (PermissionGate::AllowAll, None)
-    } else {
-        let (gate, rx) = PermissionGate::ask();
-        (gate, Some(rx))
-    };
+    let (gate, perm_rx) = PermissionGate::ask();
 
     let scratch_cwd = spec.scratch.then(|| spec.cwd.clone());
     let stopper: Arc<Mutex<Option<SubagentStopper>>> = Arc::default();
@@ -1272,11 +1259,11 @@ async fn run_bot_session(
 #[allow(clippy::too_many_arguments)]
 async fn control_router(
     mut inbound: mpsc::UnboundedReceiver<ControlMsg>,
-    mut perm_rx: Option<mpsc::Receiver<PermissionRequest>>,
+    mut perm_rx: mpsc::Receiver<PermissionRequest>,
     cancel: CancellationToken,
     steers: Arc<Mutex<VecDeque<String>>>,
     event_tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
-    permission: PermissionMode,
+    mut permission: PermissionMode,
     plan_mode: bool,
     scratch_cwd: Option<PathBuf>,
     stopper: Arc<Mutex<Option<SubagentStopper>>>,
@@ -1285,17 +1272,13 @@ async fn control_router(
         HashMap::new();
     let mut next_q_id: u64 = 0;
     let mut inbound_open = true;
+    let mut permissions_open = true;
 
-    loop {
+    while inbound_open || permissions_open {
         let msg = tokio::select! {
             biased;
             msg = inbound.recv(), if inbound_open => ControlSelect::Inbound(msg),
-            req = async {
-                match perm_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => ControlSelect::Permission(req),
+            req = perm_rx.recv(), if permissions_open => ControlSelect::Permission(req),
         };
 
         match msg {
@@ -1321,6 +1304,10 @@ async fn control_router(
                     }
                 }
             }
+            ControlSelect::Inbound(Some(ControlMsg::SetPermission(mode))) => {
+                // Prompts already shown keep their own explicit answer.
+                permission = mode;
+            }
             ControlSelect::Inbound(Some(ControlMsg::StopSubagent { id })) => {
                 let stopper = stopper.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 if let Some(stopper) = stopper {
@@ -1337,9 +1324,6 @@ async fn control_router(
             }
             ControlSelect::Inbound(None) => {
                 inbound_open = false;
-                if perm_rx.is_none() {
-                    break;
-                }
             }
             ControlSelect::Permission(Some(req)) => {
                 if let Some(decision) =
@@ -1378,10 +1362,7 @@ async fn control_router(
                 }
             }
             ControlSelect::Permission(None) => {
-                perm_rx = None;
-                if !inbound_open {
-                    break;
-                }
+                permissions_open = false;
             }
         }
     }
@@ -2348,14 +2329,6 @@ fn tool_output_page(output: &str, offset: usize) -> ToolOutcome {
     ))
 }
 
-fn ensure_builtin_skills(data_dir: &Path) {
-    let skills_root = KeelProfile::home(data_dir).join("builtin-skills");
-    let skill_file = skills_root.join("indonesian-natural").join("SKILL.md");
-    if fs::read_to_string(&skill_file).ok().as_deref() != Some(INDONESIAN_SKILL) {
-        let _ = crate::write_private(&skill_file, INDONESIAN_SKILL);
-    }
-}
-
 fn discover_skills(cwd: &Path, data_dir: Option<&Path>, scratch: bool) -> SkillCatalog {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME")
@@ -2369,7 +2342,8 @@ fn discover_skills(cwd: &Path, data_dir: Option<&Path>, scratch: bool) -> SkillC
         roots.push(agent.join("skills"));
     }
     if let Some(dir) = data_dir {
-        roots.push(KeelProfile::home(dir).join("builtin-skills"));
+        roots.push(crate::builtin_skills::builtin_skills_root(dir));
+        roots.push(crate::builtin_skills::document_skills_root(dir));
     }
     if !scratch {
         roots.push(cwd.join(".pi/skills"));
@@ -8056,6 +8030,73 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn live_permission_changes_apply_to_future_checks() {
+        use std::time::Duration;
+
+        let (control, inbound) = mpsc::unbounded_channel();
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let (gate, permission_rx) = PermissionGate::ask();
+        let cancel = CancellationToken::new();
+        let router = tokio::spawn(control_router(
+            inbound,
+            permission_rx,
+            cancel.clone(),
+            Arc::default(),
+            events,
+            PermissionMode::FullAccess,
+            false,
+            None,
+            Arc::default(),
+        ));
+        let check = || {
+            let gate = gate.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move { gate.check("bash", "Check", &Value::Null, &cancel).await })
+        };
+        let wait = Duration::from_secs(2);
+        assert_eq!(
+            tokio::time::timeout(wait, check()).await.unwrap().unwrap(),
+            PermissionDecision::Allow
+        );
+
+        control
+            .send(ControlMsg::SetPermission(PermissionMode::Ask))
+            .unwrap();
+        let pending = check();
+        let Some(Ok(AgentEvent::Question { questions, .. })) =
+            tokio::time::timeout(wait, event_rx.recv()).await.unwrap()
+        else {
+            panic!("the next tool should ask for permission");
+        };
+        control
+            .send(ControlMsg::SetPermission(PermissionMode::FullAccess))
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(wait, check()).await.unwrap().unwrap(),
+            PermissionDecision::Allow
+        );
+        assert!(!pending.is_finished());
+        let question = &questions[0];
+        control
+            .send(ControlMsg::Answer {
+                answers: vec![keel_proto::UserInputAnswer {
+                    question_id: question.id.clone(),
+                    kind: question.kind,
+                    value: "no".into(),
+                }],
+            })
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(wait, pending).await.unwrap().unwrap(),
+            PermissionDecision::Deny { .. }
+        ));
+
+        drop(gate);
+        drop(control);
+        tokio::time::timeout(wait, router).await.unwrap().unwrap();
+    }
+
     #[test]
     fn auto_permission_honors_modes_and_scratch() {
         let dir = TmpDir::new("perm");
@@ -8135,6 +8176,34 @@ mod tests {
         let req_outside = make_req("write", json!({"path": "../escape.md"}));
         assert!(
             auto_permission(&req_outside, PermissionMode::Ask, false, Some(dir.path())).is_none()
+        );
+    }
+
+    #[test]
+    fn builtin_document_skills_are_discovered_in_scratch_and_project_chats() {
+        let dir = TmpDir::new("skil");
+        let data = dir.path().join("data");
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        crate::builtin_skills::ensure_builtin_skills(&data);
+
+        let scratch = discover_skills(&project, Some(&data), true);
+        for skill in crate::builtin_skills::DOCUMENT_SKILLS {
+            assert!(scratch.get(skill.name).is_some(), "{}", skill.name);
+        }
+        assert!(scratch.get("indonesian-natural").is_some());
+
+        let project_skill = project.join(".agents/skills/keel-docx/SKILL.md");
+        fs::create_dir_all(project_skill.parent().unwrap()).unwrap();
+        fs::write(
+            &project_skill,
+            "---\nname: keel-docx\ndescription: Project copy\n---\n",
+        )
+        .unwrap();
+        let with_project = discover_skills(&project, Some(&data), false);
+        assert_eq!(
+            with_project.get("keel-docx").unwrap().description,
+            "Project copy"
         );
     }
 

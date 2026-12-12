@@ -85,6 +85,23 @@ fn chat(engine: &Engine) -> String {
         .expect("chat")
 }
 
+#[test]
+fn engine_start_materializes_the_document_skills() {
+    let tmp = Tmp::new("builtin-skills");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let harness = Arc::new(MockHarness::silent());
+    let _engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+
+    let root = keel_harness::document_skills_root(&tmp.path().join("profile"));
+    for skill in keel_harness::DOCUMENT_SKILLS {
+        assert!(
+            root.join(skill.name).join("SKILL.md").is_file(),
+            "{} was not written at engine start",
+            skill.name
+        );
+    }
+}
+
 #[tokio::test]
 async fn sidechat_persists_source_and_snapshot_without_resuming_parent() {
     let tmp = Tmp::new("sidechat");
@@ -992,6 +1009,31 @@ async fn steer_is_observed_before_the_turn_ends() {
             text: "turn left".to_string(),
         }]
     );
+}
+
+#[tokio::test]
+async fn chat_permission_updates_reach_the_same_live_run() {
+    let tmp = Tmp::new("live-permission");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent().with_all_permissions());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = chat(&engine);
+    engine.queue_command(&id, send("go")).unwrap();
+    until(&engine, || harness.runs() == 1).await;
+
+    engine.set_chat_permission(&id, "auto_edit").unwrap();
+    engine.set_chat_permission(&id, "auto_edit").unwrap();
+    engine.set_chat_permission(&id, "ask").unwrap();
+    until(&engine, || harness.observed().len() >= 2).await;
+    assert_eq!(
+        harness.observed(),
+        [
+            ControlMsg::SetPermission(PermissionMode::AutoEdit),
+            ControlMsg::SetPermission(PermissionMode::Ask),
+        ]
+    );
+    assert_eq!(harness.runs(), 1);
+    assert_eq!(engine.chat_status(&id).as_deref(), Some("running"));
 }
 
 #[tokio::test]

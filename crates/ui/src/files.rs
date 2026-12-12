@@ -4,7 +4,8 @@
 //! reports it (`write`, `Write`, `create_file`, …) or an answer line says it
 //! was created, saved, or written, and only when the file exists on disk.
 //! A chip opens the file in the browser pane when the pane can show it
-//! (images, SVG, HTML, Markdown), otherwise with the system default app.
+//! (images, SVG, HTML, Markdown), in the Files pane for documents and decks,
+//! otherwise with the system default app.
 
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,8 @@ pub enum FileKind {
     Json,
     Code,
     Text,
+    Document,
+    PowerPoint,
     Other,
 }
 
@@ -59,6 +62,8 @@ impl FileKind {
             "md" | "markdown" => Self::Markdown,
             "json" | "jsonl" => Self::Json,
             "txt" | "log" | "csv" | "tsv" => Self::Text,
+            "docx" | "doc" | "rtf" | "odt" => Self::Document,
+            "pptx" => Self::PowerPoint,
             "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "py" | "go" | "rb" | "java" | "kt"
             | "swift" | "c" | "h" | "cpp" | "hpp" | "cs" | "css" | "scss" | "sh" | "bash"
             | "zsh" | "toml" | "yaml" | "yml" | "xml" | "sql" | "lua" | "php" | "vue"
@@ -76,10 +81,10 @@ impl FileKind {
         match self {
             Self::Image | Self::Svg => Icon::Image,
             Self::Html => Icon::Globe,
-            Self::Markdown | Self::Text => Icon::FileText,
+            Self::Markdown | Self::Text | Self::Document => Icon::FileText,
             Self::Json => Icon::FileJson,
             Self::Code => Icon::FileCode,
-            Self::Other => Icon::File,
+            Self::PowerPoint | Self::Other => Icon::File,
         }
     }
 }
@@ -89,6 +94,44 @@ fn extension(path: &Path) -> String {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
+}
+
+pub(crate) fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+pub(crate) fn is_document(path: &Path) -> bool {
+    FileKind::of(path) == FileKind::Document
+}
+
+pub(crate) fn is_powerpoint(path: &Path) -> bool {
+    FileKind::of(path) == FileKind::PowerPoint
+}
+
+/// Files the Files pane shows through macOS Quick Look, never in the text
+/// editor: Word documents, RTF, OpenDocument text, and PowerPoint decks.
+pub(crate) fn is_quick_look(path: &Path) -> bool {
+    matches!(
+        FileKind::of(path),
+        FileKind::Document | FileKind::PowerPoint
+    )
+}
+
+/// The local file target of an artifact link the Files pane can preview.
+pub(crate) fn document_link_path(link: &str) -> Option<PathBuf> {
+    let url = if let Some(path) = link.strip_prefix("sandbox:/") {
+        url::Url::parse(&format!("file:///{path}")).ok()?
+    } else if link.starts_with("file:") {
+        url::Url::parse(link).ok()?
+    } else {
+        return None;
+    };
+    if url.host_str().is_some() {
+        return None;
+    }
+    let path = url.to_file_path().ok()?;
+    (is_pdf(&path) || is_quick_look(&path)).then_some(path)
 }
 
 /// A tool whose job is producing or modifying a file.
@@ -493,5 +536,59 @@ mod tests {
         assert!(FileKind::of(Path::new("a.html")).previewable());
         assert!(!FileKind::of(Path::new("a.pdf")).previewable());
         assert_eq!(file_url(Path::new("/a b/c.svg")), "file:///a%20b/c.svg");
+    }
+
+    #[test]
+    fn documents_open_in_the_quick_look_preview() {
+        for name in ["Report.DOCX", "memo.doc", "notes.rtf", "letter.ODT"] {
+            let path = Path::new(name);
+            assert_eq!(FileKind::of(path), FileKind::Document, "{name}");
+            assert!(is_document(path), "{name}");
+            assert!(
+                is_quick_look(path),
+                "{name} must bypass the text editor for Quick Look"
+            );
+            assert_eq!(FileKind::of(path).icon(), Icon::FileText, "{name}");
+            assert!(!FileKind::of(path).previewable(), "{name}");
+        }
+        assert!(is_quick_look(Path::new("deck.PPTX")));
+        assert!(!is_quick_look(Path::new("notes.txt")));
+        assert!(!is_quick_look(Path::new("report.pdf")));
+        assert!(!is_quick_look(Path::new("photo.png")));
+    }
+
+    #[test]
+    fn document_links_keep_previews_local() {
+        assert_eq!(
+            document_link_path("sandbox:/tmp/Quarterly%20Review.PPTX"),
+            Some(PathBuf::from("/tmp/Quarterly Review.PPTX"))
+        );
+        assert_eq!(
+            document_link_path("sandbox:/tmp/Design%20Brief.DOCX"),
+            Some(PathBuf::from("/tmp/Design Brief.DOCX"))
+        );
+        assert_eq!(
+            document_link_path("file:///tmp/report.pdf"),
+            Some(PathBuf::from("/tmp/report.pdf"))
+        );
+        assert_eq!(
+            document_link_path("file:///tmp/legacy.doc"),
+            Some(PathBuf::from("/tmp/legacy.doc"))
+        );
+        assert_eq!(
+            document_link_path("file:///tmp/meeting-notes.rtf"),
+            Some(PathBuf::from("/tmp/meeting-notes.rtf"))
+        );
+        assert_eq!(
+            document_link_path("file:///tmp/outline.odt"),
+            Some(PathBuf::from("/tmp/outline.odt"))
+        );
+        assert_eq!(document_link_path("https://example.com/deck.pptx"), None);
+        assert_eq!(document_link_path("file://example.com/tmp/deck.pptx"), None);
+        assert_eq!(
+            document_link_path("https://docs.google.com/document/d/abc123/edit"),
+            None
+        );
+        assert_eq!(document_link_path("file:///tmp/shortcut.gdoc"), None);
     }
 }

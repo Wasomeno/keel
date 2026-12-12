@@ -2,6 +2,7 @@
 //! lights the turn under the reading line; hovering a dash shows its text.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use crate::style::{HEADER_HEIGHT, KeelStyled, c, zpx};
 
 const RAIL_WIDTH: f32 = 34.0;
 const RAIL_RIGHT_INSET: f32 = 12.0;
+const PDF_RAIL_RIGHT_INSET: f32 = 4.0;
 const RAIL_SLIDE_PX: f32 = 8.0;
 const RAIL_PAD_Y: f32 = 6.0;
 const PREVIEW_MAX_WIDTH: f32 = 280.0;
@@ -220,7 +222,10 @@ impl Render for ChatTimelineView {
         let rail_h = 2.0 * rail_pad_y + pitch * total_items as f32;
         let rail_top = (safe_top + ((avail_h - rail_h) * 0.5).max(0.0)).round();
 
-        host.child(ChatTimelineRail {
+        host.child(TimelineRail {
+            id: "chat-timeline-rail",
+            right_inset: RAIL_RIGHT_INSET,
+            keyboard: false,
             t: self.t,
             points: self.timeline_points.clone(),
             active,
@@ -234,8 +239,61 @@ impl Render for ChatTimelineView {
             running: self.running_since.is_some(),
             reduced: self.reduced,
             on_jump_row: self.on_jump_row.clone(),
-            on_jump_latest: self.on_jump_latest.clone(),
+            on_jump_latest: Some(self.on_jump_latest.clone()),
         })
+    }
+}
+
+pub(super) fn pdf_rail_width() -> Pixels {
+    zpx(RAIL_WIDTH + PDF_RAIL_RIGHT_INSET)
+}
+
+pub(super) fn pdf_rail_capacity(height: f32) -> usize {
+    let available = (height - f32::from(zpx(2. * RAIL_PAD_Y + 16.))).max(0.);
+    ((available / f32::from(zpx(TICK_MIN_PITCH))) as usize).max(1)
+}
+
+pub(super) fn pdf_timeline(
+    pages: Range<usize>,
+    count: usize,
+    active: usize,
+    height: f32,
+    t: Tokens,
+    reduced: bool,
+    on_jump: impl Fn(usize, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let rail_pad_y = f32::from(zpx(RAIL_PAD_Y));
+    let ticks_avail = (height - 2. * rail_pad_y - f32::from(zpx(16.))).max(0.);
+    let pitch = f32::from(zpx(TICK_MAX_PITCH))
+        .min(ticks_avail / pages.len().max(1) as f32)
+        .max(1.);
+    let rail_h = 2. * rail_pad_y + pitch * pages.len() as f32;
+    let active = pages.contains(&active).then(|| active - pages.start);
+    TimelineRail {
+        id: "pdf-timeline-rail",
+        right_inset: PDF_RAIL_RIGHT_INSET,
+        keyboard: true,
+        t,
+        points: Rc::new(
+            pages
+                .map(|page| TimelinePoint {
+                    row_ix: page,
+                    preview: format!("Page {} of {count}", page + 1),
+                })
+                .collect(),
+        ),
+        active,
+        rail_top: ((height - rail_h) * 0.5).max(0.),
+        rail_h,
+        rail_pad_y,
+        pitch,
+        presence_opacity: 1.,
+        leaving: false,
+        scroll_until: None,
+        running: false,
+        reduced,
+        on_jump_row: Rc::new(on_jump),
+        on_jump_latest: None,
     }
 }
 
@@ -535,7 +593,10 @@ impl TimelineState {
     }
 }
 
-struct ChatTimelineRail {
+struct TimelineRail {
+    id: &'static str,
+    right_inset: f32,
+    keyboard: bool,
     t: Tokens,
     points: Rc<Vec<TimelinePoint>>,
     active: Option<usize>,
@@ -549,10 +610,10 @@ struct ChatTimelineRail {
     running: bool,
     reduced: bool,
     on_jump_row: Rc<dyn Fn(usize, &mut Window, &mut gpui::App)>,
-    on_jump_latest: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    on_jump_latest: Option<Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
 }
 
-impl ChatTimelineRail {
+impl TimelineRail {
     fn slot_center_y(&self, ix: usize) -> f32 {
         self.rail_pad_y + (ix as f32 + 0.5) * self.pitch
     }
@@ -577,19 +638,19 @@ fn timeline_slot_at(
     (ix < total_items).then_some(ix)
 }
 
-impl IntoElement for ChatTimelineRail {
+impl IntoElement for TimelineRail {
     type Element = Self;
     fn into_element(self) -> Self {
         self
     }
 }
 
-impl Element for ChatTimelineRail {
+impl Element for TimelineRail {
     type RequestLayoutState = (AnyElement, Rc<RefCell<TimelineState>>);
     type PrepaintState = (Hitbox, Bounds<Pixels>);
 
     fn id(&self) -> Option<ElementId> {
-        Some("chat-timeline-rail".into())
+        Some(self.id.into())
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -722,9 +783,15 @@ impl Element for ChatTimelineRail {
                     .items_center()
                     .justify_end()
                     .cursor_pointer()
+                    .when(self.keyboard, |d| {
+                        d.aria_label(point.preview.clone())
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.bg(c(t.selected)))
+                    })
                     // The last dash is the newest turn: it goes to the bottom.
                     .on_click(move |_: &ClickEvent, window, cx| {
-                        if ix == last_ix {
+                        if ix == last_ix && let Some(on_latest) = &on_latest {
                             on_latest(window, cx)
                         } else {
                             on_jump(row_ix, window, cx)
@@ -748,7 +815,7 @@ impl Element for ChatTimelineRail {
             None
         };
 
-        let right_inset = RAIL_RIGHT_INSET - RAIL_SLIDE_PX * (1.0 - self.presence_opacity);
+        let right_inset = self.right_inset - RAIL_SLIDE_PX * (1.0 - self.presence_opacity);
 
         let mut rail_el = div()
             .id("chat-timeline-box")
@@ -880,7 +947,7 @@ impl Element for ChatTimelineRail {
     }
 }
 
-impl ChatTimelineRail {
+impl TimelineRail {
     /// The hover card: the turn's first line, nothing else. Same surface as
     /// the link tooltip. It fades in over BASE while sliding out
     /// [`PREVIEW_SLIDE`] px from the rail, and fades out over 100 ms.

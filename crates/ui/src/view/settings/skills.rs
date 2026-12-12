@@ -767,7 +767,6 @@ impl KeelWindow {
                     .unwrap_or_else(|| clean_skill_summary(&skill.description));
                 let scope = skill.scope.clone();
                 let enabled = skill.enabled;
-                let packaged = scope == "package";
                 let has_error = row_errors.contains_key(&path);
                 let creator = installed_creator_label(skill);
                 let repo = installed_skill_repo(skill).unwrap_or_default();
@@ -781,11 +780,11 @@ impl KeelWindow {
                 let avatar = render_creator_avatar(&creator, &repo, &avatars, 20.0, t);
                 let row_key = format!("skill-row-{path}");
 
-                let control: AnyElement = if packaged {
+                let control: AnyElement = if let Some(label) = skill_scope_label(&scope) {
                     div()
                         .t_caption()
                         .text_color(c(t.text_faint))
-                        .child("Package")
+                        .child(label)
                         .into_any_element()
                 } else {
                     let weak_toggle = weak.clone();
@@ -2049,7 +2048,6 @@ impl KeelWindow {
         let path = skill.path.clone();
         let scope = skill.scope.clone();
         let enabled = skill.enabled;
-        let packaged = scope == "package";
         let author = installed_creator_label(&skill);
         let repo = installed_skill_repo(&skill).unwrap_or_default();
         let usage = infer_skill_usage(&skill);
@@ -2058,7 +2056,10 @@ impl KeelWindow {
         let catalog_summary = self.catalog_summary_for_installed(&skill);
         let source_url = skill.source_url.clone();
         let slash_cmd = display_command(&skill.insert);
-        let removable = skill.removable && skill.scope != "package" && skill.scope != "shared";
+        let removable = skill.removable
+            && skill.scope != "package"
+            && skill.scope != "shared"
+            && skill.scope != "builtin";
         let row_error = self.skills.row_errors.get(&path).cloned();
         let reduced = self.reduced();
 
@@ -2110,11 +2111,11 @@ impl KeelWindow {
                 ),
             );
         }
-        let control: AnyElement = if packaged {
+        let control: AnyElement = if let Some(label) = skill_scope_label(&scope) {
             div()
                 .t_caption()
                 .text_color(c(t.text_faint))
-                .child("Package")
+                .child(label)
                 .into_any_element()
         } else {
             let path_toggle = path.clone();
@@ -2545,6 +2546,16 @@ fn display_command(insert: &str) -> String {
         .strip_prefix("/skill:")
         .map(|n| format!("/{n}"))
         .unwrap_or_else(|| insert.to_string())
+}
+
+/// Managed scopes show a label instead of an enable toggle: Keel rewrites its
+/// built-in skills, and a package owns its own files.
+fn skill_scope_label(scope: &str) -> Option<&'static str> {
+    match scope {
+        "builtin" => Some("Built-in"),
+        "package" => Some("Package"),
+        _ => None,
+    }
 }
 
 fn catalog_category(skill: &CatalogSkillRow) -> String {
@@ -3885,7 +3896,15 @@ fn render_skill_instructions(text: &str, t: Tokens) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{SEARCH_PILL_H, clean_skill_summary};
+    use super::{SEARCH_PILL_H, clean_skill_summary, skill_scope_label};
+
+    #[test]
+    fn built_in_and_package_skills_show_a_label_instead_of_a_toggle() {
+        assert_eq!(skill_scope_label("builtin"), Some("Built-in"));
+        assert_eq!(skill_scope_label("package"), Some("Package"));
+        assert_eq!(skill_scope_label("user"), None);
+        assert_eq!(skill_scope_label("project"), None);
+    }
 
     #[test]
     fn clean_skill_summary_strips_trigger_keyword_tails() {

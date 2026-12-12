@@ -739,11 +739,12 @@ impl KeelWindow {
 
         // Permission mode: unified chip in bottom row for both hero and docked modes.
         let permission_chip_bounds = self.permission_chip_bounds.clone();
+        let show_permission_timing = !hero && self.current_chat.is_some();
         let mut permission_chip = (self.permission_modes().len() > 1).then(|| {
             let is_open = self.show_permission_menu;
             let menu = self
                 .menu_phase(PERMISSION_MENU_ID, is_open, cx)
-                .map(|leaving| self.render_permission_menu(leaving, t, cx));
+                .map(|leaving| self.render_permission_menu(leaving, show_permission_timing, t, cx));
             let planning = self.plan_on();
             let label = if planning {
                 div()
@@ -2659,6 +2660,7 @@ impl KeelWindow {
     fn render_permission_menu(
         &mut self,
         leaving: Option<u64>,
+        show_permission_timing: bool,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2703,6 +2705,19 @@ impl KeelWindow {
             }))
             .into_any_element()
         }));
+        if show_permission_timing {
+            items.push(menu_separator(t).mx_2().into_any_element());
+            items.push(
+                div()
+                    .px_2()
+                    .pt(zpx(3.))
+                    .pb(zpx(6.))
+                    .t_caption()
+                    .text_color(c(t.text_muted))
+                    .child("Applies at the next tool check, even mid-run.")
+                    .into_any_element(),
+            );
+        }
         let dismiss = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
             this.note_menu_dismissed(PERMISSION_MENU_ID);
             this.close_permission_menu(cx);

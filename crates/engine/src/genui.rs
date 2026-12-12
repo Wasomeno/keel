@@ -206,12 +206,12 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": "show_callout",
-            "description": "Show one short card for the sentence this reply should be remembered by. Call it once, for a note or a warning. Do not call it to restate the reply, and do not put more than one sentence in it.",
+            "description": "Highlight a material risk, prerequisite, or limitation the user needs to notice before using the result or taking the next step. Use at most one card. Skip it for routine diagnoses, work-in-progress findings, and fix summaries. Put useful diagnoses in the final reply.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["note", "warning"]},
-                    "text": {"type": "string", "description": "One sentence, as written in the reply"}
+                    "kind": {"type": "string", "enum": ["note", "warning"], "description": "warning for a material risk, note for an important prerequisite or limitation"},
+                    "text": {"type": "string", "description": "One standalone sentence for the card. Omit it from the prose reply."}
                 },
                 "required": ["kind", "text"]
             }

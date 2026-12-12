@@ -183,7 +183,7 @@ impl Icon {
             | "swift" | "c" | "h" | "cpp" | "cs" | "php" | "vue" | "svelte" | "html" | "css"
             | "scss" | "sh" | "sql" => Icon::FileCode,
             "json" | "yaml" | "yml" | "toml" | "xml" | "csv" | "lock" | "env" => Icon::FileJson,
-            "md" | "mdx" | "txt" | "rst" | "pdf" => Icon::FileText,
+            "md" | "mdx" | "txt" | "rst" | "pdf" | "doc" | "docx" | "rtf" | "odt" => Icon::FileText,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" => Icon::Image,
             _ => Icon::File,
         }

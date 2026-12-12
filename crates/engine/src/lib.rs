@@ -205,6 +205,9 @@ struct Live {
     run_id: String,
     command_id: Uuid,
     control: mpsc::UnboundedSender<ControlMsg>,
+    permission: PermissionMode,
+    /// Empty for bot DMs, which use their own fixed permissions.
+    permission_modes: &'static [PermissionMode],
     journal: Journal,
     task: Option<JoinHandle<()>>,
     last_event_ms: i64,
@@ -329,6 +332,10 @@ impl Engine {
             .parent()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        // The managed document skills must be on disk before the first chat,
+        // because Settings and the `/` menu list them straight from the
+        // built-in folder.
+        keel_harness::ensure_builtin_skills(&compute_data_dir(&profile));
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (shutdown, shutdown_rx) = watch::channel(false);
         let engine = Self {
@@ -1022,18 +1029,31 @@ impl Engine {
         Ok(())
     }
 
-    /// Permission mode for the chat's next turn, by [`PermissionMode`] name.
+    /// Apply the chat's permission mode to future checks and persist it for the next turn.
     pub fn set_chat_permission(&self, chat_id: &str, permission: &str) -> Result<(), EngineError> {
-        let permission = PermissionMode::parse(permission).as_str();
+        let permission = PermissionMode::parse(permission);
         let now = self.now();
         let mut state = self.lock();
         state
             .store
             .registry()
-            .set_chat_permission(chat_id, permission)
+            .set_chat_permission(chat_id, permission.as_str())
             .map_err(|_| EngineError::UnknownChat)?;
         state.dirty = true;
         save(&mut state, now, false, self.inner.compaction_bytes)?;
+        if let Some(runs) = state.live.get_mut(chat_id) {
+            for run in runs
+                .iter_mut()
+                .filter(|run| !run.permission_modes.is_empty())
+            {
+                let mode = supported_permission(permission, run.permission_modes);
+                if run.permission != mode
+                    && run.control.send(ControlMsg::SetPermission(mode)).is_ok()
+                {
+                    run.permission = mode;
+                }
+            }
+        }
         self.push_registry_chat(&state, chat_id);
         Ok(())
     }
@@ -3296,7 +3316,7 @@ impl Engine {
                 )
             })
         });
-        let (meta, harness_id) = {
+        let (meta, harness_id, permission_modes) = {
             let doc = state
                 .store
                 .session(chat_id)
@@ -3305,17 +3325,17 @@ impl Engine {
             let harness_id = parse_harness(&meta.harness).ok_or_else(|| {
                 EngineError::Harness(format!("{} is not installed", meta.harness))
             })?;
-            if !self
+            let Some(harness) = self
                 .inner
                 .harnesses
                 .iter()
-                .any(|harness| harness.id() == harness_id)
-            {
+                .find(|harness| harness.id() == harness_id)
+            else {
                 return Err(EngineError::Harness(format!(
                     "{} is not installed",
                     meta.harness
                 )));
-            }
+            };
             if !command.message_id.is_empty()
                 && !doc
                     .view()
@@ -3328,7 +3348,7 @@ impl Engine {
                 doc.append_text(&command.message_id, "body", &command.text)?;
                 doc.set_attachments(&command.message_id, &command.attachments)?;
             }
-            (meta, harness_id)
+            (meta, harness_id, harness.permission_modes())
         };
         // Publish the send at the turn boundary. The UI hides control messages
         // but uses plan approval controls to restore the corresponding card.
@@ -3354,31 +3374,26 @@ impl Engine {
             }
             return Err(EngineError::Harness(error));
         }
-        // The chat row's mode, if this harness honours it; else Ask.
-        let permission = state
+        let chat = state
             .store
             .registry()
             .view()
             .chats
             .into_iter()
-            .find(|chat| chat.id == chat_id)
-            .map(|chat| PermissionMode::parse(&chat.permission))
-            .filter(|mode| {
-                self.inner
-                    .harnesses
-                    .iter()
-                    .find(|h| h.id() == harness_id)
-                    .is_some_and(|h| h.permission_modes().contains(mode))
-            })
-            .unwrap_or_default();
-        let plan_mode = state
-            .store
-            .registry()
-            .view()
-            .chats
-            .into_iter()
-            .find(|chat| chat.id == chat_id)
-            .is_some_and(|chat| chat.plan_mode);
+            .find(|chat| chat.id == chat_id);
+        // Tagged bots follow the chat. Bot DMs use their own FullAccess, plan-off policy.
+        let (permission, permission_modes, plan_mode) = if dm_bot.is_some() {
+            (PermissionMode::FullAccess, &[][..], false)
+        } else {
+            let mode = chat.as_ref().map_or(PermissionMode::Ask, |chat| {
+                PermissionMode::parse(&chat.permission)
+            });
+            (
+                supported_permission(mode, permission_modes),
+                permission_modes,
+                chat.is_some_and(|chat| chat.plan_mode),
+            )
+        };
         self.mark(state, chat_id, command.command_id, Outcome::Processed, now);
         let _ = save(state, now, false, self.inner.compaction_bytes);
         let run_id = Uuid::new_v4().to_string();
@@ -3391,6 +3406,8 @@ impl Engine {
                 run_id: run_id.clone(),
                 command_id: command.command_id,
                 control,
+                permission,
+                permission_modes,
                 journal,
                 task: None,
                 last_event_ms: now,
@@ -3586,14 +3603,6 @@ impl Engine {
             anti_jobs: b.anti_jobs.clone(),
             memory_dir: data_dir.join("bots").join(&b.id).join("memory"),
         });
-        // A bot DM keeps its own FullAccess, plan-off execution. A tagged bot
-        // in a regular chat runs with that chat's folder and permission.
-        let permission = if dm_bot.is_some() {
-            keel_proto::PermissionMode::FullAccess
-        } else {
-            permission
-        };
-        let plan_mode = if dm_bot.is_some() { false } else { plan_mode };
         // Shared-chat turns: hand each participant the other participants'
         // messages since its last turn, out of band. The cursor moves only
         // once the harness has actually started (see `launch`), so a run that
@@ -9391,6 +9400,14 @@ fn harness_name(id: HarnessId) -> &'static str {
     match id {
         HarnessId::Mock => "mock",
         HarnessId::Keel => "keel",
+    }
+}
+
+fn supported_permission(mode: PermissionMode, supported: &[PermissionMode]) -> PermissionMode {
+    if supported.contains(&mode) {
+        mode
+    } else {
+        PermissionMode::Ask
     }
 }
 

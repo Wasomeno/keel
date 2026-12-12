@@ -165,14 +165,13 @@ impl Render for KeelWindow {
             .as_ref()
             .and_then(|c| self.question_panels.get(c))
             .map(|p| p.needs_text());
-        let stopped = self
+        let resolved = self
             .current_chat
             .as_ref()
-            .is_some_and(|c| self.question_stopped.contains(c));
+            .is_some_and(|c| self.question_resolved.contains(c));
         let show_question = self.current_chat.is_some()
             && (panel_needs_text.is_some()
-                || (!stopped && self.active_status() == Some(ChatStatus::AwaitingInput))
-                || self.question_exit_showing());
+                || (!resolved && self.active_status() == Some(ChatStatus::AwaitingInput)));
         if self.focus_question && show_question {
             self.focus_question = false;
             if panel_needs_text == Some(true) {
@@ -278,10 +277,8 @@ impl Render for KeelWindow {
             .then(|| self.render_timer_corners(t, HEADER_HEIGHT, cx))
             .flatten();
 
-        let card_moving = self.question_exit_showing()
-            || self
-                .current_panel()
-                .is_some_and(|p| p.shown_at.elapsed() < std::time::Duration::from_millis(600));
+        let question_dock = self.prepare_question_dock(show_question, exiting, window);
+        let card_moving = question_dock.moving;
         let sliding = self.sidebar_anim.is_some_and(|(at, _)| {
             at.elapsed() < crate::motion::SHEET_OPEN + std::time::Duration::from_millis(400)
         });
@@ -413,7 +410,7 @@ impl Render for KeelWindow {
                                         self.render_header(t, window, true, false, false, cx),
                                     )
                                 } else if bots_open {
-                                    d.child(self.render_bots_page(t, show_question, window, cx))
+                                    d.child(self.render_bots_page(t, question_dock, window, cx))
                                 } else if hero {
                                     let composer = self
                                         .render_composer(t, window, true, cx)
@@ -480,108 +477,38 @@ impl Render for KeelWindow {
                                     && !bots_open
                                     && !automations_open,
                                 |d| {
-                                    // The slot a card hands back was sized to the composer;
-                                    // seed its room now so the transcript doesn't wait a
-                                    // frame for the first measure (and jump).
-                                    if !show_question
-                                        && self.dock_h.get() < 1.
-                                        && self.composer_h_last > 1.
-                                        && self.composer_reveal.is_some()
-                                    {
-                                        self.dock_h.set(self.composer_h_last);
-                                    }
                                     self.sync_chat_timeline(t, cx);
-                                    if show_question {
-                                        if self.dock_h.get() > 1. {
-                                            self.composer_h_last = self.dock_h.get();
-                                        }
-                                        self.dock_h.set(0.);
-                                        return d
-                                            .child(
-                                                self.render_question_panel(t, window, cx)
-                                                    .into_any_element(),
-                                            )
-                                            .child(self.timeline_view.clone());
-                                    }
-                                    let composer = if let Some(bot) = self.active_bot().cloned() {
-                                        self.render_bot_composer(&bot, t, window, cx)
-                                            .into_any_element()
-                                    } else {
-                                        self.render_composer(t, window, false, cx)
-                                            .into_any_element()
-                                    };
-                                    let composer = if exiting {
-                                        self.render_composer_drop(
-                                            composer, window, hero_gen, reduced,
-                                        )
-                                    } else {
-                                        composer
-                                    };
-                                    // After an approval card leaves, the composer rises into
-                                    // its slot (opacity + 6 px, ease-out); never on reduced motion.
-                                    let reveal = self
-                                        .composer_reveal
-                                        .as_ref()
-                                        .filter(|(chat, _)| Some(chat) == self.current_chat.as_ref())
-                                        .map(|(_, at)| *at);
-                                    let composer = match reveal {
-                                        Some(at) => {
-                                            let ms = std::time::Instant::now()
-                                                .saturating_duration_since(at)
-                                                .as_secs_f32()
-                                                * 1000.;
-                                            match crate::approval::composer_enter(ms, reduced) {
-                                                Some(look) => {
-                                                    window.request_animation_frame();
-                                                    div()
-                                                        .relative()
-                                                        .top(zpx(look.dy))
-                                                        .opacity(look.opacity)
-                                                        .child(composer)
+                                    let composer = (!question_dock.show_card
+                                        || question_dock.moving)
+                                        .then(|| {
+                                            let composer =
+                                                if let Some(bot) = self.active_bot().cloned() {
+                                                    self.render_bot_composer(&bot, t, window, cx)
                                                         .into_any_element()
-                                                }
-                                                None => {
-                                                    self.composer_reveal = None;
-                                                    composer
-                                                }
-                                            }
-                                        }
-                                        None => composer,
-                                    };
-                                    // The composer floats over the transcript's foot; the
-                                    // transcript reserves its height as room under the newest row. Held still while
-                                    // the hero drop morphs it.
-                                    let dock_h = self.dock_h.clone();
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .bottom_0()
-                                            .left_0()
-                                            .right_0()
-                                            .children(self.render_queued_sends(t))
-                                            .child(composer)
-                                            .children(super::dev::GeoTrace::probe(
-                                                &self.geo_trace,
-                                                |g| &g.dock,
-                                            ))
-                                            .when(!exiting, |d| {
-                                                d.child(
-                                                    gpui::canvas(
-                                                        move |bounds, window, _| {
-                                                            let h = f32::from(bounds.size.height);
-                                                            if (dock_h.get() - h).abs() > 0.5 {
-                                                                dock_h.set(h);
-                                                                window.refresh();
-                                                            }
-                                                        },
-                                                        |_, _, _, _| {},
-                                                    )
-                                                    .absolute()
-                                                    .inset_0(),
+                                                } else {
+                                                    self.render_composer(t, window, false, cx)
+                                                        .into_any_element()
+                                                };
+                                            let composer = if exiting {
+                                                self.render_composer_drop(
+                                                    composer, window, hero_gen, reduced,
                                                 )
-                                            }),
-                                    )
-                                    .child(self.timeline_view.clone())
+                                            } else {
+                                                composer
+                                            };
+                                            div()
+                                                .children(self.render_queued_sends(t))
+                                                .child(composer)
+                                                .into_any_element()
+                                        });
+                                    d.child(self.render_chat_dock(
+                                        question_dock,
+                                        composer,
+                                        exiting,
+                                        t,
+                                        window,
+                                        cx,
+                                    ))
                                 },
                             )
                             .children(self.render_chat_menu(t, cx))

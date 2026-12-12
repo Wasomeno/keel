@@ -52,6 +52,8 @@ pub(super) struct Viewer {
     pub(super) tree_scroll: UniformListScrollHandle,
     images: HashMap<String, Load<ImageInfo>>,
     md: Option<MdDoc>,
+    pub(super) pdf: Option<super::pdf::Preview>,
+    pub(super) quick_look: Option<super::quick_look::Preview>,
     /// The image area's size, measured as it paints (fit needs it).
     area: Rc<std::cell::Cell<(f32, f32)>>,
 }
@@ -70,15 +72,29 @@ impl Viewer {
             tree_scroll: UniformListScrollHandle::new(),
             images: HashMap::new(),
             md: None,
+            pdf: None,
+            quick_look: None,
             area: Rc::new(std::cell::Cell::new((0., 0.))),
         }
     }
 
     /// Another chat: keep only the Preview / Source choice.
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear(&mut self, cx: &mut Context<KeelWindow>) {
+        self.clear_quick_look(cx);
+        if let Some(preview) = self.pdf.take() {
+            for image in preview.into_images() {
+                cx.defer(move |cx| cx.drop_image(image, None));
+            }
+        }
         let md_source = self.md_source;
         *self = Self::new();
         self.md_source = md_source;
+    }
+
+    pub(super) fn clear_quick_look(&mut self, cx: &mut Context<KeelWindow>) {
+        if let Some(preview) = self.quick_look.take() {
+            preview.release(cx);
+        }
     }
 
     /// The row lit by the last reveal, while it's lit.
@@ -100,6 +116,8 @@ impl Viewer {
             "glow": self.glow().map(|(p, _)| p),
             "images": self.images.len(),
             "md_rows": self.md.as_ref().map(|m| m.items.len()),
+            "quick_look": self.quick_look.as_ref().map(|preview| preview.state_json()),
+            "slides": self.quick_look.as_ref().and_then(|preview| preview.slide_state()),
         })
     }
 }
@@ -720,6 +738,22 @@ impl KeelWindow {
                 self.files_select(arg.to_string(), window, cx);
                 ok("ok")
             }
+            "files_refresh" => {
+                self.files_refresh(cx);
+                ok("ok")
+            }
+            "files_refresh_all" => {
+                self.files_refresh_all(cx);
+                ok("ok")
+            }
+            #[cfg(target_os = "macos")]
+            "files_slide" => match arg {
+                "previous" | "next" => {
+                    self.quick_look_step(if arg == "next" { 1 } else { -1 }, true, cx);
+                    ok("ok")
+                }
+                _ => ok("expected previous or next"),
+            },
             "files_md_source" => {
                 self.files.viewer.md_source = arg != "off";
                 ok("ok")
@@ -765,6 +799,7 @@ impl KeelWindow {
                 ok("ok")
             }
             "files_back" => {
+                self.files.viewer.clear_quick_look(cx);
                 self.files.selected = None;
                 ok("ok")
             }

@@ -8248,12 +8248,7 @@ fn link_chip(
             .into()
         })
         .on_click(move |_, _, cx| {
-            on_action(
-                RowAction::OpenUrl {
-                    url: url_click.clone(),
-                },
-                cx,
-            );
+            on_action(link_action(&url_click), cx);
         })
 }
 
@@ -8291,13 +8286,17 @@ fn compact_link_chip(
         .into()
     })
     .on_click(move |_, _, cx| {
-        on_action(
-            RowAction::OpenUrl {
-                url: url_click.clone(),
-            },
-            cx,
-        );
+        on_action(link_action(&url_click), cx);
     })
+}
+
+fn link_action(url: &str) -> RowAction {
+    match crate::files::document_link_path(url) {
+        Some(path) => RowAction::OpenFile {
+            path: path.to_string_lossy().into_owned(),
+        },
+        None => RowAction::OpenUrl { url: url.into() },
+    }
 }
 
 fn split_trailing_punct(word: &str) -> (&str, &str) {
@@ -8498,17 +8497,18 @@ fn looks_like_file_path(s: &str, is_code: bool) -> Option<String> {
 }
 
 struct FileTip {
-    path: String,
+    icon: Icon,
+    title: String,
+    hint: String,
     tokens: Tokens,
 }
 
 impl Render for FileTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens;
-        let kind = crate::files::FileKind::of(std::path::Path::new(&self.path));
-        let icon = kind.icon();
         div()
             .relative()
+            .max_w(zpx(320.))
             .flex()
             .flex_row()
             .items_center()
@@ -8524,7 +8524,7 @@ impl Render for FileTip {
                 div()
                     .flex_none()
                     .text_color(c(t.accent))
-                    .child(icon.el(zpx(13.))),
+                    .child(self.icon.el(zpx(13.))),
             )
             .child(
                 div()
@@ -8534,16 +8534,19 @@ impl Render for FileTip {
                     .flex_col()
                     .child(
                         div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
                             .t_small()
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(c(t.text))
-                            .child(self.path.clone()),
+                            .child(self.title.clone()),
                     )
                     .child(
                         div()
                             .t_caption()
                             .text_color(c(t.text_muted))
-                            .child("Click to view in right panel"),
+                            .child(self.hint.clone()),
                     ),
             )
     }
@@ -8560,10 +8563,24 @@ fn file_inline_chip(
     runs: &FlowRuns,
 ) -> gpui::Stateful<gpui::Div> {
     let file_kind = crate::files::FileKind::of(std::path::Path::new(path));
+    let is_image = matches!(file_kind, FileKind::Image | FileKind::Svg);
     let icon = file_kind.icon();
     let display_path = path.to_string();
     let click_path = path.to_string();
-    let tip_path = path.to_string();
+    let tip_title = if is_image {
+        std::path::Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path)
+    } else {
+        path
+    }
+    .to_string();
+    let tip_hint = if is_image {
+        "Click to enlarge"
+    } else {
+        "Click to open file"
+    };
 
     div()
         .id(ElementId::Name(format!("fchip-{id}").into()))
@@ -8607,11 +8624,16 @@ fn file_inline_chip(
                 .child(flow_text(display_path, true, runs)),
         )
         .tooltip(move |_, cx| {
-            let path = tip_path.clone();
-            cx.new(move |_| FileTip { path, tokens: t }).into()
+            cx.new(|_| FileTip {
+                icon,
+                title: tip_title.clone(),
+                hint: tip_hint.into(),
+                tokens: t,
+            })
+            .into()
         })
         .on_click(move |_, _, cx| {
-            let action = if matches!(file_kind, FileKind::Image | FileKind::Svg) {
+            let action = if is_image {
                 RowAction::OpenImage {
                     path: click_path.clone(),
                 }
@@ -9754,10 +9776,11 @@ fn shot(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
-    let tip_text = if show_overflow {
-        format!("View all {} images", paths.len())
+    let tip_title = name.clone();
+    let tip_hint = if show_overflow {
+        format!("Click to view all {} images", paths.len())
     } else {
-        path.to_string()
+        "Click to enlarge".into()
     };
     let hover_color = c(t.hover);
     div()
@@ -9776,8 +9799,13 @@ fn shot(
         .hover(|s| s.border_color(c(t.focus)))
         .active(|s| s.border_color(c(t.focus)).opacity(0.86))
         .tooltip(move |_, cx| {
-            let path = tip_text.clone();
-            cx.new(move |_| FileTip { path, tokens: t }).into()
+            cx.new(|_| FileTip {
+                icon: Icon::Image,
+                title: tip_title.clone(),
+                hint: tip_hint.clone(),
+                tokens: t,
+            })
+            .into()
         })
         .on_click(move |_, _, cx| {
             on_action(
@@ -9934,6 +9962,8 @@ fn file_chip(
             div().flex_none().text_color(c(t.text_faint)).child(
                 (if kind.previewable() {
                     Icon::Globe
+                } else if matches!(kind, FileKind::PowerPoint | FileKind::Document) {
+                    Icon::PanelRight
                 } else {
                     Icon::External
                 })

@@ -1,81 +1,72 @@
-//! The approval / question card. It takes the composer's slot while the
-//! agent waits, enters with a short staggered rise, and on an answer folds
-//! into a one-line receipt before the composer comes back. The transcript
-//! keeps the receipt (the engine writes it as a `keel:receipt` tool part).
-//!
-//! Motion is computed from timestamps each frame (no `with_animation`
-//! wrappers whose ids change under animated children); frames are requested
-//! only while something moves. Only the card itself re-lays out per frame.
+//! The approval card and composer share an anchored dock. The transcript
+//! keeps the answer receipt while the dock hands control back to the composer.
 
 use crate::hover_fade::HoverFadeExt;
-use std::time::Instant;
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui::{
     AnyElement, BoxShadow, ClickEvent, Context, ElementId, FontWeight, Hsla, IntoElement, Window,
     canvas, div, point, prelude::*, px,
 };
-use keel_proto::{QuestionKind, Receipt, UserInputQuestion};
+use keel_proto::{QuestionKind, UserInputQuestion};
 use keel_theme::Tokens;
 
 use super::KeelWindow;
-use crate::approval::{
-    self, ButtonStyle, CardButton, Exit, ExitFrame, Glyph, Look, Mark, ReceiptLine,
-};
+use crate::approval::{self, ButtonStyle, CardButton, Glyph, Mark, ReceiptLine};
 use crate::composer::QuestionPanelState;
 use crate::icons::Icon;
-use crate::style::{KeelStyled, MONO, c, zpx};
+use crate::style::{HEADER_HEIGHT, KeelStyled, MONO, c, column_gutter, zpx};
 
-/// A card on its way out of the composer slot.
-#[derive(Clone)]
+/// A resolved card stays visible long enough to show the selected answer.
 pub(super) struct QuestionExit {
     pub chat: String,
-    pub panel: QuestionPanelState,
-    /// The chosen button (permission) or row (question).
-    pub chosen: Option<usize>,
-    pub receipt: Receipt,
-    pub started: Instant,
-    pub exit: Exit,
-    /// The card's height when it started leaving (window px).
-    pub height: f32,
-    /// The height it closes to: the composer's slot, or a receipt line.
-    pub rest: f32,
+    panel: QuestionPanelState,
+    chosen: Option<usize>,
 }
 
-/// How a row is being drawn: live (entering, then interactive) or leaving.
+#[derive(Default)]
+pub(super) struct QuestionDock {
+    chat: Option<String>,
+    motion: approval::DockMotion,
+    composer_height: Rc<Cell<f32>>,
+    card_height: Rc<Cell<f32>>,
+}
+
 #[derive(Clone, Copy)]
-enum Mode {
-    Live {
-        ms: f32,
-    },
-    Exit {
-        frame: ExitFrame,
-        chosen: Option<usize>,
-    },
+pub(super) struct DockFrame {
+    pub show_card: bool,
+    pub moving: bool,
+    card: f32,
+    reduced: bool,
 }
 
-impl Mode {
-    fn live(self) -> bool {
-        matches!(self, Mode::Live { .. })
+impl DockFrame {
+    fn composer_interactive(self) -> bool {
+        !self.show_card && self.card <= 0.5
     }
 
-    /// The look of a piece entering after `delay` ms (live) or leaving.
-    fn part(self, delay: f32, reduced: bool) -> Look {
-        match self {
-            Mode::Live { ms } => approval::part_enter(ms, delay, reduced),
-            Mode::Exit { frame, .. } => Look {
-                opacity: frame.others,
-                dy: frame.dy,
-            },
-        }
+    fn offset(self, opacity: f32) -> gpui::Pixels {
+        zpx(if self.reduced {
+            0.
+        } else {
+            4. * (1. - opacity)
+        })
     }
 }
 
-fn place(el: impl IntoElement, look: Look) -> gpui::Div {
-    div()
-        .relative()
-        .top(zpx(look.dy))
-        .opacity(look.opacity)
-        .child(el)
+fn measure_height(height: Rc<Cell<f32>>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let measured = f32::from(bounds.size.height);
+            if (height.get() - measured).abs() > 0.5 {
+                height.set(measured);
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// "White x%" in the dark theme; the text color at x% in either.
@@ -243,112 +234,150 @@ fn args_block_with(
 }
 
 impl KeelWindow {
-    /// Start the card's exit: it holds the chosen button's check, folds into
-    /// a receipt, then gives the slot back to the composer.
     pub(super) fn begin_question_exit(
         &mut self,
         chat: String,
         panel: QuestionPanelState,
         chosen: Option<usize>,
-        receipt: Receipt,
-        canceled: bool,
-        cx: &mut Context<Self>,
     ) {
-        // An allowed call folds into its tool group in the transcript, so no
-        // receipt line is left behind; a denial or a stop stays visible.
-        let fold = !canceled
-            && receipt.tool.is_some()
-            && matches!(
-                receipt.decision,
-                keel_proto::Decision::Allowed | keel_proto::Decision::AlwaysAllowed
-            );
-        let exit = Exit {
-            canceled,
-            reduced: self.reduced(),
-            fold,
-        };
-        let started = Instant::now();
-        let receipt_h = f32::from(zpx(approval::RECEIPT_H));
-        let height = self.card_height.get().max(receipt_h);
-        // The slot's rest height is the composer's, less the panel's own
-        // padding (`pt_1` + `pb_4`), so the hand-off moves nothing.
-        let rest = if self.composer_h_last > 1. {
-            (self.composer_h_last - 20.).max(receipt_h)
-        } else {
-            receipt_h
-        };
-        if !exit.reduced {
-            self.composer_reveal = Some((chat.clone(), started + exit.duration()));
-        }
+        // The engine can still report AwaitingInput after a local answer.
+        self.question_resolved.insert(chat.clone());
         self.question_exit = Some(QuestionExit {
             chat,
             panel,
             chosen,
-            receipt,
-            started,
-            exit,
-            height,
-            rest,
         });
-        let wait = exit.duration() + std::time::Duration::from_millis(16);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |this, cx| {
-                if !this.demo_hold_exit
-                    && this
-                        .question_exit
-                        .as_ref()
-                        .is_some_and(|e| e.started == started)
-                {
-                    this.question_exit = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
-    /// The current chat's card is still leaving.
     pub(super) fn question_exit_showing(&self) -> bool {
-        self.question_exit.as_ref().is_some_and(|e| {
-            Some(&e.chat) == self.current_chat.as_ref()
-                && (self.demo_hold_exit || e.started.elapsed() < e.exit.duration())
-        })
+        let dock = &self.question_dock;
+        dock.chat == self.current_chat
+            && !dock.motion.show_card
+            && dock.motion.sample(Instant::now()).0 > 0.5
     }
 
-    pub(super) fn render_question_panel(
+    pub(super) fn prepare_question_dock(
         &mut self,
+        show_card: bool,
+        hero_drop: bool,
+        window: &Window,
+    ) -> DockFrame {
+        let now = self.frame_now.get().unwrap_or_else(Instant::now);
+        let reduced = self.reduced();
+        let dock = &mut self.question_dock;
+        if dock.chat != self.current_chat {
+            dock.chat.clone_from(&self.current_chat);
+            dock.motion.settle(show_card);
+        } else {
+            dock.motion.retarget(show_card, now, reduced);
+        }
+
+        let (card, moving) = dock.motion.sample(now);
+        if moving {
+            window.request_animation_frame();
+        } else if !show_card {
+            self.question_exit = None;
+        }
+
+        if !hero_drop || show_card || moving {
+            // Keep the transcript viewport fixed. Its tail reserves the same
+            // blend of the two measured dock heights throughout the handoff.
+            let composer = dock.composer_height.get();
+            let question = dock.card_height.get();
+            let composer = if composer > 0. { composer } else { question };
+            let question = if question > 0. { question } else { composer };
+            let space = if reduced {
+                if show_card { question } else { composer }
+            } else {
+                composer + (question - composer) * card
+            };
+            self.dock_h.set(space);
+        }
+
+        DockFrame {
+            show_card,
+            moving,
+            card,
+            reduced,
+        }
+    }
+
+    pub(super) fn render_chat_dock(
+        &mut self,
+        frame: DockFrame,
+        composer: Option<AnyElement>,
+        hero_drop: bool,
         t: Tokens,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let panel = self
-            .current_chat
-            .as_ref()
-            .and_then(|c| self.question_panels.get(c))
-            .cloned();
-        let card = match panel {
-            Some(panel) => self.render_live_card(panel, t, window, cx),
-            None if self.question_exit_showing() => self.render_exit_card(t, window, cx),
-            None => self.render_orphan_card(t, cx),
-        };
+        let composer_layer = composer.map(|composer| {
+            let opacity = 1. - frame.card;
+            dock_layer()
+                .children(super::dev::GeoTrace::probe(&self.geo_trace, |g| &g.dock))
+                .when(!hero_drop, |d| {
+                    d.child(measure_height(self.question_dock.composer_height.clone()))
+                })
+                .child(
+                    div()
+                        .relative()
+                        .top(frame.offset(opacity))
+                        .opacity(opacity)
+                        .child(composer),
+                )
+                .when(!frame.composer_interactive(), |d| {
+                    d.child(div().absolute().inset_0().block_mouse_except_scroll())
+                })
+        });
+        let card_layer = (frame.show_card || frame.moving).then(|| {
+            let panel = self.current_panel().cloned();
+            let exit = self
+                .question_exit
+                .as_ref()
+                .filter(|e| Some(&e.chat) == self.current_chat.as_ref());
+            let live = frame.show_card;
+            let card = match (live, panel, exit) {
+                (true, Some(panel), _) => self.render_card(&panel, true, None, t, cx),
+                (false, _, Some(exit)) => {
+                    let panel = exit.panel.clone();
+                    let chosen = exit.chosen;
+                    self.render_card(&panel, false, chosen, t, cx)
+                }
+                _ => self.render_orphan_card(live, t, cx),
+            };
+            dock_layer()
+                .child(measure_height(self.question_dock.card_height.clone()))
+                .child(
+                    div()
+                        .id("question-dock-panel")
+                        .relative()
+                        .top(frame.offset(frame.card))
+                        .opacity(frame.card)
+                        .max_h((window.viewport_size().height - HEADER_HEIGHT * 2.).max(zpx(80.)))
+                        .overflow_y_scroll()
+                        .px_4()
+                        .pt_1()
+                        .pb(zpx(16.))
+                        .flex()
+                        .justify_center()
+                        .child(card),
+                )
+        });
         div()
-            .flex_none()
-            .px_4()
-            .pb_4()
-            .pt_1()
-            .flex()
-            .justify_center()
-            .child(card)
+            .absolute()
+            .inset_0()
+            .children(composer_layer)
+            .children(card_layer)
+            .child(self.timeline_view.clone())
     }
 
     fn card_shell(&self, t: Tokens, id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .relative()
+            .flex_none()
             .w_full()
-            .max_w(self.column_max())
+            .max_w(self.column_max() - column_gutter())
             .rounded(zpx(18.))
             .bg(c(t.floating))
             .border_1()
@@ -365,8 +394,9 @@ impl KeelWindow {
     }
 
     /// Waiting with no question this window saw (it was asked earlier).
-    fn render_orphan_card(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_orphan_card(&mut self, live: bool, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
         self.card_shell(t, "question-orphan")
+            .when(live, |d| d.block_mouse_except_scroll())
             .child(
                 Self::card_padding(div())
                     .child(self.card_header(
@@ -384,7 +414,7 @@ impl KeelWindow {
                             .text_color(ink(t, 0.65))
                             .child("This chat is waiting for input, but the question was asked before this window saw it. Stop the run to continue."),
                     )
-                    .child(div().flex().flex_row().child(div().flex_1()).child(self.stop_button(t, 0, true, cx))),
+                    .child(div().flex().flex_row().child(div().flex_1()).child(self.stop_button(t, 0, live, cx))),
             )
             .into_any_element()
     }
@@ -519,161 +549,60 @@ impl KeelWindow {
             })
     }
 
-    fn render_live_card(
-        &mut self,
-        panel: QuestionPanelState,
+    fn render_card(
+        &self,
+        panel: &QuestionPanelState,
+        live: bool,
+        chosen: Option<usize>,
         t: Tokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reduced = self.reduced();
-        let ms = panel.shown_at.elapsed().as_secs_f32() * 1000.;
-        let settle = if reduced {
-            approval::REDUCED_MS + 20.
-        } else {
-            approval::ENTER_MS + 120.
+        let rows = match panel.current_question() {
+            Some(q) if q.is_permission() => self.permission_rows(panel, q, live, chosen, t, cx),
+            Some(q) => self.question_rows(panel, q, live, chosen, t, cx),
+            None => Vec::new(),
         };
-        if ms < settle {
-            window.request_animation_frame();
-        }
-        let enter = approval::card_enter(ms, reduced);
-        let height = self.card_height.clone();
-        let measure = canvas(
-            move |bounds, _, _| height.set(f32::from(bounds.size.height)),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-        let mode = Mode::Live { ms };
-        let rows = self.card_rows(&panel, t, mode, cx);
         self.card_shell(
             t,
             ElementId::Name(format!("approval-card-{}", panel.epoch).into()),
         )
-        .top(zpx(enter.dy))
-        .opacity(enter.opacity)
-        .child(measure)
+        .when(live, |d| d.block_mouse_except_scroll())
         .child(Self::card_padding(div()).children(rows))
         .into_any_element()
     }
 
-    fn render_exit_card(
-        &mut self,
-        t: Tokens,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(exit) = self.question_exit.clone() else {
-            return div().into_any_element();
-        };
-        let ms = exit.started.elapsed().as_secs_f32() * 1000.;
-        if ms < exit.exit.duration().as_secs_f32() * 1000. + 32. {
-            window.request_animation_frame();
-        }
-        let f = approval::exit_frame(ms, exit.exit);
-        let small = exit.rest;
-        let h = exit.height + (small - exit.height) * f.collapse;
-        let radius = 18. + (6. - 18.) * f.collapse;
-        let rows = self.card_rows(
-            &exit.panel,
-            t,
-            Mode::Exit {
-                frame: f,
-                chosen: exit.chosen,
-            },
-            cx,
-        );
-        let line = approval::receipt_line(&exit.receipt);
-        div()
-            .id(ElementId::Name(
-                format!("approval-exit-{}", exit.panel.epoch).into(),
-            ))
-            .relative()
-            .w_full()
-            .max_w(self.column_max())
-            .h(px(h))
-            .overflow_hidden()
-            .rounded(zpx(radius))
-            .bg(c(t.floating).opacity(f.chrome))
-            .border_1()
-            .border_color(c(t.border).opacity(f.chrome))
-            .child(Self::card_padding(div()).children(rows))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(zpx(f.receipt_dy))
-                    .h(zpx(approval::RECEIPT_H - 2.))
-                    .px(zpx(10.))
-                    .flex()
-                    .items_center()
-                    .opacity(f.receipt)
-                    .child(receipt_content(&line, t, 1.)),
-            )
-            .into_any_element()
-    }
-
-    /// The card's rows, live or leaving.
-    fn card_rows(
-        &mut self,
-        panel: &QuestionPanelState,
-        t: Tokens,
-        mode: Mode,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let Some(question) = panel.current_question().cloned() else {
-            return Vec::new();
-        };
-        if question.is_permission() {
-            self.permission_rows(panel, &question, t, mode, cx)
-        } else {
-            self.question_rows(panel, &question, t, mode, cx)
-        }
-    }
-
     fn permission_rows(
-        &mut self,
+        &self,
         panel: &QuestionPanelState,
         q: &UserInputQuestion,
+        live: bool,
+        chosen: Option<usize>,
         t: Tokens,
-        mode: Mode,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let reduced = self.reduced();
         let epoch = panel.epoch;
-        let live = mode.live();
         let tool = approval::tool_of(q);
         let title = approval::humanize_title(&tool.name);
-        let head = mode.part(0., reduced);
-        let mut rows: Vec<AnyElement> = vec![
-            place(
-                self.card_header(
-                    t,
-                    Some(glyph_icon(approval::glyph(&tool))),
-                    title.clone(),
-                    2,
-                    false,
-                    tool.source.clone(),
-                ),
-                head,
+        let mut rows = vec![
+            self.card_header(
+                t,
+                Some(glyph_icon(approval::glyph(&tool))),
+                title.clone(),
+                2,
+                false,
+                tool.source.clone(),
             )
             .into_any_element(),
         ];
         if let Some(description) = tool.description.clone().filter(|d| !d.trim().is_empty()) {
             rows.push(
-                place(
-                    div()
-                        .text_size(zpx(13.))
-                        .line_height(zpx(18.))
-                        .text_color(ink(t, 0.65))
-                        .line_clamp(3)
-                        .child(description),
-                    head,
-                )
-                .into_any_element(),
+                div()
+                    .text_size(zpx(13.))
+                    .line_height(zpx(18.))
+                    .text_color(ink(t, 0.65))
+                    .line_clamp(3)
+                    .child(description)
+                    .into_any_element(),
             );
         }
         if !tool.args.is_empty() {
@@ -686,56 +615,41 @@ impl KeelWindow {
                 .flex_col()
                 .gap(zpx(5.))
                 .child(args_block_with(&tool.args, t, clamp, omit_sole_key))
-                .when(long && live, |d| {
+                .when(long, |d| {
                     d.child(
                         div()
                             .id(ElementId::Name(format!("approval-showall-{epoch}").into()))
                             .text_size(zpx(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(t, 0.55))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(ink(t, 0.85)))
                             .child(if panel.show_all {
                                 "Show less"
                             } else {
                                 "Show all"
                             })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.with_panel(|p| p.show_all = !p.show_all);
-                                cx.notify();
-                            })),
+                            .when(live, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.text_color(ink(t, 0.85)))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.with_panel(|p| p.show_all = !p.show_all);
+                                        cx.notify();
+                                    }))
+                            }),
                     )
                 });
-            rows.push(place(block, mode.part(20., reduced)).into_any_element());
+            rows.push(block.into_any_element());
         }
         let buttons = approval::permission_buttons(q);
         let mut actions = div().flex().flex_row().items_center().gap(zpx(8.));
         for (ix, button) in buttons.iter().enumerate() {
-            let look = match mode {
-                Mode::Live { ms } => {
-                    approval::part_enter(ms, 35. + 12. * ix.min(3) as f32, reduced)
-                }
-                Mode::Exit { frame, chosen } if chosen == Some(ix) => Look {
-                    opacity: frame.chosen,
-                    dy: frame.dy,
-                },
-                Mode::Exit { frame, .. } => Look {
-                    opacity: frame.others,
-                    dy: frame.dy,
-                },
-            };
-            let chosen =
-                matches!(mode, Mode::Exit { frame, chosen } if chosen == Some(ix) && frame.check);
+            let picked = chosen == Some(ix);
             let focused = live && panel.keyboard && panel.focus == ix;
-            actions = actions.child(place(
-                self.action_button(button, ix, epoch, t, live, chosen, focused, cx),
-                look,
-            ));
+            actions =
+                actions.child(self.action_button(button, ix, epoch, t, live, picked, focused, cx));
         }
-        let stop_look = mode.part(35. + 12. * buttons.len().min(3) as f32, reduced);
         actions = actions
             .child(div().flex_1())
-            .child(place(self.stop_button(t, epoch, live, cx), stop_look));
+            .child(self.stop_button(t, epoch, live, cx));
         rows.push(div().pt(zpx(2.)).child(actions).into_any_element());
         rows
     }
@@ -820,16 +734,15 @@ impl KeelWindow {
     }
 
     fn question_rows(
-        &mut self,
+        &self,
         panel: &QuestionPanelState,
         q: &UserInputQuestion,
+        live: bool,
+        chosen: Option<usize>,
         t: Tokens,
-        mode: Mode,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let reduced = self.reduced();
         let epoch = panel.epoch;
-        let live = mode.live();
         let (title, context) = match q.prompt.trim().split_once('\n') {
             Some((first, rest)) => (
                 first.trim().to_string(),
@@ -839,40 +752,25 @@ impl KeelWindow {
         };
         let total = panel.questions.len();
         let page = (total > 1).then(|| format!("{} of {total}", panel.current_page + 1));
-        let head = mode.part(0., reduced);
-        let mut rows: Vec<AnyElement> =
-            vec![place(self.card_header(t, None, title, 4, true, page), head).into_any_element()];
+        let mut rows = vec![
+            self.card_header(t, None, title, 4, true, page)
+                .into_any_element(),
+        ];
         if let Some(context) = context {
             rows.push(
-                place(
-                    div()
-                        .text_size(zpx(13.))
-                        .line_height(zpx(18.))
-                        .text_color(ink(t, 0.6))
-                        .line_clamp(6)
-                        .child(context),
-                    head,
-                )
-                .into_any_element(),
+                div()
+                    .text_size(zpx(13.))
+                    .line_height(zpx(18.))
+                    .text_color(ink(t, 0.6))
+                    .line_clamp(6)
+                    .child(context)
+                    .into_any_element(),
             );
         }
         let text_only =
             matches!(q.kind, QuestionKind::Input | QuestionKind::Editor) && q.options.is_empty();
         let mut list = div().flex().flex_col().gap(zpx(6.));
         for (ix, option) in q.options.iter().enumerate() {
-            let look = match mode {
-                Mode::Live { ms } => {
-                    approval::part_enter(ms, 20. + 20. * ix.min(6) as f32, reduced)
-                }
-                Mode::Exit { frame, chosen } if chosen == Some(ix) => Look {
-                    opacity: frame.chosen,
-                    dy: frame.dy,
-                },
-                Mode::Exit { frame, .. } => Look {
-                    opacity: frame.others,
-                    dy: frame.dy,
-                },
-            };
             let recommended = option.label.to_lowercase().contains("(recommended)");
             let label = option
                 .label
@@ -880,8 +778,7 @@ impl KeelWindow {
                 .replace(" (recommended)", "");
             let checked = panel.checked.contains(&ix);
             let focused = live && panel.keyboard && panel.focus == ix;
-            let picked =
-                matches!(mode, Mode::Exit { frame, chosen } if chosen == Some(ix) && frame.check);
+            let picked = chosen == Some(ix);
             let key = (ix < 9).then(|| (ix + 1).to_string());
             let multi = q.multi;
             let row = div()
@@ -971,7 +868,7 @@ impl KeelWindow {
                             }
                         }))
                 });
-            list = list.child(place(row, look));
+            list = list.child(row);
         }
         let other_ix = q.options.len();
         let field = |this: &Self| {
@@ -984,12 +881,11 @@ impl KeelWindow {
                 .border_1()
                 .border_color(c(t.accent).opacity(0.5))
                 .t_reading()
-                .child(this.question_input.clone())
+                .when(live, |d| d.child(this.question_input.clone()))
         };
         if q.other {
-            let look = mode.part(20. + 20. * other_ix.min(6) as f32, reduced);
             let focused = live && panel.keyboard && panel.focus == other_ix;
-            let el: AnyElement = if panel.other_open && live {
+            let el: AnyElement = if panel.other_open {
                 field(self).into_any_element()
             } else {
                 div()
@@ -1020,10 +916,10 @@ impl KeelWindow {
                     })
                     .into_any_element()
             };
-            list = list.child(place(el, look));
+            list = list.child(el);
         }
-        if text_only && live {
-            list = list.child(place(field(self), mode.part(40., reduced)));
+        if text_only {
+            list = list.child(field(self));
         }
         rows.push(list.into_any_element());
 
@@ -1044,8 +940,6 @@ impl KeelWindow {
         } else {
             "↑↓ move · ⏎ choose · Esc skip"
         };
-        let rows_n = approval::question_rows(q).min(6) as f32;
-        let foot_look = mode.part(40. + 20. * rows_n, reduced);
         let can_submit = !panel.checked.is_empty();
         let submit = (q.multi || text_only || panel.other_open).then(|| {
             let enabled = if q.multi && !panel.other_open {
@@ -1110,7 +1004,11 @@ impl KeelWindow {
             )
             .children(submit)
             .child(self.stop_button(t, epoch, live, cx));
-        rows.push(place(footer, foot_look).into_any_element());
+        rows.push(footer.into_any_element());
         rows
     }
+}
+
+fn dock_layer() -> gpui::Div {
+    div().absolute().bottom_0().left_0().right_0()
 }

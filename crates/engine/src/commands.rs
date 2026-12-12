@@ -21,7 +21,7 @@ pub struct CommandEntry {
     pub description: String,
     /// `"command"` or `"skill"`.
     pub kind: &'static str,
-    /// `"project"` or `"user"`.
+    /// `"project"`, `"user"`, or `"builtin"`.
     pub scope: &'static str,
 }
 
@@ -67,10 +67,10 @@ pub(crate) fn list_commands_at(cwd: Option<&Path>, agent: &Path, home: &Path) ->
             if out.len() >= MAX_ENTRIES {
                 break;
             }
-            let scope: &'static str = if skill.scope == "project" {
-                "project"
-            } else {
-                "user"
+            let scope: &'static str = match skill.scope.as_str() {
+                "project" => "project",
+                "builtin" => "builtin",
+                _ => "user",
             };
             if seen.insert(skill.name.clone()) {
                 out.push(CommandEntry {
@@ -274,6 +274,32 @@ mod tests {
             !got.iter().any(|c| c.name.contains("indonesian-natural")
                 || c.insert.contains("indonesian-natural"))
         );
+    }
+
+    #[test]
+    fn builtin_document_skills_appear_as_slash_skills() {
+        let tmp = std::env::temp_dir().join(format!("keel-commands-{}", uuid::Uuid::new_v4()));
+        let data = tmp.join("data");
+        let agent = data.join("harnesses").join("keel").join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        keel_harness::ensure_builtin_skills(&data);
+        let home = tmp.join("home");
+
+        let got = list_commands_at(None, &agent, &home);
+        let row = got
+            .iter()
+            .find(|c| c.name == "keel-docx")
+            .expect("keel-docx is a slash command");
+        assert_eq!(
+            (row.insert.as_str(), row.kind, row.scope),
+            ("/keel-docx", "skill", "builtin")
+        );
+        assert!(!row.description.is_empty());
+        assert_eq!(
+            translate_skill_at("/keel-docx draft a memo", None, &agent, &home),
+            "/skill:keel-docx draft a memo"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

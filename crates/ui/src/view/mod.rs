@@ -257,18 +257,10 @@ pub struct KeelWindow {
     question_panels: HashMap<String, QuestionPanelState>,
     question_input: Entity<TextareaState>,
     focus_question: bool,
-    /// A card folding into its receipt after an answer, stop or cancel.
     question_exit: Option<question::QuestionExit>,
-    /// The live card's height, measured each frame, for the exit fold.
-    card_height: std::rc::Rc<std::cell::Cell<f32>>,
-    /// The floating composer's last measured height, so a leaving card can
-    /// close onto the slot it is about to give back.
-    composer_h_last: f32,
-    /// The composer arriving after a card left: `(chat, when it starts)`.
-    composer_reveal: Option<(String, std::time::Instant)>,
-    /// Chats whose waiting card was stopped; the slot stays the composer's
-    /// until the turn ends, even while the status still says waiting.
-    question_stopped: std::collections::HashSet<String>,
+    question_dock: question::QuestionDock,
+    /// Locally resolved questions whose chat status may still say waiting.
+    question_resolved: std::collections::HashSet<String>,
     /// MR cards' Merge buttons that are armed, merging or failed, by row id.
     mr_merges: HashMap<String, crate::transcript::MergeUi>,
     /// MR cards currently refreshing or failed, by row id.
@@ -291,9 +283,6 @@ pub struct KeelWindow {
     /// `(id, name, status, entering, started_at, from_progress)`.
     subagent_pill_slots: Vec<(String, String, String, bool, std::time::Instant, f32)>,
     subagent_caps: keel_proto::SubagentCaps,
-    /// Dev demo (`KEEL_TEST_CARD` / `KEEL_DEMO_PERMISSION`): the folded
-    /// receipt stays in the slot instead of giving way to the composer.
-    demo_hold_exit: bool,
     rename_input: Entity<InputState>,
     chat_title_input: Entity<InputState>,
     renaming_chat: Option<String>,
@@ -1439,19 +1428,20 @@ impl KeelWindow {
                     tracing::info!(target: "keel_ui::approval", %chat, %kind, synced = this.current_chat.is_some(), "test card shown");
                     cx.notify();
                 });
-                // Then fold it away (UI only: nothing is sent), to run the exit;
-                // the receipt then stays put for a look.
+                // Exercise the return to the composer without sending an answer.
                 cx.background_executor().timer(std::time::Duration::from_secs(8)).await;
                 let _ = this.update(cx, |this, cx| {
                     let Some(chat) = this.current_chat.clone().or_else(|| this.state.active_tab.clone()) else { return };
                     let Some(panel) = this.question_panels.remove(&chat) else { return };
                     let Some(q) = panel.current_question().cloned() else { return };
                     let pick = q.options.iter().position(|o| o.role == keel_proto::OptionRole::AllowOnce).unwrap_or(0);
-                    let answer = keel_proto::UserInputAnswer { question_id: q.id.clone(), kind: q.kind, value: q.options.get(pick).map(|o| o.id.clone()).unwrap_or_default() };
-                    let receipt = keel_proto::Receipt::for_answer(&q, &answer);
-                    tracing::info!(target: "keel_ui::approval", receipt = %crate::approval::receipt_line(&receipt).text(), height = this.card_height.get(), "test card answered");
-                    this.demo_hold_exit = true;
-                    this.begin_question_exit(chat, panel, Some(0), receipt, false, cx);
+                    tracing::info!(target: "keel_ui::approval", "test card answered");
+                    let chosen = crate::approval::permission_buttons(&q)
+                        .iter()
+                        .position(|button| button.option == pick)
+                        .or(Some(pick));
+                    this.begin_question_exit(chat, panel, chosen);
+                    cx.notify();
                 });
             })
             .detach();
@@ -1600,10 +1590,8 @@ impl KeelWindow {
             question_input,
             focus_question: false,
             question_exit: None,
-            composer_h_last: 0.,
-            composer_reveal: None,
-            card_height: Default::default(),
-            question_stopped: Default::default(),
+            question_dock: Default::default(),
+            question_resolved: Default::default(),
             mr_merges: HashMap::new(),
             mr_fetches: HashMap::new(),
             mr_auto_hydrated: HashSet::new(),
@@ -1614,7 +1602,6 @@ impl KeelWindow {
             subagent_pill_anim: None,
             subagent_pill_slots: Vec::new(),
             subagent_caps: keel_proto::SubagentCaps::default(),
-            demo_hold_exit: false,
             rename_input,
             chat_title_input,
             renaming_chat: None,
@@ -2677,7 +2664,7 @@ impl KeelWindow {
         if self.effective_permission() != before {
             self.permission_prev = before;
             self.permission_roll += 1;
-        }
+            }
         if let Some(id) = self.current_chat.clone()
             && let Some(chat) = self.state.chats.get_mut(&id)
         {
@@ -2874,6 +2861,11 @@ impl KeelWindow {
                         .get(id)
                         .filter(|chat| !chat.tombstoned)
                         .map(|chat| chat.status);
+                    if before == Some(ChatStatus::AwaitingInput)
+                        && after != Some(ChatStatus::AwaitingInput)
+                    {
+                        self.question_resolved.remove(id);
+                    }
                     match (before, after) {
                         (Some(before), Some(after)) => {
                             if let Some(event) =
@@ -3269,18 +3261,16 @@ impl KeelWindow {
                 } => {
                     self.awaiting_first_output = false;
                     if let Some(chat) = self.current_chat.clone() {
-                        self.question_stopped.remove(&chat);
+                        self.question_resolved.remove(&chat);
                         if self.question_exit.as_ref().is_some_and(|e| e.chat == chat) {
-                            // A new card cuts the old one's exit short; the
-                            // composer has nothing to reveal.
                             self.question_exit = None;
-                            self.composer_reveal = None;
                         }
                         if !self
                             .question_panels
                             .get(&chat)
                             .is_some_and(|panel| panel.question_id == id)
                         {
+                            self.set_picker(None, cx);
                             self.question_panels
                                 .insert(chat, QuestionPanelState::new(id, questions));
                         }
@@ -3370,23 +3360,9 @@ impl KeelWindow {
                         self.row_motion_once = false;
                     }
                     if let Some(chat) = self.current_chat.clone() {
-                        // A card still waiting when the turn ends was canceled.
                         if let Some(panel) = self.question_panels.remove(&chat) {
-                            let receipt = panel.current_question().map(|q| {
-                                keel_proto::Receipt::ended(q, keel_proto::Decision::Canceled)
-                            });
-                            if let Some(receipt) = receipt {
-                                self.begin_question_exit(
-                                    chat.clone(),
-                                    panel,
-                                    None,
-                                    receipt,
-                                    true,
-                                    cx,
-                                );
-                            }
+                            self.begin_question_exit(chat, panel, None);
                         }
-                        self.question_stopped.remove(&chat);
                     }
                     // A failed turn says why, inline, instead of just stopping.
                     let reason = match status {
@@ -5470,13 +5446,7 @@ impl KeelWindow {
             return;
         };
         if let Some(panel) = self.question_panels.remove(&chat_id) {
-            self.question_stopped.insert(chat_id.clone());
-            if let Some(receipt) = panel
-                .current_question()
-                .map(|q| keel_proto::Receipt::ended(q, keel_proto::Decision::Stopped))
-            {
-                self.begin_question_exit(chat_id.clone(), panel, None, receipt, true, cx);
-            }
+            self.begin_question_exit(chat_id.clone(), panel, None);
         }
         let cmd = keel_proto::UserCommand::Interrupt {
             command_id: new_command_id(),
@@ -5506,8 +5476,7 @@ impl KeelWindow {
 
     // ── Questions ───────────────────────────────────────────────────────
 
-    /// Send the answers and let the card fold into its receipt. `chosen` is
-    /// the button or row that was used, for its check.
+    /// Send the answers and show a check on the selected button or row.
     fn finish_question(
         &mut self,
         question_id: String,
@@ -5519,13 +5488,7 @@ impl KeelWindow {
             return;
         };
         if let Some(panel) = self.question_panels.remove(&chat_id) {
-            let receipt = panel
-                .current_question()
-                .zip(answers.last())
-                .map(|(q, a)| keel_proto::Receipt::for_answer(q, a));
-            if let Some(receipt) = receipt {
-                self.begin_question_exit(chat_id.clone(), panel, chosen, receipt, false, cx);
-            }
+            self.begin_question_exit(chat_id.clone(), panel, chosen);
         }
         let cmd = keel_proto::UserCommand::Answer {
             command_id: new_command_id(),
@@ -5639,7 +5602,7 @@ impl KeelWindow {
             return;
         };
         let Some(panel) = self.question_panels.get(&chat).cloned() else {
-            // Keys landing while a card folds away must not reach anything else.
+            // Keep approval shortcuts local until the composer is interactive.
             if self.question_exit_showing()
                 && matches!(
                     event.keystroke.key.as_str(),
@@ -8552,6 +8515,102 @@ mod turn_tests {
     }
 
     #[test]
+    fn approval_receipts_fold_into_live_and_completed_traces() {
+        use crate::markdown::{ToolEntry, TranscriptBlock};
+        use keel_proto::{Decision, Receipt};
+
+        let receipt = |id: &str, decision| TranscriptBlock::ToolGroup {
+            id: id.into(),
+            tools: vec![ToolEntry {
+                name: keel_proto::RECEIPT_TOOL.into(),
+                state: if decision == Decision::Denied {
+                    "error"
+                } else {
+                    "done"
+                }
+                .into(),
+                summary: Receipt {
+                    decision,
+                    tool: None,
+                    prompt: "Read tool output".into(),
+                    answer: None,
+                    choice: None,
+                }
+                .to_summary(),
+                ..Default::default()
+            }],
+            expanded: false,
+            overrides: Vec::new(),
+        };
+        let reply = TranscriptBlock::Paragraph {
+            id: "reply".into(),
+            content: "Here is what I found.".into(),
+            spans: Vec::new(),
+        };
+        let rows = vec![
+            TranscriptBlock::Reasoning {
+                id: "work".into(),
+                content: "Checking tool output".into(),
+                expanded: false,
+            },
+            receipt("allowed", Decision::Allowed),
+            receipt("always-allowed", Decision::AlwaysAllowed),
+            reply.clone(),
+            receipt("denied", Decision::Denied),
+            receipt("answered", Decision::Answered),
+        ];
+        for (streaming, open, expected) in [
+            (true, false, &["trace", "answered"][..]),
+            (
+                true,
+                true,
+                &[
+                    "trace",
+                    "work",
+                    "allowed",
+                    "always-allowed",
+                    "reply",
+                    "denied",
+                    "answered",
+                ][..],
+            ),
+            (false, false, &["trace", "reply", "answered"][..]),
+            (
+                false,
+                true,
+                &[
+                    "trace",
+                    "work",
+                    "allowed",
+                    "always-allowed",
+                    "denied",
+                    "reply",
+                    "answered",
+                ][..],
+            ),
+        ] {
+            let summary = super::worked_summary(&rows, "trace".into(), open, streaming).unwrap();
+            assert!(
+                matches!(summary, TranscriptBlock::TurnSummary { live, .. } if live == streaming)
+            );
+            let folded = super::fold_turn_rows(rows.clone(), summary, open, streaming);
+            let ids: Vec<_> = folded.iter().map(TranscriptBlock::id).collect();
+            assert_eq!(ids, expected);
+        }
+
+        let rows = vec![reply, receipt("denied", Decision::Denied)];
+        let summary = super::worked_summary(&rows, "trace".into(), false, false).unwrap();
+        assert!(
+            matches!(&summary, TranscriptBlock::TurnSummary { label, .. } if label == "1 step completed · View trace")
+        );
+        let folded = super::fold_turn_rows(rows, summary, false, false);
+        assert_eq!(
+            folded.iter().map(TranscriptBlock::id).collect::<Vec<_>>(),
+            ["trace", "reply"]
+        );
+    }
+
+    #[test]
     fn generated_diagrams_stay_visible_when_later_steps_are_folded() {
         use crate::markdown::{TranscriptBlock, parse_markdown_blocks};
         use crate::turn::{Step, push_rows};
@@ -9496,7 +9555,7 @@ fn extract_block_image_paths(
     out
 }
 
-/// Rows that are the turn's work (folded into "Show works").
+/// Work rows that mark where the turn's final answer can begin.
 fn is_step_row(row: &TranscriptBlock) -> bool {
     match row {
         TranscriptBlock::ToolGroup { tools, .. } => !(tools.len() == 1 && tools[0].is_receipt()),
@@ -9507,6 +9566,26 @@ fn is_step_row(row: &TranscriptBlock) -> bool {
         TranscriptBlock::Shots { id, .. } => id.contains("#tools"),
         _ => false,
     }
+}
+
+/// Standalone approval outcomes join the trace even when there is no tool
+/// call to carry their receipt. They can arrive after the final answer.
+fn is_approval_receipt_row(row: &TranscriptBlock) -> bool {
+    use keel_proto::{Decision, Receipt};
+
+    let TranscriptBlock::ToolGroup { tools, .. } = row else {
+        return false;
+    };
+    let [tool] = tools.as_slice() else {
+        return false;
+    };
+    tool.is_receipt()
+        && Receipt::from_summary(&tool.summary).is_some_and(|receipt| {
+            matches!(
+                receipt.decision,
+                Decision::Allowed | Decision::AlwaysAllowed | Decision::Denied
+            )
+        })
 }
 
 /// The live trace line's wording, and the previous one still fading out.
@@ -9537,7 +9616,11 @@ fn worked_summary_at(
     streaming: bool,
     now_ms: i64,
 ) -> Option<TranscriptBlock> {
-    if !rows.iter().any(is_step_row) {
+    let approval_count = rows
+        .iter()
+        .filter(|row| is_approval_receipt_row(row))
+        .count();
+    if approval_count == 0 && !rows.iter().any(is_step_row) {
         return None;
     }
     if streaming || turn_is_busy(rows) {
@@ -9585,7 +9668,10 @@ fn worked_summary_at(
                 _ => 0,
             })
             .sum::<usize>();
-    let count = (tools.len() + other_steps).max(1);
+    let count = match tools.len() + other_steps {
+        0 => approval_count.max(1),
+        count => count,
+    };
 
     let started = tools.iter().filter_map(|t| t.started_ms).min();
     let ended = tools.iter().filter_map(|t| t.ended_ms).max();
@@ -10019,16 +10105,24 @@ fn present_turn_rows(
 /// the line sits where the first folded row was. Expanded, it leads the
 /// trace, and narration shows as muted prose among the steps.
 fn fold_turn_rows(
-    rows: Vec<TranscriptBlock>,
+    mut rows: Vec<TranscriptBlock>,
     summary: TranscriptBlock,
     open: bool,
     streaming: bool,
 ) -> Vec<TranscriptBlock> {
-    let Some(last) = rows.iter().rposition(is_step_row) else {
-        return rows;
-    };
+    let reply_start = rows.iter().rposition(is_step_row).map_or(0, |ix| ix + 1);
+    // Give receipts that arrived late a place above the final answer. They
+    // never move the boundary that separates tool narration from that answer.
+    if !streaming && rows[reply_start..].iter().any(is_approval_receipt_row) {
+        let (approvals, reply): (Vec<_>, Vec<_>) =
+            rows.drain(reply_start..).partition(is_approval_receipt_row);
+        rows.extend(approvals);
+        rows.extend(reply);
+    }
     let folds = |ix: usize, row: &TranscriptBlock| {
-        is_step_row(row) || ((streaming || ix < last) && is_trace_text(row))
+        is_step_row(row)
+            || is_approval_receipt_row(row)
+            || ((streaming || ix < reply_start) && is_trace_text(row))
     };
     let Some(first) = rows.iter().enumerate().position(|(ix, row)| folds(ix, row)) else {
         return rows;

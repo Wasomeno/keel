@@ -74,6 +74,13 @@ pub(crate) fn list_skills_at(
             push_tree(&mut found, &dir, "project", false, &project, &base_dir)?;
         }
     }
+    // Keel's own document skills sit between project skills and the user's
+    // folders: a project copy with the same name still wins, and the rows are
+    // listed in Settings and the `/` menu before any chat has run.
+    if let Some(root) = agent.parent() {
+        let builtin = root.join("builtin-skills").join("documents");
+        push_tree(&mut found, &builtin, "builtin", false, &[], &builtin)?;
+    }
     push_plain(&mut found, &user, &user_base, "user", cwd)?;
     push_tree(
         &mut found,
@@ -362,6 +369,9 @@ pub fn set_skill_enabled(
     };
     if row.scope == "package" {
         return Err("A skill in a package can't be switched here.".into());
+    }
+    if row.scope == "builtin" {
+        return Err("A built-in skill can't be switched off.".into());
     }
     if row.enabled == enabled {
         return Ok(());
@@ -1418,6 +1428,89 @@ mod tests {
             ),
             ("User copy", "user")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn builtin_agent(root: &Path) -> (PathBuf, PathBuf) {
+        let data = root.join("data");
+        let agent = data.join("harnesses").join("keel").join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        keel_harness::ensure_builtin_skills(&data);
+        (data, agent)
+    }
+
+    #[test]
+    fn builtin_document_skills_are_listed_in_settings_and_scratch() {
+        let root = tmp();
+        let (_data, agent) = builtin_agent(&root);
+        // `None` is the Settings page and a scratch chat: no project folder.
+        let got = list_skills_at(None, &agent, &root.join("home")).unwrap();
+        let builtins: Vec<&SkillRow> = got.iter().filter(|row| row.scope == "builtin").collect();
+        assert_eq!(builtins.len(), 7);
+        for row in builtins {
+            assert!(row.enabled, "{}", row.name);
+            assert!(!row.removable, "{}", row.name);
+            assert_eq!(row.insert, format!("/{}", row.name));
+            assert_eq!(row.author, "Keel", "{}", row.name);
+        }
+        let names: Vec<&str> = got.iter().map(|row| row.name.as_str()).collect();
+        assert!(names.contains(&"keel-docx"));
+        assert!(names.contains(&"keel-pdf-create"));
+        assert!(names.contains(&"keel-pptx-extract"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtin_document_skills_use_standard_docx_author_metadata() {
+        let root = tmp();
+        let (_data, agent) = builtin_agent(&root);
+        let got = list_skills_at(None, &agent, &root.join("home")).unwrap();
+        let docx = got.iter().find(|row| row.name == "keel-docx").unwrap();
+        assert_eq!(docx.author, "Keel");
+        let source = fs::read_to_string(Path::new(&docx.path).join("SKILL.md")).unwrap();
+        assert!(source.contains("\nmetadata:\n  author: Keel\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_skill_shadows_a_builtin_document_skill() {
+        let root = tmp();
+        let (_data, agent) = builtin_agent(&root);
+        let project = root.join("project");
+        write(&project.join(".git"), "");
+        skill(
+            &project.join(".pi/skills/keel-docx"),
+            "keel-docx",
+            "Project copy",
+            "",
+        );
+
+        let got = list_skills_at(Some(&project), &agent, &root.join("home")).unwrap();
+        let rows: Vec<&SkillRow> = got.iter().filter(|row| row.name == "keel-docx").collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].description.as_str(), rows[0].scope.as_str()),
+            ("Project copy", "project")
+        );
+        assert!(rows[0].removable);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtin_document_skills_cannot_be_switched_off_or_removed() {
+        let root = tmp();
+        let (_data, agent) = builtin_agent(&root);
+        let path = list_skills_at(None, &agent, &root.join("home"))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "keel-pdf-create")
+            .unwrap()
+            .path;
+        assert_eq!(
+            set_skill_enabled(&agent, None, Path::new(&path), false).unwrap_err(),
+            "A built-in skill can't be switched off."
+        );
+        assert!(remove_skill(&agent, None, Path::new(&path)).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

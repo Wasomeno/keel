@@ -3906,3 +3906,83 @@ mod tests {
         );
     }
 }
+
+/// Debug builds only: `dev_control` hooks for the Schedules row and Runs
+/// detail, each calling the method its click would call.
+impl KeelWindow {
+    pub(in crate::view) fn dev_automation(&mut self, cmd: &str, arg: &str, cx: &mut Context<Self>) -> String {
+        let find = |this: &Self, id: &str| {
+            this.automations
+                .entries
+                .iter()
+                .find(|e| e.config.id == id)
+                .map(|e| e.config.clone())
+        };
+        match cmd {
+            "auto_list" => {
+                let cfgs: Vec<&AutomationConfig> =
+                    self.automations.entries.iter().map(|e| &e.config).collect();
+                let runs: Vec<serde_json::Value> = self
+                    .state
+                    .automation_runs(true)
+                    .into_iter()
+                    .map(|r| serde_json::json!({ "id": r.id, "title": r.title }))
+                    .collect();
+                return serde_json::json!({ "configs": cfgs, "runs": runs, "selected": self.automations.selected_run_chat_id, "row_menu": self.automations.row_menu, "tab": format!("{:?}", self.automations.tab) }).to_string();
+            }
+            "auto_upsert" => {
+                let Ok(cfg) = serde_json::from_str::<AutomationConfig>(arg) else {
+                    return "error: bad config json".into();
+                };
+                let Some(client) = self.client.clone() else {
+                    return "error: no client".into();
+                };
+                let payload = serde_json::to_value(&cfg).unwrap_or_default();
+                cx.spawn(async move |this, cx| {
+                    let _ = client.call("automations_upsert", payload).await;
+                    let _ = this.update(cx, |this, cx| this.load_automations(cx));
+                })
+                .detach();
+            }
+            "auto_delete" => self.delete_automation_by_id(arg.to_string(), cx),
+            "auto_toggle" => {
+                let Some(cfg) = find(self, arg) else { return "error: no automation".into() };
+                self.toggle_automation_enabled(cfg, cx);
+            }
+            "auto_run" => self.run_automation_now(arg.to_string(), cx),
+            "auto_banner" => {
+                self.automations.daemon_dismissed = arg == "off";
+                cx.notify();
+            }
+            "auto_menu" => {
+                if arg.is_empty() || self.automations.row_menu.as_deref() == Some(arg) {
+                    self.automations.row_menu = None;
+                } else {
+                    self.automations.row_menu_owner = Some(arg.to_string());
+                    self.automations.row_menu = Some(arg.to_string());
+                }
+                cx.notify();
+            }
+            "auto_select" => {
+                self.automations.selected_run_chat_id = Some(arg.to_string());
+                self.automations.run_menu = false;
+                cx.notify();
+            }
+            "auto_detail_scroll" => {
+                let y: f32 = arg.parse().unwrap_or(0.);
+                self.automations
+                    .detail_scroll
+                    .set_offset(gpui::point(gpui::px(0.), gpui::px(y)));
+                cx.notify();
+            }
+            "auto_continue" => {
+                let Some(id) = self.automations.selected_run_chat_id.clone() else {
+                    return "error: no run selected".into();
+                };
+                self.set_automation_run_review_state(id, AutomationReviewState::Promoted, true, cx);
+            }
+            _ => return format!("error: unknown {cmd}"),
+        }
+        "ok".into()
+    }
+}

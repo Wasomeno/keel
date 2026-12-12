@@ -474,6 +474,24 @@ impl KeelWindow {
                 }
                 "ok"
             }
+            "mcp_page" => return self.dev_mcp_page(arg, window, cx),
+            // The Enter key on the open `@` menu: take its highlighted item.
+            "mention_accept" => {
+                self.accept_mention(None, false, window, cx);
+                "ok"
+            }
+            // Type at the caret, keeping inline pills (unlike `type`).
+            "append" => {
+                // The socket trims each line, so `~` stands for a space.
+                let text = arg.replace("\\n", "\n").replace('~', " ");
+                self.composer.update(cx, |s, cx| s.insert(text.clone(), window, cx));
+                self.update_mention(cx);
+                "ok"
+            }
+            "auto_list" | "auto_upsert" | "auto_delete" | "auto_toggle" | "auto_run" | "auto_banner" | "auto_menu"
+            | "auto_select" | "auto_detail_scroll" | "auto_continue" => {
+                return self.dev_automation(cmd, arg, cx);
+            }
             "bot_info" => {
                 if self.bots.store.by_id(arg).is_none() {
                     return format!("error: no bot {arg:?}");

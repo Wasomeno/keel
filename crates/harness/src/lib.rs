@@ -3,6 +3,7 @@
 //! `run` returns a `'static` stream. The engine keeps [`ControlMsg`]'s sender.
 //! The task that owns the run owns `controls.inbound`.
 
+pub mod builtin_skills;
 pub mod keel;
 pub mod mcp_servers;
 mod mock;
@@ -19,6 +20,7 @@ use futures::Stream;
 use keel_proto::{HarnessId, PermissionMode, UserInputAnswer};
 use tokio::sync::mpsc;
 
+pub use builtin_skills::{DOCUMENT_SKILLS, document_skills_root, ensure_builtin_skills};
 pub use keel::{KeelProfile, PI_VERSION, PiProfile, pi_agent_dir, set_pi_agent_dir};
 pub use mcp_servers::{McpServer, McpTransport};
 pub use mock::{MockHarness, Step};
@@ -283,6 +285,8 @@ pub enum ControlMsg {
     Steer { text: String },
     Interrupt,
     Answer { answers: Vec<UserInputAnswer> },
+    /// Change the policy used for the next tool permission check.
+    SetPermission(PermissionMode),
     /// Stop one subagent of the run by its `subagent_id`; the run and the
     /// other subagents keep going. Drivers without per-subagent control
     /// ignore it.

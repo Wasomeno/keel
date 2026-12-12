@@ -2042,3 +2042,48 @@ mod tests {
         );
     }
 }
+
+/// Debug builds only: `dev_control` hooks for the MCP page.
+impl KeelWindow {
+    pub(in crate::view) fn dev_mcp_page(&mut self, arg: &str, window: &mut gpui::Window, cx: &mut Context<Self>) -> String {
+        let (sub, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+        match sub {
+            "" => self.open_mcp_page(cx),
+            "discover" => self.set_mcp_mode(McpMode::Discover, cx),
+            "installed" => self.set_mcp_mode(McpMode::Installed, cx),
+            "list" => {
+                let ids: Vec<String> = match &self.mcp.catalog {
+                    Some(Ok(list)) => list.iter().map(|e| format!("{}|{}", e.id, e.name)).collect(),
+                    _ => vec![],
+                };
+                return serde_json::json!(ids).to_string();
+            }
+            "scroll" => {
+                let y: f32 = rest.parse().unwrap_or(0.);
+                self.mcp
+                    .catalog_scroll
+                    .set_offset(gpui::point(gpui::px(0.), gpui::px(y)));
+                cx.notify();
+            }
+            "search" => {
+                let q = rest.to_string();
+                self.mcp_filter.update(cx, |s, cx| s.set_value(&q, window, cx));
+                self.mcp_filter_changed(cx);
+            }
+            "detail" => {
+                let entry = match &self.mcp.catalog {
+                    Some(Ok(list)) => list.iter().find(|e| e.id == rest).cloned(),
+                    _ => None,
+                };
+                let Some(entry) = entry else { return "error: no catalog entry".into() };
+                self.open_mcp_detail(&entry, window, cx);
+            }
+            "back" => {
+                self.mcp.detail = None;
+                cx.notify();
+            }
+            _ => return format!("error: unknown mcp_page {sub:?}"),
+        }
+        "ok".into()
+    }
+}

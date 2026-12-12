@@ -733,6 +733,14 @@ pub(crate) fn servers_prompt(notes: &[McpServerNote], code_mode: bool) -> Option
             note.id, note.id
         ));
     }
+    if sorted
+        .iter()
+        .any(|note| note.id == crate::BROWSER_MCP_NAME && note.tools.is_some_and(|n| n > 0))
+    {
+        out.push_str(
+            "Use `keel-browser__browser_*` first for browser tasks, including localhost previews and screenshots. Serve local files over localhost or use a `data:` URL for self-contained previews if Browser settings allow it. Use another browser only if the user asks for it or Keel cannot meet a task requirement. Respect approvals and browser access restrictions.\n",
+        );
+    }
     if code_mode {
         let native = sorted.iter().any(|note| note.id == crate::UI_MCP_NAME);
         out.push_str(&format!(
@@ -1024,6 +1032,10 @@ mod servers_prompt_tests {
         );
         assert!(text.starts_with("<keel_mcp_servers>\n"), "{text}");
         assert!(text.ends_with("</keel_mcp_servers>"), "{text}");
+        assert!(
+            text.contains("Use `keel-browser__browser_*` first"),
+            "{text}"
+        );
         // Every server reads as an MCP server, not only keel-ui.
         assert!(text.contains("Every server below is an MCP server"), "{text}");
         assert!(!text.contains("`script`"), "no script note outside code mode");
@@ -1037,6 +1049,10 @@ mod servers_prompt_tests {
             "{text}"
         );
         assert_eq!(text.matches("\n- ").count(), 1, "{text}");
+        assert!(
+            !text.contains("Use `keel-browser__browser_*` first"),
+            "{text}"
+        );
         assert_eq!(servers_prompt(&[], true), None);
         assert!(no_servers_prompt().contains("No MCP servers are connected"));
     }

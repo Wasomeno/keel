@@ -439,6 +439,7 @@ impl KeelWindow {
             cx,
         );
         if path.starts_with('@') && !path.contains('/') {
+            self.files.viewer.clear_quick_look(cx);
             self.files.selected = None;
             self.files.tab = FilesTab::Changes;
             cx.notify();
@@ -472,6 +473,7 @@ impl KeelWindow {
             s.active = Some(path.clone());
             s.dirty = true;
         }
+        self.files.viewer.clear_quick_look(cx);
         self.files.selected = Some(path.clone());
         self.files.change_detail_tab = ChangeDetailTab::Diff;
         self.files.tab = FilesTab::Changes;
@@ -530,6 +532,7 @@ impl KeelWindow {
 
     pub(super) fn files_toggle_section(&mut self, path: String, cx: &mut Context<Self>) {
         if self.files.selected.as_deref() == Some(&path) {
+            self.files.viewer.clear_quick_look(cx);
             self.files.selected = None;
         } else {
             self.files_open_change(path, cx);
@@ -1231,6 +1234,7 @@ impl KeelWindow {
             })
             .tooltip_show_delay(crate::view::tooltip::delay())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.files.viewer.clear_quick_look(cx);
                 this.files.selected = None;
                 cx.notify();
             }));

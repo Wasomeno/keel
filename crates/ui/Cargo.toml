@@ -41,5 +41,9 @@ rustls.workspace = true
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSKeyValueObserving", "NSString", "NSURL", "NSGeometry", "NSData", "NSDictionary", "NSError", "NSBundle", "NSURLRequest", "NSArray"] }
 objc2-app-kit = { version = "0.3", features = ["NSView", "NSEvent", "NSColor", "NSResponder", "NSWindow", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSApplication", "NSDockTile", "NSSound", "NSOpenPanel", "NSSavePanel", "NSPanel"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGImage", "objc2"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNNotificationSettings"] }
 block2 = "0.6"
+raw-window-handle = "0.6"
+roxmltree = "0.21"
+tempfile = "3.27"

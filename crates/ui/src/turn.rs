@@ -1029,8 +1029,7 @@ pub(crate) struct Folded {
 
 /// An allowed command is not a row after its group: its receipt folds into
 /// the call it cleared, which shows "Allowed" in the expanded trace. Denied,
-/// stopped, answered and unmatched receipts keep their row, so an outcome the
-/// user must notice is never hidden.
+/// stopped, answered and unmatched receipts keep their own row.
 ///
 /// A receipt matches a call of the same kind (`humanize_title`) whose
 /// target holds the approval's primary argument; failing that, the only

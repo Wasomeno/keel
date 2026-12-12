@@ -2,7 +2,7 @@
 //! buttons a permission request gets, keys, receipt text, and the card's
 //! lifecycle timing. `view/question.rs` draws what this decides.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use keel_proto::{Decision, OptionRole, Receipt, ToolAsk, UserInputQuestion};
 
@@ -535,60 +535,55 @@ pub fn receipt_line(receipt: &Receipt) -> ReceiptLine {
 
 // ── Lifecycle ───────────────────────────────────────────────────────────
 
-/// Where a card is: waiting, leaving after an answer, leaving after a
-/// stop or cancel, or folded into its receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    Waiting,
-    Answered,
-    Canceled,
-    Receipt,
+/// The blend between the composer (0) and the approval card (1).
+#[derive(Default)]
+pub(super) struct DockMotion {
+    pub(super) show_card: bool,
+    from: f32,
+    started: Option<Instant>,
+    duration: Duration,
 }
 
-/// A card leaving the composer slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Exit {
-    /// Stopped or canceled, rather than answered.
-    pub canceled: bool,
-    pub reduced: bool,
-    /// The answer folds into its tool call in the transcript (an allowed
-    /// command), so the card leaves without a receipt line: it hands its slot
-    /// straight to the composer.
-    pub fold: bool,
-}
-
-pub const ENTER_MS: f32 = 180.;
-pub const EXIT_MS: f32 = 200.;
-/// An answer that folds into the transcript: shorter, nothing to hand off.
-pub const FOLD_MS: f32 = 160.;
-/// The composer arriving in the slot the card gave back.
-pub const COMPOSER_MS: f32 = 140.;
-pub const CANCEL_MS: f32 = 150.;
-pub const REDUCED_MS: f32 = 120.;
-pub const RECEIPT_H: f32 = 28.;
-
-impl Exit {
-    pub fn duration(&self) -> Duration {
-        let ms = if self.reduced {
-            REDUCED_MS
-        } else if self.canceled {
-            CANCEL_MS
-        } else if self.fold {
-            FOLD_MS
-        } else {
-            EXIT_MS
-        };
-        Duration::from_millis(ms as u64)
+impl DockMotion {
+    pub(super) fn settle(&mut self, show_card: bool) {
+        self.show_card = show_card;
+        self.started = None;
     }
 
-    pub fn phase(&self, elapsed: Duration) -> Phase {
-        if elapsed >= self.duration() {
-            Phase::Receipt
-        } else if self.canceled {
-            Phase::Canceled
-        } else {
-            Phase::Answered
+    pub(super) fn retarget(&mut self, show_card: bool, now: Instant, reduced: bool) {
+        if show_card == self.show_card {
+            return;
         }
+        let (from, _) = self.sample(now);
+        self.show_card = show_card;
+        let full_ms = if reduced {
+            100
+        } else if show_card {
+            200
+        } else {
+            160
+        };
+        let distance = (self.target() - from).abs();
+        self.from = from;
+        self.duration = Duration::from_millis(full_ms).mul_f32(distance.max(0.25));
+        self.started = Some(now);
+    }
+
+    pub(super) fn sample(&self, now: Instant) -> (f32, bool) {
+        let Some(started) = self.started else {
+            return (self.target(), false);
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= self.duration {
+            return (self.target(), false);
+        }
+        let progress = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        let blend = crate::motion::ease_in_out(progress);
+        (self.from + (self.target() - self.from) * blend, true)
+    }
+
+    fn target(&self) -> f32 {
+        if self.show_card { 1. } else { 0. }
     }
 }
 
@@ -635,133 +630,6 @@ pub fn span(ms: f32, start: f32, len: f32) -> f32 {
 pub struct Look {
     pub opacity: f32,
     pub dy: f32,
-}
-
-/// The whole card entering: 0→1, 6 px rise over 180 ms (a 120 ms fade under
-/// reduced motion).
-pub fn card_enter(ms: f32, reduced: bool) -> Look {
-    if reduced {
-        return Look {
-            opacity: span(ms, 0., REDUCED_MS),
-            dy: 0.,
-        };
-    }
-    let e = out_quint(span(ms, 0., ENTER_MS));
-    Look {
-        opacity: e,
-        dy: 6. * (1. - e),
-    }
-}
-
-/// One piece of the card entering after `delay` ms: quick opacity settle
-/// with zero compound vertical shift (`card_enter` owns the rise).
-pub fn part_enter(ms: f32, delay: f32, reduced: bool) -> Look {
-    if reduced {
-        return Look {
-            opacity: 1.,
-            dy: 0.,
-        };
-    }
-    Look {
-        opacity: out_quint(span(ms, delay, 110.)),
-        dy: 0.,
-    }
-}
-
-/// The composer arriving after the card left: opacity and a 6 px rise over
-/// 140 ms, ease-out. `None` once it has settled. Reduced motion has no
-/// reveal at all.
-pub fn composer_enter(ms: f32, reduced: bool) -> Option<Look> {
-    if reduced || ms >= COMPOSER_MS {
-        return None;
-    }
-    let e = out_quint(span(ms, 0., COMPOSER_MS));
-    Some(Look {
-        opacity: e,
-        dy: 6. * (1. - e),
-    })
-}
-
-/// The card leaving at `ms`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ExitFrame {
-    /// The chosen button shows its check.
-    pub check: bool,
-    /// Everything but the chosen button.
-    pub others: f32,
-    /// The chosen button.
-    pub chosen: f32,
-    /// Card contents' downward drift (stop/cancel).
-    pub dy: f32,
-    /// 0 = full card height, 1 = the slot's rest height (a receipt line, or
-    /// the composer's).
-    pub collapse: f32,
-    /// Background, border, shadow.
-    pub chrome: f32,
-    pub receipt: f32,
-    pub receipt_dy: f32,
-}
-
-pub fn exit_frame(ms: f32, exit: Exit) -> ExitFrame {
-    if exit.reduced {
-        let x = span(ms, 0., REDUCED_MS);
-        return ExitFrame {
-            check: true,
-            others: 1. - x,
-            chosen: 1. - x,
-            dy: 0.,
-            collapse: 1.,
-            chrome: 0.,
-            receipt: if exit.fold { 0. } else { x },
-            receipt_dy: 0.,
-        };
-    }
-    if exit.canceled {
-        // 150 ms: fade, collapse, receipt, all ease-out.
-        let fade = out_quint(span(ms, 0., 80.));
-        let collapse = out_quint(span(ms, 40., 100.));
-        let receipt = out_quint(span(ms, 70., 80.));
-        return ExitFrame {
-            check: false,
-            others: 1. - fade,
-            chosen: 1. - fade,
-            dy: 4. * fade,
-            collapse,
-            chrome: 1. - collapse,
-            receipt,
-            receipt_dy: 2. * (1. - receipt),
-        };
-    }
-    if exit.fold {
-        // 160 ms, ease-out throughout: a short beat on the check, the rest
-        // fades and drifts 3 px while the slot closes onto the composer's.
-        let fade = out_quint(span(ms, 20., 80.));
-        let collapse = out_quint(span(ms, 30., 130.));
-        return ExitFrame {
-            check: true,
-            others: 1. - fade,
-            chosen: 1. - out_quint(span(ms, 60., 80.)),
-            dy: 3. * fade,
-            collapse,
-            chrome: 1. - collapse,
-            receipt: 0.,
-            receipt_dy: 0.,
-        };
-    }
-    // 200 ms: a short beat on the check, then fade, collapse, receipt.
-    let others = 1. - out_quint(span(ms, 30., 90.));
-    let collapse = out_quint(span(ms, 60., 120.));
-    let receipt = out_quint(span(ms, 100., 100.));
-    ExitFrame {
-        check: true,
-        others,
-        chosen: 1. - out_quint(span(ms, 80., 70.)),
-        dy: 0.,
-        collapse,
-        chrome: 1. - collapse,
-        receipt,
-        receipt_dy: 2. * (1. - receipt),
-    }
 }
 
 /// A sample card for `KEEL_TEST_CARD`: a keel-browser permission (ACP
@@ -1051,73 +919,33 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_waiting_answered_receipt_and_cancel() {
-        let answered = Exit {
-            canceled: false,
-            reduced: false,
-            fold: false,
-        };
-        assert_eq!(answered.phase(Duration::ZERO), Phase::Answered);
-        assert_eq!(answered.phase(Duration::from_millis(199)), Phase::Answered);
-        assert_eq!(answered.phase(Duration::from_millis(200)), Phase::Receipt);
-        let f = exit_frame(20., answered);
-        assert!(f.check && f.others == 1. && f.collapse == 0. && f.receipt == 0.);
-        let f = exit_frame(200., answered);
-        assert!(f.others == 0. && (f.collapse - 1.).abs() < 1e-3 && (f.receipt - 1.).abs() < 1e-3);
+    fn dock_handoff_overlaps_and_reverses_from_the_current_blend() {
+        let mut dock = DockMotion::default();
+        let start = Instant::now();
+        dock.retarget(true, start, false);
+        assert_eq!(dock.sample(start), (0., true));
 
-        let canceled = Exit {
-            canceled: true,
-            reduced: false,
-            fold: false,
-        };
-        assert_eq!(canceled.phase(Duration::from_millis(100)), Phase::Canceled);
-        assert_eq!(canceled.phase(Duration::from_millis(150)), Phase::Receipt);
-        assert!(!exit_frame(10., canceled).check);
+        let reverse = start + Duration::from_millis(90);
+        let (card, moving) = dock.sample(reverse);
+        assert!(moving && card > 0. && card < 1.);
+        dock.retarget(false, reverse, false);
+        assert_eq!(dock.sample(reverse), (card, true));
+        let (returning, moving) = dock.sample(reverse + Duration::from_millis(20));
+        assert!(moving && returning > 0. && returning < card);
+        assert_eq!(
+            dock.sample(reverse + Duration::from_millis(160)),
+            (0., false)
+        );
+    }
 
-        let reduced = Exit {
-            canceled: false,
-            reduced: true,
-            fold: false,
-        };
-        assert_eq!(reduced.phase(Duration::from_millis(120)), Phase::Receipt);
-        let f = exit_frame(60., reduced);
-        assert_eq!((f.collapse, f.dy, f.receipt_dy), (1., 0., 0.));
-        assert_eq!(card_enter(60., true).dy, 0.);
-
-        // An allowed command folds into the transcript: shorter, no receipt
-        // line, drift of 3 px at most, and the slot closes by the end.
-        let folded = Exit {
-            canceled: false,
-            reduced: false,
-            fold: true,
-        };
-        assert_eq!(folded.duration(), Duration::from_millis(160));
-        assert_eq!(folded.phase(Duration::from_millis(159)), Phase::Answered);
-        assert_eq!(folded.phase(Duration::from_millis(160)), Phase::Receipt);
-        for ms in (0..=160).step_by(10) {
-            let f = exit_frame(ms as f32, folded);
-            assert!(f.check && f.receipt == 0. && f.dy <= 3. + 1e-3);
-        }
-        let end = exit_frame(160., folded);
-        assert!(end.others == 0. && end.chosen == 0. && (end.collapse - 1.).abs() < 1e-3);
-        assert!(end.chrome.abs() < 1e-3);
-        // Reduced motion never drifts, folded or not.
-        let reduced_fold = Exit {
-            reduced: true,
-            ..folded
-        };
-        assert_eq!(reduced_fold.duration(), Duration::from_millis(120));
-        assert_eq!(exit_frame(60., reduced_fold).dy, 0.);
-
-        // The composer rises 6 px into the slot and is gone from the code
-        // path once settled; reduced motion shows it at once.
-        let first = composer_enter(0., false).unwrap();
-        assert!(first.opacity == 0. && (first.dy - 6.).abs() < 1e-3);
-        let mid = composer_enter(40., false).unwrap();
-        assert!(mid.opacity > 0.3 && mid.dy < 6.);
-        assert!(composer_enter(COMPOSER_MS, false).is_none());
-        assert!(composer_enter(0., true).is_none());
-        assert_eq!(part_enter(0., 80., true).opacity, 1.);
-        assert!(part_enter(80., 80., false).opacity < 0.01);
+    #[test]
+    fn dock_handoff_settles_on_chat_change_and_has_a_short_reduced_fade() {
+        let mut dock = DockMotion::default();
+        let now = Instant::now();
+        dock.settle(true);
+        assert_eq!(dock.sample(now), (1., false));
+        dock.retarget(false, now, true);
+        assert_eq!(dock.sample(now), (1., true));
+        assert_eq!(dock.sample(now + Duration::from_millis(100)), (0., false));
     }
 }

@@ -978,6 +978,7 @@ impl KeelWindow {
         }
 
         if !open && !toggling {
+            self.sync_quick_look_visibility(0.);
             return Vec::new();
         }
 
@@ -1014,6 +1015,7 @@ impl KeelWindow {
         if transition.is_some() {
             window.request_animation_frame();
         }
+        self.sync_quick_look_visibility(content_w);
         let header = (!closing_empty).then(|| {
             self.render_right_panel_header(current_w, pad_left, transition, t, cx)
                 .pl(px(pad_left))
@@ -1120,6 +1122,14 @@ impl KeelWindow {
         vec![spacer, pane]
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn quick_look_tab_ready(&self) -> bool {
+        self.right_panel_open()
+            && !self.right_panel_toggling()
+            && self.right_panel.tab_transition.is_none()
+            && matches!(self.right_panel_active_kind(), Some(RightTabKind::File))
+    }
+
     fn render_right_tab_body(
         &mut self,
         kind: RightTabKind,
@@ -1144,6 +1154,21 @@ impl KeelWindow {
             RightTabKind::File => div()
                 .id("right-files-scope")
                 .track_focus(&self.files.focus)
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    #[cfg(target_os = "macos")]
+                    if !event.keystroke.modifiers.modified() {
+                        let direction = match event.keystroke.key.as_str() {
+                            "left" | "pageup" => -1,
+                            "right" | "pagedown" => 1,
+                            _ => return,
+                        };
+                        if this.quick_look_step(direction, false, cx) {
+                            cx.stop_propagation();
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = (this, event, cx);
+                }))
                 .key_context(crate::keys::FILES)
                 .flex_1()
                 .min_h_0()

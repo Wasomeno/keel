@@ -60,8 +60,6 @@ pub struct QuestionPanelState {
     pub other_open: bool,
     /// The arguments block is expanded past its clamp.
     pub show_all: bool,
-    /// When this page appeared, for its entry motion.
-    pub shown_at: std::time::Instant,
     /// Unique per page shown, for element ids that must not carry state over.
     pub epoch: u64,
 }
@@ -80,7 +78,6 @@ impl QuestionPanelState {
             checked: Default::default(),
             other_open: false,
             show_all: false,
-            shown_at: std::time::Instant::now(),
             epoch: 0,
         };
         panel.reset_page();
@@ -99,7 +96,6 @@ impl QuestionPanelState {
         self.checked.clear();
         self.other_open = false;
         self.show_all = false;
-        self.shown_at = std::time::Instant::now();
         self.epoch = PANEL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
