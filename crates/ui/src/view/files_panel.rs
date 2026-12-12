@@ -116,6 +116,7 @@ struct OpenFile {
     base: String,
     /// The text last loaded or saved, to tell whether there are edits.
     saved: String,
+    lines: usize,
     dirty: bool,
     saving: bool,
     /// The file changed on disk since it was opened; the save was refused.
@@ -963,9 +964,11 @@ impl KeelWindow {
                 .soft_wrap(false)
                 .folding(false)
                 .language(lang);
-            crate::syntax::EditorHighlighter::attach(&mut s, cx);
             s.set_editor_style(style);
             s.set_value(text, window, cx);
+            // set_value resets the highlighter. Attach afterwards so the first
+            // render can keep its parse instead of discarding one during load.
+            crate::syntax::EditorHighlighter::attach(&mut s, cx);
             if let Some(line) = target_line {
                 s.set_cursor_position(
                     gpui_base::input::Position::new(line.saturating_sub(1), 0),
@@ -975,15 +978,23 @@ impl KeelWindow {
             }
             s
         });
+        let lines = editor.read(cx).text().lines_len();
         let sub = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
             if let InputEvent::Change = event
                 && let Some(file) = &mut this.files.file
                 && file.editor == editor
             {
-                // One compare per edit, not per frame.
-                file.dirty = editor.read(cx).value().as_ref() != file.saved.as_str();
-                file.error = None;
-                cx.notify();
+                // The editor paints its own edits. Only refresh the window for
+                // changes visible in the tab, header or line-count footer.
+                let text = editor.read(cx).text();
+                let dirty = text != file.saved.as_str();
+                let lines = text.lines_len();
+                if file.dirty != dirty || file.lines != lines || file.error.is_some() {
+                    file.dirty = dirty;
+                    file.lines = lines;
+                    file.error = None;
+                    cx.notify();
+                }
             }
         });
         self.files.file = Some(OpenFile {
@@ -991,6 +1002,7 @@ impl KeelWindow {
             editor,
             base,
             saved: content,
+            lines,
             dirty: false,
             saving: false,
             conflict: false,
@@ -1032,6 +1044,7 @@ impl KeelWindow {
                         file.saved = content.clone();
                         file.editor
                             .update(cx, |s, cx| s.set_value(content, window, cx));
+                        file.lines = file.editor.read(cx).text().lines_len();
                     }
                     file.dirty = false;
                     file.conflict = false;
@@ -1059,7 +1072,7 @@ impl KeelWindow {
         };
         file.saving = true;
         file.error = None;
-        let content = file.editor.read(cx).value().to_string();
+        let content = file.editor.read(cx).text().to_string();
         let (path, base) = (file.path.clone(), file.base.clone());
         cx.spawn(async move |this, cx| {
             // Overwriting: write over whatever is there now.
@@ -1082,7 +1095,7 @@ impl KeelWindow {
                 match res {
                     Ok(v) => {
                         file.base = v["hash"].as_str().unwrap_or_default().to_string();
-                        file.dirty = file.editor.read(cx).value().as_ref() != content.as_str();
+                        file.dirty = file.editor.read(cx).text() != content.as_str();
                         file.saved = content;
                         file.conflict = false;
                         file.saved_at = Some(Instant::now());
@@ -2076,7 +2089,7 @@ impl KeelWindow {
         } else {
             match self.files.file.as_ref().filter(|f| f.path == path) {
                 Some(file) => {
-                    let lines = file.editor.read(cx).text().lines_len();
+                    let lines = file.lines;
                     let lang = path
                         .rsplit_once('.')
                         .and_then(|(_, e)| crate::syntax::language_name(e))

@@ -1,10 +1,11 @@
 //! Code highlighting. Syntect grammars give scopes; scopes map onto the six
 //! paint roles of [`keel_theme::SyntaxPaintMap`], so every theme colors code
-//! the same way. Runs inside the background markdown parse, never on paint.
+//! the same way. Markdown parses in the background. Editors cache syntax between edits.
 
 use std::ops::Range;
 use std::sync::LazyLock;
 
+use gpui_base::input::{InputEdit, Rope, RopeExt as _};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 /// A paint role for a run of code.
@@ -86,30 +87,41 @@ pub fn highlight(code: &str, language: Option<&str>) -> Spans {
     if code.len() > MAX_BYTES {
         return Vec::new();
     }
-    let mut state = ParseState::new(syntax);
-    let mut stack = ScopeStack::new();
-    let mut spans: Spans = Vec::new();
+    let mut spans = Vec::new();
+    let _ = parse_runs(
+        code,
+        &mut ParseState::new(syntax),
+        &mut ScopeStack::new(),
+        &mut spans,
+    );
+    spans
+}
+
+fn parse_runs(
+    code: &str,
+    state: &mut ParseState,
+    stack: &mut ScopeStack,
+    spans: &mut Spans,
+) -> Option<()> {
     let mut line_start = 0;
     for line in code.split_inclusive('\n') {
-        let Ok(ops) = state.parse_line(line, &SYNTAXES) else {
-            return spans;
-        };
+        let ops = state.parse_line(line, &SYNTAXES).ok()?;
         let mut cursor = 0;
         for (offset, op) in ops.into_iter().chain(std::iter::once((
             line.len(),
             syntect::parsing::ScopeStackOp::Noop,
         ))) {
             if offset > cursor
-                && let Some(kind) = classify(&stack)
+                && let Some(kind) = classify(stack)
             {
-                push(&mut spans, line_start + cursor..line_start + offset, kind);
+                push(spans, line_start + cursor..line_start + offset, kind);
             }
             cursor = offset;
             let _ = stack.apply(&op);
         }
         line_start += line.len();
     }
-    spans
+    Some(())
 }
 
 /// A language's display name for a file extension ("JSON", "Rust").
@@ -119,15 +131,25 @@ pub fn language_name(ext: &str) -> Option<&'static str> {
 
 /// The file editor's highlighter: the same grammars and paint roles as code
 /// blocks, so a file reads the same in the editor, the diff and the chat.
-/// syntect has no incremental mode, so each edit reparses the file.
 pub struct EditorHighlighter {
     language: gpui::SharedString,
     syntax: &'static SyntaxReference,
+    blocks: Vec<SyntaxBlock>,
+}
+
+/// Snapshot at a line boundary. Relative runs let an edit shift the suffix
+/// without visiting every token in it.
+struct SyntaxBlock {
+    row: usize,
+    start: usize,
+    state: ParseState,
+    stack: ScopeStack,
     runs: Spans,
 }
 
-/// Files past this edit plain: a full reparse per keystroke would lag.
-// ponytail: whole-file reparse per edit; parse only from the edited line on if big files matter.
+const BLOCK_LINES: usize = 16;
+
+/// Bound initial parse time and cache size for large files.
 const EDITOR_MAX_BYTES: usize = 256 * 1024;
 
 impl EditorHighlighter {
@@ -136,8 +158,104 @@ impl EditorHighlighter {
         Some(Self {
             language: language.to_string().into(),
             syntax: syntax_for(Some(language))?,
-            runs: Vec::new(),
+            blocks: Vec::new(),
         })
+    }
+
+    fn reparse(&mut self, edit: Option<InputEdit>, text: &Rope) {
+        if text.len() == 0 || text.len() > EDITOR_MAX_BYTES {
+            self.blocks.clear();
+            return;
+        }
+
+        // Keep the prefix, restart at the block containing the edit, and
+        // align old checkpoints strictly beyond the last affected line.
+        let mut row = 0;
+        let mut state = ParseState::new(self.syntax);
+        let mut stack = ScopeStack::new();
+        let mut suffix = Vec::new();
+        if let Some(edit) = edit
+            && !self.blocks.is_empty()
+        {
+            let first = self.blocks.partition_point(|b| b.start <= edit.start_byte) - 1;
+            let restart = &self.blocks[first];
+            row = restart.row;
+            state = restart.state.clone();
+            stack = restart.stack.clone();
+            let after = self
+                .blocks
+                .partition_point(|b| b.start <= edit.old_end_byte);
+            suffix = self.blocks.split_off(after);
+            self.blocks.truncate(first);
+            for block in &mut suffix {
+                block.row = block.row - edit.old_end_position.row + edit.new_end_position.row;
+                block.start = block.start - edit.old_end_byte + edit.new_end_byte;
+            }
+        } else {
+            self.blocks.clear();
+        }
+
+        let mut remaining = suffix.into_iter().peekable();
+        let mut start = text.line_start_offset(row);
+        while start < text.len() {
+            if let Some(next) = remaining.peek()
+                && next.row == row
+            {
+                if next.state == state && next.stack == stack {
+                    self.blocks.extend(remaining);
+                    return;
+                }
+                remaining.next();
+            }
+            // Avoid accumulating tiny blocks after repeated newline edits.
+            while remaining
+                .peek()
+                .is_some_and(|b| b.row < row + BLOCK_LINES / 2)
+            {
+                remaining.next();
+            }
+            let end_row = remaining
+                .peek()
+                .map_or(row + BLOCK_LINES, |b| b.row.min(row + BLOCK_LINES));
+            let end = text.line_start_offset(end_row);
+            let mut block = SyntaxBlock {
+                row,
+                start,
+                state: state.clone(),
+                stack: stack.clone(),
+                runs: Vec::new(),
+            };
+            let slice = text.slice(start..end);
+            let code = std::borrow::Cow::<str>::from(slice);
+            if parse_runs(&code, &mut state, &mut stack, &mut block.runs).is_none() {
+                self.blocks.clear();
+                return;
+            }
+            self.blocks.push(block);
+            start = end;
+            row = end_row;
+        }
+    }
+
+    fn runs_in(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (Range<usize>, SyntaxKind)> + '_ {
+        let first = self
+            .blocks
+            .partition_point(|b| b.start <= range.start)
+            .saturating_sub(1);
+        self.blocks[first..]
+            .iter()
+            .take_while(move |b| b.start < range.end)
+            .flat_map(move |b| {
+                let from = range.start.saturating_sub(b.start);
+                let first = b.runs.partition_point(|(r, _)| r.end <= from);
+                b.runs[first..]
+                    .iter()
+                    .map(move |(r, kind)| (b.start + r.start..b.start + r.end, *kind))
+            })
+            .take_while(move |(r, _)| r.start < range.end)
     }
 
     /// Install on `editor`, for `path`'s language.
@@ -159,43 +277,13 @@ impl gpui_base::input::InputHighlighter for EditorHighlighter {
 
     fn update(
         &mut self,
-        _edit: Option<gpui_base::input::InputEdit>,
+        edit: Option<InputEdit>,
         text: &gpui_base::input::Rope,
         _folding: bool,
         _window: &mut gpui::Window,
         _cx: &mut gpui::Context<gpui_base::input::EditorState>,
     ) {
-        self.runs.clear();
-        if text.len() > EDITOR_MAX_BYTES {
-            return;
-        }
-        let text = text.to_string();
-        let mut state = ParseState::new(self.syntax);
-        let mut stack = ScopeStack::new();
-        let mut line_start = 0;
-        for line in text.split_inclusive('\n') {
-            let Ok(ops) = state.parse_line(line, &SYNTAXES) else {
-                return;
-            };
-            let mut cursor = 0;
-            for (offset, op) in ops.into_iter().chain(std::iter::once((
-                line.len(),
-                syntect::parsing::ScopeStackOp::Noop,
-            ))) {
-                if offset > cursor
-                    && let Some(kind) = classify(&stack)
-                {
-                    push(
-                        &mut self.runs,
-                        line_start + cursor..line_start + offset,
-                        kind,
-                    );
-                }
-                cursor = offset;
-                let _ = stack.apply(&op);
-            }
-            line_start += line.len();
-        }
+        self.reparse(edit, text);
     }
 
     fn styles(
@@ -203,13 +291,10 @@ impl gpui_base::input::InputHighlighter for EditorHighlighter {
         range: &Range<usize>,
         resolver: &dyn gpui_base::input::HighlightStyleResolver,
     ) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
-        // Gap-free runs over `range`, as the editor asks.
-        let first = self.runs.partition_point(|(r, _)| r.end <= range.start);
+        // Resolve each role once per viewport. The next paint can use a new theme.
+        let mut styles = [None; SyntaxKind::Type as usize + 1];
         let (mut out, mut cursor) = (Vec::new(), range.start);
-        for (r, kind) in &self.runs[first..] {
-            if r.start >= range.end {
-                break;
-            }
+        for (r, kind) in self.runs_in(range.clone()) {
             let (a, b) = (r.start.max(cursor), r.end.min(range.end));
             if a >= b {
                 continue;
@@ -217,7 +302,9 @@ impl gpui_base::input::InputHighlighter for EditorHighlighter {
             if cursor < a {
                 out.push((cursor..a, gpui::HighlightStyle::default()));
             }
-            out.push((a..b, resolver.style(kind_name(*kind)).unwrap_or_default()));
+            let style = styles[kind as usize]
+                .get_or_insert_with(|| resolver.style(kind_name(kind)).unwrap_or_default());
+            out.push((a..b, *style));
             cursor = b;
         }
         if cursor < range.end {
@@ -280,9 +367,133 @@ fn push(spans: &mut Spans, range: Range<usize>, kind: SyntaxKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     fn kinds<'a>(code: &'a str, spans: &Spans) -> Vec<(&'a str, SyntaxKind)> {
         spans.iter().map(|(r, k)| (&code[r.clone()], *k)).collect()
+    }
+
+    fn replace(
+        editor: &mut EditorHighlighter,
+        code: &mut String,
+        range: Range<usize>,
+        insert: &str,
+    ) -> (Duration, Duration) {
+        let old = Rope::from(code.as_str());
+        let mut text = old.clone();
+        text.replace(range.clone(), insert);
+        code.replace_range(range.clone(), insert);
+        let new_end = range.start + insert.len();
+        let edit = InputEdit {
+            start_byte: range.start,
+            old_end_byte: range.end,
+            new_end_byte: new_end,
+            start_position: old.offset_to_point(range.start),
+            old_end_position: old.offset_to_point(range.end),
+            new_end_position: text.offset_to_point(new_end),
+        };
+        let timer = Instant::now();
+        editor.reparse(Some(edit), &text);
+        let incremental = timer.elapsed();
+        let timer = Instant::now();
+        let expected = highlight(code, Some("js"));
+        let full = timer.elapsed();
+
+        // Merge runs split at cache boundaries before comparing with a single pass.
+        let mut runs = Vec::new();
+        for (range, kind) in editor.runs_in(0..text.len()) {
+            push(&mut runs, range, kind);
+        }
+        assert_eq!(runs, expected);
+        (incremental, full)
+    }
+
+    #[test]
+    fn local_edit_reuses_distant_blocks() {
+        let mut editor = EditorHighlighter::new("js").unwrap();
+        let mut code = "const value = 42;\n".repeat(512);
+        editor.reparse(None, &Rope::from(code.as_str()));
+        let last = editor.blocks.last().unwrap().runs.as_ptr();
+        let at = editor.blocks[1].start + "const value = ".len();
+        replace(&mut editor, &mut code, at..at + 2, "123");
+        assert_eq!(editor.blocks.last().unwrap().runs.as_ptr(), last);
+    }
+
+    #[test]
+    fn incremental_edits_match_full_parse_across_line_boundaries() {
+        let mut editor = EditorHighlighter::new("js").unwrap();
+        let mut code = "const value = '✓';\r\n".repeat(96);
+        editor.reparse(None, &Rope::from(code.as_str()));
+        let at = editor.blocks[1].start;
+        replace(&mut editor, &mut code, at..at, "/* café\n");
+        let close = editor.blocks[3].start;
+        replace(&mut editor, &mut code, close..close, "*/\n");
+        replace(&mut editor, &mut code, at..close + 3, "// ✓\n");
+        let end = code.len();
+        replace(&mut editor, &mut code, end..end, "let x = 2;");
+        let end = code.len();
+        replace(&mut editor, &mut code, 0..end, "");
+        replace(&mut editor, &mut code, 0..0, "const a = 1;");
+    }
+
+    #[test]
+    fn highlighting_recovers_after_crossing_size_limit() {
+        let mut editor = EditorHighlighter::new("js").unwrap();
+        let mut code = "const n = 42;".to_owned();
+        editor.reparse(None, &Rope::from(code.as_str()));
+        replace(&mut editor, &mut code, 0..0, &" ".repeat(EDITOR_MAX_BYTES));
+        assert!(editor.blocks.is_empty());
+        replace(&mut editor, &mut code, 0..EDITOR_MAX_BYTES, "");
+        assert!(!editor.blocks.is_empty());
+    }
+
+    #[test]
+    fn visible_styles_cover_partial_blocks_and_resolve_each_role_once() {
+        use gpui_base::input::{HighlightStyleResolver, InputHighlighter};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counter(AtomicUsize);
+        impl HighlightStyleResolver for Counter {
+            fn style(&self, _: &str) -> Option<gpui::HighlightStyle> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(gpui::HighlightStyle::default())
+            }
+        }
+
+        let mut editor = EditorHighlighter::new("js").unwrap();
+        let code = "const n = 42;\n".repeat(80);
+        editor.reparse(None, &Rope::from(code.as_str()));
+        let range = editor.blocks[1].start + 2..editor.blocks[3].start + 3;
+        let resolver = Counter(AtomicUsize::new(0));
+        let styles = editor.styles(&range, &resolver);
+        assert_eq!(styles.first().unwrap().0.start, range.start);
+        assert_eq!(styles.last().unwrap().0.end, range.end);
+        assert!(styles.windows(2).all(|w| w[0].0.end == w[1].0.start));
+        assert!((1..=6).contains(&resolver.0.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    #[ignore = "manual timing of the editor highlighter on website/app.js"]
+    fn time_javascript_edits() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../website/app.js");
+        let mut code = std::fs::read_to_string(path).unwrap();
+        let mut editor = EditorHighlighter::new("js").unwrap();
+        let text = Rope::from(code.as_str());
+        editor.reparse(None, &text);
+        let at = text.line_start_offset(19);
+        let mut incremental = Duration::ZERO;
+        let mut full = Duration::ZERO;
+        for i in 0..40 {
+            let (end, insert) = if i % 2 == 0 { (at, " ") } else { (at + 1, "") };
+            let (local_time, full_time) = replace(&mut editor, &mut code, at..end, insert);
+            incremental += local_time;
+            full += full_time;
+        }
+        eprintln!(
+            "Mean syntax time per edit: full {:?}, incremental {:?}",
+            full / 40,
+            incremental / 40
+        );
     }
 
     #[test]
