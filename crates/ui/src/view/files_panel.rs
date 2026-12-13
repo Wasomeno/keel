@@ -23,7 +23,7 @@ use gpui_base::input::{EditorState, InputEvent, RopeExt as _};
 use keel_theme::Tokens;
 
 use super::{KeelWindow, icon_button};
-use crate::files::{is_pdf, is_quick_look};
+use crate::files::{is_office_preview, is_pdf};
 use crate::icons::Icon;
 use crate::motion::{BASE, appear};
 use crate::style::{HEADER_HEIGHT, KeelStyled, MONO, RADIUS_MD, c, zpx};
@@ -575,7 +575,7 @@ impl KeelWindow {
             path
         };
         let local = std::path::Path::new(&rel);
-        let rel = if local.is_absolute() && (is_pdf(local) || is_quick_look(local)) {
+        let rel = if local.is_absolute() && (is_pdf(local) || is_office_preview(local)) {
             rel
         } else {
             rel.trim_start_matches("./")
@@ -746,7 +746,7 @@ impl KeelWindow {
                     old
                 };
                 this.files_reconcile_docs(old, cx);
-                // Quick Look does not watch the disk: reopen the selected
+                // The office preview does not watch the disk: reopen the selected
                 // document only after its bytes actually moved.
                 this.files_refresh_quick_look(cx);
                 if let Some(file) = &this.files.file
@@ -882,8 +882,8 @@ impl KeelWindow {
         self.files.viewer.clear_quick_look(cx);
         if is_pdf(std::path::Path::new(&path)) {
             self.reopen_pdf(&path, window, cx);
-        } else if is_quick_look(std::path::Path::new(&path)) {
-            // The Quick Look preview renders from the selection itself; it
+        } else if is_office_preview(std::path::Path::new(&path)) {
+            // The office preview renders from the selection itself; it
             // must never be read into the text editor as bytes.
         } else if viewer::is_image(&path) {
             self.files_locate(path, cx);
@@ -896,7 +896,7 @@ impl KeelWindow {
     /// Read `path` into the editor (a fresh one, so undo starts here).
     fn files_open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         if is_pdf(std::path::Path::new(&path))
-            || is_quick_look(std::path::Path::new(&path))
+            || is_office_preview(std::path::Path::new(&path))
             || self.files.file.as_ref().is_some_and(|f| f.path == path)
         {
             return;
@@ -1796,7 +1796,7 @@ impl KeelWindow {
             .filter(|at| at.elapsed() < SAVED_FOR)
             .is_some();
         let preview = markdown && loaded && !self.files.viewer.md_source;
-        let quick_look = is_quick_look(std::path::Path::new(&path));
+        let quick_look = is_office_preview(std::path::Path::new(&path));
         let (dir, name) = path
             .rsplit_once('/')
             .map_or(("", path.as_str()), |(d, n)| (d, n));
@@ -2018,7 +2018,7 @@ impl KeelWindow {
                 .child(e)
         });
         let body = if quick_look {
-            self.render_quick_look(&path, t, window, cx)
+            self.render_quick_look(&path, width, t, window, cx)
         } else {
             self.render_file_view_body(&path, width, t, window, cx)
         };
@@ -2067,7 +2067,7 @@ impl KeelWindow {
         let preview = markdown && loaded && !self.files.viewer.md_source;
         if is_pdf(std::path::Path::new(path)) {
             self.render_pdf_view(path, width, t, window, cx)
-        } else if is_quick_look(std::path::Path::new(path)) {
+        } else if is_office_preview(std::path::Path::new(path)) {
             let path = path.to_owned();
             div()
                 .flex_1()

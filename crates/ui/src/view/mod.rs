@@ -276,12 +276,9 @@ pub struct KeelWindow {
     subagent_open: Option<String>,
     /// Active directional drill-in or back-out animation: `(started_at, leaving, id)`.
     subagent_drill: Option<(std::time::Instant, bool, String)>,
-    /// Floating composer running-subagents pill enter/exit animation: `(started_at, leaving, count)`.
     /// Floating composer subagent pill presence: `(started_at, entering, from_progress)`.
     subagent_pill_anim: Option<(std::time::Instant, bool, f32)>,
-    /// Per-creature enter/exit slots inside the composer subagent pill:
-    /// `(id, name, status, entering, started_at, from_progress)`.
-    subagent_pill_slots: Vec<(String, String, String, bool, std::time::Instant, f32)>,
+    subagent_pill_count: usize,
     subagent_caps: keel_proto::SubagentCaps,
     rename_input: Entity<InputState>,
     chat_title_input: Entity<InputState>,
@@ -1226,6 +1223,8 @@ impl KeelWindow {
                     this.transcript.reduced_motion = reduced;
                     cx.set_reduce_motion(reduced);
                     this.mark_current_read(cx);
+                } else if this.end_browser_resize() {
+                    cx.notify();
                 }
                 this.dotify_on_activation(cx);
             }),
@@ -1600,7 +1599,7 @@ impl KeelWindow {
             subagent_open: None,
             subagent_drill: None,
             subagent_pill_anim: None,
-            subagent_pill_slots: Vec::new(),
+            subagent_pill_count: 0,
             subagent_caps: keel_proto::SubagentCaps::default(),
             rename_input,
             chat_title_input,
@@ -2511,7 +2510,7 @@ impl KeelWindow {
         self.subagent_open = None;
         self.subagent_drill = None;
         self.subagent_pill_anim = None;
-        self.subagent_pill_slots.clear();
+        self.subagent_pill_count = 0;
         self.subagent_caps = keel_proto::SubagentCaps::default();
         self.renaming_chat = None;
         self.show_chat_menu = false;
@@ -2752,29 +2751,16 @@ impl KeelWindow {
         self.subagents.values().collect()
     }
 
-    /// Active (running or blocked — never sleeping/done) subagents for the active chat:
-    /// `(id, name, status)`, oldest first.
-    pub(super) fn active_subagents(&self) -> Vec<(String, String, String)> {
+    fn active_subagent_count(&self) -> usize {
         self.subagents
             .values()
-            .filter_map(|sub| {
-                let status = sub.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                if status != "running" && status != "blocked" {
-                    return None;
-                }
-                let id = sub
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let name = sub
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("subagent")
-                    .to_string();
-                Some((id, name, status.to_string()))
+            .filter(|sub| {
+                matches!(
+                    sub.get("status").and_then(|v| v.as_str()),
+                    Some("running" | "blocked")
+                )
             })
-            .collect()
+            .count()
     }
 
     /// Number of subagents currently in `"running"` state for the active chat.
@@ -3565,8 +3551,8 @@ impl KeelWindow {
         } else if last_turn && !streaming {
             self.step_line = None;
         }
+        rows.extend(document_rows(file_changes));
         rows = present_turn_rows(&head, rows, summary, is_bot_turn, open, streaming);
-        rows.extend(file_changes);
         if streaming {
             self.streaming_turns.insert(head.clone());
         } else {
@@ -3771,30 +3757,21 @@ impl KeelWindow {
         roots
     }
 
-    /// A file chip was clicked: open it in the right-side files panel editor.
+    /// Preview images and HTML in the right browser, falling back to the editor.
     pub(super) fn open_file_result(
         &mut self,
         path: std::path::PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_image = matches!(
-            crate::files::FileKind::of(&path),
-            crate::files::FileKind::Image | crate::files::FileKind::Svg
+        use crate::files::FileKind;
+        let previewable = matches!(
+            FileKind::of(&path),
+            FileKind::Image | FileKind::Svg | FileKind::Html
         );
-        if is_image && path.is_file() {
-            let dark = matches!(
-                window.appearance(),
-                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-            );
-            let t = self.state.effective_tokens(dark);
-            let preview = (cfg!(target_os = "macos") && self.browser_allowed())
-                .then(|| crate::files::preview_html(&path, t.window, t.text))
-                .flatten();
-            if let Some(html) = preview {
-                self.browser_preview(path, html, window, cx);
-                return;
-            }
+        if previewable && cfg!(target_os = "macos") && self.browser_allowed() {
+            self.browser_preview(path, window, cx);
+            return;
         }
         self.show_file(path.to_string_lossy().to_string(), window, cx);
     }
@@ -3909,11 +3886,12 @@ impl KeelWindow {
                             .values()
                             .any(|(_, at)| at.elapsed() < Duration::from_millis(360));
                     let running = !this.reduced()
-                        && this
-                            .transcript
-                            .items
-                            .iter()
-                            .any(crate::trace_view::row_animating);
+                        && (this.running_subagent_count() > 0
+                            || this
+                                .transcript
+                                .items
+                                .iter()
+                                .any(crate::trace_view::row_animating));
                     // The model picker's skeleton, and its crossfade into rows.
                     let picker = this.show_model_picker
                         && (this.demo_model_loader
@@ -7575,6 +7553,29 @@ fn file_changes_ready(last_turn: bool, status: Option<ChatStatus>, dev_live: boo
             ))
 }
 
+/// Expand explicit and automatically detected outputs after the reply, before callouts.
+fn document_rows(changes: Vec<TranscriptBlock>) -> Vec<TranscriptBlock> {
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for mut row in changes {
+        if let TranscriptBlock::FileChanges { id, card, .. } = &mut row {
+            for document in card.take_documents() {
+                if seen.insert(document.path.clone()) {
+                    rows.push(TranscriptBlock::Document {
+                        id: format!("{id}#document-{}", document.path),
+                        document,
+                    });
+                }
+            }
+            if card.files.is_empty() && card.more == 0 {
+                continue;
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
 /// Pull cards out before folding the turn so they can only land after the reply.
 fn take_file_changes(rows: &mut Vec<TranscriptBlock>, show: bool) -> Vec<TranscriptBlock> {
     let cards = rows.extract_if(.., |row| matches!(row, TranscriptBlock::FileChanges { .. }));
@@ -7623,6 +7624,13 @@ mod turn_tests {
             super::current_step_at(&two, 1_000).0,
             "Waiting on 2 subagents"
         );
+        for name in ["", "bot:scout"] {
+            let unnamed = vec![sub("a", name, "running")];
+            assert_eq!(
+                super::current_step_at(&unnamed, 1_000).0,
+                "Running subagent"
+            );
+        }
         // Other agents keep their own wording.
         let named = vec![sub("a", "explore", "running")];
         assert_eq!(
@@ -8776,9 +8784,13 @@ mod turn_tests {
         let mut rows = rows;
         rows.insert(
             2,
-            TranscriptBlock::Stats {
-                id: "m#ui-stats".into(),
-                items: Vec::new(),
+            TranscriptBlock::Document {
+                id: "m#ui-document".into(),
+                document: crate::file_changes::Document {
+                    path: "index.html".into(),
+                    kind: "HTML",
+                    bytes: 42,
+                },
             },
         );
         let closed = super::fold_turn_rows(
@@ -8787,7 +8799,7 @@ mod turn_tests {
             false,
             true,
         );
-        assert_eq!(ids(&closed), ["m#worked", "m#ui-stats"]);
+        assert_eq!(ids(&closed), ["m#worked", "m#ui-document"]);
     }
 
     #[test]
@@ -8837,7 +8849,44 @@ mod turn_tests {
     }
 
     #[test]
-    fn file_changes_are_pinned_at_the_end_after_the_final_response() {
+    fn callouts_wait_for_the_full_reply_and_keep_their_order() {
+        use crate::callout::{Callout, Kind};
+        use crate::markdown::TranscriptBlock;
+
+        let callout = |id: &str, kind| TranscriptBlock::Callout {
+            id: id.into(),
+            callout: Callout {
+                kind,
+                text: id.into(),
+            },
+        };
+        let rows = vec![
+            callout("first#warning", Kind::Warning),
+            TranscriptBlock::Paragraph {
+                id: "second#answer".into(),
+                content: "The guide is ready.".into(),
+                spans: Vec::new(),
+            },
+            callout("second#note", Kind::Note),
+        ];
+        for bot in [false, true] {
+            let present = |streaming| {
+                super::present_turn_rows("first", rows.clone(), None, bot, false, streaming)
+            };
+            assert!(
+                !present(true)
+                    .iter()
+                    .any(|row| matches!(row, TranscriptBlock::Callout { .. }))
+            );
+            let settled = present(false);
+            assert_eq!(settled.len(), 3);
+            assert_eq!(settled[1].id(), "first#warning");
+            assert_eq!(settled[2].id(), "second#note");
+        }
+    }
+
+    #[test]
+    fn callouts_follow_the_reply_and_file_cards() {
         use crate::file_changes::FileChanges;
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let done_tool = ToolEntry {
@@ -8876,18 +8925,28 @@ mod turn_tests {
             },
         ];
 
+        rows.insert(
+            0,
+            TranscriptBlock::Callout {
+                id: "m#warning".into(),
+                callout: crate::callout::Callout {
+                    kind: crate::callout::Kind::Warning,
+                    text: "Back up your settings before restarting.".into(),
+                },
+            },
+        );
         let file_changes = super::take_file_changes(&mut rows, true);
+        let summary = super::worked_summary(&rows, "m#worked".into(), false, false);
+        rows.extend(super::document_rows(file_changes));
+        rows = super::present_turn_rows("m", rows, summary, false, false, false);
 
-        let summary = super::worked_summary(&rows, "m#worked".into(), false, false).unwrap();
-        rows = super::fold_turn_rows(rows, summary, false, false);
-        rows.extend(file_changes);
-
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(matches!(&rows[0], TranscriptBlock::TurnSummary { .. }));
         assert!(
             matches!(&rows[1], TranscriptBlock::Paragraph { content, .. } if content == "Done editing foo.rs.")
         );
         assert!(matches!(&rows[2], TranscriptBlock::FileChanges { expanded, .. } if !expanded));
+        assert_eq!(rows[3].id(), "m#warning");
     }
 
     #[test]
@@ -10061,12 +10120,8 @@ fn one_line(text: &str) -> String {
 
 fn subagent_running(name: &str) -> String {
     let name = name.trim();
-    if let Some(bot_id) = keel_proto::bots::bot_id_from_subagent(name) {
-        format!("Running {bot_id}")
-    } else if name == "subagent" {
+    if name.is_empty() || keel_proto::bots::bot_id_from_subagent(name).is_some() {
         "Running subagent".to_string()
-    } else if name.is_empty() {
-        "Running bot".to_string()
     } else if name.ends_with("agent") {
         format!("Running {name}")
     } else {
@@ -10082,17 +10137,22 @@ fn present_turn_rows(
     open: bool,
     streaming: bool,
 ) -> Vec<TranscriptBlock> {
-    // Bot chats use normal chat messages for narration, not a working trace.
+    // Callouts can arrive before the final prose, even in a different message.
+    // Hold them until the reply settles, after all document and file cards.
+    let callouts: Vec<_> = rows
+        .extract_if(.., |row| matches!(row, TranscriptBlock::Callout { .. }))
+        .collect();
     if is_bot_turn {
-        return group_bot_reply_rows(head, rows);
-    }
-    if let Some(summary) = summary {
-        return fold_turn_rows(rows, summary, open, streaming);
-    }
-    if streaming && opening_is_provisional(&rows) {
+        rows = group_bot_reply_rows(head, rows);
+    } else if let Some(summary) = summary {
+        rows = fold_turn_rows(rows, summary, open, streaming);
+    } else if streaming && opening_is_provisional(&rows) {
         // Hold short narration until it can fold behind the first step or
         // prove to be an answer. The turn is republished when it settles.
         rows.retain(|row| !is_trace_text(row));
+    }
+    if !streaming {
+        rows.extend(callouts);
     }
     rows
 }

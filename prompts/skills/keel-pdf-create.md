@@ -22,6 +22,8 @@ If one of these is missing, name it and ask before installing it.
 
 ## Instructions
 
+For new designs or requested redesigns, use the shared `keel-document-design` skill when available to choose a relevant example and review the render. Check the chosen composition at the intended print size. Preserve supplied templates and skip this step for faithful conversions or focused edits.
+
 - **Local tools.** Use local tools on this machine. Do not upload the source or the finished document to a remote service. Do not install a package, renderer, or converter without the user's permission; if a required tool is missing, name it and ask.
 
 - **Source.** Use the supplied source or template when it can produce the requested layout. Export from its native authoring tool when that preserves formatting or links. Use a generator such as ReportLab when the document is built programmatically. For flowing content, let the layout engine wrap paragraphs and paginate tables. Use fixed placement for elements that genuinely belong at fixed coordinates.

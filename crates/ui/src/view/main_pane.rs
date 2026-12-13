@@ -291,12 +291,18 @@ impl Render for KeelWindow {
             && super::dotify::ms_since(self.dotify.open_at) < crate::dotify::ENTRY_DONE_MS + 100.;
         let boxing = self.lightbox_fx.animating(std::time::Instant::now());
         let probe = (crate::frame_probe::enabled()
-            && (sliding || right_sliding || card_moving || dotify_entering || boxing))
+            && (sliding || right_sliding || expanding || card_moving || dotify_entering || boxing))
             .then(|| {
                 self.frame_probe.frame(if boxing {
                     "lightbox"
                 } else if dotify_entering {
                     "dotify"
+                } else if expanding {
+                    if self.right_panel_expanded() {
+                        "right-panel-expand"
+                    } else {
+                        "right-panel-restore"
+                    }
                 } else if sliding || right_sliding {
                     if self.state.ui_settings.sidebar_collapsed {
                         "collapse"
@@ -326,16 +332,14 @@ impl Render for KeelWindow {
             .t_body()
             .bg(c(t.window))
             .text_color(c(t.text))
-            .when(self.resizing_sidebar || self.browser.resizing, |d| {
+            .child(self.browser_resize_listeners(cx))
+            .when(self.resizing_sidebar || self.browser_resize_active(), |d| {
                 d.cursor_col_resize()
             })
             .on_mouse_move(
-                cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                     if this.resizing_sidebar {
                         this.state.set_sidebar_width(f32::from(event.position.x));
-                        cx.notify();
-                    } else if this.browser.resizing {
-                        this.drag_browser_edge(f32::from(event.position.x), window);
                         cx.notify();
                     }
                 }),
@@ -346,10 +350,6 @@ impl Render for KeelWindow {
                     if this.resizing_sidebar {
                         this.resizing_sidebar = false;
                         this.state.save_settings();
-                        cx.notify();
-                    }
-                    if this.browser.resizing {
-                        this.end_browser_resize();
                         cx.notify();
                     }
                 }),

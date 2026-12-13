@@ -39,6 +39,8 @@ Preserve headers, footers, sections, styles, numbering definitions, relationship
 
 ## Create and convert
 
+For new designs or requested redesigns, use the shared `keel-document-design` skill when available to choose a relevant example and review the render. Translate the composition into native Word styles and flowing paragraphs. Preserve supplied templates and skip this step for faithful conversions or focused edits.
+
 Start from the supplied template or reference when possible. For a new DOCX, use an available local library such as `python-docx`, or the native authoring app when it better preserves the requested format. Set page size, margins, base styles, language, text direction, and appropriate font fallbacks for every script used. Use named heading and list styles, real numbering, meaningful table headers that repeat across pages, appropriate image alt text, and captions kept with their objects. Check the requested layout, content, and accessibility properties instead of relying on defaults.
 
 Page numbers, tables of contents, and cross-references need real fields and a capable local application to update and verify their displayed results. Footnotes use separate note parts and references, not ordinary fields. Use an authoring tool that actually supports each requested feature; if one is unavailable, report the limitation instead of inserting lookalike text or claiming fields were updated.

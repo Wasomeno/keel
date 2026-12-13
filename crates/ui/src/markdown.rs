@@ -501,10 +501,10 @@ pub enum TranscriptBlock {
         message_id: String,
         part_id: String,
     },
-    /// Before → after figures as tiles.
-    Stats {
+    /// A locally previewable document, independent of Git line counts.
+    Document {
         id: String,
-        items: Vec<crate::stats::Stat>,
+        document: crate::file_changes::Document,
     },
     /// The files a turn changed, with line counts.
     FileChanges {
@@ -559,7 +559,7 @@ impl TranscriptBlock {
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
             | Self::MrCard { id, .. }
-            | Self::Stats { id, .. }
+            | Self::Document { id, .. }
             | Self::FileChanges { id, .. }
             | Self::Steps { id, .. }
             | Self::Callout { id, .. }
@@ -592,7 +592,7 @@ impl TranscriptBlock {
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
             | Self::MrCard { id, .. }
-            | Self::Stats { id, .. }
+            | Self::Document { id, .. }
             | Self::FileChanges { id, .. }
             | Self::Steps { id, .. }
             | Self::Callout { id, .. }
@@ -679,10 +679,7 @@ impl TranscriptBlock {
             Self::Choices { choices, .. } => choices.content_len(),
             Self::Tests { run, .. } => run.content_len(),
             Self::MrCard { card, .. } => card.content_len(),
-            Self::Stats { items, .. } => items
-                .iter()
-                .map(|s| s.label.len() + s.after.len() + 1)
-                .sum(),
+            Self::Document { document, .. } => document.path.len() + 1,
             Self::FileChanges { card, expanded, .. } => card.content_len() + usize::from(*expanded),
             Self::Steps { steps, .. } => steps.content_len(),
             Self::Callout { callout, .. } => callout.content_len(),

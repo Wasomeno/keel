@@ -134,11 +134,13 @@ impl BrowserOp {
                     .filter(|s| !s.is_empty())
                 {
                     None | Some("interactive") => {}
-                    Some("text") => {
-                        args.insert("mode".into(), "text".into());
+                    Some(mode @ ("text" | "design")) => {
+                        args.insert("mode".into(), mode.into());
                     }
                     Some(other) => {
-                        return Err(format!("mode must be interactive or text (got {other:?})"));
+                        return Err(format!(
+                            "mode must be interactive, text or design (got {other:?})"
+                        ));
                     }
                 }
                 "snapshot"
@@ -408,6 +410,7 @@ impl Default for BrowserHost {
                 shots: Mutex::new(Default::default()),
                 token,
                 roots: Mutex::new(HashMap::new()),
+                designs: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -420,6 +423,7 @@ struct Inner {
     token: String,
     /// Each chat's project folder, for uploads.
     roots: Mutex<HashMap<String, PathBuf>>,
+    designs: Mutex<HashMap<String, crate::design::Library>>,
     pending: Mutex<HashMap<String, Pending>>,
     client: Mutex<Option<ClientSub>>,
     /// Screenshots saved and not yet tied to a tool row, newest last.
@@ -493,6 +497,14 @@ impl BrowserHost {
             .insert(chat.to_string(), root);
     }
 
+    pub(crate) fn set_design(&self, chat: &str, library: crate::design::Library) {
+        self.inner
+            .designs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(chat.to_owned(), library);
+    }
+
     fn root(&self, chat: &str) -> Option<PathBuf> {
         self.inner
             .roots
@@ -513,6 +525,11 @@ impl BrowserHost {
     /// The engine is shutting down: fail any pending browser requests and cancel
     /// UI work across every chat.
     pub fn cancel_all(&self) {
+        self.inner
+            .designs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.inner
             .pending
             .lock()
@@ -772,6 +789,35 @@ async fn dispatch(
     shots: Option<&Path>,
     chat: &str,
 ) -> Result<serde_json::Value, String> {
+    if method == "design_inspect" {
+        let op = BrowserOp::parse("snapshot", &serde_json::json!({"mode":"design"}))?;
+        let page = host.request(op, chat).await?;
+        return Ok(serde_json::json!({"text":page.text}));
+    }
+    if method.starts_with("design_") {
+        let library = host
+            .inner
+            .designs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(chat)
+            .cloned()
+            .ok_or("No design library for this chat")?;
+        let capture = if method == "design_save" && params["source"] == "viewport" {
+            let op = BrowserOp::parse("screenshot", &serde_json::json!({}))?;
+            Some(host.request(op, chat).await?.image_base64)
+        } else {
+            None
+        };
+        let name = method.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            library
+                .call(&name, &params, capture)
+                .map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+    }
     let mut op = BrowserOp::parse(method, &params)?;
     if op.name == "upload" {
         // Only files inside the chat's own project folder.

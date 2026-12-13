@@ -1,7 +1,7 @@
 use super::*;
 use std::path::{Path, PathBuf};
 
-/// A file's identity for refresh checks: Quick Look can hold a presentation
+/// A file's identity for refresh checks: the pane can hold a presentation
 /// or document open while the agent rewrites the file underneath it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FileStamp {
@@ -61,6 +61,8 @@ pub(super) struct Preview {
     native: Option<Result<Rc<native::PreviewView>, String>>,
     #[cfg(target_os = "macos")]
     pager: Option<Pager>,
+    #[cfg(target_os = "macos")]
+    slide_error: Option<String>,
 }
 
 static NEXT_PREVIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -87,6 +89,11 @@ impl Preview {
             Load::Loading => ("loading", None),
             Load::Ready(_) => ("ready", None),
             Load::Failed(error) => ("failed", Some(error.as_str())),
+        };
+        #[cfg(target_os = "macos")]
+        let (state, error) = match self.slide_error.as_deref() {
+            Some(error) => ("failed", Some(error)),
+            None => (state, error),
         };
         let mut json = serde_json::json!({
             "path": self.path.as_str(),
@@ -124,7 +131,7 @@ impl Preview {
 }
 
 impl KeelWindow {
-    /// Resolve a document or deck to a local path and build its Quick Look
+    /// Resolve a document or deck to a local path and build its
     /// preview. `keep_existing` keeps the current preview visible while a
     /// refresh loads, so a changed file does not flash back to a skeleton.
     fn quick_look_resolve(&mut self, path: &str, keep_existing: bool, cx: &mut Context<Self>) {
@@ -144,6 +151,8 @@ impl KeelWindow {
                         && matches!(&preview.source, Load::Ready(_))
                 });
         let preview_path = path.clone();
+        #[cfg(target_os = "macos")]
+        let data_dir = self.state.data_dir.clone();
         let task = cx.spawn(async move |this, cx| {
             let source = if Path::new(&path).is_absolute() {
                 Ok(PathBuf::from(&path))
@@ -178,22 +187,25 @@ impl KeelWindow {
                 Err(error) => (Load::Failed(error), None),
             };
             #[cfg(target_os = "macos")]
-            let pager = if let Load::Ready(source) = &source
+            let (pager, slide_error) = if let Load::Ready(source) = &source
                 && crate::files::is_powerpoint(Path::new(&path))
             {
-                let path = source.clone();
-                if let Some(deck) = cx
-                    .background_spawn(async move { slides::Deck::open(path) })
-                    .await
-                {
-                    let deck = std::sync::Arc::new(deck);
-                    slides::render(deck.clone(), 0, cx)
-                        .await
-                        .ok()
-                        .map(|first| Pager::new(deck, first))
-                } else {
-                    None
+                match Pager::open(source.clone(), data_dir, cx).await {
+                    Ok(pager) => (Some(pager), None),
+                    Err(error) => (None, Some(error)),
                 }
+            } else {
+                (None, None)
+            };
+            #[cfg(target_os = "macos")]
+            let paginated = if let Load::Ready(source) = &source
+                && Path::new(&path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+            {
+                let source = source.clone();
+                cx.background_spawn(async move { pdf::Document::from_docx(&source) })
+                    .await
             } else {
                 None
             };
@@ -212,6 +224,19 @@ impl KeelWindow {
                     }
                     return;
                 }
+                #[cfg(target_os = "macos")]
+                if paginated.is_some()
+                    || this
+                        .files
+                        .viewer
+                        .pdf
+                        .as_ref()
+                        .is_some_and(pdf::Preview::is_docx)
+                {
+                    this.files.viewer.clear_pdf(cx);
+                    this.files.viewer.pdf =
+                        paginated.map(|doc| pdf::Preview::paginated(&path, doc));
+                }
                 let preview = this.files.viewer.quick_look.as_mut().unwrap();
                 preview.source = source;
                 preview.stamp = stamp;
@@ -222,6 +247,7 @@ impl KeelWindow {
                         old.release(cx);
                     }
                     preview.pager = pager;
+                    preview.slide_error = slide_error;
                 }
                 preview.task = None;
                 cx.notify();
@@ -245,6 +271,8 @@ impl KeelWindow {
             native: None,
             #[cfg(target_os = "macos")]
             pager: None,
+            #[cfg(target_os = "macos")]
+            slide_error: None,
         };
         self.files.viewer.clear_quick_look(cx);
         self.files.viewer.quick_look = Some(preview);
@@ -351,6 +379,7 @@ impl KeelWindow {
     pub(super) fn render_quick_look(
         &mut self,
         path: &str,
+        width: f32,
         t: Tokens,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -364,6 +393,15 @@ impl KeelWindow {
         {
             self.quick_look_resolve(path, false, cx);
         }
+        if self
+            .files
+            .viewer
+            .pdf
+            .as_ref()
+            .is_some_and(pdf::Preview::is_docx)
+        {
+            return self.render_pdf_view(path, width, t, window, cx);
+        }
         let document = crate::files::is_document(Path::new(path));
         let failed_title = if document {
             "Can’t preview this document"
@@ -372,21 +410,27 @@ impl KeelWindow {
         };
         #[cfg(target_os = "macos")]
         let show_native = self.quick_look_can_show();
-        #[cfg(target_os = "macos")]
         let reduced = self.reduced();
         let preview = self.files.viewer.quick_look.as_mut().unwrap();
-        #[cfg(target_os = "macos")]
-        if preview.pager.is_some() {
-            preview.native = None;
-        }
         match &preview.source {
-            Load::Loading if document => self.render_document_skeleton(t),
-            Load::Loading => self.render_code_skeleton("files-presentation-loading", t),
+            Load::Loading => preview_skeleton(!document, t, reduced),
             Load::Failed(error) => empty_state(Icon::Alert, failed_title, error.clone(), t),
             #[cfg(target_os = "macos")]
             Load::Ready(source) => {
-                if let Some(pager) = &mut preview.pager {
-                    return pager.render(t, reduced, window, cx);
+                if crate::files::is_powerpoint(Path::new(path)) {
+                    return match &mut preview.pager {
+                        Some(pager) => pager.render(t, reduced, window, cx),
+                        None => empty_state_with_action(
+                            Icon::Alert,
+                            failed_title,
+                            preview
+                                .slide_error
+                                .clone()
+                                .unwrap_or_else(|| "Refresh the preview to try again.".into()),
+                            t,
+                            Some(open_external_button(source.clone(), t)),
+                        ),
+                    };
                 }
                 if !show_native {
                     return div().flex_1().into_any_element();
@@ -413,9 +457,21 @@ impl KeelWindow {
                     .get_or_insert_with(|| native::PreviewView::new(source, window).map(Rc::new));
                 match native {
                     Ok(view) => {
+                        let loading = view.loading();
                         let view = Rc::downgrade(view);
                         div()
+                            .relative()
                             .flex_1()
+                            .when(loading, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(preview_skeleton(false, t, reduced)),
+                                )
+                            })
                             .min_h_0()
                             // Leave the drawer's drag handle accessible to GPUI.
                             .pl(zpx(6.))
@@ -424,7 +480,7 @@ impl KeelWindow {
                                     |_, _, _| (),
                                     move |bounds, _, window, _| {
                                         if let Some(view) = view.upgrade() {
-                                            view.place(bounds, window);
+                                            view.place(bounds, window, loading);
                                         }
                                     },
                                 )
@@ -462,78 +518,81 @@ impl KeelWindow {
             }
         }
     }
+}
 
-    /// A document-shaped loading state: one quiet sheet with a title block
-    /// and ragged lines, so the pane keeps the shape of what is arriving.
-    fn render_document_skeleton(&self, t: Tokens) -> AnyElement {
-        let reduced = self.reduced();
-        const LINES: [f32; 7] = [0.96, 0.9, 0.98, 0.78, 0.94, 0.86, 0.55];
-        let line = |i: usize, width: f32| {
-            crate::motion::shimmer(
-                div()
-                    .h(zpx(8.))
-                    .w(gpui::relative(width))
-                    .rounded(px(3.))
-                    .bg(c(t.text).opacity(0.06)),
-                ("quick-look-doc-line", i),
-                0.05 + i as f32 * 0.04,
-                c(t.text).opacity(0.05),
-                reduced,
-            )
-        };
+/// Preserve the preview's footprint while the renderer prepares its first frame.
+pub(super) fn preview_skeleton(slide: bool, t: Tokens, reduced: bool) -> AnyElement {
+    let sheet = div()
+        .w_full()
+        .max_w(zpx(if slide { 1080. } else { 480. }))
+        .max_h_full()
+        .aspect_ratio(if slide { 16. / 9. } else { 0.74 })
+        .rounded(zpx(6.))
+        .border_1()
+        .border_color(c(t.border))
+        .bg(c(t.surface))
+        .child(sheet_lines(slide, t));
+    div()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .bg(c(t.window))
+        .when(slide, |d| d.px_2().pb(zpx(46.)))
+        .when(!slide, |d| d.p_4())
+        .child(crate::motion::shimmer(
+            sheet,
+            "document-preview-loading",
+            0.,
+            c(t.text).opacity(0.055),
+            reduced,
+        ))
+        .into_any_element()
+}
+
+/// All lines share one sweep. Relative positions keep the page legible in
+/// both the narrow drawer and the expanded viewer, including at reduced motion.
+pub(super) fn sheet_lines(slide: bool, t: Tokens) -> gpui::Div {
+    use gpui::relative;
+    let line = |top: f32, width: f32, height: f32, ink: f32| {
         div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(c(t.window))
-            .p_6()
-            .child(
-                div()
-                    .w(gpui::relative(0.82))
-                    .max_w(zpx(460.))
-                    .h_full()
-                    .max_h(zpx(620.))
-                    .min_h(zpx(200.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(c(t.border))
-                    .bg(c(t.surface))
-                    .shadow_sm()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(crate::motion::shimmer(
-                        div()
-                            .h(zpx(14.))
-                            .w(gpui::relative(0.52))
-                            .rounded(px(3.))
-                            .bg(c(t.text).opacity(0.08)),
-                        ("quick-look-doc-title", 0usize),
-                        0.,
-                        c(t.text).opacity(0.05),
-                        reduced,
-                    ))
-                    .child(crate::motion::shimmer(
-                        div()
-                            .h(zpx(8.))
-                            .w(gpui::relative(0.28))
-                            .rounded(px(3.))
-                            .bg(c(t.text).opacity(0.05)),
-                        ("quick-look-doc-title", 1usize),
-                        0.04,
-                        c(t.text).opacity(0.04),
-                        reduced,
-                    ))
-                    .child(div().h(zpx(8.)))
-                    .children((0..4).map(|i| line(i, LINES[i])))
-                    .child(div().h(zpx(8.)))
-                    .children((4..7).map(|i| line(i, LINES[i]))),
-            )
-            .into_any_element()
+            .absolute()
+            .left(relative(0.09))
+            .top(relative(top))
+            .w(relative(width))
+            .h(relative(height))
+            .min_h(px(3.))
+            .rounded(zpx(3.))
+            .bg(c(t.text).opacity(ink))
+    };
+    let sheet = div().relative().size_full().overflow_hidden();
+    if slide {
+        return sheet
+            .child(line(0.16, 0.18, 0.034, 0.12))
+            .child(line(0.30, 0.68, 0.077, 0.21))
+            .child(line(0.41, 0.48, 0.077, 0.21))
+            .child(line(0.62, 0.74, 0.037, 0.13))
+            .child(line(0.70, 0.56, 0.037, 0.13))
+            .child(line(0.85, 0.17, 0.026, 0.10));
     }
+    let mut sheet = sheet
+        .child(line(0.08, 0.61, 0.036, 0.22))
+        .child(line(0.14, 0.29, 0.017, 0.12));
+    for (start, widths) in [
+        (0.23, &[0.78, 0.82, 0.75, 0.80, 0.45][..]),
+        (0.49, &[0.82, 0.73, 0.79, 0.56][..]),
+        (0.71, &[0.74, 0.80, 0.77, 0.41][..]),
+    ] {
+        for (i, width) in widths.iter().enumerate() {
+            sheet = sheet.child(line(start + i as f32 * 0.041, *width, 0.016, 0.13));
+        }
+    }
+    sheet
 }
 
 fn open_external_button(source: PathBuf, t: Tokens) -> AnyElement {

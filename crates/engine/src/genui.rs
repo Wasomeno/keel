@@ -23,7 +23,6 @@ pub(crate) fn mr_card(mr: &keel_proto::mr::MrRef, snap: &Value, offer_merge: boo
 }
 
 const MAX_COMMANDS: usize = 4;
-const MAX_STATS: usize = 3;
 const MAX_FILES: usize = 20;
 const MAX_STEPS: usize = 8;
 const MAX_POINTS: usize = 4;
@@ -106,30 +105,6 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_stats",
-            "description": "Show before-and-after tiles for a measured outcome you wrote in this reply, such as build time from 41s to 28s. One tile per figure, at most three. Do not call it for a change you did not write as two numbers.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "maxItems": 3,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": {"type": "string"},
-                                "before": {"type": "string", "description": "As written, such as 41s"},
-                                "after": {"type": "string"},
-                                "better": {"type": "string", "enum": ["lower", "higher", "neither"], "description": "Which direction is an improvement"}
-                            },
-                            "required": ["label", "before", "after", "better"]
-                        }
-                    }
-                },
-                "required": ["items"]
-            }
-        },
-        {
             "name": "show_commands",
             "description": "Add a Run button to a shell block you wrote for the user to type. Do not call it for program output, a file's contents, or code in another language. Mark risky when the command deletes or overwrites data, changes remote or shared state, or needs admin rights.",
             "inputSchema": {
@@ -153,8 +128,19 @@ pub fn ui_tools() -> Value {
             }
         },
         {
+            "name": "show_documents",
+            "description": "Present finished PDF, PPTX, DOCX, DOC, RTF or ODT files as clickable document cards. Pass local file paths. Keel supplies file sizes and opens each document in the right panel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_FILES}
+                },
+                "required": ["paths"]
+            }
+        },
+        {
             "name": "show_files",
-            "description": "Show the files this turn changed, when the reply is about those edits. Pass the paths you changed, relative to the working directory. The host fills status and line counts.",
+            "description": "Show the files this turn changed, when the reply is about those edits. Pass the paths you changed, relative to the working directory. Omit removed documents. The host fills status and line counts. A single HTML file gets a browser preview card.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -206,19 +192,20 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": "show_callout",
-            "description": "Highlight a material risk, prerequisite, or limitation the user needs to notice before using the result or taking the next step. Use at most one card. Skip it for routine diagnoses, work-in-progress findings, and fix summaries. Put useful diagnoses in the final reply.",
+            "description": "Use at most once, only if a concrete risk or prerequisite changes what the user should do with the delivered result or in their next step. Skip background facts, product caveats, progress, diagnoses and summaries. When creating a document, keep its subject matter inside the document. A risk from sharing the actual file qualifies.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["note", "warning"], "description": "warning for a material risk, note for an important prerequisite or limitation"},
-                    "text": {"type": "string", "description": "One standalone sentence for the card. Omit it from the prose reply."}
+                    "scope": {"type": "string", "enum": ["using_result", "next_step"], "description": "Which user action is affected? If the concern is only about a topic covered in the work, omit the card."},
+                    "kind": {"type": "string", "enum": ["note", "warning"], "description": "warning for a concrete risk, note for a required prerequisite"},
+                    "text": {"type": "string", "description": "Name the user action and its consequence in one sentence of at most 160 characters. Example: Remove private comments from the DOCX before sharing it with clients. Omit it from the prose reply."}
                 },
-                "required": ["kind", "text"]
+                "required": ["scope", "kind", "text"]
             }
         },
         {
             "name": "show_compare",
-            "description": "Show two or three columns comparing competing options to choose between (or a before/after change) as short qualitative claims, never numbers (numbers belong on show_chart or show_stats). Do not call it to summarize task results, verification findings, or status splits (such as matched vs missing, verified vs unverified, done vs remaining, or passed vs failed) — report those in plain prose instead, because compare cards visually frame columns as choices to pick between. The card is the user's copy of the comparison: do not also write it in your reply.",
+            "description": "Show two or three columns comparing competing options to choose between (or a before/after change) as short qualitative claims, never numbers. Do not call it to summarize task results, verification findings, or status splits (such as matched vs missing, verified vs unverified, done vs remaining, or passed vs failed) — report those in plain prose instead, because compare cards visually frame columns as choices to pick between. The card is the user's copy of the comparison: do not also write it in your reply.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -319,9 +306,9 @@ pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
     let spec = match *tool {
         "show_chart" => chart_spec(args),
         "show_choices" => choices_spec(args),
-        "show_stats" => stats_spec(args),
         "show_commands" => commands_spec(args),
         "show_files" => files_spec(args),
+        "show_documents" => documents_spec(args),
         "show_images" => images_spec(args),
         "show_mr" => mr_call_spec(args),
         "show_steps" => steps_spec(args),
@@ -336,7 +323,7 @@ pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
     // The spec stays the last JSON line: the engine reads the card from it.
     Some(spec.map(|spec| match *tool {
         "show_steps" | "task_steps" | "show_compare" | "show_diagram" | "show_plan"
-        | "show_images" => {
+        | "show_images" | "show_documents" => {
             format!("Shown to the user as a card. Do not repeat it in your reply.\n{spec}")
         }
         _ => spec.to_string(),
@@ -502,37 +489,6 @@ fn choices_spec(args: &Value) -> Result<Value, String> {
     Ok(json!({"component": "choices", "options": options, "recommended": recommended}))
 }
 
-fn stats_spec(args: &Value) -> Result<Value, String> {
-    let items: Vec<Value> = args["items"]
-        .as_array()
-        .unwrap_or(&Vec::new())
-        .iter()
-        .filter_map(|item| {
-            let (before, after) = (item["before"].as_str()?, item["after"].as_str()?);
-            let (from, to) = (number(before)?, number(after)?);
-            if from == to {
-                return None;
-            }
-            let better = match item["better"].as_str() {
-                Some("lower" | "higher") => item["better"].as_str().unwrap(),
-                _ => "neither",
-            };
-            Some(json!({
-                "label": item["label"].as_str().unwrap_or_default(),
-                "before": before,
-                "after": after,
-                "change": (from != 0.).then(|| (to - from) / from.abs() * 100.),
-                "better": better,
-            }))
-        })
-        .take(MAX_STATS)
-        .collect();
-    if items.is_empty() {
-        return Err("a stat needs two different figures, as written".into());
-    }
-    Ok(json!({"component": "stats", "items": items}))
-}
-
 fn commands_spec(args: &Value) -> Result<Value, String> {
     let items: Vec<Value> = args["items"]
         .as_array()
@@ -555,6 +511,33 @@ fn commands_spec(args: &Value) -> Result<Value, String> {
         return Err("a command needs the block text and the command to type".into());
     }
     Ok(json!({"component": "commands", "items": items}))
+}
+
+fn documents_spec(args: &Value) -> Result<Value, String> {
+    let paths = strings(&args["paths"])
+        .filter(|paths| !paths.is_empty() && paths.len() <= MAX_FILES)
+        .ok_or("Provide 1 to 20 local document paths.")?;
+    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        let full = root.join(&path);
+        if keel_proto::document_type(&full).is_none() {
+            return Err(format!(
+                "Unsupported document format for {path}. Use PDF, PPTX, DOCX, DOC, RTF or ODT."
+            ));
+        }
+        if !seen.insert(full.clone()) {
+            continue;
+        }
+        let meta = full
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .ok_or_else(|| format!("Couldn’t find the document {path}."))?;
+        files.push(json!({"path": path, "bytes": meta.len()}));
+    }
+    Ok(json!({"component": "documents", "root": root, "files": files}))
 }
 
 fn files_spec(args: &Value) -> Result<Value, String> {
@@ -611,7 +594,9 @@ fn files_spec(args: &Value) -> Result<Value, String> {
             if let Some(s) = stats.get_mut(&path) {
                 s.0 = status;
             } else {
-                let lines = if status == '?' || status == 'A' {
+                let lines = if (status == '?' || status == 'A')
+                    && keel_proto::document_type(std::path::Path::new(&path)).is_none()
+                {
                     std::fs::read_to_string(cwd.join(&path))
                         .ok()
                         .map(|c| c.lines().count() as u32)
@@ -625,6 +610,12 @@ fn files_spec(args: &Value) -> Result<Value, String> {
 
     let files: Vec<Value> = paths
         .into_iter()
+        .filter(|path| {
+            let full = cwd.join(path);
+            keel_proto::document_type(&full).is_none()
+                || full.is_file()
+                || matches!(stats.get(path.trim_start_matches("./")), Some(('D', _, _)))
+        })
         .take(MAX_FILES)
         .map(|path| {
             let norm_path = path.trim_start_matches("./");
@@ -733,6 +724,9 @@ fn steps_spec(args: &Value) -> Result<Value, String> {
 }
 
 fn callout_spec(args: &Value) -> Result<Value, String> {
+    if !matches!(args["scope"].as_str(), Some("using_result" | "next_step")) {
+        return Err("Skip the card for subject matter or background facts. Only use a callout for an action affected by a concrete risk or prerequisite.".into());
+    }
     let text = args["text"].as_str().unwrap_or("").trim();
     if text.is_empty() || text.chars().count() > MAX_CALLOUT {
         return Err("a callout is one sentence, at most 160 characters".into());
@@ -832,30 +826,6 @@ fn mr_call_spec(args: &Value) -> Result<Value, String> {
     Ok(mr_card(&mr, &json!({}), args["offer_merge"] == true))
 }
 
-/// A figure as written (`41s`, `1,024`, `$3.50`, `12%`). Not a version or prose.
-fn number(cell: &str) -> Option<f64> {
-    let s = cell.trim().trim_start_matches(['$', '€', '£', '~', '+']);
-    let end = s.find(|ch: char| !(ch.is_ascii_digit() || ch == '.' || ch == ',' || ch == '-'))?;
-    if end == 0 {
-        return None;
-    }
-    let unit = s[end..].trim();
-    if unit.len() > 4 || unit.chars().any(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    let scale = match unit {
-        "k" | "K" => 1e3,
-        "M" => 1e6,
-        _ => 1.,
-    };
-    s[..end]
-        .replace(',', "")
-        .parse::<f64>()
-        .ok()
-        .map(|v| v * scale)
-        .filter(|v| v.is_finite())
-}
-
 fn strings(value: &Value) -> Option<Vec<String>> {
     Some(
         value
@@ -871,6 +841,14 @@ fn strings(value: &Value) -> Option<Vec<String>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn document_cards_require_live_files_in_show_files() {
+        let missing = format!("removed-{}.pdf", std::process::id());
+        let spec = files_spec(&json!({"paths": [missing, "src/genui.rs"]})).unwrap();
+        assert_eq!(spec["files"].as_array().unwrap().len(), 1);
+        assert_eq!(spec["files"][0]["path"], "src/genui.rs");
+    }
 
     #[test]
     fn a_chart_call_becomes_the_same_spec_a_table_would() {
@@ -963,22 +941,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stat_call_carries_the_change_the_reply_wrote() {
-        let spec: Value = serde_json::from_str(&ui_call("show_stats", &json!({
-            "items": [{"label": "Build time", "before": "40s", "after": "30s", "better": "lower"}]
-        })).unwrap().unwrap()).unwrap();
-        assert_eq!(spec["items"][0]["change"], json!(-25.0));
-        assert!(
-            ui_call(
-                "show_stats",
-                &json!({"items": [{"label": "x", "before": "1", "after": "1", "better": "lower"}]})
-            )
-            .unwrap()
-            .is_err()
-        );
-    }
-
-    #[test]
     fn a_command_call_marks_a_push_risky_even_if_the_agent_does_not() {
         let spec: Value = serde_json::from_str(
             &ui_call(
@@ -1010,6 +972,23 @@ mod tests {
     /// The spec a call printed: its last line, as the engine reads it.
     fn card(out: Option<Result<String, String>>) -> Value {
         serde_json::from_str(out.unwrap().unwrap().lines().last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn callout_requires_a_task_scope_and_keeps_delivery_risks() {
+        let mut fact = json!({"kind": "warning", "text": "The product uses remote providers."});
+        assert!(ui_call("show_callout", &fact).unwrap().is_err());
+        fact["scope"] = json!("subject_matter");
+        assert!(ui_call("show_callout", &fact).unwrap().is_err());
+
+        let warning = card(ui_call(
+            "show_callout",
+            &json!({
+                "scope": "using_result", "kind": "warning",
+                "text": "Remove private comments from the DOCX before sharing it with clients."
+            }),
+        ));
+        assert_eq!(warning["kind"], "warning");
     }
 
     #[test]
@@ -1045,7 +1024,7 @@ mod tests {
             &ui_call(
                 "show_callout",
                 &json!({
-                    "kind": "warning", "text": "  Closing the cache drops in-flight reads.  "
+                    "scope": "next_step", "kind": "warning", "text": "  Closing the cache drops in-flight reads.  "
                 }),
             )
             .unwrap()
@@ -1056,7 +1035,7 @@ mod tests {
         assert!(
             ui_call(
                 "show_callout",
-                &json!({"kind": "note", "text": "x".repeat(161)})
+                &json!({"scope": "using_result", "kind": "note", "text": "x".repeat(161)})
             )
             .unwrap()
             .is_err()

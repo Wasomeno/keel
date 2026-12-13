@@ -738,6 +738,45 @@ impl KeelWindow {
                     .and_then(|item| item.text())
                     .unwrap_or_default();
             }
+            // Dispatch through the real GPUI hitbox/capture path without
+            // moving the system pointer or touching another application.
+            "right_resize_input" => {
+                let mut words = arg.split_whitespace();
+                let action = words.next().unwrap_or_default();
+                let Some(x) = words.next().and_then(|s| s.parse::<f32>().ok()).filter(|x| x.is_finite()) else {
+                    return "error: expected action and x coordinate".into();
+                };
+                let y = f32::from(window.viewport_size().height) / 2.;
+                let position = gpui::point(gpui::px(x), gpui::px(y));
+                let button = gpui::MouseButton::Left;
+                let event = match action {
+                    "press" | "double" => gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        button, position, click_count: if action == "double" { 2 } else { 1 },
+                        first_mouse: false, modifiers: Default::default(),
+                    }),
+                    "drag" | "move" => gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                        position, pressed_button: (action == "drag").then_some(button),
+                        modifiers: Default::default(),
+                    }),
+                    "release" => gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        button, position, click_count: 1, modifiers: Default::default(),
+                    }),
+                    _ => return "error: unknown right_resize_input action".into(),
+                };
+                window.defer(cx, move |window, cx| { window.dispatch_event(event, cx); });
+                return "ok".into();
+            }
+            "right_resize_state" => {
+                let width = self.browser_width(window);
+                return json!({
+                    "width": width,
+                    "handle_x": f32::from(window.viewport_size().width) - width + 2.,
+                    "state": self.browser_resize_state(),
+                    "native_resizing": self.browser.active_native_page().is_some_and(|page| page.is_drag_resizing()),
+                    "open": self.right_panel_open(),
+                    "expanded": self.right_panel_expanded(),
+                }).to_string();
+            }
             "browser_state" => {
                 let b = &self.browser;
                 let tab = b.tab();

@@ -24,6 +24,8 @@ pub const BACKGROUND_SIZE: (f64, f64) = (1280., 800.);
 /// How long a resize waits for a paint at the new size before the settle
 /// line gives up. The line clears earlier, on that paint.
 const LAYOUT_PAINT_WAIT: Duration = Duration::from_millis(800);
+const LAYOUT_REFRESH_AFTER_MS: [u64; 3] = [32, 100, 220];
+pub(crate) const PANEL_REVEAL_TIME: Duration = crate::motion::FAST;
 
 /// `due` is the device-pixel size a resize is waiting on. A paint of that
 /// size catches up; a paint of the previous size does not.
@@ -425,6 +427,7 @@ struct FrameState {
 }
 
 struct SharedState {
+    navigation_locked: bool,
     url: Option<String>,
     title: String,
     loading: bool,
@@ -728,6 +731,9 @@ wrap_request_handler! {
             let Some(req) = request else { return 0 };
             let raw_url = req.url();
             let url = CefString::from(&raw_url).to_string();
+            if self.shared.lock().unwrap().navigation_locked {
+                return 1;
+            }
             tracing::debug!(target: "keel_ui::browser::cef", url = ?url, "on_before_browse");
             if !url.is_empty() && !allowed_navigation(&url) {
                 tracing::debug!(target: "keel_ui::browser::cef", url = ?url, "blocked navigation");
@@ -895,12 +901,22 @@ wrap_client! {
     }
 }
 
+/// Keep the outgoing layout's texture alive until the panel has landed.
+struct PanelFrame {
+    started: Instant,
+    image: Arc<gpui::RenderImage>,
+    ready: Option<Instant>,
+}
+
 pub struct NativePage {
     browser: Browser,
     frame_state: Arc<Mutex<FrameState>>,
     shared_state: Arc<Mutex<SharedState>>,
     current_frame: RefCell<Option<Arc<gpui::RenderImage>>>,
     dropped_frames: RefCell<Vec<Arc<gpui::RenderImage>>>,
+    panel_frame: RefCell<Option<PanelFrame>>,
+    hold_panel_layout: Cell<bool>,
+    held_panel_size: Cell<Option<(u32, u32)>>,
     origin: Cell<Point<Pixels>>,
     tx: Sender,
     held_dialog: Arc<Mutex<Option<(DialogKind, JsdialogCallback)>>>,
@@ -921,6 +937,7 @@ pub struct NativePage {
     /// Device-pixel size of a resize whose matching paint has not arrived,
     /// and when the wait started.
     layout_due: Cell<Option<((u32, u32), Instant)>>,
+    layout_refreshes: Cell<usize>,
     /// `set_windowless_frame_rate` last sent. Calling it every frame
     /// restarts the compositor clock and the picture jitters.
     frame_rate: Cell<i32>,
@@ -938,6 +955,10 @@ impl NativePage {
         _radius: f32,
         data_dir: &Path,
     ) -> Result<Self, String> {
+        Self::offscreen(tx, data_dir)
+    }
+
+    pub(crate) fn offscreen(tx: Sender, data_dir: &Path) -> Result<Self, String> {
         if !ensure_cef_initialized(data_dir) {
             return Err("CEF failed to initialize".into());
         }
@@ -954,6 +975,7 @@ impl NativePage {
             generation: 0,
         }));
         let shared_state = Arc::new(Mutex::new(SharedState {
+            navigation_locked: false,
             url: None,
             title: String::new(),
             loading: false,
@@ -1032,6 +1054,9 @@ impl NativePage {
             shared_state,
             current_frame: RefCell::new(None),
             dropped_frames: RefCell::new(Vec::new()),
+            panel_frame: RefCell::new(None),
+            hold_panel_layout: Cell::new(false),
+            held_panel_size: Cell::new(None),
             origin: Cell::new(Point::default()),
             tx,
             held_dialog,
@@ -1047,6 +1072,7 @@ impl NativePage {
             resizing: Cell::new(false),
             layout_armed: Cell::new(false),
             layout_due: Cell::new(None),
+            layout_refreshes: Cell::new(0),
             frame_rate: Cell::new(60),
             background: Cell::new(false),
             shown: Cell::new(false),
@@ -1098,9 +1124,22 @@ impl NativePage {
         self.spin_soon();
     }
 
+    /// Freeze the renderer on its local shell before handing it document data.
+    pub(crate) fn lock_navigation(&self) {
+        self.shared_state.lock().unwrap().navigation_locked = true;
+    }
+
+    /// Pure encoding: preparing a file preview need not block the UI thread.
+    pub(crate) fn html_data_url(html: &str) -> String {
+        format!("data:text/html;charset=utf-8,{}", urlencoding_simple(html))
+    }
+
+    pub(crate) fn has_url(&self, url: &str) -> bool {
+        self.shared_state.lock().unwrap().url.as_deref() == Some(url)
+    }
+
     pub fn load_html(&self, html: &str) {
-        let data = format!("data:text/html;charset=utf-8,{}", urlencoding_simple(html));
-        self.load(&data);
+        self.load(&Self::html_data_url(html));
     }
 
     pub fn reload(&self) {
@@ -1160,6 +1199,7 @@ impl NativePage {
             self.size.set(device_px(dip_w, dip_h, scale));
             if self.current_frame.borrow().is_some() {
                 self.layout_due.set(Some((self.size.get(), Instant::now())));
+                self.layout_refreshes.set(0);
             }
             if let Some(host) = self.browser.host() {
                 host.notify_screen_info_changed();
@@ -1217,11 +1257,18 @@ impl NativePage {
         let target = device_px(dip_w, dip_h, scale);
         // While the pointer is down, a new Chromium layout every move is
         // what shakes. One resize lands when the drag ends.
-        if !self.resizing.get() && self.size.get() != target {
+        if self.hold_panel_layout.get() {
+            // Remember the endpoint even if GPUI reuses this exact canvas
+            // at landing and doesn't run its prepaint closure a second time.
+            self.held_panel_size.set(Some((dip_w, dip_h)));
+        } else if !self.resizing.get() && self.size.get() != target {
             self.resize_dip(dip_w, dip_h, target);
-        } else if self.layout_armed.get() {
-            // The gesture ended on the size Chromium already has.
-            self.layout_armed.set(false);
+        } else if self.layout_armed.replace(false) && !self.frame_matches_layout() {
+            self.layout_due.set(Some((target, Instant::now())));
+            self.layout_refreshes.set(0);
+        }
+        if !self.resizing.get() && !self.hold_panel_layout.get() {
+            self.refresh_stale_layout();
         }
         if !self.shown.get() {
             self.shown.set(true);
@@ -1247,10 +1294,77 @@ impl NativePage {
         // until a paint arrives at this device size.
         if self.current_frame.borrow().is_some() {
             self.layout_due.set(Some((device, Instant::now())));
+            self.layout_refreshes.set(0);
         }
         if let Some(host) = self.browser.host() {
             host.was_resized();
         }
+    }
+
+    fn refresh_stale_layout(&self) {
+        let Some((_, requested)) = self.layout_due.get() else {
+            return;
+        };
+        let retry = self.layout_refreshes.get();
+        let Some(&after_ms) = LAYOUT_REFRESH_AFTER_MS.get(retry) else {
+            return;
+        };
+        if requested.elapsed() >= Duration::from_millis(after_ms)
+            && let Some(host) = self.browser.host()
+        {
+            // WasResized can reach the DOM without a matching offscreen paint.
+            // Ask the compositor for a fresh frame, not another layout.
+            self.layout_refreshes.set(retry + 1);
+            host.invalidate(PaintElementType::VIEW);
+        }
+    }
+
+    /// Commit a reversal's measured endpoint even when the native canvas is
+    /// retained and has no reason to prepaint again at exactly the same bounds.
+    pub(crate) fn finish_panel_layout(&self) {
+        self.hold_panel_layout.set(false);
+        if let Some((w, h)) = self.held_panel_size.take()
+            && !self.resizing.get()
+        {
+            let target = device_px(w, h, self.scale.get());
+            if self.size.get() != target {
+                self.resize_dip(w, h, target);
+            } else {
+                self.layout_armed.set(false);
+            }
+        }
+    }
+
+    /// Recover once after the glide if normal compositor requests did not
+    /// yield a paint. Refresh the surface metadata before requesting pixels.
+    pub(crate) fn recover_panel_paint(&self) {
+        if self.panel_overlay_active()
+            && !self.resizing.get()
+            && !self.hold_panel_layout.get()
+            && !self.frame_matches_layout()
+            && let Some(host) = self.browser.host()
+        {
+            host.notify_screen_info_changed();
+            host.was_resized();
+            host.invalidate(PaintElementType::VIEW);
+            #[cfg(target_os = "macos")]
+            self.spin_soon();
+        }
+    }
+
+    pub(crate) fn panel_overlay_active(&self) -> bool {
+        self.panel_frame.borrow().is_some()
+    }
+
+    pub(crate) fn frame_matches_layout(&self) -> bool {
+        self.current_frame.borrow().as_ref().is_some_and(|frame| {
+            let size = frame.size(0);
+            (size.width.0 as u32, size.height.0 as u32) == self.size.get()
+        })
+    }
+
+    pub(crate) fn is_drag_resizing(&self) -> bool {
+        self.resizing.get()
     }
 
     fn set_frame_rate(&self, rate: i32) {
@@ -1270,8 +1384,78 @@ impl NativePage {
         self.current_frame.borrow().clone()
     }
 
+    /// A reversal gets a fresh snapshot. Hiding or reducing motion drops it;
+    /// otherwise a slow paint can finish its blend after the panel lands.
+    pub(crate) fn set_panel_motion(&self, visible: bool, started: Option<Instant>, hold: bool) {
+        if !visible {
+            self.hold_panel_layout.set(false);
+            self.held_panel_size.set(None);
+            self.panel_frame.borrow_mut().take();
+            return;
+        }
+        if hold {
+            self.hold_panel_layout.set(true);
+        } else if self.hold_panel_layout.get() {
+            self.finish_panel_layout();
+        }
+        let mut frame = self.panel_frame.borrow_mut();
+        let Some(started) = started else { return };
+        if frame.as_ref().is_some_and(|f| f.started == started) {
+            return;
+        }
+        self.held_panel_size.set(None);
+        let visible_source = frame
+            .as_ref()
+            .filter(|f| {
+                f.ready
+                    .is_none_or(|at| at.elapsed() < PANEL_REVEAL_TIME / 2)
+            })
+            .map(|f| f.image.clone())
+            .or_else(|| self.current_frame());
+        *frame = visible_source.map(|image| {
+            self.arm_layout();
+            PanelFrame {
+                started,
+                image,
+                ready: None,
+            }
+        });
+    }
+
+    pub(crate) fn panel_frame(&self, moving: bool) -> Option<(Arc<gpui::RenderImage>, Duration)> {
+        let mut slot = self.panel_frame.borrow_mut();
+        let frame = slot.as_mut()?;
+        let now = Instant::now();
+        let pending =
+            self.hold_panel_layout.get() || self.layout_armed.get() || !self.frame_matches_layout();
+        if pending {
+            frame.ready = None;
+            if !moving && now.saturating_duration_since(frame.started) >= LAYOUT_PAINT_WAIT {
+                // Don't keep input covered indefinitely if CEF fails to paint.
+                *slot = None;
+                return None;
+            }
+        }
+        let age = if pending {
+            Duration::ZERO
+        } else {
+            now.saturating_duration_since(*frame.ready.get_or_insert(now))
+        };
+        if !moving && age >= PANEL_REVEAL_TIME {
+            *slot = None;
+            return None;
+        }
+        Some((frame.image.clone(), age))
+    }
+
     pub fn take_dropped_frames(&self) -> Vec<Arc<gpui::RenderImage>> {
-        std::mem::take(&mut *self.dropped_frames.borrow_mut())
+        let mut dropped = self.dropped_frames.borrow_mut();
+        if let Some(held) = self.panel_frame.borrow().as_ref() {
+            return dropped
+                .extract_if(.., |old| !Arc::ptr_eq(old, &held.image))
+                .collect();
+        }
+        std::mem::take(&mut *dropped)
     }
 
     pub fn current_frame(&self) -> Option<Arc<gpui::RenderImage>> {
@@ -1649,7 +1833,7 @@ impl NativePage {
         }
     }
 
-    fn send_cdp<F>(&self, method: &str, params: serde_json::Value, cb: F)
+    pub(crate) fn send_cdp<F>(&self, method: &str, params: serde_json::Value, cb: F)
     where
         F: FnOnce(Result<serde_json::Value, String>) + Send + 'static,
     {
@@ -1855,9 +2039,13 @@ impl NativePage {
     }
 
     pub fn set_shown(&self, shown: bool) {
-        self.shown.set(shown);
+        let was_shown = self.shown.replace(shown);
         if shown {
-            self.unpark();
+            // The panel reports visibility on every animation frame. Don't
+            // repeatedly wake Chromium while it is already presenting.
+            if !was_shown || self.parked.get() {
+                self.unpark();
+            }
         } else if !self.background.get() {
             self.park();
         }
@@ -1919,6 +2107,9 @@ impl NativePage {
             "dip_w": fs.dip_w,
             "dip_h": fs.dip_h,
             "frame_scale": fs.scale,
+            "paint_generation": fs.generation,
+            "layout_refreshes": self.layout_refreshes.get(),
+            "panel_transition_overlay": self.panel_overlay_active(),
             "has_new": fs.has_new,
             "buffer_len": fs.buffer.len(),
             "is_parked": self.is_parked(),

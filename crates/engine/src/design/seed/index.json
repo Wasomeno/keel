@@ -1,0 +1,80 @@
+[
+  {
+    "product": "Keel",
+    "platform": "web",
+    "url": "repo:website/index.html#landing",
+    "screen": "landing",
+    "viewport": "desktop",
+    "tags": "landing hero ai workspace mac productivity call to action desktop header a button main section h1 p aside light",
+    "source": "website",
+    "id": "bank-145fae3f309cba4622453a1ca496577c80195400affa03700118eadd16cfef59",
+    "image": "c8d4760af5bc9f86bf16111ed7f06599bb6e2343cf78df44e452ef390a756ff7",
+    "system": "cb8d184df269d6dab69cf0506a0e19092963ced91671ef7193fe399497618410",
+    "captured": "2026-12-13T05:25:18.612Z"
+  },
+  {
+    "product": "Keel",
+    "platform": "web",
+    "url": "repo:website/index.html#faq",
+    "screen": "faq",
+    "viewport": "desktop",
+    "tags": "faq accordion questions ai workspace desktop header a button main section h2 p light",
+    "source": "website",
+    "id": "bank-1cc2cf5b0543e3200a2814c09af77bf929ef715ec607e6aef25abc8c52c6991d",
+    "image": "50bb2e3a67acb979629c80cc858afc97ecbe615907aea25ebadbae88552ef5c1",
+    "system": "f71ad2a2a9074f3962b840210a66b673573e00eaf9c6e6d75438b7eae7db6710",
+    "captured": "2026-12-13T05:25:18.905Z"
+  },
+  {
+    "product": "Keel",
+    "platform": "web",
+    "url": "repo:website/index.html#landing",
+    "screen": "landing",
+    "viewport": "mobile-web",
+    "tags": "landing hero ai workspace mac productivity call to action mobile-web header a button main section h1 p light",
+    "source": "website",
+    "id": "bank-25264cf78fd6c960e11e6c574138ee2080da3ce1d15a7495bcd0f53bb97ca204",
+    "image": "3122ae4ae3e03e49556a6cccf8f6c8685c8eb9cf13767afcd5f2820930a54411",
+    "system": "979cfc93bb8a12de6a47b04be2a1d4ad968c693f716a216306f282fb1ae6d209",
+    "captured": "2026-12-13T05:25:20.026Z"
+  },
+  {
+    "product": "Keel",
+    "platform": "web",
+    "url": "repo:website/index.html#features",
+    "screen": "features",
+    "viewport": "desktop",
+    "tags": "features browser split view ai workspace desktop header a button main section h2 p dark",
+    "source": "website",
+    "id": "bank-53dc0375aa0814c5e17eb2a8fffcd13497f3e4c9b93b08bcfc2807ef814b4e37",
+    "image": "904d93601c169da50d6344301d462f55a0110c19a935d9311f3e72701224b97f",
+    "system": "422b2be393e49d58f338b9cae8eb901fae92e3bcc437895c3d169b6ec3b0d5f6",
+    "captured": "2026-12-13T05:25:18.607Z"
+  },
+  {
+    "product": "Keel",
+    "platform": "web",
+    "url": "repo:website/index.html#features",
+    "screen": "features",
+    "viewport": "mobile-web",
+    "tags": "features browser split view ai workspace mobile-web header a button main section h2 p dark",
+    "source": "website",
+    "id": "bank-640d51db415a4717c0e308dcb848f5c8d0e04dc05744124599cee0c04ff259b3",
+    "image": "311cbf483031ab1e62477676f1734c738cbba883bfd4fc89e416fb5b8bcc90a6",
+    "system": "80d4cbf63bbdc60ef6b7f6b6041ed97a6434f049aa6da029d3d6c5b88603435c",
+    "captured": "2026-12-13T05:25:20.023Z"
+  },
+  {
+    "product": "Keel",
+    "platform": "web",
+    "url": "repo:website/index.html#faq",
+    "screen": "faq",
+    "viewport": "mobile-web",
+    "tags": "faq accordion questions ai workspace mobile-web header a button main section h2 p light",
+    "source": "website",
+    "id": "bank-de54d5ffe85671275e3e9c3befe7bdb7da098a6c4e2a386b619a200668e30add",
+    "image": "613c281424a4991645c9ff003199af0b6e51c372054fc17ea1ef3d1a1e1fb791",
+    "system": "f210dd2256171e6ba8425e97527f110724f57cc342a4e29629e3ef64027a5a60",
+    "captured": "2026-12-13T05:25:20.325Z"
+  }
+]

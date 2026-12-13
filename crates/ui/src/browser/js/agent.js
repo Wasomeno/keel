@@ -229,8 +229,43 @@
   function q(s) { return '"' + s.replace(/"/g, "'") + '"'; }
 
   // ---- snapshot ------------------------------------------------------------
+  // Bounded, read-only sample. Never include text, form values or attributes.
+  function designSample() {
+    var counts = {};
+    function tally(key, value) {
+      if (!value || value === 'none' || value === 'normal' || value === '0px' ||
+          value === 'rgba(0, 0, 0, 0)') return;
+      var bucket = counts[key] || (counts[key] = new Map());
+      value = value.slice(0, 120);
+      bucket.set(value, (bucket.get(value) || 0) + 1);
+    }
+    var nodes = document.getElementsByTagName('*'), sampled = 0, layout = [];
+    for (var i = 0; i < Math.min(nodes.length, 1500) && sampled < 400; i++) {
+      var el = nodes[i], r = el.getBoundingClientRect();
+      if (!r.width || !r.height || r.bottom <= 0 || r.right <= 0 ||
+          r.top >= innerHeight || r.left >= innerWidth) continue;
+      var s = getComputedStyle(el);
+      if (s.visibility !== 'visible' || s.opacity === '0') continue;
+      sampled++;
+      tally('type', s.fontWeight + ' ' + s.fontSize + '/' + s.lineHeight + ' ' + s.fontFamily);
+      tally('foreground', s.color);
+      tally('background', s.backgroundColor);
+      tally('radius', s.borderRadius);
+      tally('gap', s.gap);
+      tally('padding', s.padding);
+      if (layout.length < 16 && /^(BODY|HEADER|MAIN|NAV|ASIDE|FOOTER|SECTION|FORM|DIALOG)$/.test(el.tagName))
+        layout.push({tag:el.tagName, display:s.display, xywh:[r.x,r.y,r.width,r.height].map(Math.round)});
+    }
+    var tokens = {};
+    Object.keys(counts).forEach(function (key) {
+      tokens[key] = Array.from(counts[key]).sort(function (a,b) { return b[1]-a[1]; }).slice(0,8);
+    });
+    return {text:JSON.stringify({viewport:[innerWidth,innerHeight], sampled:sampled, valuesWithCounts:tokens, layout:layout})};
+  }
+
   function snapshot(opts) {
     opts = opts || {};
+    if (opts.mode === 'design') return designSample();
     if (opts.mode === 'text') {
       var t = '';
       try { t = document.body ? document.body.innerText || '' : ''; } catch (e) {}

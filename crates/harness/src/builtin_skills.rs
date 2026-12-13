@@ -25,6 +25,17 @@ const KEEL_PPTX_CREATE_SKILL: &str = include_str!("../../../prompts/skills/keel-
 const KEEL_PPTX_EDIT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-edit.md");
 const KEEL_PPTX_EXTRACT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-extract.md");
 
+const DESIGN_FILES: &[(&str, &str)] = &[
+    (
+        "gallery.html",
+        include_str!("../../../prompts/skills/keel-document-design/gallery.html"),
+    ),
+    (
+        "styles.md",
+        include_str!("../../../prompts/skills/keel-document-design/styles.md"),
+    ),
+];
+
 /// One compiled-in skill and the folder name it is written under.
 pub struct BuiltinSkill {
     pub name: &'static str,
@@ -61,6 +72,10 @@ pub const DOCUMENT_SKILLS: &[BuiltinSkill] = &[
         name: "keel-pptx-extract",
         source: KEEL_PPTX_EXTRACT_SKILL,
     },
+    BuiltinSkill {
+        name: "keel-document-design",
+        source: include_str!("../../../prompts/skills/keel-document-design/SKILL.md"),
+    },
 ];
 
 /// `{data_dir}/harnesses/keel/builtin-skills`.
@@ -83,6 +98,10 @@ pub fn ensure_builtin_skills(data_dir: &Path) {
     let document_root = document_skills_root(data_dir);
     for skill in DOCUMENT_SKILLS {
         write_skill(&document_root, skill.name, skill.source);
+    }
+    let design = document_root.join("keel-document-design");
+    for &(name, source) in DESIGN_FILES {
+        write_skill_file(&design.join(name), source);
     }
     write_skill_file(
         &document_root.join("keel-docx/scripts/inspect.py"),
@@ -127,7 +146,7 @@ mod tests {
 
     #[test]
     fn document_skills_carry_their_names_and_descriptions() {
-        assert_eq!(DOCUMENT_SKILLS.len(), 7);
+        assert_eq!(DOCUMENT_SKILLS.len(), 8);
         let names: Vec<&str> = DOCUMENT_SKILLS.iter().map(|skill| skill.name).collect();
         assert_eq!(
             names,
@@ -139,6 +158,7 @@ mod tests {
                 "keel-pptx-create",
                 "keel-pptx-edit",
                 "keel-pptx-extract",
+                "keel-document-design",
             ]
         );
         for skill in DOCUMENT_SKILLS {
@@ -209,9 +229,17 @@ mod tests {
             .join("SKILL.md");
         assert_eq!(fs::read_to_string(&indonesian).unwrap(), INDONESIAN_SKILL);
 
+        let design = documents.join("keel-document-design");
+        for &(name, source) in DESIGN_FILES {
+            assert_eq!(fs::read_to_string(design.join(name)).unwrap(), source);
+            fs::write(design.join(name), "stale").unwrap();
+        }
         let drifted = documents.join("keel-docx").join("SKILL.md");
         fs::write(&drifted, "stale").unwrap();
         ensure_builtin_skills(&data);
+        for &(name, source) in DESIGN_FILES {
+            assert_eq!(fs::read_to_string(design.join(name)).unwrap(), source);
+        }
         assert_eq!(
             fs::read_to_string(&drifted).unwrap(),
             DOCUMENT_SKILLS[0].source

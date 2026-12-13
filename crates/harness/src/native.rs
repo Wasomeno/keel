@@ -897,6 +897,7 @@ async fn run_session(
         .with_cancellation(cancel.clone())
         .with_sandbox(env_flag("KEEL_SANDBOX"))
         .with_tool_mode(tool_mode)
+        .with_script_output_events()
         .with_native_tools(ui_native_tools);
     harness = harness.with_subagents(subagent_config);
     *stopper.lock().unwrap_or_else(|p| p.into_inner()) = harness.subagent_stopper();
@@ -9921,6 +9922,7 @@ mod tests {
         let mut harness = CoreHarness::new(session, Arc::new(registry), workspace)
             .with_permissions(PermissionGate::AllowAll)
             .with_tool_mode(ToolMode::CodeV1)
+            .with_script_output_events()
             .with_native_tools(ui_native_tools)
             .with_plan_mode_prompt(keel_plan_mode_prompt(true, false).unwrap())
             .with_plan_mode(true);
@@ -9967,6 +9969,11 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             events.push(ev.unwrap());
         }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolFinished { tool_id, output_tail, .. }
+            if tool_id == "c1/script/1" && output_tail.contains("PLAN_TARGET")
+        )));
         assert!(events.iter().any(|e| matches!(
             e,
             AgentEvent::ToolFinished { tool_id, output_tail, .. }

@@ -89,6 +89,14 @@ impl FileKind {
     }
 }
 
+pub(crate) fn human_bytes(n: u64) -> String {
+    match n {
+        0..1_000 => format!("{n} B"),
+        1_000..1_000_000 => format!("{:.1} KB", n as f64 / 1_000.).replace(".0 ", " "),
+        _ => format!("{:.1} MB", n as f64 / 1_000_000.).replace(".0 ", " "),
+    }
+}
+
 fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
@@ -109,9 +117,8 @@ pub(crate) fn is_powerpoint(path: &Path) -> bool {
     FileKind::of(path) == FileKind::PowerPoint
 }
 
-/// Files the Files pane shows through macOS Quick Look, never in the text
-/// editor: Word documents, RTF, OpenDocument text, and PowerPoint decks.
-pub(crate) fn is_quick_look(path: &Path) -> bool {
+/// The office preview routes text documents to Quick Look and PPTX to Chromium.
+pub(crate) fn is_office_preview(path: &Path) -> bool {
     matches!(
         FileKind::of(path),
         FileKind::Document | FileKind::PowerPoint
@@ -131,7 +138,7 @@ pub(crate) fn document_link_path(link: &str) -> Option<PathBuf> {
         return None;
     }
     let path = url.to_file_path().ok()?;
-    (is_pdf(&path) || is_quick_look(&path)).then_some(path)
+    (is_pdf(&path) || is_office_preview(&path)).then_some(path)
 }
 
 /// A tool whose job is producing or modifying a file.
@@ -342,7 +349,7 @@ pub fn resolve_all(
 
 /// Biggest file the pane previews inline; larger ones go to the system app.
 const IMAGE_LIMIT: u64 = 24 * 1024 * 1024;
-const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
+pub(crate) const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// A self-contained page showing `path`, for the browser pane. `bg`/`fg`
 /// are the theme's window and text colors (RGBA). `None`: not previewable
@@ -539,22 +546,24 @@ mod tests {
     }
 
     #[test]
-    fn documents_open_in_the_quick_look_preview() {
+    fn documents_and_decks_open_in_the_office_preview() {
         for name in ["Report.DOCX", "memo.doc", "notes.rtf", "letter.ODT"] {
             let path = Path::new(name);
             assert_eq!(FileKind::of(path), FileKind::Document, "{name}");
             assert!(is_document(path), "{name}");
             assert!(
-                is_quick_look(path),
-                "{name} must bypass the text editor for Quick Look"
+                is_office_preview(path),
+                "{name} must bypass the text editor"
             );
             assert_eq!(FileKind::of(path).icon(), Icon::FileText, "{name}");
             assert!(!FileKind::of(path).previewable(), "{name}");
         }
-        assert!(is_quick_look(Path::new("deck.PPTX")));
-        assert!(!is_quick_look(Path::new("notes.txt")));
-        assert!(!is_quick_look(Path::new("report.pdf")));
-        assert!(!is_quick_look(Path::new("photo.png")));
+        assert!(is_office_preview(Path::new("deck.PPTX")));
+        assert!(is_powerpoint(Path::new("deck.PPTX")));
+        assert!(!is_document(Path::new("deck.PPTX")));
+        assert!(!is_office_preview(Path::new("notes.txt")));
+        assert!(!is_office_preview(Path::new("report.pdf")));
+        assert!(!is_office_preview(Path::new("photo.png")));
     }
 
     #[test]

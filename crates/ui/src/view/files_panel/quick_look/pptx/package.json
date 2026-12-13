@@ -1,0 +1,13 @@
+{
+  "name": "keel-pptx",
+  "private": true,
+  "scripts": {
+    "build": "esbuild renderer.js --bundle --minify --legal-comments=inline --external:pdfjs-dist/* --outfile=renderer.min.js",
+    "postbuild": "node notices.mjs"
+  },
+  "devDependencies": {
+    "@aiden0z/pptx-renderer": "1.4.0",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.0"
+  }
+}

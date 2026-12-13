@@ -69,6 +69,7 @@ One local engine owns and supervises child agent processes (a bundled agent runt
 - **Virtualized High-Performance Transcript:** Smooth scrolling with bottom stickiness, partial re-parse streaming markdown via `pulldown-cmark`, and background syntax highlighting with `syntect`.
 - **Structured Tool Call Rendering:** Full tool inputs and outputs are preserved in host-local run journals, while concise summaries are stored in the CRDT document to maintain lightweight document sizes.
 - **Interactive Question & Approval System:** First-class permission panels and interactive choices (`UserInputQuestion`) mapped directly from agent approval flows.
+- **[Keel Design](docs/keel-design.md)** lets agents retrieve indexed screenshots and style measurements through the built-in MCP, inspect live web pages, and save project references.
 - **Chromium Embedded Browser (CEF):** Integrated Chromium Embedded Framework viewport with dedicated helper processes (`keel-helper`) for live web previews and agent-driven browser automation via MCP.
 - **Native Diagrams & Terminal:** In-process Mermaid diagram rendering via `merman` and `resvg` (pure Rust, no Node.js runtime needed) and integrated terminal panels via `alacritty_terminal`.
 - **Flexible Deployment:** Run as a native macOS GUI application, in headless mode via CLI (`keel headless`), or as a background service (`launchd`).

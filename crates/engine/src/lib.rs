@@ -9,6 +9,7 @@ mod browser;
 mod clock;
 pub mod commands;
 pub mod connections;
+mod design;
 pub mod dotify;
 pub mod files;
 mod genui;
@@ -3577,6 +3578,14 @@ impl Engine {
         self.inner
             .browser
             .set_root(chat_id, PathBuf::from(&meta.cwd));
+        self.inner.browser.set_design(
+            chat_id,
+            design::Library::new(
+                &self.inner.profile,
+                std::path::Path::new(&meta.cwd),
+                &command.attachments,
+            ),
+        );
         let bot = dm_bot.clone().or_else(|| target_bot.clone());
         // The roster only when the human asked for bots: the main agent
         // never brings bots in on its own initiative.

@@ -1,0 +1,128 @@
+Linear|linear.app|web ios android|project management issues kanban sidebar dark minimal dashboard saas
+Stripe|stripe.com|web ios android|fintech payments checkout dashboard pricing tables saas
+Vercel|vercel.com|web|developer deployment dashboard logs dark minimal saas
+Notion|notion.com|web ios android|productivity documents editor sidebar workspace tables calendar
+Figma|figma.com|web ios android|design collaboration canvas toolbar editor
+Framer|framer.com|web|design website builder editor templates landing typography
+Webflow|webflow.com|web|design website builder editor templates pricing
+GitHub|github.com|web ios android|developer code review issues feed tables dark
+GitLab|gitlab.com|web|developer deployment pipelines tables sidebar
+Supabase|supabase.com|web|developer database tables dashboard dark pricing
+Resend|resend.com|web|developer email dark typography landing minimal
+Raycast|raycast.com|web ios|productivity command palette search shortcuts dark
+Arc|arc.net|web ios android|browser tabs onboarding gradients
+Slack|slack.com|web ios android|chat messaging channels threads sidebar workspace
+Discord|discord.com|web ios android|chat gaming communities voice dark sidebar
+Telegram|telegram.org|web ios android|chat messaging channels contacts
+WhatsApp|whatsapp.com|web ios android|chat messaging calls status
+Signal|signal.org|ios android|chat messaging privacy settings
+Zoom|zoom.com|web ios android|meetings video calls scheduling
+Loom|loom.com|web ios android|video recording sharing comments
+Dropbox|dropbox.com|web ios android|file manager storage sharing folders
+Google Drive|drive.google.com|web ios android|file manager storage sharing grid list
+Gmail|mail.google.com|web ios android|email inbox tabs search compose
+Google Calendar|calendar.google.com|web ios android|calendar date picker scheduling events
+Calendly|calendly.com|web ios android|scheduling booking calendar date picker
+Todoist|todoist.com|web ios android|productivity tasks lists reminders calendar minimal
+Asana|asana.com|web ios android|project management tasks kanban dashboard
+Trello|trello.com|web ios android|project management boards cards kanban
+ClickUp|clickup.com|web ios android|project management tasks dashboard tables
+Airtable|airtable.com|web ios android|database tables filters grid forms
+Miro|miro.com|web ios android|whiteboard canvas collaboration toolbar
+Canva|canva.com|web ios android|design templates editor onboarding
+Pitch|pitch.com|web|presentations design slides templates
+Typeform|typeform.com|web|forms onboarding survey questions minimal
+Tally|tally.so|web|forms survey editor minimal
+Intercom|intercom.com|web ios android|support chat inbox dashboard saas
+Zendesk|zendesk.com|web ios android|support tickets inbox filters saas
+HubSpot|hubspot.com|web ios android|crm sales dashboard contacts pipeline
+Mailchimp|mailchimp.com|web ios android|marketing email campaigns analytics
+Shopify|shopify.com|web ios android|ecommerce merchant orders dashboard inventory
+Square|squareup.com|web ios android|fintech payments point of sale checkout
+Wise|wise.com|web ios android|fintech banking transfer currency conversion onboarding
+Revolut|revolut.com|web ios android|fintech banking cards transactions onboarding
+Monzo|monzo.com|ios android|fintech banking budgets spending onboarding
+N26|n26.com|web ios android|fintech banking cards minimal onboarding
+Mercury|mercury.com|web ios android|fintech banking dashboard transactions minimal
+PayPal|paypal.com|web ios android|fintech wallet payments checkout
+Venmo|venmo.com|ios android|fintech social payments transfer feed
+Cash App|cash.app|ios android|fintech payments transfer wallet minimal
+Robinhood|robinhood.com|web ios android|fintech investing charts trading dark
+Coinbase|coinbase.com|web ios android|fintech crypto trading charts portfolio
+Wealthfront|wealthfront.com|web ios android|fintech investing savings onboarding
+YNAB|ynab.com|web ios android|fintech budgeting expenses charts
+Klarna|klarna.com|web ios android|fintech shopping installments checkout
+Airbnb|airbnb.com|web ios android|travel booking marketplace maps search filters date picker bottom sheet
+Booking.com|booking.com|web ios android|travel hotels booking date picker filters
+Expedia|expedia.com|web ios android|travel flights hotel booking search
+Skyscanner|skyscanner.com|web ios android|travel flights search calendar filters
+Hopper|hopper.com|ios android|travel flights booking price alerts
+Tripadvisor|tripadvisor.com|web ios android|travel reviews discovery ratings
+Google Maps|maps.google.com|web ios android|maps navigation search bottom sheet directions
+Waze|waze.com|ios android|maps navigation driving alerts
+Uber|uber.com|web ios android|transport rides maps booking bottom sheet
+Lyft|lyft.com|ios android|transport rides maps booking bottom sheet
+Grab|grab.com|ios android|transport rides food delivery wallet
+Gojek|gojek.com|ios android|transport rides food delivery payments
+Traveloka|traveloka.com|web ios android|travel booking flights hotels search
+Tokopedia|tokopedia.com|web ios android|ecommerce marketplace shopping cart checkout
+Shopee|shopee.co.id|web ios android|ecommerce marketplace shopping deals checkout
+DoorDash|doordash.com|web ios android|food delivery restaurant orders tracking
+Uber Eats|ubereats.com|web ios android|food delivery restaurant cart checkout
+Deliveroo|deliveroo.co.uk|web ios android|food delivery restaurant menu tracking
+Instacart|instacart.com|web ios android|grocery delivery shopping cart checkout
+Starbucks|starbucks.com|web ios android|food drinks ordering loyalty rewards
+OpenTable|opentable.com|web ios android|restaurant booking reservations date picker
+Amazon|amazon.com|web ios android|ecommerce shopping product details cart checkout
+Etsy|etsy.com|web ios android|marketplace shopping discovery favorites filters
+eBay|ebay.com|web ios android|marketplace shopping auction bidding
+Nike|nike.com|web ios android|sports ecommerce fashion product detail typography
+Zara|zara.com|web ios android|fashion ecommerce photography minimal editorial
+Uniqlo|uniqlo.com|web ios android|fashion ecommerce shopping filters grid
+IKEA|ikea.com|web ios android|furniture ecommerce catalog shopping
+Pinterest|pinterest.com|web ios android|social discovery masonry grid boards images
+Instagram|instagram.com|web ios android|social stories photo feed profile reels
+TikTok|tiktok.com|web ios android|social video feed creator comments
+Reddit|reddit.com|web ios android|social communities feed threads comments
+LinkedIn|linkedin.com|web ios android|social professional profile jobs feed
+Threads|threads.com|web ios android|social feed posts comments minimal
+Bluesky|bsky.app|web ios android|social feed posts profile
+Snapchat|snapchat.com|web ios android|social camera stories chat
+Tinder|tinder.com|web ios android|dating swipe cards profile onboarding
+Bumble|bumble.com|ios android|dating profile cards onboarding
+Hinge|hinge.co|ios android|dating profile prompts onboarding
+Spotify|spotify.com|web ios android|music audio player playlist dark discovery
+Apple Music|music.apple.com|web ios android|music audio player library albums
+SoundCloud|soundcloud.com|web ios android|music audio waveform player feed
+YouTube|youtube.com|web ios android|video player recommendations subscriptions
+Netflix|netflix.com|web ios android|streaming video subscription profiles dark carousel
+Disney Plus|disneyplus.com|web ios android|streaming video subscription carousel dark
+Twitch|twitch.tv|web ios android|streaming video live gaming chat dark
+Letterboxd|letterboxd.com|web ios android|movies reviews ratings lists dark
+Audible|audible.com|web ios android|audiobooks player subscription library
+Pocket Casts|pocketcasts.com|web ios android|podcast audio player queue
+Medium|medium.com|web ios android|publishing reading editorial typography feed
+Substack|substack.com|web ios android|newsletter reading publishing subscription
+The New York Times|nytimes.com|web ios android|news editorial typography subscription paywall
+The Guardian|theguardian.com|web ios android|news editorial typography
+Goodreads|goodreads.com|web ios android|books reading reviews lists
+Duolingo|duolingo.com|web ios android|education language gamification onboarding streak progress
+Khan Academy|khanacademy.org|web ios android|education courses lessons progress
+Coursera|coursera.org|web ios android|education courses search progress
+Brilliant|brilliant.org|web ios android|education interactive lessons onboarding
+Quizlet|quizlet.com|web ios android|education flashcards learning quiz
+Headspace|headspace.com|web ios android|health meditation sleep illustration onboarding subscription
+Calm|calm.com|web ios android|health meditation sleep audio paywall
+Strava|strava.com|web ios android|fitness running maps statistics activity feed
+AllTrails|alltrails.com|web ios android|fitness hiking maps trails filters
+MyFitnessPal|myfitnesspal.com|web ios android|health nutrition calories tracking dashboard
+Oura|ouraring.com|ios android|health sleep tracking charts dark
+WHOOP|whoop.com|ios android|health fitness recovery charts dark
+Flo|flo.health|ios android|health cycle tracking calendar onboarding
+ChatGPT|chatgpt.com|web ios android|ai assistant chat composer sidebar voice
+Claude|claude.ai|web ios android|ai assistant chat composer artifacts
+Perplexity|perplexity.ai|web ios android|ai search answers citations
+Grammarly|grammarly.com|web ios android|writing editor suggestions
+Dribbble|dribbble.com|web|design portfolio discovery grid
+Behance|behance.net|web ios android|design portfolio photography grid
+Unsplash|unsplash.com|web ios|photography search masonry grid

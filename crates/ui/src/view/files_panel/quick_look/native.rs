@@ -3,75 +3,22 @@ use objc2::{
     class,
     encode::{Encode, Encoding},
     msg_send,
-    rc::{Allocated, Retained, autoreleasepool},
+    rc::{Allocated, Retained},
     runtime::{AnyObject, Bool, NSObjectProtocol},
     sel,
 };
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSView};
-use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSDictionary, NSError, NSPoint, NSRect, NSSize, NSURL};
+use objc2_app_kit::NSView;
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{cell::Cell, path::Path, sync::Mutex};
-
-type ThumbnailImage = *const CGImage;
+use std::{cell::Cell, path::Path};
 
 #[link(name = "QuickLookUI", kind = "framework")]
 unsafe extern "C" {}
 
-#[link(name = "QuickLookThumbnailing", kind = "framework")]
-unsafe extern "C" {}
-
-pub(super) fn thumbnail(path: &Path) -> Option<tokio::sync::oneshot::Receiver<Option<Vec<u8>>>> {
-    let url = NSURL::from_file_path(path)?;
-    let (send, received) = tokio::sync::oneshot::channel();
-    let sender = Mutex::new(Some(send));
-    let completion =
-        block2::RcBlock::new(move |representation: *mut AnyObject, _: *mut NSError| {
-            if let Ok(mut sender) = sender.lock()
-                && let Some(sender) = sender.take()
-            {
-                let png = autoreleasepool(|_| {
-                    // SAFETY: Quick Look supplies a live representation for the
-                    // callback, and its CGImage stays valid until the block returns.
-                    unsafe {
-                        let representation = representation.as_ref()?;
-                        let image: ThumbnailImage = msg_send![representation, CGImage];
-                        let image = image.as_ref()?;
-                        let bitmap: Allocated<NSBitmapImageRep> =
-                            msg_send![class!(NSBitmapImageRep), alloc];
-                        let bitmap = NSBitmapImageRep::initWithCGImage(bitmap, image);
-                        let png = bitmap.representationUsingType_properties(
-                            NSBitmapImageFileType::PNG,
-                            &NSDictionary::new(),
-                        )?;
-                        Some(png.as_bytes_unchecked().to_vec())
-                    }
-                });
-                let _ = sender.send(png);
-            }
-        });
-    // SAFETY: The selectors and callback arguments follow the public
-    // QuickLookThumbnailing headers. The generator copies the completion block.
-    unsafe {
-        let request: Allocated<AnyObject> = msg_send![class!(QLThumbnailGenerationRequest), alloc];
-        let request: Option<Retained<AnyObject>> = msg_send![
-            request, initWithFileAtURL: &*url, size: NSSize::new(1800., 1800.),
-            scale: 1_f64, representationTypes: 1_usize << 2
-        ];
-        let request = request?;
-        let generator: Retained<AnyObject> =
-            msg_send![class!(QLThumbnailGenerator), sharedGenerator];
-        let _: () = msg_send![
-            &*generator, generateBestRepresentationForRequest: &*request,
-            completionHandler: &*completion
-        ];
-    }
-    Some(received)
-}
-
 pub(super) struct PreviewView {
     container: Retained<NSView>,
     preview: Retained<NSView>,
+    opened: std::time::Instant,
     fitted: Cell<Option<(u64, u64, u64, u64)>>,
 }
 
@@ -210,8 +157,19 @@ impl PreviewView {
         Ok(Self {
             container,
             preview,
+            opened: std::time::Instant::now(),
             fitted: Cell::new(None),
         })
+    }
+
+    // Quick Look needs a frame to start layout. Keep the sheet visible
+    // until content arrives. Some providers never report a natural size.
+    pub(super) fn loading(&self) -> bool {
+        // The initial frame can report a placeholder size before layout.
+        let elapsed = self.opened.elapsed().as_millis();
+        elapsed < 1400
+            && (elapsed < 150 || natural_size(&self.preview).width <= 0.)
+            && !is_text_preview(&self.preview)
     }
 
     pub(super) fn debug_state(&self) -> serde_json::Value {
@@ -243,7 +201,7 @@ impl PreviewView {
         }
     }
 
-    pub(super) fn place(&self, bounds: Bounds<Pixels>, window: &Window) {
+    pub(super) fn place(&self, bounds: Bounds<Pixels>, window: &Window, loading: bool) {
         let Some(parent) = content_view(window) else {
             self.hide();
             return;
@@ -253,6 +211,7 @@ impl PreviewView {
             self.hide();
             return;
         }
+        self.container.setAlphaValue(if loading { 0. } else { 1. });
         let parent_bounds = parent.bounds();
         let y = if parent.isFlipped() {
             f64::from(bounds.top())
@@ -297,18 +256,5 @@ impl Drop for PreviewView {
         // SAFETY: This NSView was created as a QLPreviewView on the UI thread.
         // Automatic closing was disabled, so its owner closes it exactly once.
         let _: () = unsafe { msg_send![&*self.preview, close] };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use objc2::sel;
-
-    #[test]
-    fn thumbnail_image_return_type_matches_quick_look() {
-        class!(QLThumbnailRepresentation)
-            .verify_sel::<(), ThumbnailImage>(sel!(CGImage))
-            .expect("Quick Look CGImage return type");
     }
 }

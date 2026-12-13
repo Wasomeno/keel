@@ -25,6 +25,8 @@ Author a new, editable PowerPoint (`.pptx`) presentation locally with consistent
 
 ## Instructions
 
+For new designs or requested redesigns, use the shared `keel-document-design` skill when available to choose a relevant example and review the render. Translate the composition into editable slide layouts and theme settings. Preserve supplied templates and skip this step for faithful conversions or focused edits.
+
 1. **Check tools and privacy first.** Verify which local Python libraries, fonts, and renderers are installed before starting. Keep all intermediate files in temporary storage.
 2. **Establish slide geometry and theme.** Start from the supplied template, theme, or brand when one exists; otherwise choose 16:9 or 4:3 from the brief and set the slide size once. Set theme fonts and colors instead of per-run formatting so later edits stay coherent.
 3. **Build editable slides from layouts.** Use slide layouts and placeholders so titles, body text, images, and captions remain editable. Use real text boxes, tables, charts, and shapes instead of flattened screenshots. Keep one idea per slide, maintain a consistent title and body hierarchy, and leave margins that hold under font fallback.

@@ -10,8 +10,10 @@ struct Transition {
 }
 
 pub(super) struct Pager {
-    deck: Arc<slides::Deck>,
+    deck: Rc<slides::Deck>,
     current: usize,
+    zoom: f32,
+    area: Rc<std::cell::Cell<(f32, f32)>>,
     requested: usize,
     animate: bool,
     image: Arc<RenderImage>,
@@ -21,8 +23,16 @@ pub(super) struct Pager {
 }
 
 impl Pager {
-    pub(super) fn new(deck: Arc<slides::Deck>, image: Arc<RenderImage>) -> Self {
-        Self {
+    pub(super) async fn open(
+        path: PathBuf,
+        data_dir: PathBuf,
+        cx: &gpui::AsyncApp,
+    ) -> Result<Self, String> {
+        let deck = slides::Deck::open(path, data_dir, cx).await?;
+        let image = slides::render(deck.clone(), 0, cx).await?;
+        Ok(Self {
+            zoom: 1.,
+            area: Rc::default(),
             deck,
             current: 0,
             requested: 0,
@@ -31,7 +41,7 @@ impl Pager {
             transition: None,
             loading: None,
             error: None,
-        }
+        })
     }
 
     pub(super) fn release(self, cx: &mut Context<KeelWindow>) {
@@ -46,6 +56,7 @@ impl Pager {
     pub(super) fn state_json(&self) -> serde_json::Value {
         serde_json::json!({
             "current": self.current + 1,
+            "zoom": self.zoom,
             "requested": self.requested + 1,
             "total": self.deck.len(),
             "transitioning": self.transition.is_some(),
@@ -69,19 +80,27 @@ impl Pager {
         {
             cx.drop_image(transition.outgoing, Some(window));
         }
-        let stage = div()
-            .id("presentation-slide")
+        let area = self.area.clone();
+        let (width, height) = area.get();
+        let measure = gpui::canvas(
+            move |bounds, window, _| {
+                let now = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                if now != area.get() {
+                    area.set(now);
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let ratio = self.deck.aspect_ratio();
+        let slide_width = width.min(height * ratio) * self.zoom;
+        let picture = div()
             .relative()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(c(t.window))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.files.focus.focus(window, cx);
-                }),
-            )
+            .flex_none()
+            .w(px(slide_width))
+            .h(px(slide_width / ratio))
             .children(
                 self.transition
                     .as_ref()
@@ -96,6 +115,32 @@ impl Pager {
                     )
                 }),
             ));
+        let stage = div()
+            .id("presentation-slide")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_scroll()
+            .bg(c(t.window))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.files.focus.focus(window, cx);
+                }),
+            )
+            .child(measure)
+            .child(
+                div()
+                    .flex()
+                    .min_w_full()
+                    .min_h_full()
+                    .items_center()
+                    .justify_center()
+                    .w(px(width.max(slide_width)))
+                    .h(px(height.max(slide_width / ratio)))
+                    .child(picture),
+            );
         let total = self.deck.len();
         let status = self.error.as_ref().map(|error| {
             div()
@@ -105,7 +150,7 @@ impl Pager {
                 .text_color(c(t.danger))
                 .child(error.clone())
         });
-        let controls = (total > 1).then(|| {
+        let controls = {
             div()
                 .flex_none()
                 .h(zpx(46.))
@@ -143,9 +188,12 @@ impl Pager {
                                     .into()
                                 }),
                         )
-                        .child(slide_button(1, self.requested + 1 < total, t, cx)),
+                        .child(slide_button(1, self.requested + 1 < total, t, cx))
+                        .child(zoom_button(-1, self.zoom, t, cx))
+                        .child(zoom_button(1, self.zoom, t, cx))
+                        .child(fullscreen_button(window.is_fullscreen(), t, cx)),
                 )
-        });
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -155,7 +203,7 @@ impl Pager {
             .px_2()
             .child(stage)
             .children(status)
-            .children(controls)
+            .child(controls)
             .into_any_element()
     }
 }
@@ -166,6 +214,53 @@ fn slide_image(image: Arc<RenderImage>, opacity: f32) -> impl IntoElement {
         .inset_0()
         .opacity(opacity)
         .child(gpui::img(image).size_full().object_fit(ObjectFit::Contain))
+}
+
+fn zoom_button(
+    direction: i32,
+    zoom: f32,
+    t: Tokens,
+    cx: &mut Context<KeelWindow>,
+) -> impl IntoElement {
+    let (id, icon, hint) = if direction < 0 {
+        ("presentation-zoom-out", Icon::Minus, "Zoom out")
+    } else {
+        ("presentation-zoom-in", Icon::Plus, "Zoom in")
+    };
+    let next = (zoom + direction as f32 * 0.5).clamp(1., 4.);
+    icon_button(id, icon, t)
+        .aria_label(hint)
+        .when(next == zoom, |b| b.opacity(0.35).cursor_default())
+        .tooltip(move |_, cx| cx.new(|_| crate::view::dotify_ui::Tip::new(hint, t)).into())
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if let Some(pager) = this
+                .files
+                .viewer
+                .quick_look
+                .as_mut()
+                .and_then(|p| p.pager.as_mut())
+            {
+                pager.zoom = next;
+                cx.notify();
+            }
+        }))
+}
+
+fn fullscreen_button(full: bool, t: Tokens, cx: &mut Context<KeelWindow>) -> impl IntoElement {
+    let (icon, hint) = if full {
+        (Icon::Shrink, "Exit full screen")
+    } else {
+        (Icon::Expand, "Full screen")
+    };
+    icon_button("presentation-fullscreen", icon, t)
+        .aria_label(hint)
+        .tooltip(move |_, cx| cx.new(|_| crate::view::dotify_ui::Tip::new(hint, t)).into())
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if !full && !this.right_panel_expanded() {
+                this.toggle_right_panel_expand(cx);
+            }
+            window.toggle_fullscreen();
+        }))
 }
 
 fn slide_button(

@@ -38,13 +38,25 @@ pub use view::{
     display_status, group_by_space,
 };
 
+/// Document formats that the Files pane can open directly.
+pub fn document_type(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "pdf" => Some("PDF document"),
+        "pptx" => Some("PowerPoint presentation"),
+        "doc" | "docx" => Some("Word document"),
+        "rtf" => Some("Rich text document"),
+        "odt" => Some("OpenDocument text"),
+        _ => None,
+    }
+}
+
 /// Tools the `keel-ui` MCP server advertises. A harness may prefix the name.
 pub const UI_TOOLS: [&str; 14] = [
     "show_chart",
     "show_choices",
-    "show_stats",
     "show_commands",
     "show_files",
+    "show_documents",
     "show_images",
     "show_mr",
     "show_steps",

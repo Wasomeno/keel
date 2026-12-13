@@ -1446,7 +1446,7 @@ mod tests {
         // `None` is the Settings page and a scratch chat: no project folder.
         let got = list_skills_at(None, &agent, &root.join("home")).unwrap();
         let builtins: Vec<&SkillRow> = got.iter().filter(|row| row.scope == "builtin").collect();
-        assert_eq!(builtins.len(), 7);
+        assert_eq!(builtins.len(), 8);
         for row in builtins {
             assert!(row.enabled, "{}", row.name);
             assert!(!row.removable, "{}", row.name);
@@ -1455,6 +1455,7 @@ mod tests {
         }
         let names: Vec<&str> = got.iter().map(|row| row.name.as_str()).collect();
         assert!(names.contains(&"keel-docx"));
+        assert!(names.contains(&"keel-document-design"));
         assert!(names.contains(&"keel-pdf-create"));
         assert!(names.contains(&"keel-pptx-extract"));
         let _ = fs::remove_dir_all(&root);

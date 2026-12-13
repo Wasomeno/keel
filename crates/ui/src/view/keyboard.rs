@@ -10,15 +10,17 @@ impl KeelWindow {
     /// Attach every window action to the root element.
     pub(super) fn bind_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
         root.key_context(keys::CONTEXT)
-            .capture_action(cx.listener(|this, _: &gpui_base::input::Escape, window, cx| {
-                if let Some(menu) = this.bubble_menu.take() {
-                    if let Some(focus) = menu.focus_return {
-                        focus.focus(window, cx);
+            .capture_action(
+                cx.listener(|this, _: &gpui_base::input::Escape, window, cx| {
+                    if let Some(menu) = this.bubble_menu.take() {
+                        if let Some(focus) = menu.focus_return {
+                            focus.focus(window, cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
                     }
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
+                }),
+            )
             // Before a focused input's own Cmd-C, which swallows it even when
             // empty: selected transcript text wins (unless the browser page has focus).
             .capture_action(cx.listener(|this, _: &gpui_base::input::Copy, window, cx| {
@@ -125,7 +127,7 @@ impl KeelWindow {
                 this.menus_cut = true;
                 if !this.close_menus(cx) {
                     if this.right_panel_expanded() {
-                        this.toggle_right_panel_expand(cx);
+                        this.toggle_right_panel_expand_from_key(cx);
                     } else if this.settings_open {
                         this.close_settings(cx);
                     } else if this.right_panel.open

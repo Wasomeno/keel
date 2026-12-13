@@ -81,17 +81,24 @@ impl Viewer {
     /// Another chat: keep only the Preview / Source choice.
     pub(super) fn clear(&mut self, cx: &mut Context<KeelWindow>) {
         self.clear_quick_look(cx);
-        if let Some(preview) = self.pdf.take() {
-            for image in preview.into_images() {
-                cx.defer(move |cx| cx.drop_image(image, None));
-            }
-        }
+        self.clear_pdf(cx);
         let md_source = self.md_source;
         *self = Self::new();
         self.md_source = md_source;
     }
 
+    pub(super) fn clear_pdf(&mut self, cx: &mut Context<KeelWindow>) {
+        if let Some(preview) = self.pdf.take() {
+            for image in preview.into_images() {
+                cx.defer(move |cx| cx.drop_image(image, None));
+            }
+        }
+    }
+
     pub(super) fn clear_quick_look(&mut self, cx: &mut Context<KeelWindow>) {
+        if self.pdf.as_ref().is_some_and(super::pdf::Preview::is_docx) {
+            self.clear_pdf(cx);
+        }
         if let Some(preview) = self.quick_look.take() {
             preview.release(cx);
         }
@@ -174,14 +181,6 @@ fn checker(t: Tokens) -> impl IntoElement {
     )
     .absolute()
     .size_full()
-}
-
-fn human_bytes(n: u64) -> String {
-    match n {
-        0..1_000 => format!("{n} B"),
-        1_000..1_000_000 => format!("{:.1} KB", n as f64 / 1_000.).replace(".0 ", " "),
-        _ => format!("{:.1} MB", n as f64 / 1_000_000.).replace(".0 ", " "),
-    }
 }
 
 /// An image's pixel size, read from its header (or an SVG's own size).
@@ -485,7 +484,7 @@ impl KeelWindow {
         let facts = [
             info.dims
                 .map(|(w, h)| format!("{} \u{00D7} {}", grouped(w), grouped(h))),
-            Some(human_bytes(info.bytes)),
+            Some(crate::files::human_bytes(info.bytes)),
             Some(if ext == "JPEG" { "JPG".into() } else { ext }),
         ];
         let status = div()

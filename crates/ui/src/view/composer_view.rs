@@ -1215,17 +1215,7 @@ impl KeelWindow {
             })
     }
 
-    /// Floating active-subagents pill anchored above the top-right edge of
-    /// the docked composer. Displays stacked live 3D creatures for each active
-    /// (running/blocked) subagent with no text label; sleeping/completed
-    /// subagents exit smoothly and never appear.
-    ///
-    /// Motion follows Emil Kowalski's animations.dev principles:
-    /// - Pill enters (`200ms`, `ease_out_strong`) from `scale(0.92), dy +6px, opacity 0`
-    ///   and exits faster (`140ms`, `ease_out`) along the same axis — fully interruptible.
-    /// - Individual 3D creatures enter (`220ms`, `ease_out_strong`) from `scale(0.84), dy +5px`
-    ///   while smoothly opening their slot width, and exit (`150ms`, `ease_out`) collapsing
-    ///   cleanly as each subagent finishes and goes to sleep.
+    /// Show the active count, retaining its last value during the exit animation.
     fn render_composer_subagents_pill(
         &mut self,
         todo_expand_h: f32,
@@ -1233,96 +1223,16 @@ impl KeelWindow {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let active = self.active_subagents();
-        let running = active.len();
+        let active_count = self.active_subagent_count();
+        if active_count > 0 {
+            self.subagent_pill_count = active_count;
+        }
+        let count = self.subagent_pill_count;
         let now = std::time::Instant::now();
         let reduced = self.reduced();
 
         const PILL_IN_S: f32 = 0.20;
         const PILL_OUT_S: f32 = 0.14;
-        const SLOT_IN_S: f32 = 0.22;
-        const SLOT_OUT_S: f32 = 0.15;
-        const MAX_STACK: usize = 5;
-
-        let eval_slot =
-            |entering: bool, started_at: std::time::Instant, from_p: f32| -> (f32, bool) {
-                let dur = if entering { SLOT_IN_S } else { SLOT_OUT_S };
-                let target = if entering { 1.0 } else { 0.0 };
-                let dist = (target - from_p).abs();
-                if dist <= 0.001 {
-                    return (target, false);
-                }
-                let raw = (now.saturating_duration_since(started_at).as_secs_f32()
-                    / (dur * dist).max(0.04))
-                .clamp(0.0, 1.0);
-                let eased = if entering {
-                    crate::motion::ease_out_strong(raw)
-                } else {
-                    crate::motion::ease_out(raw)
-                };
-                let p = from_p + (target - from_p) * eased;
-                (p, raw < 1.0)
-            };
-
-        // 1. Reconcile per-creature slots (interruptible enter/exit for each subagent).
-        if reduced {
-            self.subagent_pill_slots = active
-                .iter()
-                .take(MAX_STACK)
-                .map(|(id, name, status)| {
-                    (id.clone(), name.clone(), status.clone(), true, now, 1.0)
-                })
-                .collect();
-        } else {
-            let active_ids: std::collections::HashSet<&str> =
-                active.iter().map(|(id, _, _)| id.as_str()).collect();
-            // Mark slots that finished / went to sleep as exiting from their current progress.
-            for slot in &mut self.subagent_pill_slots {
-                if !active_ids.contains(slot.0.as_str()) {
-                    if slot.3 {
-                        let (cur_p, _) = eval_slot(slot.3, slot.4, slot.5);
-                        slot.3 = false;
-                        slot.4 = now;
-                        slot.5 = cur_p;
-                    }
-                } else if let Some((_, name, status)) =
-                    active.iter().find(|(id, _, _)| id == &slot.0)
-                {
-                    slot.1 = name.clone();
-                    slot.2 = status.clone();
-                    if !slot.3 {
-                        let (cur_p, _) = eval_slot(slot.3, slot.4, slot.5);
-                        slot.3 = true;
-                        slot.4 = now;
-                        slot.5 = cur_p;
-                    }
-                }
-            }
-            // Append newly spawned active subagents (up to MAX_STACK).
-            for (id, name, status) in &active {
-                if !self.subagent_pill_slots.iter().any(|s| &s.0 == id)
-                    && self.subagent_pill_slots.iter().filter(|s| s.3).count() < MAX_STACK
-                {
-                    self.subagent_pill_slots.push((
-                        id.clone(),
-                        name.clone(),
-                        status.clone(),
-                        true,
-                        now,
-                        0.0,
-                    ));
-                }
-            }
-            // Prune fully exited slots once the pill itself isn't hiding them.
-            if running > 0 {
-                self.subagent_pill_slots.retain(|s| {
-                    let (p, animating) = eval_slot(s.3, s.4, s.5);
-                    s.3 || animating || p > 0.01
-                });
-            }
-        }
-
-        // 2. Interruptible pill presence (0 <-> >0 active subagents).
         let eval_pill =
             |entering: bool, started_at: std::time::Instant, from_p: f32| -> (f32, bool) {
                 let dur = if entering { PILL_IN_S } else { PILL_OUT_S };
@@ -1343,7 +1253,7 @@ impl KeelWindow {
                 (p, raw < 1.0)
             };
 
-        let (pill_p, pill_animating) = match (running > 0, &mut self.subagent_pill_anim) {
+        let (pill_p, pill_animating) = match (active_count > 0, &mut self.subagent_pill_anim) {
             (true, slot) => match slot {
                 Some((at, true, from_p)) => eval_pill(true, *at, *from_p),
                 Some((at, false, from_p)) => {
@@ -1358,7 +1268,6 @@ impl KeelWindow {
             },
             (false, slot) => {
                 let Some((at, entering, from_p)) = slot.as_mut() else {
-                    self.subagent_pill_slots.clear();
                     return None;
                 };
                 if *entering {
@@ -1370,88 +1279,13 @@ impl KeelWindow {
                 let (p, animating) = eval_pill(false, *at, *from_p);
                 if !animating && p <= 0.001 {
                     *slot = None;
-                    self.subagent_pill_slots.clear();
                     return None;
                 }
                 (p, animating)
             }
         };
 
-        if self.subagent_pill_slots.is_empty() {
-            return None;
-        }
-
-        let mut any_slot_animating = false;
-        let clock_epoch = self.clock_epoch;
-        let creatures: Vec<AnyElement> = self
-            .subagent_pill_slots
-            .iter()
-            .enumerate()
-            .map(|(ix, (id, name, status, entering, started_at, from_p))| {
-                let (p, anim) = if reduced {
-                    (1.0, false)
-                } else {
-                    eval_slot(*entering, *started_at, *from_p)
-                };
-                if anim {
-                    any_slot_animating = true;
-                }
-                // Never scale from 0: Emil's physicality rule (0.84 -> 1.0 + subtle 5px rise).
-                let c_scale = if reduced { 1.0 } else { 0.84 + 0.16 * p };
-                let c_dy = if reduced { 0.0 } else { 5.0 * (1.0 - p) };
-                // Smoothly open/collapse slot width so siblings glide together cleanly.
-                let slot_w = if reduced { 24.0 } else { 24.0 * p };
-                let overlap = if ix > 0 { -5.0 * p } else { 0.0 };
-                let bot_match = keel_proto::bots::bot_id_from_subagent(name)
-                    .and_then(|bot_id| self.bots.store.by_id(bot_id));
-                let visual: AnyElement = if let Some(bot) = bot_match {
-                    let avatar_path = self.bot_avatar_path(bot);
-                    let mood = match status.as_str() {
-                        "blocked" => crate::creature::BotMood::Awaiting,
-                        _ => crate::creature::BotMood::Working,
-                    };
-                    div()
-                        .mt(zpx(c_dy))
-                        .child(crate::creature::render_bot_avatar(
-                            &bot.id,
-                            bot.appearance,
-                            avatar_path.as_deref(),
-                            bot.is_creator(),
-                            mood,
-                            24. * c_scale,
-                            clock_epoch,
-                            t,
-                            reduced,
-                        ))
-                        .into_any_element()
-                } else {
-                    crate::subagent_entity::render_entity_transformed(
-                        id,
-                        name,
-                        crate::subagent_entity::EntityState::from_status(status),
-                        24.,
-                        c_scale,
-                        c_dy,
-                        clock_epoch,
-                        t,
-                        reduced,
-                    )
-                };
-                div()
-                    .flex_none()
-                    .w(zpx(slot_w))
-                    .h(zpx(24.))
-                    .when(ix > 0, |d| d.ml(zpx(overlap)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(p)
-                    .child(visual)
-                    .into_any_element()
-            })
-            .collect();
-
-        if pill_animating || any_slot_animating {
+        if pill_animating {
             window.request_animation_frame();
         }
 
@@ -1460,34 +1294,39 @@ impl KeelWindow {
                 self.right_panel_active_kind(),
                 Some(super::right_panel::RightTabKind::Subagents)
             );
-        let active_names: Vec<String> = active
-            .iter()
-            .filter_map(|(_, name, _)| {
-                keel_proto::bots::bot_id_from_subagent(name)
-                    .and_then(|bot_id| self.bots.store.by_id(bot_id))
-                    .map(|bot| bot.name.clone())
-            })
-            .collect();
-        let tip_label = if active_names.len() == running && running == 1 {
-            format!("{} is working", active_names[0])
-        } else if active_names.len() == running && running == 2 {
-            format!("{} & {} are working", active_names[0], active_names[1])
-        } else if running <= 1 {
-            "1 bot is working".to_string()
-        } else {
-            format!("{running} bots are working")
-        };
+        let tip_label = "View subagents";
 
         // Reduced motion: gentle opacity fade only, no spatial travel or scale.
         let dy = if reduced { 0.0 } else { 6.0 * (1.0 - pill_p) };
         let pill_scale = if reduced { 1.0 } else { 0.92 + 0.08 * pill_p };
+
+        // Keep the sweep in phase with the transcript, even as the count changes.
+        let label = if count == 1 {
+            "1 subagent".to_string()
+        } else {
+            format!("{count} subagents")
+        };
+        let len = label.chars().count();
+        let half = crate::trace_view::glyph_half_width(len);
+        let shimmering = !reduced && self.running_subagent_count() > 0;
+        let base = c(if shimmering { t.text_muted } else { t.text });
+        let center = if shimmering {
+            self.kick_motion(cx);
+            let clock_ms = now
+                .saturating_duration_since(self.clock_epoch)
+                .as_secs_f32()
+                * 1000.;
+            crate::trace_view::glyph_center(clock_ms, 0., half)
+        } else {
+            None
+        };
 
         let pill = div()
             .id("composer-subagents-pill")
             .hover_probe("composer-subagents-pill")
             .group("composer-subagents-pill")
             .h(zpx(32. * pill_scale))
-            .px(zpx(6.))
+            .px_3()
             .rounded_full()
             .floating_surface(t)
             .when(panel_active, |d| d.border_color(c(t.accent).opacity(0.65)))
@@ -1495,7 +1334,7 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .opacity(pill_p)
-            .when(running > 0, |d| {
+            .when(active_count > 0, |d| {
                 d.cursor_pointer()
                     .hover_fade(c(t.hover), Some(c(t.selected)))
                     .active(|s| s.opacity(0.85))
@@ -1504,10 +1343,19 @@ impl KeelWindow {
                         this.open_subagents_panel(window, cx);
                     }))
             })
-            .children(creatures);
+            .t_small()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(base)
+            .child(crate::trace_view::shimmer_text(
+                label,
+                0,
+                len,
+                center,
+                half,
+                base,
+                c(t.text),
+            ));
 
-        // Speech-bubble tooltip anchored directly above the indicator pill so it
-        // never covers the 3D creatures.
         let bubble = div()
             .flex()
             .flex_col()
@@ -1565,7 +1413,7 @@ impl KeelWindow {
                 .absolute()
                 .right(zpx(2.))
                 .top(zpx(-38. - todo_expand_h + dy))
-                .when(running > 0, |d| {
+                .when(active_count > 0, |d| {
                     d.child(
                         div().absolute().right_0().bottom(zpx(34.)).child(
                             crate::motion::reveal_on_hover_curved(

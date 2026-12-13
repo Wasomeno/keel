@@ -9,6 +9,8 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
+mod docx;
+#[cfg(target_os = "macos")]
 mod native;
 
 #[cfg(not(target_os = "macos"))]
@@ -27,9 +29,31 @@ mod native {
 type PageSize = (f32, f32);
 type PageImage = Result<Arc<RenderImage>, String>;
 
-struct Document {
+pub(super) struct Document {
     source: PathBuf,
+    #[cfg(target_os = "macos")]
+    _workspace: Option<docx::Workspace>,
     metrics: Arc<PageMetrics>,
+}
+
+impl Document {
+    fn open(source: PathBuf) -> Result<Self, String> {
+        let sizes = native::page_sizes(&source)?;
+        Ok(Self {
+            source,
+            metrics: Arc::new(PageMetrics::new(sizes)),
+            #[cfg(target_os = "macos")]
+            _workspace: None,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn from_docx(source: &Path) -> Option<Self> {
+        let (pdf, workspace) = docx::convert(source).ok()?;
+        let mut document = Self::open(pdf).ok()?;
+        document._workspace = Some(workspace);
+        Some(document)
+    }
 }
 
 struct PageMetrics {
@@ -239,6 +263,19 @@ impl Preview {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn paginated(path: &str, document: Document) -> Self {
+        let mut preview = Self::new(path);
+        preview.document = Load::Ready(document);
+        preview
+    }
+
+    pub(super) fn is_docx(&self) -> bool {
+        Path::new(&self.path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+    }
+
     pub(super) fn into_images(self) -> impl Iterator<Item = Arc<RenderImage>> {
         self.pages.into_values().filter_map(|page| page.image.ok())
     }
@@ -349,13 +386,8 @@ impl KeelWindow {
             };
             let document = match source {
                 Ok(source) => {
-                    cx.background_spawn(async move {
-                        native::page_sizes(&source).map(|sizes| Document {
-                            source,
-                            metrics: Arc::new(PageMetrics::new(sizes)),
-                        })
-                    })
-                    .await
+                    cx.background_spawn(async move { Document::open(source) })
+                        .await
                 }
                 Err(err) => Err(err),
             };
@@ -406,7 +438,7 @@ impl KeelWindow {
         });
         let pdf = self.files.viewer.pdf.as_mut().unwrap();
         let doc = match &pdf.document {
-            Load::Loading => return empty_state(Icon::FileText, "Opening PDF…", "", t),
+            Load::Loading => return quick_look::preview_skeleton(false, t, reduced),
             Load::Failed(err) => {
                 return empty_state(Icon::Alert, "Can’t show this PDF", err.clone(), t);
             }
@@ -529,7 +561,13 @@ impl KeelWindow {
                             .t_caption()
                             .text_color(gpui::rgb(0x52525b))
                             .child(err.clone()),
-                        None => sheet,
+                        None => sheet.bg(c(t.surface)).child(crate::motion::shimmer(
+                            quick_look::sheet_lines(page.width > page.height, t),
+                            ("pdf-loading-page", index),
+                            0.,
+                            c(t.text).opacity(0.055),
+                            reduced,
+                        )),
                     },
                 )
         });

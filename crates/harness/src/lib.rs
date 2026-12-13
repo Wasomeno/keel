@@ -619,6 +619,9 @@ pub fn tool_detail_for(name: &str, input: &serde_json::Value) -> String {
         return "script".to_string();
     }
     if name == "script_tools" {
+        if let Some(server) = input.get("server").and_then(|v| v.as_str()) {
+            return format!("{server} tools");
+        }
         let mut names = Vec::new();
         if let Some(single) = input
             .get("name")
@@ -1116,6 +1119,9 @@ pub fn plan_readonly_tools() -> &'static [&'static str] {
         "open_page",
         "browser_navigate",
         "browser_snapshot",
+        "design_search",
+        "design_view",
+        "design_inspect",
         "browser_read",
         "browser_screenshot",
         "browser_tabs",
@@ -1772,6 +1778,10 @@ mod tool_detail_tests {
         assert_eq!(
             super::tool_detail_for("script_tools", &json!({})),
             "script tools"
+        );
+        assert_eq!(
+            super::tool_detail_for("script_tools", &json!({"server": "playwright"})),
+            "playwright tools"
         );
         assert_eq!(
             super::tool_detail_for("script_tools", &json!({"name": "read"})),

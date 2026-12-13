@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Keel · Document compositions</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; background:#dfe3e7; font:12pt/1.45 Arial,sans-serif; color:#20272a }
+nav { padding:18px; text-align:center; background:white; line-height:2 }
+a { color:#164d76; margin:0 6px }
+article { --accent:#00665a; background:white; width:612pt; height:792pt; padding:48pt;
+          position:relative; margin:24pt auto; page:letter; break-after:page }
+#luxury:target ~ article:not(#proposal) { display:none }
+#luxury:target ~ #proposal { padding:72pt; background:#f9f4eb; color:#34291e; --accent:#79552e; font-family:Georgia,serif }
+#luxury:target ~ #proposal h1 { font:36pt/1.08 Georgia,serif }
+#luxury:target ~ #proposal h2 { font:17pt Georgia,serif }
+#luxury:target ~ #proposal tfoot { background:transparent; border-top:2pt solid var(--accent) }
+#luxury:target ~ #proposal footer { left:72pt; right:72pt }
+body:has(article:target) article:not(:target) { display:none }
+header, footer, .pair { display:flex; justify-content:space-between; align-items:baseline; gap:18pt }
+header, footer, small { font:bold 10pt/1.4 Arial,sans-serif; letter-spacing:1pt; text-transform:uppercase }
+header { color:var(--accent); border-bottom:1pt solid; padding-bottom:10pt }
+footer { position:absolute; bottom:36pt; left:48pt; right:48pt; padding-top:9pt; border-top:.6pt solid }
+h1 { font-size:32pt; line-height:1.08; margin:28pt 0 14pt; letter-spacing:-.035em }
+h2 { font-size:16pt; line-height:1.2; margin:24pt 0 6pt }
+p { margin:6pt 0 12pt }
+strong, small { color:var(--accent) }
+.lead { font-size:15pt; line-height:1.4 }
+.columns { display:grid; grid-template-columns:1fr 1fr; gap:24pt }
+table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; margin:18pt 0 }
+td, th { text-align:left; padding:9pt 5pt; border-bottom:.6pt solid #adb5bc; vertical-align:top }
+th { font-size:10pt; border-bottom:1pt solid }
+.number { text-align:right; white-space:nowrap }
+.note { font-size:10.5pt }
+#report { background:#f8f5eb; color:#153d33; --accent:#a33f24 }
+#report h1 { font:38pt/1.07 Georgia,serif }
+.bars { display:grid; grid-template-columns:48pt 1fr 64pt; gap:10pt; align-items:center; margin:15pt 0 }
+.bars i { display:block; height:20pt; background:currentColor }
+#proposal { color:#142d4c; --accent:#175da8 }
+#proposal h1 { font-size:34pt }
+#proposal tfoot { background:#e7f0fc; font-weight:bold }
+#paper { font:12pt/1.4 "Times New Roman",serif; color:#191919; --accent:#424242 }
+#paper h1 { font-size:26pt; text-align:center; letter-spacing:0 }
+#paper h2, #invoice h2, #resume h2 { font-size:15pt }
+#paper table { margin:4pt 0 }
+#resume h2 { color:var(--accent); border-bottom:.6pt solid; padding-bottom:6pt }
+#resume .pair { margin-top:16pt }
+#pitch { width:960pt; height:540pt; page:slide; background:#17233e; color:white; --accent:#d6fa64; font-size:20pt }
+#pitch h1 { font-size:42pt }
+#pitch .columns { grid-template-columns:5fr 7fr; margin-top:36pt }
+#pitch .bars { grid-template-columns:64pt 1fr 72pt; margin:24pt 0; font-size:16pt }
+#pitch .bars i { height:32pt }
+#pitch header, #pitch footer { font-size:14pt }
+#guide { --accent:#175da8 }
+pre { background:#eef3f8; padding:12pt; font:11pt/1.5 Menlo,monospace }
+#brief { --accent:#b9381b; color:#171819 }
+#brief h1 { font-size:38pt }
+#brief section { display:grid; grid-template-columns:112pt 1fr; gap:18pt; padding:16pt 0; border-top:1pt solid }
+#brief h2, #brief p { margin:0 }
+@page letter { size:letter; margin:0 }
+@page slide { size:960pt 540pt; margin:0 }
+@media print {
+  nav { display:none }
+  article { margin:0; print-color-adjust:exact; -webkit-print-color-adjust:exact }
+}
+</style>
+<nav>Fictional examples · <a href="#">All</a>
+<a href="#report">Report</a><a href="#proposal">Proposal</a><a href="#luxury">Luxury variant</a><a href="#paper">Paper</a>
+<a href="#invoice">Invoice</a><a href="#resume">Résumé</a><a href="#pitch">Pitch</a>
+<a href="#guide">Guide</a><a href="#brief">Brief</a></nav>
+<span hidden id="luxury"></span>
+
+<article id="report">
+<header>Northbank Trust <span>Annual report 2025</span></header>
+<h1>More room for the river</h1>
+<p class="lead">We restored 48 hectares of floodplain this year, bringing the total area reconnected to the river to 120 hectares.</p>
+<div class="columns">
+<section><h2>At the old mill</h2>Our crews removed the last stretch of concrete along the mill reach in May. Autumn rains filled the new channels for the first time.</section>
+<section><h2>Beyond the banks</h2>Three farms opened their fields to seasonal flooding. The agreements allow grazing to resume after the ground dries each spring.</section>
+</div>
+<h2>Floodplain restored since 2022</h2>
+<p class="note">Cumulative hectares at year end</p>
+<div class="bars">
+2023 <i style="width:30%"></i> <span>36</span>
+2024 <i style="width:60%"></i> <span>72</span>
+2025 <i style="color:var(--accent)"></i> <strong>120 ha</strong>
+</div>
+<p class="note">Source: Northbank field surveys, December 2025. Each parcel is counted once.</p>
+<h2>What we still need to measure</h2>
+<p>Restored area tells us where water can go. Next winter we will compare upstream and downstream gauge readings to see how much the channels slow peak flows.</p>
+<footer>Field operations <span>08</span></footer>
+</article>
+
+<article id="proposal">
+<header>Meridian Research <span>Proposal 026 &nbsp; / &nbsp; 7 April 2026</span></header>
+<h1>A simpler way to renew<br>a library card</h1>
+<p class="lead">For Eastside Library &nbsp;·&nbsp; Four-week design study</p>
+<h2>What the library will receive</h2>
+<p>We will observe six readers as they renew online, test a revised form and hand the library a working prototype. Production development is outside this estimate.</p>
+<table>
+<thead><tr><th>Timing</th><th>Deliverable</th><th>Accepted by</th><th class="number">Fee (USD)</th></tr></thead>
+<tbody>
+<tr><td>Week 1</td><td>Reader interview summary</td><td>Research lead</td><td class="number">2,400</td></tr>
+<tr><td>Weeks 2–3</td><td>Tested renewal prototype</td><td>Service lead</td><td class="number">4,800</td></tr>
+<tr><td>Week 4</td><td>Accessible form specification</td><td>Web lead</td><td class="number">1,200</td></tr>
+</tbody>
+<tfoot><tr><td colspan="3">Fixed fee including participant costs</td><td class="number">$8,400</td></tr></tfoot>
+</table>
+<h2>What we need from Eastside</h2>
+<p>The library will recruit participants and provide a test account by 17 April. The fee includes one revision after the service lead reviews the prototype.</p>
+<h2>Approval</h2>
+<p>Confirm the scope and name a project lead by <strong>14 April 2026</strong> to reserve a 20 April start.</p>
+<footer>Eastside Library <span>Scope and fees &nbsp; / &nbsp; 01</span></footer>
+</article>
+
+<article id="paper">
+<header>Working paper 12 <span>Urban Ecology Lab</span></header>
+<h1>Tree canopy and summer pavement temperatures at neighborhood bus stops</h1>
+<p style="text-align:center">Mira Lin and Theo Bell<br><i>Department of Environmental Studies, Vale College</i></p>
+<h2>Abstract</h2>
+<p>We compared midday pavement temperatures at 24 bus stops over three clear days. The median surface temperature was 6 °C lower at shaded stops. The study measures pavement conditions only. Passenger exposure also depends on air temperature and wind.</p>
+<h2>1. Sampling and measurement</h2>
+<p>We selected 12 pairs of adjacent stops along the same route. Each pair included one stop under continuous tree cover and one in full sun. We averaged three noon readings per stop before computing group medians and interquartile ranges.</p>
+<h2>2. Results</h2>
+<p>Both groups showed substantial variation across locations (Table 1).</p>
+<b>Table 1.</b> Surface temperature by canopy condition
+<table>
+<tr><th>Condition</th><th class="number">Stops</th><th class="number">Median (°C)</th><th class="number">Interquartile range (°C)</th></tr>
+<tr><td>Tree shade</td><td class="number">12</td><td class="number">31</td><td class="number">28–34</td></tr>
+<tr><td>Full sun</td><td class="number">12</td><td class="number">37</td><td class="number">33–41</td></tr>
+</table>
+<h2>3. Limitations</h2>
+<p>Paving materials differed between stops. The observed difference cannot be attributed to canopy alone.</p>
+<footer>Field observations &nbsp; / &nbsp; July 2025 <span>1</span></footer>
+</article>
+
+<article id="invoice">
+<header>Elm Bindery <span>Invoice &nbsp; EB-1048</span></header>
+<h1>Invoice</h1>
+<div class="columns">
+<section><small>Bill to</small><p>Vale Reading Room<br>18 Orchard Lane<br>Port Vale</p></section>
+<section><small>Issued by</small><p>Elm Bindery<br>4 Mill Street<br>Port Vale</p></section>
+</div>
+<div class="pair"><p>Issued &nbsp; 2 May 2026</p><strong>Due 1 June 2026</strong></div>
+<table>
+<tr><th>Item</th><th class="number">Qty</th><th class="number">Unit (USD)</th><th class="number">Amount (USD)</th></tr>
+<tr><td>Cloth binding</td><td class="number">24</td><td class="number">32.00</td><td class="number">768.00</td></tr>
+<tr><td>Foil lettering</td><td class="number">24</td><td class="number">4.50</td><td class="number">108.00</td></tr>
+<tr><td colspan="3" class="number">Subtotal</td><td class="number">876.00</td></tr>
+<tr><td colspan="3" class="number">Deposit received</td><td class="number">−300.00</td></tr>
+<tr class="lead"><td colspan="3" class="number">Balance due</td><td class="number"><strong>$576.00</strong></td></tr>
+</table>
+<h2>Payment</h2>
+<p>Please pay through your existing supplier portal and include EB-1048 as the payment reference.</p>
+<footer>billing@elm.example <span>1 of 1</span></footer>
+</article>
+
+<article id="resume">
+<header>Service design <span>Portland, OR</span></header>
+<h1>Amara Chen</h1>
+<p>amara@chen.example &nbsp; · &nbsp; chen.example/work</p>
+<p class="lead">I design public services for people who need to complete complex forms on a phone.</p>
+<h2>Experience</h2>
+<div class="pair"><b>Senior designer, Civic Field Studio</b><span>2022–present</span></div>
+<p>Led a five-person team redesigning the city’s permit application. Completion rose from 61% to 78% in the first quarter after launch.</p>
+<p>Created a bilingual testing program with four neighborhood libraries. The team now interviews 12 residents each month.</p>
+<div class="pair"><b>Interaction designer, Orchard Transit</b><span>2019–2022</span></div>
+<p>Combined three fare assistance forms into one application. Cut the median time to apply from 18 minutes to 11 minutes in moderated tests.</p>
+<h2>Selected work</h2>
+<div class="pair"><b>Plain-language form library</b><span>2024</span></div>
+<p>Published 26 tested question patterns with translation notes and keyboard navigation examples for municipal web teams.</p>
+<h2>Education and skills</h2>
+<p>BA, Communication Design · West Valley College, 2019</p>
+<p>Usability research, accessible prototyping, HTML and CSS<br>English and Mandarin</p>
+</article>
+
+<article id="pitch">
+<header>Relay &nbsp; / &nbsp; Dispatch software <span>Pilot results &nbsp; 04</span></header>
+<h1>Dispatchers saved 12 minutes per route</h1>
+<div class="columns">
+<section><strong style="font-size:72pt;line-height:1">40%</strong>
+<p>less planning time after teams began grouping stops by delivery window.</p></section>
+<section><b>Median planning time per route</b>
+<div class="bars">Before <i></i> <span>30 min</span>
+After <i style="width:60%;color:var(--accent)"></i> <strong>18 min</strong></div></section>
+</div>
+<footer>Dispatch logs · 60 routes per period · May–June 2026 <span>3 depots</span></footer>
+</article>
+
+<article id="guide">
+<header>Fieldnotes &nbsp; / &nbsp; Local exports <span>Guide 03</span></header>
+<h1>Check a CSV export</h1>
+<p class="lead">Confirm the column names and count the records before importing a file into the archive.</p>
+<h2>Before you begin</h2>
+<p>Use Python 3 in a terminal. Open the folder containing <code>visits.csv</code>. The example assumes a UTF-8 file with a header row.</p>
+<h2>1 &nbsp; Read the header and count data rows</h2>
+<p>Run this block in a POSIX shell. It opens the file read-only.</p>
+<pre>python3 - &lt;&lt;'PY'
+import csv
+with open("visits.csv", encoding="utf-8-sig", newline="") as f:
+    rows = csv.reader(f)
+    print(next(rows, []))
+    print(sum(1 for row in rows if row))
+PY</pre>
+<h2>2 &nbsp; Compare with the export summary</h2>
+<p>A file containing 84 visits should produce these two lines.</p>
+<pre>['site', 'date', 'visitors']
+84</pre>
+<h2>If the columns appear as one field</h2>
+<p>Check the delimiter in the export settings. For tab-separated data, pass <code>delimiter="\t"</code> to <code>csv.reader</code> and repeat the check.</p>
+<footer>Import preparation <span>03</span></footer>
+</article>
+
+<article id="brief">
+<header>Operations &nbsp; / &nbsp; Decision brief <span>6 March 2026</span></header>
+<h1>Keep the reading room<br>open until 8 pm</h1>
+<p class="lead" style="margin-bottom:30pt">Approve a six-week Thursday evening trial at West Branch for <strong>$1,440 by 13&nbsp;March.</strong></p>
+<section><h2>Demand</h2><p>In February, staff turned away an average of 18 visitors at the 6 pm Thursday closing. The other weeknights averaged six.</p></section>
+<section><h2>Cost</h2><p>Two staff members for two extra hours at $60 per hour cost $240 each Thursday. The branch can cover six evenings from its spring programming budget.</p></section>
+<section><h2>Alternative</h2><p>Moving the opening time two hours later would keep payroll flat but displace the morning literacy group.</p></section>
+<section><h2>Risk</h2><p>Late arrivals may drop after exams. Track visits by hour and review the final two weeks separately.</p></section>
+<section><h2>Next step</h2><p>Branch lead Jo Ellis will post the schedule by 16 March and report attendance on 4 May. Extend the program only if visits average at least 15 per evening.</p></section>
+<footer>West Branch Library <span>01</span></footer>
+</article>
+</html>

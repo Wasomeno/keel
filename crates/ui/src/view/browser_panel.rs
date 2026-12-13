@@ -44,16 +44,22 @@ const PAGE_INSET: f32 = 6.;
 /// Addresses the empty pane offers: the usual dev-server ports.
 const QUICK: [&str; 3] = ["localhost:3000", "localhost:5173", "localhost:8080"];
 
+/// Match GPUI's logical-pixel drag slop, but only on the resize axis.
+const RESIZE_DRAG_SLOP: f32 = 2.;
+
+struct PanelResize {
+    press_x: f32,
+    grab: f32,
+    original_override: Option<f32>,
+    original_width: f32,
+    width: Option<f32>,
+    page: Option<std::rc::Weak<crate::browser::NativePage>>,
+}
+
 pub(super) struct BrowserPanel {
     /// Dragged width; `None` follows the window.
     width: Option<f32>,
-    pub(super) resizing: bool,
-    /// Pointer offset from the pane's left edge at grab, so the edge
-    /// doesn't jump onto the cursor.
-    resize_grab: f32,
-    /// `width` when the edge was grabbed. A drag that ends there does not
-    /// flash the settle line.
-    resize_from: Option<f32>,
+    resize: Option<PanelResize>,
     pub(super) address: Entity<InputState>,
     pub(super) focus: FocusHandle,
     /// Never empty; `active` is the one shown (and `tabs[0]` stays dormant
@@ -1145,10 +1151,22 @@ impl gpui::Render for BrowserViewportView {
                             for old in page.take_dropped_frames() {
                                 let _ = window.drop_image(old);
                             }
+                            // Always emit the live image. GPUI may retain this
+                            // canvas's paint independently of the transition
+                            // overlay, so an empty paint can otherwise survive
+                            // the handoff on static pages.
                             if let Some(img) = page.render_frame() {
+                                // Dragging deliberately scales the bitmap. A
+                                // settled viewport must never stretch a stale paint.
+                                let src = if page.is_drag_resizing() || page.frame_matches_layout()
+                                {
+                                    bounds
+                                } else {
+                                    browser_image_bounds(bounds, &img, window.scale_factor(), true)
+                                };
                                 let _ = window.paint_image(
                                     bounds,
-                                    bounds,
+                                    src,
                                     Default::default(),
                                     img,
                                     0,
@@ -1174,9 +1192,10 @@ pub(super) struct BrowserTab {
     /// The load finished: the bar fills and fades.
     bar_done: bool,
     pub(super) error: Option<String>,
-    /// A local file shown from a transcript chip (the page is its preview,
-    /// loaded as HTML, so WebKit reports `about:blank` for it).
+    /// A local file shown as a self-contained HTML data URL.
     preview: Option<std::path::PathBuf>,
+    /// Ignore older file reads, even if the same card was clicked twice.
+    preview_seq: u64,
     pub(super) native: Option<std::rc::Rc<crate::browser::NativePage>>,
     _events: Option<gpui::Task<()>>,
     _pump: Option<gpui::Task<()>>,
@@ -1207,6 +1226,7 @@ impl BrowserTab {
             bar_done: false,
             error: None,
             preview: None,
+            preview_seq: 0,
             native: None,
             _events: None,
             _pump: None,
@@ -1227,6 +1247,20 @@ impl BrowserTab {
         self.page.loading = true;
         self.bar = (0., 0.08, self.bar.2 + 1);
         self.bar_done = false;
+    }
+
+    fn begin_preview(&mut self, path: &std::path::Path) -> u64 {
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        self.preview = Some(path.to_owned());
+        // A live page stays interactive while we check whether its file changed.
+        if self.native.is_none() {
+            self.loading(crate::files::file_url(path));
+        }
+        self.preview_seq
+    }
+
+    fn accepts_preview(&self, seq: u64, path: &std::path::Path) -> bool {
+        self.preview_seq == seq && self.preview.as_deref() == Some(path)
     }
 
     /// True while this tab is still an unused empty placeholder.
@@ -1330,9 +1364,7 @@ impl BrowserPanel {
         let control_hud = cx.new(|_| BrowserControlHudView::new(parent.clone()));
         Self {
             width: None,
-            resizing: false,
-            resize_grab: 0.,
-            resize_from: None,
+            resize: None,
             address: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Search or enter address")),
             viewport: cx
@@ -1645,13 +1677,11 @@ impl KeelWindow {
         "no page is loaded in the browser pane; call browser_navigate first".into()
     }
 
-    /// Show a local file (a transcript chip) in the pane, in its own tab
-    /// (the one already showing it, if any): `html` is a self-contained
-    /// page for it. Opens the pane if it is closed.
+    /// Show the tab immediately. Prepare the self-contained page off-thread;
+    /// only native browser creation and navigation require the UI thread.
     pub(super) fn browser_preview(
         &mut self,
         path: std::path::PathBuf,
-        html: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1675,30 +1705,87 @@ impl KeelWindow {
                 }
             }
         };
-        if !self.ensure_native_page(ix, window, cx) {
-            return;
-        }
-        let bid = self.browser.tabs[ix].id;
-        let tab = &mut self.browser.tabs[ix];
-        if let Some(native) = &tab.native {
-            native.load_html(&html);
-        }
-        tab.preview = Some(path);
-        tab.loading(crate::files::file_url(
-            tab.preview.as_ref().expect("set above"),
-        ));
-        self.pump_load(ix, window, cx);
-        self.right_ensure_kind(
-            super::right_panel::RightTabKind::Browser(bid),
-            true,
-            true,
-            Some(window),
-            cx,
-        );
-        if !self.right_panel.open {
-            self.open_right_panel(window, cx);
-        }
-        cx.notify();
+        let tab = &mut b.tabs[ix];
+        let bid = tab.id;
+        let cold = tab.native.is_none();
+        let seq = tab.begin_preview(&path);
+        let chat = self.current_chat.clone();
+        self.open_right_tab(super::right_panel::RightTabKind::Browser(bid), window, cx);
+
+        // GPUI drains next-frame callbacks *before* drawing. Wait across that
+        // boundary once so a cold Chromium startup cannot swallow the first paint.
+        let painted = cold.then(|| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = tx.send(());
+                });
+            });
+            rx
+        });
+        let t = self.browser_tokens(window);
+        cx.spawn_in(window, async move |this, cx| {
+            let file = path.clone();
+            let url = cx
+                .background_spawn(async move {
+                    if !file.is_file() {
+                        return None;
+                    }
+                    let html = crate::files::preview_html(&file, t.window, t.text)?;
+                    Some(crate::browser::NativePage::html_data_url(&html))
+                })
+                .await;
+            if let Some(painted) = painted
+                && painted.await.is_err()
+            {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Indices can move and a closed tab/session must never be revived.
+                let Some(ix) = this.browser.tab_ix(bid) else {
+                    return;
+                };
+                if !this.browser.tabs[ix].accepts_preview(seq, &path) {
+                    return;
+                }
+                let Some(url) = url else {
+                    // Keep the editor fallback, but never take focus back from
+                    // a tab or chat the user selected while the read was pending.
+                    if cold {
+                        let tab = &mut this.browser.tabs[ix];
+                        tab.page.loading = false;
+                        tab.error = Some("Couldn’t preview this file.".into());
+                        cx.notify();
+                    }
+                    if this.current_chat == chat && this.is_browser_tab_showing(ix) {
+                        let tab_id = this.right_panel.tabs[this.right_panel.active].id;
+                        this.show_file(path.to_string_lossy().into_owned(), window, cx);
+                        if cold {
+                            this.right_close_tab_id(tab_id, window, cx);
+                        }
+                    }
+                    return;
+                };
+                if !this.ensure_native_page(ix, window, cx) {
+                    this.browser.tabs[ix].page.loading = false;
+                    cx.notify();
+                    return;
+                }
+                let tab = &mut this.browser.tabs[ix];
+                let Some(native) = &tab.native else { return };
+                // Identical HTML: preserve scroll, form state, and in-page navigation.
+                if !cold && native.has_url(&url) {
+                    return;
+                }
+                native.load(&url);
+                if !cold {
+                    tab.loading(crate::files::file_url(&path));
+                }
+                this.pump_load(ix, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Tab `ix`'s native page, created on first use. False (with the tab
@@ -1952,11 +2039,12 @@ impl KeelWindow {
                     tab.label(),
                     tab.preview.is_some(),
                 );
-                // A file preview reads as its file, not `about:blank`; another
-                // page, once loaded, ends the preview.
-                let blank = state.url.as_deref().is_none_or(|u| u == "about:blank");
+                // CEF loads preview markup as a data URL. Keep the local path
+                // in the address bar and reuse this tab until navigation.
                 if let Some(path) = &tab.preview {
-                    if blank {
+                    if state.url.as_deref().is_none_or(|u| {
+                        u == "about:blank" || u.starts_with("data:text/html;charset=utf-8,")
+                    }) {
                         state.url = Some(crate::files::file_url(path));
                     } else if !state.loading {
                         tab.preview = None;
@@ -2223,19 +2311,26 @@ impl KeelWindow {
 
     /// ⌘R and the toolbar button: reload, or stop a load in progress.
     pub(super) fn browser_reload(&mut self, cx: &mut Context<Self>) {
-        if let Some(native) = &self.browser.tab().native {
-            if self.browser.tab().page.loading {
+        let tab = self.browser.tab_mut();
+        tab.preview_seq = tab.preview_seq.wrapping_add(1);
+        if let Some(native) = &tab.native {
+            if tab.page.loading {
                 native.stop();
             } else {
                 native.reload();
             }
+        } else if tab.page.loading && tab.preview.is_some() {
+            tab.page.loading = false;
+            tab.error = Some("Preview stopped. Open the file again to retry.".into());
         }
         cx.notify();
     }
 
     /// ⌘[ / ⌘] and the toolbar arrows.
     pub(super) fn browser_history(&mut self, forward: bool) {
-        if let Some(native) = &self.browser.tab().native {
+        let tab = self.browser.tab_mut();
+        if let Some(native) = &tab.native {
+            tab.preview_seq = tab.preview_seq.wrapping_add(1);
             native.history(forward);
         }
     }
@@ -2245,14 +2340,10 @@ impl KeelWindow {
     /// never shifts the right panel.
     pub(super) fn browser_width(&self, window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().width);
-        let max = (viewport - MIN_CHAT).max(MIN_WIDTH);
-        // Whole pixels. A fractional width snaps back and forth in the
-        // compositor and the edge shivers while you drag.
-        self.browser
-            .width
-            .unwrap_or(viewport * DEFAULT_SHARE)
-            .clamp(MIN_WIDTH, max)
-            .round()
+        clamp_browser_width(
+            self.browser.width.unwrap_or(viewport * DEFAULT_SHARE),
+            viewport,
+        )
     }
 
     /// Dev: set the pane width (None: the default share); returns the old one.
@@ -2260,44 +2351,147 @@ impl KeelWindow {
         std::mem::replace(&mut self.browser.width, width)
     }
 
-    /// Grab the pane's left edge. The pointer keeps its offset inside the
-    /// handle, and the page bitmap scales until the drag ends.
-    pub(super) fn begin_browser_resize(&mut self, x: f32, window: &Window) {
-        let viewport = f32::from(window.viewport_size().width);
-        let edge = viewport - self.browser_width(window);
-        self.browser.resize_grab = x - edge;
-        self.browser.resize_from = self.browser.width;
-        self.browser.resizing = true;
-        if let Some(page) = self.browser.active_native_page() {
-            page.set_resizing(true);
+    pub(super) fn browser_resize_active(&self) -> bool {
+        self.browser
+            .resize
+            .as_ref()
+            .is_some_and(|r| r.width.is_some())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn browser_resize_state(&self) -> &'static str {
+        if self.browser_resize_active() {
+            "dragging"
+        } else if self.browser.resize.is_some() {
+            "pressed"
+        } else {
+            "idle"
         }
     }
 
-    pub(super) fn end_browser_resize(&mut self) {
-        if !self.browser.resizing {
+    /// Pressing the handle doesn't change the width or freeze Chromium.
+    fn begin_browser_resize(&mut self, x: f32, window: &Window) {
+        self.end_browser_resize();
+        if !self.right_panel_open()
+            || self.right_panel_toggling()
+            || self.right_panel_expanding()
+            || self.right_panel_expanded()
+        {
             return;
         }
-        let changed = self.browser.width != self.browser.resize_from;
-        self.browser.resizing = false;
-        if let Some(page) = self.browser.active_native_page() {
+        let viewport = f32::from(window.viewport_size().width);
+        let width = self.browser_width(window);
+        self.browser.resize = Some(PanelResize {
+            press_x: x,
+            grab: x - (viewport - width),
+            original_override: self.browser.width,
+            original_width: width,
+            width: None,
+            page: None,
+        });
+    }
+
+    pub(super) fn end_browser_resize(&mut self) -> bool {
+        let Some(resize) = self.browser.resize.take() else {
+            return false;
+        };
+        if let Some(page) = resize.page.and_then(|page| page.upgrade()) {
             page.set_resizing(false);
-            // The bitmap was scaled for the drag. Ask for one reflow now,
-            // and keep the settle line up until that paint (not during the drag).
-            if changed {
+            if resize
+                .width
+                .is_some_and(|width| width != resize.original_width)
+            {
                 page.arm_layout();
             }
         }
+        true
     }
 
-    /// A pane-edge drag: the pane's left edge follows the pointer.
-    pub(super) fn drag_browser_edge(&mut self, x: f32, window: &Window) {
+    fn drag_browser_edge(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
+        if event.pressed_button != Some(MouseButton::Left) || !self.right_panel_open() {
+            return self.end_browser_resize();
+        }
         let viewport = f32::from(window.viewport_size().width);
-        self.browser.width = Some(viewport - (x - self.browser.resize_grab));
+        let x = f32::from(event.position.x);
+        let current = self.browser_width(window);
+        let Some(resize) = &mut self.browser.resize else {
+            return false;
+        };
+        let width = clamp_browser_width(viewport - (x - resize.grab), viewport);
+        let starting = resize.width.is_none();
+        if width == current || (starting && (x - resize.press_x).abs() <= RESIZE_DRAG_SLOP) {
+            return false;
+        }
+        if starting
+            && matches!(
+                self.right_panel_active_kind(),
+                Some(super::right_panel::RightTabKind::Browser(_))
+            )
+            && let Some(page) = self.browser.active_native_page()
+        {
+            page.set_resizing(true);
+            if let Some(resize) = &mut self.browser.resize {
+                resize.page = Some(std::rc::Rc::downgrade(&page));
+            }
+        }
+        let Some(resize) = &mut self.browser.resize else {
+            return false;
+        };
+        resize.width = Some(width);
+        self.browser.width = if width == resize.original_width {
+            resize.original_override
+        } else {
+            Some(width)
+        };
+        true
+    }
+
+    /// Capture the gesture independently of the divider's hitbox. A release
+    /// over Chromium or outside the window still clears it when delivered.
+    pub(super) fn browser_resize_listeners(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let move_target = weak.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && let Some(view) = move_target.upgrade()
+                        && view.read(cx).browser.resize.is_some()
+                    {
+                        view.update(cx, |this, cx| {
+                            if this.drag_browser_edge(event, window) {
+                                cx.notify();
+                            }
+                            if this.browser_resize_active() {
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(view) = weak.upgrade()
+                        && view.read(cx).browser.resize.is_some()
+                    {
+                        view.update(cx, |this, cx| {
+                            if this.end_browser_resize() {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     /// ⌘⇧F and the header expand button: grows/restores the active right panel.
     pub(super) fn toggle_browser_expand(&mut self, cx: &mut Context<Self>) {
-        self.toggle_right_panel_expand(cx);
+        self.toggle_right_panel_expand_from_key(cx);
     }
 
     pub(super) fn browser_expanding(&self) -> bool {
@@ -2308,6 +2502,7 @@ impl KeelWindow {
     /// and page viewport rendered inside the unified right side panel.
     pub(super) fn render_browser_content(
         &mut self,
+        panel_width: f32,
         t: Tokens,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2318,7 +2513,7 @@ impl KeelWindow {
             .flex()
             .flex_col()
             .child(self.render_browser_toolbar(t, window, cx))
-            .child(self.render_browser_page(t, cx))
+            .child(self.render_browser_page(panel_width, t, window, cx))
             .into_any_element()
     }
 
@@ -2328,7 +2523,7 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = self.browser.resizing;
+        let active = self.browser_resize_active();
         div()
             .id("browser-resize-handle")
             .absolute()
@@ -2349,6 +2544,7 @@ impl KeelWindow {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     if event.click_count >= 2 {
+                        this.end_browser_resize();
                         let changed = this.browser.width.is_some();
                         this.browser.width = None;
                         if changed && let Some(page) = this.browser.active_native_page() {
@@ -2518,7 +2714,7 @@ impl KeelWindow {
     /// Arm or retire the settle line. The fade-out is one [`FAST`] pass;
     /// a new wait during it starts a fresh line.
     fn note_layout_line(&mut self, cx: &mut Context<Self>) {
-        let pending = self.page_geometry_pending();
+        let pending = !self.right_panel_expanding() && self.page_geometry_pending();
         let reduced = self.reduced();
         let tab_id = self.browser.tab().id;
         let line = &mut self.browser.tab_mut().layout_line;
@@ -2599,7 +2795,13 @@ impl KeelWindow {
     }
 
     /// The page card: the live page, or a start screen until there's an address.
-    fn render_browser_page(&mut self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_browser_page(
+        &mut self,
+        panel_width: f32,
+        t: Tokens,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let now = Instant::now();
         let agent_controlled = self.browser.tab().agent_in_control(now);
         self.sync_browser_hud(t, cx);
@@ -2629,10 +2831,59 @@ impl KeelWindow {
                 .child(self.render_browser_empty(t, None, cx))
                 .child(self.browser.control_hud.clone());
         }
-        if self.browser.tab().native.is_some() {
+        if let Some(page) = self.browser.active_native_page() {
             self.sync_browser_viewport(cx);
-            card.child(self.browser.viewport.clone())
-                .child(self.browser.control_hud.clone())
+            // Clip a fixed destination-size viewport with the moving card.
+            // The outer width delta preserves the actual borders and insets.
+            let moving = self.right_panel_expanding();
+            let target = if self.right_panel_expanded() {
+                f32::from(window.viewport_size().width).round()
+            } else {
+                self.right_panel_width(window)
+            };
+            let right = if moving { panel_width - target } else { 0. };
+            let outgoing = page.panel_frame(moving);
+            if !moving && outgoing.is_some() {
+                // Give a late Chromium paint time to blend in after the panel
+                // settles. Stop scheduling frames as soon as it is released.
+                window.request_animation_frame();
+            }
+            let block_input = moving || outgoing.is_some();
+            let uncovered = px(right.max(0.));
+            let stage = div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    // Both responsive layouts share the right edge. The
+                    // moving boundary crops the page, not the other way around.
+                    div()
+                        .absolute()
+                        .left(px(right))
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .child(self.browser.viewport.clone()),
+                )
+                .when_some(outgoing, |stage, (image, age)| {
+                    // Keep the uncovered section during a restore, then let
+                    // the panel edge crop it away. Fade only the overlap;
+                    // animating both textures made the text look like it slid.
+                    let opacity = 1. - browser_reveal(age);
+                    stage
+                        .when(uncovered > px(0.), |stage| {
+                            stage.child(browser_snapshot_layer(image.clone(), uncovered, false, 1.))
+                        })
+                        .when(opacity > 0., |stage| {
+                            stage.child(browser_snapshot_layer(image, uncovered, true, opacity))
+                        })
+                })
+                // Avoid routing clicks through the old responsive layout.
+                // The toolbar stays live for reversals.
+                .when(block_input, |stage| {
+                    stage.child(div().absolute().inset_0().occlude())
+                });
+            card.child(stage).child(self.browser.control_hud.clone())
         } else {
             card.child(self.browser.control_hud.clone())
         }
@@ -2712,6 +2963,87 @@ impl KeelWindow {
                     .children(chips),
             )
     }
+}
+
+fn clamp_browser_width(width: f32, viewport: f32) -> f32 {
+    // Use whole logical pixels so the edge doesn't shiver as it moves.
+    width
+        .clamp(MIN_WIDTH, (viewport - MIN_CHAT).max(MIN_WIDTH))
+        .round()
+}
+
+fn browser_image_bounds(
+    mut bounds: gpui::Bounds<gpui::Pixels>,
+    image: &gpui::RenderImage,
+    scale: f32,
+    anchor_right: bool,
+) -> gpui::Bounds<gpui::Pixels> {
+    let size = image.size(0);
+    let width = px(size.width.0 as f32 / scale);
+    if anchor_right {
+        bounds.origin.x += bounds.size.width - width;
+    }
+    bounds.size.width = width;
+    bounds.size.height = px(size.height.0 as f32 / scale);
+    bounds
+}
+
+fn browser_snapshot_layer(
+    image: std::sync::Arc<gpui::RenderImage>,
+    uncovered: gpui::Pixels,
+    overlap: bool,
+    opacity: f32,
+) -> impl IntoElement {
+    div().absolute().inset_0().opacity(opacity).child(
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let src = browser_image_bounds(bounds, &image, window.scale_factor(), true);
+                let mut clip = bounds;
+                let uncovered = uncovered.min(bounds.size.width);
+                if overlap {
+                    clip.origin.x += uncovered;
+                    clip.size.width -= uncovered;
+                } else {
+                    clip.size.width = uncovered;
+                }
+                let _ = window.paint_image(clip, src, Default::default(), image, 0, false);
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
+fn browser_reveal(age: Duration) -> f32 {
+    let t =
+        (age.as_secs_f32() / crate::browser::cef::PANEL_REVEAL_TIME.as_secs_f32()).clamp(0., 1.);
+    crate::motion::ease_out_strong(t)
+}
+
+pub(super) fn browser_glide(from: f32, to: f32, elapsed: Duration, duration: Duration) -> f32 {
+    if elapsed >= duration {
+        return to;
+    }
+    let t = elapsed.as_secs_f32() / duration.as_secs_f32();
+    let interrupted = from > 0. && from < 1.;
+    let eased = if interrupted {
+        crate::motion::ease_out_strong(t)
+    } else if to > from {
+        crate::motion::ease_in_out(t)
+    } else {
+        crate::motion::drawer_curve(t)
+    };
+    from + (to - from) * eased
+}
+
+pub(super) fn browser_glide_duration(from: f32, to: f32) -> Duration {
+    let base = if to > from {
+        crate::motion::PANEL_OPEN
+    } else {
+        crate::motion::PANEL_CLOSE
+    };
+    base.mul_f32(0.4 + 0.6 * (to - from).abs())
 }
 
 /// Given the start fraction, target, and elapsed vs total duration, compute the interpolated progress along `glide_curve`.
@@ -3089,6 +3421,25 @@ mod host_tests {
     }
 
     #[test]
+    fn preview_shell_is_immediate_and_rejects_stale_reads() {
+        let mut tab = BrowserTab::new(1);
+        let file = std::path::Path::new("/tmp/landing page.html");
+        let first = tab.begin_preview(file);
+        assert_eq!(tab.label(), "landing page.html");
+        assert_eq!(
+            tab.page.url.as_deref(),
+            Some("file:///tmp/landing%20page.html")
+        );
+        assert!(tab.page.loading);
+        assert!(!tab.is_empty_scratch());
+        let second = tab.begin_preview(file);
+        assert!(!tab.accepts_preview(first, file));
+        assert!(tab.accepts_preview(second, file));
+        tab.preview = None; // The user typed a new address.
+        assert!(!tab.accepts_preview(second, file));
+    }
+
+    #[test]
     fn tabs_are_named_by_title_then_file_then_host() {
         let mut tab = BrowserTab::new(1);
         assert_eq!(tab.label(), "New Tab");
@@ -3106,6 +3457,31 @@ mod host_tests {
         assert!(!geometry_line(true, true, true));
         assert!(!geometry_line(true, false, false));
         assert!(geometry_line(true, false, true));
+    }
+
+    #[test]
+    fn browser_reveal_never_jumps_when_the_destination_first_paints() {
+        let full = crate::browser::cef::PANEL_REVEAL_TIME;
+        assert_eq!(browser_reveal(Duration::ZERO), 0.);
+        assert!(browser_reveal(full / 2) > 0.5 && browser_reveal(full / 2) < 1.);
+        assert_eq!(browser_reveal(full), 1.);
+        assert_eq!(browser_reveal(full * 2), 1.);
+    }
+
+    #[test]
+    fn browser_glide_uses_less_than_half_its_travel_in_the_first_100_ms() {
+        let total = browser_glide_duration(0., 1.);
+        let at = Duration::from_millis(100);
+        let position = browser_glide(0., 1., at, total);
+        assert!(position > 0. && position < 0.5);
+        assert_eq!(total, crate::motion::PANEL_OPEN);
+        assert_eq!(browser_glide_duration(1., 0.), crate::motion::PANEL_CLOSE);
+        let reverse = browser_glide_duration(position, 0.);
+        assert_eq!(
+            browser_glide(position, 0., Duration::ZERO, reverse),
+            position
+        );
+        assert_eq!(browser_glide(position, 0., reverse, reverse), 0.);
     }
 
     #[test]

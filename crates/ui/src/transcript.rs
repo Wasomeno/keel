@@ -864,7 +864,7 @@ impl TranscriptState {
             TranscriptBlock::Choices { choices, .. } => {
                 px(CHOICE_HEADER_H + CHOICE_ROW_H * choices.options.len() as f32 + 12.0)
             }
-            TranscriptBlock::Stats { .. } => px(STAT_H + 10.0),
+            TranscriptBlock::Document { .. } => px(DOCUMENT_H + 10.),
             TranscriptBlock::FileChanges { card, expanded, .. } => {
                 let body_h = if card.files.len() == 1 && card.more == 0 {
                     0.0
@@ -3186,86 +3186,149 @@ fn render_compare(
     ))
 }
 
-/// A box drawing, painted by the diagram fence's painter. The card fades in;
-/// the boxes themselves stay put, since a moving graph is harder to read.
-fn render_stats(
+const DOCUMENT_H: f32 = 68.;
+
+fn render_document(
     item: &TranscriptRowItem,
-    items: &[crate::stats::Stat],
+    document: &crate::file_changes::Document,
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
-    div()
+    let path = std::path::Path::new(&document.path);
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_uppercase();
+    let html = document.kind == "HTML";
+    let hint = if html {
+        "Preview in right-side browser"
+    } else {
+        "Open in right sidebar"
+    };
+    // Fixed file-format inks pair with white lettering in both themes.
+    let ink = match ext.as_str() {
+        "PPTX" => 0xD94E26FF,
+        "PDF" => 0xDA3845FF,
+        "DOCX" | "DOC" => 0x2866CDFF,
+        _ => 0x417783FF,
+    };
+    let mark = if html {
+        div()
+            .flex_none()
+            .size(zpx(40.))
+            .rounded(RADIUS_LG)
+            .bg(c(t.hover))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::Globe.el(zpx(24.)).text_color(c(t.text)))
+    } else {
+        div()
+            .relative()
+            .flex_none()
+            .size(zpx(40.))
+            .child(Icon::DocumentSheet.el(zpx(40.)).text_color(c(ink)))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(zpx(19.))
+                    .text_center()
+                    .text_size(zpx(9.))
+                    .line_height(zpx(12.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(c(0xFFFFFFFF))
+                    .child(ext),
+            )
+    };
+    let meta = format!(
+        "{}  ·  {}",
+        document.kind,
+        crate::files::human_bytes(document.bytes)
+    );
+    let path = document.path.clone();
+    let tip = name.clone();
+    let on_action = rc.on_action.clone();
+    let card = div()
+        .id(ElementId::Name(
+            format!("document-{}", item.row_id()).into(),
+        ))
         .w_full()
-        .py_1()
+        .min_w_0()
+        .h(zpx(DOCUMENT_H))
+        .px(zpx(14.))
         .flex()
-        .gap_2()
-        .children(items.iter().enumerate().map(|(ix, stat)| {
-            let tone = match stat.verdict() {
-                Some(true) => t.success,
-                Some(false) => t.danger,
-                None => t.text_muted,
-            };
-            let change = stat.change_text();
-            let card = div()
+        .items_center()
+        .gap(zpx(12.))
+        .rounded(RADIUS_LG)
+        .border_1()
+        .border_color(c(t.border))
+        .bg(c(t.floating))
+        .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .aria_label(format!("{hint} — {name}"))
+        .focus_visible(|s| s.border_color(c(t.focus)))
+        .hover_fade(c(t.hover), Some(c(t.selected)))
+        .active(|s| s.opacity(0.85))
+        .tooltip(move |_, cx| {
+            cx.new(|_| FileTip {
+                icon: Icon::ArrowUpRight,
+                title: tip.clone(),
+                hint: hint.into(),
+                tokens: t,
+            })
+            .into()
+        })
+        .on_click(move |_, _, cx| on_action(RowAction::OpenFile { path: path.clone() }, cx))
+        .child(mark)
+        .child(
+            div()
                 .flex_1()
                 .min_w_0()
-                .h(zpx(STAT_H))
-                .px_3()
-                .py(px(10.))
                 .flex()
                 .flex_col()
-                .justify_between()
-                .rounded(RADIUS_LG)
-                .border_1()
-                .border_color(c(t.border))
-                .bg(c(t.floating))
-                .hover(|s| s.border_color(c(t.focus)))
+                .gap(zpx(2.))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(zpx(11.5))
-                        .text_color(c(t.text_muted))
-                        .child(stat.label.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(zpx(22.))
-                        .line_height(zpx(26.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(c(t.text))
-                        .child(stat.after.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
                         .min_w_0()
-                        .text_size(zpx(11.5))
-                        .when(!change.is_empty(), |d| {
-                            d.child(crate::motion::settle(
-                                div()
-                                    .flex_none()
-                                    .px_1p5()
-                                    .rounded_full()
-                                    .bg(c(tone).opacity(0.12))
-                                    .text_color(c(tone))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child(change),
-                                format!("stat-chg-{}-{ix}", item.row_id()),
-                                rc.reduced,
-                            ))
-                        })
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(c(t.text_faint))
-                                .child(format!("from {}", stat.before)),
-                        ),
-                );
-            crate::motion::stagger_in(card, format!("stat-{}-{ix}", item.row_id()), ix, rc.reduced)
-        }))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .text_color(c(t.text))
+                        .text_size(zpx(14.))
+                        .line_height(zpx(19.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(zpx(12.))
+                        .line_height(zpx(16.))
+                        .text_color(c(t.text_muted))
+                        .child(meta),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(zpx(5.))
+                .text_size(zpx(13.))
+                .text_color(c(t.text_muted))
+                .when(html, |d| d.child("Preview"))
+                .child(Icon::ArrowUpRight.el(zpx(18.))),
+        );
+    div().w_full().py_1().child(card)
 }
 
 /// The files a turn changed: a headline with the total lines added and
@@ -3553,7 +3616,6 @@ fn render_file_changes(
     )
 }
 
-const STAT_H: f32 = 84.;
 const FILES_HEAD_H: f32 = 36.;
 const FILE_ROW_H: f32 = 30.;
 const MR_HEAD_H: f32 = 75.;
@@ -6881,7 +6943,7 @@ fn render_row_body_inner(
         } => render_chart(item, chart, replaces, rc),
         TranscriptBlock::Choices { choices, .. } => render_choices(item, choices, rc),
         TranscriptBlock::Tests { run, .. } => render_tests(item, run, rc),
-        TranscriptBlock::Stats { items, .. } => render_stats(item, items, rc),
+        TranscriptBlock::Document { document, .. } => render_document(item, document, rc),
         TranscriptBlock::FileChanges { card, expanded, .. } => {
             render_file_changes(item, card, *expanded, rc)
         }

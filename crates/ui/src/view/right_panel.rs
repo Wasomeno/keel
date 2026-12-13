@@ -96,6 +96,9 @@ pub(super) struct RightPanel {
     pub(super) expanded: bool,
     pub(super) expand_from: f32,
     pub(super) expand_anim: Option<(Instant, u64)>,
+    browser_expand_motion: bool,
+    browser_expand_reversed: bool,
+    browser_recovery_at: Option<Instant>,
     pub(super) tips: super::tooltip::HoverTips,
     pub(super) focus: FocusHandle,
     pub(super) tabs: Vec<RightTab>,
@@ -121,6 +124,9 @@ impl RightPanel {
             expanded: false,
             expand_from: 0.,
             expand_anim: None,
+            browser_expand_motion: false,
+            browser_expand_reversed: false,
+            browser_recovery_at: None,
             tips: Default::default(),
             focus,
             tabs: vec![RightTab {
@@ -346,14 +352,22 @@ impl KeelWindow {
             return if self.right_panel.expanded { 1. } else { 0. };
         };
         let target = if self.right_panel.expanded { 1. } else { 0. };
-        let dur = expand_duration(self.right_panel.expand_from, target);
+        let dur = self.right_panel_expand_duration();
         let elapsed = self.slide_elapsed(at);
-        expand_progress(self.right_panel.expand_from, target, elapsed, dur)
+        if self.right_panel.browser_expand_motion {
+            super::browser_panel::browser_glide(self.right_panel.expand_from, target, elapsed, dur)
+        } else {
+            expand_progress(self.right_panel.expand_from, target, elapsed, dur)
+        }
     }
 
     pub(super) fn right_panel_expand_duration(&self) -> Duration {
         let target = if self.right_panel.expanded { 1. } else { 0. };
-        expand_duration(self.right_panel.expand_from, target)
+        if self.right_panel.browser_expand_motion {
+            super::browser_panel::browser_glide_duration(self.right_panel.expand_from, target)
+        } else {
+            expand_duration(self.right_panel.expand_from, target)
+        }
     }
 
     pub(super) fn right_panel_expanding(&self) -> bool {
@@ -367,52 +381,98 @@ impl KeelWindow {
     /// ⌘⇧F and the header expand button: grow the active right side panel over
     /// the whole window, or restore it to its side column.
     pub(super) fn toggle_right_panel_expand(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_panel_expand_with_motion(false, cx);
+    }
+
+    pub(super) fn toggle_right_panel_expand_from_key(&mut self, cx: &mut Context<Self>) {
+        self.toggle_right_panel_expand_with_motion(true, cx);
+    }
+
+    fn toggle_right_panel_expand_with_motion(&mut self, from_key: bool, cx: &mut Context<Self>) {
         if !self.right_panel_open() || self.right_panel_toggling() {
             return;
         }
         let current = self.right_panel_expanded_fraction();
+        let reversing = self.right_panel_expanding();
+        self.end_browser_resize();
         let reduced = self.reduced();
+        let browser = matches!(
+            self.right_panel_active_kind(),
+            Some(RightTabKind::Browser(_))
+        );
+        let reduced = reduced || (browser && from_key);
         let rp = &mut self.right_panel;
+        rp.browser_expand_motion = browser;
+        rp.browser_expand_reversed = browser && reversing;
         rp.expanded = !rp.expanded;
         rp.expand_from = current;
         let n = rp.expand_anim.map_or(1, |(_, n)| n + 1);
-        rp.expand_anim = Some((Instant::now(), n));
+        let motion = (Instant::now(), n);
+        rp.expand_anim = (!reduced).then_some(motion);
+        rp.browser_recovery_at = (browser && !reduced).then_some(motion.0);
         if reduced {
-            rp.expand_anim = None;
-            for tab in &self.browser.tabs {
-                if let Some(page) = &tab.native {
-                    page.set_resizing(false);
-                    page.arm_layout();
-                }
-            }
             cx.notify();
             return;
         }
-        for tab in &self.browser.tabs {
-            if let Some(page) = &tab.native {
-                page.set_resizing(true);
-            }
-        }
+        // Only a pointer drag freezes Chromium. A timed expansion gives it
+        // its destination layout on the first frame instead.
         let duration = self.right_panel_expand_duration();
-        let generation = n;
+        let recovery_tab = browser
+            .then(|| match self.right_panel_active_kind() {
+                Some(RightTabKind::Browser(id)) => Some(*id),
+                _ => None,
+            })
+            .flatten();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |this, cx| {
-                if this
-                    .right_panel
-                    .expand_anim
-                    .is_some_and(|(_, n)| n == generation)
-                {
+                // Closing/reopening can reset the generation. Check the
+                // start time too, so a stale callback cannot end a new glide.
+                if this.right_panel.expand_anim == Some(motion) {
                     this.right_panel.expand_anim = None;
-                    for tab in &this.browser.tabs {
-                        if let Some(page) = &tab.native {
-                            page.set_resizing(false);
-                            page.arm_layout();
-                        }
+                    if reversing
+                        && let Some(tab_id) = recovery_tab
+                        && this.right_panel_active_kind() == Some(&RightTabKind::Browser(tab_id))
+                        && let Some(page) = this.browser.active_native_page()
+                    {
+                        page.finish_panel_layout();
                     }
                     cx.notify();
                 }
             });
+            let Some(tab_id) = recovery_tab else { return };
+            for delay in [180, 310, 240] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let keep = this.update(cx, |this, cx| {
+                    if this.right_panel.browser_recovery_at != Some(motion.0)
+                        || !this.right_panel_open()
+                        || this.reduced()
+                        || this.right_panel_active_kind() != Some(&RightTabKind::Browser(tab_id))
+                    {
+                        return false;
+                    }
+                    if let Some(page) = this.browser.active_native_page()
+                        && page.panel_overlay_active()
+                    {
+                        if delay == 180 {
+                            page.recover_panel_paint();
+                        }
+                        if delay == 240 {
+                            let _ = page.panel_frame(false);
+                        }
+                        // Request a fresh root render even if GPUI retained
+                        // the viewport after its last paint.
+                        cx.notify();
+                        return true;
+                    }
+                    false
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
         cx.notify();
@@ -451,6 +511,7 @@ impl KeelWindow {
         if !self.right_panel.open {
             return;
         }
+        self.end_browser_resize();
         self.update_right_panel_anim();
         let rp = &mut self.right_panel;
         rp.tips.clear();
@@ -492,6 +553,7 @@ impl KeelWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.end_browser_resize();
         self.normalize_right_tabs();
         let kind = self.right_panel_active_kind().cloned();
         let is_browser = matches!(kind, Some(RightTabKind::Browser(_)));
@@ -933,7 +995,7 @@ impl KeelWindow {
     /// `(color, bright, tooltip_hint)`.
     pub(super) fn right_panel_activity(&self, t: Tokens) -> Option<(u32, bool, &'static str)> {
         if self.running_subagent_count() > 0 {
-            return Some((t.accent, true, "Bot team running"));
+            return Some((t.accent, true, "Subagents running"));
         }
         if self.terminal.busy {
             return Some((t.accent, true, "Terminal command running"));
@@ -962,7 +1024,13 @@ impl KeelWindow {
         let allowed = self.browser_allowed();
         let open = self.right_panel.open && allowed;
         let toggling = self.right_panel_toggling();
+        if !open {
+            self.end_browser_resize();
+        }
 
+        let expanding = self.right_panel_expanding();
+        let motion = self.right_panel.expand_anim.filter(|_| expanding);
+        let animate_browser = open && !self.reduced();
         let active_browser_id = match self.right_panel_active_kind() {
             Some(RightTabKind::Browser(id)) => Some(*id),
             _ => None,
@@ -973,6 +1041,11 @@ impl KeelWindow {
                     && (open || toggling)
                     && tab.page.url.is_some()
                     && tab.error.is_none();
+                native.set_panel_motion(
+                    shown && animate_browser,
+                    motion.map(|(at, _)| at),
+                    expanding && self.right_panel.browser_expand_reversed,
+                );
                 native.set_shown(shown);
             }
         }
@@ -982,7 +1055,6 @@ impl KeelWindow {
             return Vec::new();
         }
 
-        let expanding = self.right_panel_expanding();
         let fraction = self.right_panel_expanded_fraction();
         let expanded = self.right_panel.expanded;
         let viewport = f32::from(window.viewport_size().width);
@@ -1077,11 +1149,9 @@ impl KeelWindow {
             .flex_col()
             .bg(c(t.window))
             .border_l_1()
-            .border_color(if expanded && !expanding {
-                gpui::transparent_black()
-            } else {
-                c(t.border)
-            })
+            // Fade the seam with the same geometry as the panel; don't cut
+            // the border at the last frame.
+            .border_color(c(t.border).opacity(1. - fraction))
             .children(header)
             .child(body_content)
             .children(self.render_right_tip(t, window));
@@ -1194,7 +1264,7 @@ impl KeelWindow {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(self.render_browser_content(t, window, cx))
+                    .child(self.render_browser_content(content_w, t, window, cx))
                     .into_any_element()
             }
             RightTabKind::Terminal(id) => {
@@ -1317,7 +1387,7 @@ impl KeelWindow {
                             };
                             (
                                 None,
-                                "Bot Team".into(),
+                                "Subagents".into(),
                                 (running > 0).then_some(t.accent),
                                 badge,
                                 false,
@@ -1730,7 +1800,6 @@ impl KeelWindow {
     }
 
     fn render_subagents_list(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let reduced = self.reduced();
         let now_ms = crate::trace_view::now_ms();
         let active_open = self.subagent_open.clone();
         let mut subs: Vec<&serde_json::Value> = self.subagent_list();
@@ -1758,13 +1827,13 @@ impl KeelWindow {
                         .t_small()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(c(t.text_muted))
-                        .child("No bots active in this chat"),
+                        .child("No subagents in this chat"),
                 )
                 .child(
                     div()
                         .t_caption()
                         .text_color(c(t.text_faint))
-                        .child("Parallel bot teammates will appear here as they run."),
+                        .child("Subagents will appear here when they start."),
                 )
                 .into_any_element();
         }
@@ -1776,11 +1845,6 @@ impl KeelWindow {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
-                    .to_string();
-                let name = sub
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("subagent")
                     .to_string();
                 let status = sub
                     .get("status")
@@ -1813,16 +1877,15 @@ impl KeelWindow {
                 let is_selected = active_open.as_deref() == Some(id.as_str());
                 let (status_col, status_label) = super::main_pane::subagent_status(&status, t);
 
-                // While running, lead with the live current task/tool step (falling back
-                // to the assigned description); once finished, show the assigned task.
+                let title = if description.trim().is_empty() {
+                    "Subagent".to_string()
+                } else {
+                    description
+                };
                 let current_task = if is_running && !active_tool.trim().is_empty() {
                     active_tool
-                } else if !description.trim().is_empty() {
-                    description.clone()
-                } else if is_running {
-                    "Working…".to_string()
                 } else {
-                    status_label.clone()
+                    status_label
                 };
 
                 let mode_tag = if worktree_branch.is_some() {
@@ -1847,49 +1910,8 @@ impl KeelWindow {
                 } else if let Some(ms) = duration_ms {
                     super::main_pane::format_subagent_duration(ms)
                 } else {
-                    status_label
+                    String::new()
                 };
-
-                let bot_match = keel_proto::bots::bot_id_from_subagent(&name)
-                    .and_then(|bot_id| self.bots.store.by_id(bot_id));
-                let display_name = bot_match
-                    .map(|bot| bot.name.clone())
-                    .or_else(|| {
-                        keel_proto::bots::bot_id_from_subagent(&name).map(str::to_string)
-                    })
-                    .unwrap_or_else(|| name.clone());
-                let leading: AnyElement = div()
-                    .flex_none()
-                    .child(if let Some(bot) = bot_match {
-                        let avatar_path = self.bot_avatar_path(bot);
-                        let mood = match status.as_str() {
-                            "running" => crate::creature::BotMood::Working,
-                            "blocked" => crate::creature::BotMood::Awaiting,
-                            _ => crate::creature::BotMood::Still,
-                        };
-                        crate::creature::render_bot_avatar(
-                            &bot.id,
-                            bot.appearance,
-                            avatar_path.as_deref(),
-                            bot.is_creator(),
-                            mood,
-                            34.,
-                            self.clock_epoch,
-                            t,
-                            reduced,
-                        )
-                    } else {
-                        crate::subagent_entity::render_entity(
-                            &id,
-                            &name,
-                            crate::subagent_entity::EntityState::from_status(&status),
-                            34.,
-                            self.clock_epoch,
-                            t,
-                            reduced,
-                        )
-                    })
-                    .into_any_element();
 
                 let open_id = id.clone();
                 div()
@@ -1916,7 +1938,13 @@ impl KeelWindow {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open_subagent_session(&open_id, cx);
                     }))
-                    .child(leading)
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(zpx(6.))
+                            .rounded_full()
+                            .bg(c(status_col)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1937,7 +1965,7 @@ impl KeelWindow {
                                             .t_small()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c(t.text))
-                                            .child(display_name),
+                                            .child(title),
                                     )
                                     .when_some(mode_tag, |d, tag| {
                                         d.child(
@@ -2011,11 +2039,6 @@ impl KeelWindow {
         };
         let reduced = self.reduced();
         let now_ms = crate::trace_view::now_ms();
-        let name = record
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("subagent")
-            .to_string();
         let description = record
             .get("description")
             .and_then(|v| v.as_str())
@@ -2114,7 +2137,7 @@ impl KeelWindow {
         let weak = cx.entity().downgrade();
         let handle = window.window_handle();
         let zoom = crate::style::zoom();
-        let inner_w = (content_w / zoom - 32.).max(220.);
+        let inner_w = (content_w / zoom - 32.).clamp(1., crate::transcript::prose_max_w());
         let open_lines = self.open_lines_rc();
         let rc = crate::transcript::RowContext {
             tokens: t,
@@ -2215,9 +2238,9 @@ impl KeelWindow {
             viewport_h: f32::from(window.viewport_size().height),
             open_lines,
             row_heights: self.transcript.row_heights.clone(),
-            prose_max_w: inner_w.min(crate::transcript::prose_max_w()),
+            prose_max_w: inner_w,
             column_w: inner_w,
-            bubble_max_w: None,
+            bubble_max_w: Some(inner_w * crate::transcript::BUBBLE_MAX_FRAC),
             probe: None,
             plan_running: is_running,
             plan_cards: Default::default(),
@@ -2235,10 +2258,6 @@ impl KeelWindow {
             meta_items.push(format!("worktree {branch}"));
         } else if read_only {
             meta_items.push("read-only".to_string());
-        }
-        if !model.is_empty() {
-            let short_model = model.rsplit('/').next().unwrap_or(&model);
-            meta_items.push(short_model.to_string());
         }
         if turns > 0 {
             meta_items.push(if turns == 1 {
@@ -2265,7 +2284,18 @@ impl KeelWindow {
             meta_items.push(super::main_pane::format_subagent_duration(ms));
         }
 
-        let rows = crate::transcript::render_transcript_blocks(&msg_id, blocks, &rc);
+        let assignment_id = format!("{msg_id}-assignment");
+        let assignment = crate::transcript::render_chat_message_blocks(
+            &assignment_id,
+            "user",
+            subagent_assignment(&assignment_id, &description),
+            &rc,
+        );
+        let response = crate::transcript::RowContext {
+            order: 1 << 24,
+            ..rc
+        };
+        let rows = crate::transcript::render_transcript_blocks(&msg_id, blocks, &response);
 
         let live_footer = (is_running && !has_live_tool_row).then(|| {
             let status_text = if !active_tool.is_empty() {
@@ -2312,160 +2342,79 @@ impl KeelWindow {
                 div()
                     .flex_none()
                     .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(c(t.border).opacity(0.6))
+                    .py_2()
                     .flex()
-                    .flex_col()
-                    .gap(zpx(6.))
+                    .items_center()
+                    .justify_between()
                     .child(
-                        div().flex().flex_row().items_center().child(
-                            div()
-                                .id("right-subagent-back")
-                                .h(zpx(24.))
-                                .px(zpx(6.))
-                                .ml(zpx(-6.))
-                                .rounded(crate::style::RADIUS_SM)
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .t_small()
-                                .text_color(c(t.text_muted))
-                                .cursor_pointer()
-                                .hover_fade(c(t.hover), Some(c(t.selected)))
-                                .hover(|s| s.text_color(c(t.text)))
-                                .active(|s| s.opacity(0.8))
-                                .child(Icon::Back.el(zpx(13.)))
-                                .child("Bot Team")
-                                .child(
-                                    div()
-                                        .ml_1()
-                                        .font_family(crate::style::MONO)
-                                        .t_caption()
-                                        .text_color(c(t.text_faint))
-                                        .child("Esc"),
-                                )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.close_subagent_session(cx)
-                                })),
-                        ),
+                        div()
+                            .id("right-subagent-back")
+                            .h(zpx(24.))
+                            .px(zpx(6.))
+                            .ml(zpx(-6.))
+                            .rounded(crate::style::RADIUS_SM)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .t_small()
+                            .text_color(c(t.text_muted))
+                            .cursor_pointer()
+                            .hover_fade(c(t.hover), Some(c(t.selected)))
+                            .hover(|s| s.text_color(c(t.text)))
+                            .active(|s| s.opacity(0.8))
+                            .child(Icon::Back.el(zpx(13.)))
+                            .child("Subagents")
+                            .child(
+                                div()
+                                    .ml_1()
+                                    .font_family(crate::style::MONO)
+                                    .t_caption()
+                                    .text_color(c(t.text_faint))
+                                    .child("Esc"),
+                            )
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.close_subagent_session(cx)
+                            })),
                     )
-                    .child({
-                        let bot_match = keel_proto::bots::bot_id_from_subagent(&name)
-                            .and_then(|bot_id| self.bots.store.by_id(bot_id));
-                        let display_name = bot_match
-                            .map(|bot| bot.name.clone())
-                            .or_else(|| {
-                                keel_proto::bots::bot_id_from_subagent(&name).map(str::to_string)
-                            })
-                            .unwrap_or_else(|| name.clone());
-                        let hero_visual = if let Some(bot) = bot_match {
-                            let avatar_path = self.bot_avatar_path(bot);
-                            let mood = match status.as_str() {
-                                "running" => crate::creature::BotMood::Working,
-                                "blocked" => crate::creature::BotMood::Awaiting,
-                                _ => crate::creature::BotMood::Idle,
-                            };
-                            crate::creature::render_bot_avatar(
-                                &bot.id,
-                                bot.appearance,
-                                avatar_path.as_deref(),
-                                bot.is_creator(),
-                                mood,
-                                44.,
-                                self.clock_epoch,
-                                t,
-                                reduced,
-                            )
-                        } else {
-                            crate::subagent_entity::render_entity(
-                                subagent_id,
-                                &name,
-                                crate::subagent_entity::EntityState::from_status(&status),
-                                44.,
-                                self.clock_epoch,
-                                t,
-                                reduced,
-                            )
-                        };
+                    .child(
                         div()
                             .flex()
-                            .flex_row()
                             .items_center()
-                            .gap_3()
-                            .child(hero_visual)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .t_title()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(t.text))
-                                    .child(display_name),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .h(zpx(20.))
-                                    .px_2()
-                                    .rounded(crate::style::RADIUS_SM)
-                                    .bg(c(color & 0xFFFF_FF00 | 0x1A))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(zpx(5.))
-                                    .t_caption()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(color))
-                                    .child(
-                                        div().size(zpx(5.)).flex_none().rounded_full().bg(c(color)),
-                                    )
-                                    .child(label),
-                            )
-                    })
-                    .when(!description.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .t_small()
-                                .text_color(c(t.text_muted))
-                                .child(description),
-                        )
-                    })
-                    .when(!meta_items.is_empty(), |d| {
-                        let mut strip = div()
-                            .pt(zpx(2.))
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(zpx(6.))
-                            .gap_y(zpx(2.))
-                            .font_family(crate::style::MONO)
+                            .gap_1p5()
                             .t_caption()
-                            .text_color(c(t.text_faint));
-                        for (ix, item) in meta_items.into_iter().enumerate() {
-                            if ix > 0 {
-                                strip = strip.child(div().opacity(0.55).child("·"));
-                            }
-                            strip = strip.child(item);
-                        }
-                        d.child(strip)
-                    }),
+                            .text_color(c(color))
+                            .child(div().size(zpx(5.)).rounded_full().bg(c(color)))
+                            .child(label),
+                    ),
             )
             .child(
                 div()
-                    .id("right-subagent-scroll")
+                    .id(ElementId::Name(
+                        format!("right-subagent-scroll-{subagent_id}").into(),
+                    ))
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .max_w(zpx(inner_w + 32.))
+                    .mx_auto()
                     .overflow_y_scroll()
                     .pt_2()
                     .pb_6()
-                    .flex()
-                    .flex_col()
+                    .children(assignment)
                     .children(rows)
                     .children(empty_done)
                     .children(live_footer)
+                    .when(!meta_items.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_4()
+                                .pt_3()
+                                .t_caption()
+                                .text_color(c(t.text_faint))
+                                .child(meta_items.join(" · ")),
+                        )
+                    })
                     .when(!blocked.is_empty(), |d| {
                         d.child(
                             div().w_full().px_4().pt_2().child(
@@ -2569,9 +2518,35 @@ impl KeelWindow {
     }
 }
 
+fn subagent_assignment(id: &str, description: &str) -> Vec<crate::markdown::TranscriptBlock> {
+    let text = description.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![crate::markdown::TranscriptBlock::UserMessage {
+        id: format!("{id}#bubble"),
+        text: text.to_owned(),
+        blocks: crate::markdown::parse_markdown_blocks(id, text),
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_assignment_uses_one_chat_bubble() {
+        let prompt = "Check the docs.\n\nList the gaps.";
+        let rows = subagent_assignment("task", prompt);
+        let [crate::markdown::TranscriptBlock::UserMessage { id, text, blocks }] = rows.as_slice()
+        else {
+            panic!("expected a single assignment bubble");
+        };
+        assert_eq!(id, "task#bubble");
+        assert_eq!(text, prompt);
+        assert_eq!(blocks.len(), 2);
+        assert!(subagent_assignment("empty", "  ").is_empty());
+    }
 
     #[test]
     fn tab_presence_enters_and_exits_without_overshoot() {

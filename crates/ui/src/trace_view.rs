@@ -907,7 +907,14 @@ fn render_body(step: &TraceStep, lc: &LineCtx, depth: usize, rc: &RowContext) ->
             let line_id = format!("{}/{}", lc.line_id, child.id);
             let over = rc.open_lines.get(&line_id).copied();
             let mut child_lc = LineCtx::new(line_id, "");
-            child_lc.over = over;
+            // Opening a single-call script should reveal its result in one click.
+            child_lc.over = over.or_else(|| {
+                (lc.name == "script"
+                    && step.children.len() == 1
+                    && child.status == StepStatus::Done
+                    && matches!(child.body, StepBody::Output { .. }))
+                .then_some(true)
+            });
             child_lc.shimmer = child.status == StepStatus::Running && k < MAX_SHIMMERS;
             child_lc.burst = k;
             if child.kind == StepKind::Execute && !child.subject.is_empty() {
@@ -1402,6 +1409,17 @@ fn build_tool_steps(tools: &[ToolEntry]) -> Vec<(TraceStep, String)> {
                     parts.push(dur);
                 }
                 step.description = Some(parts.join(" · "));
+                // A script often returns just the exit line or echoes the
+                // entire command result. Keep any distinct script summary.
+                if let [child] = children.as_slice()
+                    && let (StepBody::Output { tail, .. }, StepBody::Output { tail: output, .. }) =
+                        (&step.body, &child.body)
+                    && (tail == output
+                        || (tail.starts_with("Command ")
+                            && output.lines().next() == Some(tail.as_str())))
+                {
+                    step.body = StepBody::None;
+                }
                 step.children = children;
             }
             (step, tool.name.clone())
@@ -1952,20 +1970,14 @@ pub fn render_subagent(
     step.kind = StepKind::Subagent;
     step.verb = crate::trace::verb_for(StepKind::Subagent, "agent");
     let label = name.trim();
-    let bot_match = keel_proto::bots::bot_id_from_subagent(label)
-        .and_then(|bot_id| rc.mention_bots.iter().find(|b| b.id == bot_id));
     let live = rc.subagent_info.get(subagent_id);
     // A fresh subagent the main agent summoned (`spawn_subagents`): titled by
     // its brief, with live elapsed time and tool count.
-    let fresh = label == FRESH_SUBAGENT && bot_match.is_none();
+    let fresh = label == FRESH_SUBAGENT;
     step.subject = if fresh {
         String::new()
-    } else if let Some(bot) = bot_match {
-        bot.name.clone()
-    } else if let Some(bot_id) = keel_proto::bots::bot_id_from_subagent(label) {
-        bot_id.to_string()
-    } else if label.is_empty() {
-        "bot".into()
+    } else if label.is_empty() || keel_proto::bots::bot_id_from_subagent(label).is_some() {
+        "subagent".into()
     } else if label.ends_with("agent") {
         label.to_string()
     } else {
@@ -1984,42 +1996,42 @@ pub fn render_subagent(
         Some(fresh_stats(status, live, summary, rc.now_ms))
     } else {
         match status {
-        StepStatus::Running => live
-            .and_then(|info| {
-                if !info.active_tool.trim().is_empty() {
-                    Some(compact(&info.active_tool, 46))
-                } else if !info.description.trim().is_empty() {
-                    Some(compact(&info.description, 46))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| (!summary.trim().is_empty()).then(|| compact(summary, 46))),
-        StepStatus::Done | StepStatus::Cancelled => {
-            let stats = live.and_then(|info| {
-                let mut bits = Vec::new();
-                if info.turns > 0 {
-                    bits.push(if info.turns == 1 {
-                        "1 turn".to_string()
+            StepStatus::Running => live
+                .and_then(|info| {
+                    if !info.active_tool.trim().is_empty() {
+                        Some(compact(&info.active_tool, 46))
+                    } else if !info.description.trim().is_empty() {
+                        Some(compact(&info.description, 46))
                     } else {
-                        format!("{} turns", info.turns)
-                    });
-                }
-                if let Some(ms) = info.duration_ms {
-                    bits.push(format_short_duration(ms));
-                }
-                (!bits.is_empty()).then(|| bits.join(" · "))
-            });
-            stats.or_else(|| {
-                live.filter(|i| !i.description.trim().is_empty())
-                    .map(|i| compact(&i.description, 46))
-                    .or_else(|| (!summary.trim().is_empty()).then(|| compact(summary, 46)))
-            })
-        }
-        StepStatus::Error => live
-            .and_then(|i| i.duration_ms.map(format_short_duration))
-            .or_else(|| Some("failed".to_string())),
-        StepStatus::Pending => None,
+                        None
+                    }
+                })
+                .or_else(|| (!summary.trim().is_empty()).then(|| compact(summary, 46))),
+            StepStatus::Done | StepStatus::Cancelled => {
+                let stats = live.and_then(|info| {
+                    let mut bits = Vec::new();
+                    if info.turns > 0 {
+                        bits.push(if info.turns == 1 {
+                            "1 turn".to_string()
+                        } else {
+                            format!("{} turns", info.turns)
+                        });
+                    }
+                    if let Some(ms) = info.duration_ms {
+                        bits.push(format_short_duration(ms));
+                    }
+                    (!bits.is_empty()).then(|| bits.join(" · "))
+                });
+                stats.or_else(|| {
+                    live.filter(|i| !i.description.trim().is_empty())
+                        .map(|i| compact(&i.description, 46))
+                        .or_else(|| (!summary.trim().is_empty()).then(|| compact(summary, 46)))
+                })
+            }
+            StepStatus::Error => live
+                .and_then(|i| i.duration_ms.map(format_short_duration))
+                .or_else(|| Some("failed".to_string())),
+            StepStatus::Pending => None,
         }
     };
     step.body = if status == StepStatus::Error && !summary.is_empty() {
@@ -2045,54 +2057,21 @@ pub fn render_subagent(
             compact(title, 60)
         });
     }
-    lc.leading_px = if fresh { 16. } else { 22. };
-    lc.leading_icon = if fresh {
-        // One loader per subagent while it runs; the line's own status icon
-        // (and its crossfade) once it ends.
-        (status == StepStatus::Running).then(|| {
-            div()
-                .size(zpx(14.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(crate::motion::dot_grid(
-                    c(t.text_muted),
-                    format!("subagent-dots-{subagent_id}"),
-                    rc.reduced,
-                ))
-                .into_any_element()
-        })
-    } else {
-        Some(if let Some(bot) = bot_match {
-        let avatar_path = rc.bot_avatars.get(&bot.id).map(std::path::PathBuf::as_path);
-        let mood = match state {
-            "running" | "" => crate::creature::BotMood::Working,
-            "blocked" => crate::creature::BotMood::Awaiting,
-            _ => crate::creature::BotMood::Still,
-        };
-        crate::creature::render_bot_avatar(
-            &bot.id,
-            bot.appearance,
-            avatar_path,
-            bot.is_creator(),
-            mood,
-            22.,
-            rc.clock_epoch,
-            t,
-            rc.reduced,
-        )
-    } else {
-        crate::subagent_entity::render_entity(
-            subagent_id,
-            label,
-            crate::subagent_entity::EntityState::from_status(state),
-            22.,
-            rc.clock_epoch,
-            t,
-            rc.reduced,
-        )
-    })
-    };
+    lc.leading_px = 16.;
+    // Completed rows use the standard status icon.
+    lc.leading_icon = (status == StepStatus::Running).then(|| {
+        div()
+            .size(zpx(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(crate::motion::dot_grid(
+                c(t.text_muted),
+                format!("subagent-dots-{subagent_id}"),
+                rc.reduced,
+            ))
+            .into_any_element()
+    });
     let line = render_line(&step, lc, 0, rc);
     let stop = (fresh && status == StepStatus::Running).then(|| {
         let on_stop = rc.on_action.clone();
@@ -2570,6 +2549,46 @@ mod tests {
     }
 
     #[test]
+    fn script_shows_command_results_once_and_keeps_distinct_summaries() {
+        let mut tools = [
+            ToolEntry {
+                tool_id: "task".into(),
+                name: "script".into(),
+                state: "done".into(),
+                output_tail: "exit: 1".into(),
+                ..ToolEntry::default()
+            },
+            ToolEntry {
+                tool_id: "task/script/1".into(),
+                name: "bash".into(),
+                state: "error".into(),
+                output_tail: "exit: 1\nstdout:\nStarted\nstderr:\nSyntaxError: invalid syntax"
+                    .into(),
+                ..ToolEntry::default()
+            },
+        ];
+        let steps = build_tool_steps(&tools);
+        let parent = &steps[0].0;
+        assert_eq!(parent.body, StepBody::None);
+        assert!(
+            matches!(&parent.children[0].body, StepBody::Output { tail, error: true }
+            if tail == "Command failed (exit code 1)\nStarted\n\nError output:\nSyntaxError: invalid syntax")
+        );
+        tools[0].output_tail = "Created the slides".into();
+        tools[1].state = "done".into();
+        tools[1].output_tail = "exit: 0\nstdout:\ndeck.pptx".into();
+        let steps = build_tool_steps(&tools);
+        let parent = &steps[0].0;
+        assert!(
+            matches!(&parent.body, StepBody::Output { tail, .. } if tail == "Created the slides")
+        );
+        assert!(
+            matches!(&parent.children[0].body, StepBody::Output { tail, error: false }
+            if tail == "Command succeeded\ndeck.pptx")
+        );
+    }
+
+    #[test]
     fn script_children_nest_under_parent_script_step() {
         let tools = vec![
             ToolEntry {
@@ -2617,6 +2636,10 @@ mod tests {
         assert_eq!(parent.title(), "Reading and updating config");
         assert_eq!(parent.children.len(), 2);
         assert_eq!(parent.children[0].id, "call_1/script/1");
+        assert!(
+            matches!(&parent.children[0].body, StepBody::Output { tail, .. }
+            if tail.contains("didn’t save"))
+        );
         assert_eq!(parent.children[1].id, "call_1/script/2");
         assert_eq!(
             parent.description.as_deref(),

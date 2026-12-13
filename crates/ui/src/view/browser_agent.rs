@@ -605,7 +605,8 @@ impl KeelWindow {
         let p = req.params.clone();
         match req.op.as_str() {
             "snapshot" => {
-                let text = p["mode"].as_str() == Some("text");
+                let mode = p["mode"].as_str().unwrap_or("interactive");
+                let text = matches!(mode, "text" | "design");
                 self.set_job(
                     ix,
                     req,
@@ -618,7 +619,7 @@ impl KeelWindow {
                         },
                     ),
                 );
-                native.eval_agent(seq, &format!("snapshot({})", js(&serde_json::json!({ "mode": if text { "text" } else { "interactive" } }))));
+                native.eval_agent(seq, &format!("snapshot({})", js(&serde_json::json!({ "mode": mode }))));
             }
             "click" | "type" | "select" | "press" | "scroll" => {
                 let op = req.op.clone();

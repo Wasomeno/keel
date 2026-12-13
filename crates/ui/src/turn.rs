@@ -47,11 +47,6 @@ pub enum Step {
         id: String,
         card: crate::mr_card::MrCard,
     },
-    /// Stat tiles the engine's generative UI added (a `ui` part).
-    Stats {
-        id: String,
-        items: Vec<crate::stats::Stat>,
-    },
     /// The turn's changed files the engine's generative UI added (a `ui` part).
     Files {
         id: String,
@@ -111,10 +106,6 @@ pub enum DocStep {
     Mr {
         id: String,
         card: crate::mr_card::MrCard,
-    },
-    Stats {
-        id: String,
-        items: Vec<crate::stats::Stat>,
     },
     Files {
         id: String,
@@ -280,7 +271,11 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
             "tool" => {
                 let tool = ToolEntry::from_json(part);
                 // A Keel UI call is the card below it, not a second row.
-                if keel_proto::is_ui_tool(&tool.name) {
+                // Keep retired stats calls out of the trace when reopening older chats.
+                if keel_proto::is_ui_tool(&tool.name)
+                    || matches!(tool.name.as_str(), "show_stats" | "keel-ui__show_stats")
+                    || tool.name.ends_with("__keel-ui__show_stats")
+                {
                     continue;
                 }
                 // A question's receipt is a row of its own: never folded
@@ -340,8 +335,6 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
                     out.push(DocStep::Tests { id: s("id"), run });
                 } else if let Some(card) = crate::mr_card::MrCard::from_spec(spec) {
                     out.push(DocStep::Mr { id: s("id"), card });
-                } else if let Some(items) = crate::stats::from_spec(spec) {
-                    out.push(DocStep::Stats { id: s("id"), items });
                 } else if let Some(card) = crate::file_changes::FileChanges::from_spec(spec) {
                     out.push(DocStep::Files { id: s("id"), card });
                 } else if let Some(items) = crate::runnable::from_spec(spec) {
@@ -406,16 +399,15 @@ fn kind(step: &Step) -> u8 {
         Step::Choices { .. } => 5,
         Step::Tests { .. } => 6,
         Step::Mr { .. } => 7,
-        Step::Stats { .. } => 8,
-        Step::Files { .. } => 9,
-        Step::Commands(_) => 10,
-        Step::Plan(_) => 11,
-        Step::Steps { .. } => 12,
-        Step::Callout { .. } => 13,
-        Step::Compare { .. } => 14,
-        Step::Diagram { .. } => 15,
-        Step::PlanCard { .. } => 16,
-        Step::Images { .. } => 17,
+        Step::Files { .. } => 8,
+        Step::Commands(_) => 9,
+        Step::Plan(_) => 10,
+        Step::Steps { .. } => 11,
+        Step::Callout { .. } => 12,
+        Step::Compare { .. } => 13,
+        Step::Diagram { .. } => 14,
+        Step::PlanCard { .. } => 15,
+        Step::Images { .. } => 16,
     }
 }
 
@@ -428,7 +420,7 @@ fn text_count(steps: &[Step]) -> usize {
 /// ordinal. Live steps past the doc's (it lags the stream) stay at the end.
 pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Step> {
     // Old steps by kind, in order.
-    let mut by_kind: [std::collections::VecDeque<Step>; 18] = Default::default();
+    let mut by_kind: [std::collections::VecDeque<Step>; 17] = Default::default();
     for step in old {
         by_kind[kind(&step) as usize].push_back(step);
     }
@@ -488,69 +480,46 @@ pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Ste
                 by_kind[7].pop_front();
                 Step::Mr { id, card }
             }
-            DocStep::Stats { id, items } => {
-                by_kind[8].pop_front();
-                Step::Stats { id, items }
-            }
             DocStep::Files { id, card } => {
-                by_kind[9].pop_front();
+                by_kind[8].pop_front();
                 Step::Files { id, card }
             }
             DocStep::Plan(entries) => {
-                by_kind[11].pop_front();
+                by_kind[10].pop_front();
                 Step::Plan(entries)
             }
             DocStep::Commands(items) => {
-                by_kind[10].pop_front();
+                by_kind[9].pop_front();
                 Step::Commands(items)
             }
             DocStep::Steps { id, steps } => {
-                by_kind[12].pop_front();
+                by_kind[11].pop_front();
                 Step::Steps { id, steps }
             }
             DocStep::Callout { id, callout } => {
-                by_kind[13].pop_front();
+                by_kind[12].pop_front();
                 Step::Callout { id, callout }
             }
             DocStep::Compare { id, columns } => {
-                by_kind[14].pop_front();
+                by_kind[13].pop_front();
                 Step::Compare { id, columns }
             }
             DocStep::Diagram { id, flow } => {
-                by_kind[15].pop_front();
+                by_kind[14].pop_front();
                 Step::Diagram { id, flow }
             }
             DocStep::PlanCard { id, plan } => {
-                by_kind[16].pop_front();
+                by_kind[15].pop_front();
                 Step::PlanCard { id, plan }
             }
             DocStep::Images { id, paths } => {
-                by_kind[17].pop_front();
+                by_kind[16].pop_front();
                 Step::Images { id, paths }
             }
         });
     }
     // Live-only text and thinking (tools, subagents and charts only ever come from the doc).
-    let [
-        texts,
-        reasonings,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-        _,
-    ] = by_kind;
+    let [texts, reasonings, ..] = by_kind;
     for step in reasonings.into_iter().chain(texts) {
         // A live step the doc already holds (a driver that glued it onto an
         // earlier part) is not shown twice.
@@ -606,7 +575,6 @@ impl Step {
                 | Step::Choices { .. }
                 | Step::Tests { .. }
                 | Step::Mr { .. }
-                | Step::Stats { .. }
                 | Step::Files { .. }
                 | Step::Commands(_)
                 | Step::Steps { .. }
@@ -843,12 +811,6 @@ pub fn push_rows(
                     entries: entries.clone(),
                     live,
                     expanded,
-                });
-            }
-            Step::Stats { id, items } => {
-                out.push(TranscriptBlock::Stats {
-                    id: format!("{message_id}#ui-{id}"),
-                    items: items.clone(),
                 });
             }
             Step::Files { id, card } => {
@@ -1381,6 +1343,28 @@ mod tests {
         let mut rows = Vec::new();
         push_rows("m", &steps, &|_| false, &mut rows);
         rows
+    }
+
+    #[test]
+    fn retired_stats_leave_the_saved_reply_and_files_intact() {
+        let view = serde_json::json!({"parts": [
+            {"kind":"tool", "name":"keel-ui__show_stats", "id":"old"},
+            {"kind":"ui", "id":"s", "spec":{"component":"stats", "items":[
+                {"label":"Overflow", "before":"37px", "after":"0px", "change":-100}
+            ]}},
+            {"kind":"text", "id":"t", "body":"Done."},
+            {"kind":"ui", "id":"f", "spec":{"component":"files","files":[{"path":"index.html"}]}}
+        ]});
+        let mut steps = merge_doc("m", Vec::new(), doc_steps(&view));
+        if let Some(Step::Text(state)) = steps.first_mut() {
+            state.seal();
+        }
+        let mut rows = Vec::new();
+        push_rows("m", &steps, &|_| false, &mut rows);
+        assert!(matches!(
+            rows.as_slice(),
+            [TranscriptBlock::Paragraph { .. }, TranscriptBlock::FileChanges { .. }]
+        ));
     }
 
     fn group_sizes(rows: &[TranscriptBlock]) -> Vec<(usize, usize)> {

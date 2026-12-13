@@ -20,7 +20,30 @@ const SEL: &str =
     r#""selector":{"type":"string","description":"CSS selector, when there is no ref"}"#;
 
 /// The tool list, kept short: models read every word of it on every turn.
+const DESIGN: &[&str] = &[
+    "design_search",
+    "design_view",
+    "design_inspect",
+    "design_save",
+];
+
 fn tools() -> Value {
+    let mut tools = browser_tools();
+    let platform = json!({"type":"string","enum":["web","ios","android"]});
+    tools.as_array_mut().unwrap().extend([
+        json!({"name":DESIGN[0],"description":"Search pre-indexed screenshots by keywords and platform. Call design_view on bank or saved IDs for visuals. Product-only results are uncaptured leads. Use scope bank for indexed results only.",
+            "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"platform":platform,"scope":{"type":"string","enum":["all","bank","directory","saved"]},"viewport":{"type":"string","enum":["desktop","mobile-web","mobile"]},"limit":{"type":"integer","minimum":1,"maximum":20}}}}),
+        json!({"name":DESIGN[1],"description":"Get a bank screenshot and measured web styles or promotional image palette by search ID, or retrieve a saved project image. Works offline.",
+            "inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}),
+        json!({"name":DESIGN[2],"description":"Sample computed typography, colors, spacing, radii and layout from visible elements in the current Keel browser tab.",
+            "inputSchema":{"type":"object","properties":{}}}),
+        json!({"name":DESIGN[3],"description":"Only on user request, save a web viewport or attached screenshot to this project's design library. Re-saving the same image replaces its tags and title.",
+            "inputSchema":{"type":"object","properties":{"title":{"type":"string"},"tags":{"type":"string","description":"Keywords for industry, screen, components and style"},"platform":platform,"source":{"type":"string","enum":["viewport","attachment"]},"attachment":{"type":"integer","minimum":1,"description":"Image number on the current message, starting at 1. Required for attachment."}},"required":["title","platform","source"]}})
+    ]);
+    tools
+}
+
+fn browser_tools() -> Value {
     let raw = format!(
         r#"[
   {{"name":"browser_open_pane","description":"Show Keel's browser pane to the user. Every other tool works without it.","inputSchema":{{"type":"object","properties":{{}}}}}},
@@ -192,6 +215,7 @@ fn call_sock(link: &Link, tool: &str, args: Value) -> Result<Value, String> {
     let Some(method) = tool
         .strip_prefix("browser_")
         .filter(|m| METHODS.contains(m))
+        .or_else(|| DESIGN.contains(&tool).then_some(tool))
     else {
         return Err(format!("unknown tool: {tool}"));
     };
@@ -239,7 +263,16 @@ mod tests {
 
     #[test]
     fn lists_every_tool_and_each_maps_to_a_method() {
-        let tools = tools();
+        let all = tools();
+        let names: Vec<_> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|n| n.starts_with("design_"))
+            .collect();
+        assert_eq!(names, DESIGN);
+        let tools = browser_tools();
         let names: Vec<&str> = tools
             .as_array()
             .unwrap()

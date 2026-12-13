@@ -766,6 +766,40 @@ fn humanise(name: &str) -> String {
     }
 }
 
+/// Keep raw results in the transcript. Translate only the harness's shell
+/// envelope for display, preserving whitespace in the actual command output.
+fn command_output(raw: &str) -> Option<String> {
+    let (first, rest) = raw.split_once('\n').unwrap_or((raw, ""));
+    let code = first
+        .trim_end()
+        .strip_prefix("exit: ")?
+        .parse::<i32>()
+        .ok()?;
+    let status = match code {
+        0 => "Command succeeded".to_owned(),
+        -1 => "Command stopped without an exit code".to_owned(),
+        _ => format!("Command failed (exit code {code})"),
+    };
+    const RETRY_HINT: &str =
+        "If this exit was not expected, read stderr and fix the command or the code, then retry";
+    let rest = if code != 0 {
+        rest.strip_suffix(RETRY_HINT).unwrap_or(rest)
+    } else {
+        rest
+    };
+    let rest = rest.strip_prefix("stdout:\n").unwrap_or(rest).trim_end();
+    let output = if let Some(stderr) = rest.strip_prefix("stderr:\n") {
+        format!("Error output:\n{stderr}")
+    } else {
+        rest.replacen("\nstderr:\n", "\n\nError output:\n", 1)
+    };
+    Some(if output.is_empty() {
+        status
+    } else {
+        format!("{status}\n{output}")
+    })
+}
+
 fn body_of(tool: &ToolEntry, status: StepStatus) -> StepBody {
     if let Some(ToolDiffView {
         path,
@@ -782,10 +816,20 @@ fn body_of(tool: &ToolEntry, status: StepStatus) -> StepBody {
     if !tool.images.is_empty() {
         return StepBody::Shots(tool.images.clone());
     }
-    let tail = if !tool.output_tail.is_empty() {
-        tool.output_tail.clone()
+    let raw = if tool.output_tail.is_empty() {
+        &tool.summary
     } else {
-        tool.summary.clone()
+        &tool.output_tail
+    };
+    let tail = if tool.output_tail.is_empty()
+        && tool.tool_id.contains("/script/")
+        && raw == "result retained inside script"
+    {
+        "This script didn’t save the tool’s output.".to_owned()
+    } else if matches!(tool.name.as_str(), "bash" | "shell" | "script") {
+        command_output(raw).unwrap_or_else(|| raw.clone())
+    } else {
+        raw.clone()
     };
     if tail.is_empty() {
         StepBody::None
