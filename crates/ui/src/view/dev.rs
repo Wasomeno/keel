@@ -791,6 +791,7 @@ impl KeelWindow {
                 window.defer(cx, move |window, cx| { window.dispatch_event(event, cx); });
                 return "ok".into();
             }
+            #[cfg(debug_assertions)]
             "right_resize_state" => {
                 let width = self.browser_width(window);
                 return json!({
