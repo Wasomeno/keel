@@ -491,6 +491,18 @@ pub fn is_browser_tool(name: &str) -> bool {
     n.contains(&BROWSER_MCP_NAME.replace('-', "_")) || n.starts_with("browser_")
 }
 
+/// Match only the known built-in Design Bank tools; a user MCP with a
+/// similarly named tool does not inherit read-only built-in permissions.
+pub fn is_design_bank_tool(name: &str) -> bool {
+    let name = name.trim();
+    let Some((server, tool)) = name.rsplit_once("__") else {
+        return false;
+    };
+    let server = server.strip_prefix("mcp__").unwrap_or(server);
+    (server == DESIGN_BANK_MCP_NAME || server == "keel_design_bank")
+        && keel_proto::DESIGN_BANK_TOOLS.contains(&tool)
+}
+
 /// `detail` for a browser tool: the arguments that name what it acts on, as
 /// compact JSON (`{"url":…}`, `{"selector":…,"text":…}`), so the row can say
 /// "Clicked …" or "Typed … in …". Text typed into a password-like field is
@@ -1093,7 +1105,7 @@ pub fn saved_paths(text: &str) -> Vec<String> {
 
 /// Server name for Keel's browser pane tools. Pi shows them as
 /// `mcp__keel-browser__browser_navigate`.
-pub const BROWSER_MCP_NAME: &str = "keel-browser";
+pub use keel_proto::{BROWSER_MCP_NAME, DESIGN_BANK_MCP_NAME};
 
 /// Server name for the chat-card tools (`show_chart`, `show_choices`, …).
 pub const UI_MCP_NAME: &str = "keel-ui";
@@ -1402,6 +1414,14 @@ pub fn browser_mcp(sock: Option<&std::path::Path>, chat: Option<&str>) -> Option
         ],
         env,
     })
+}
+
+/// The Design Bank shares browser capture and the local engine, but starts
+/// a distinct MCP process that advertises only the design tools.
+pub fn design_bank_mcp(browser: &BrowserMcp) -> BrowserMcp {
+    let mut design = browser.clone();
+    design.args[0] = "mcp-design-bank".to_string();
+    design
 }
 
 /// The stdio MCP server for chat cards: `<keel exe> mcp-ui`. No socket and

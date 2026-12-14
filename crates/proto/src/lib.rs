@@ -50,6 +50,18 @@ pub fn document_type(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
+/// Built-in MCP identities shared by registrations and the desktop UI.
+pub const BROWSER_MCP_NAME: &str = "keel-browser";
+pub const DESIGN_BANK_MCP_NAME: &str = "keel-design-bank";
+
+/// Tools advertised by the built-in Design Bank MCP.
+pub const DESIGN_BANK_TOOLS: [&str; 4] = [
+    "design_search",
+    "design_view",
+    "design_inspect",
+    "design_save",
+];
+
 /// Tools the `keel-ui` MCP server advertises. A harness may prefix the name.
 pub const UI_TOOLS: [&str; 14] = [
     "show_chart",

@@ -77,6 +77,9 @@ impl KeelWindow {
 
     pub(in crate::view) fn open_skills(&mut self, cx: &mut Context<Self>) {
         self.close_pages();
+        // Entering a full-page view replaces Settings immediately. Otherwise
+        // its faded-out scrim still covers Skills and intercepts wheel/click input.
+        self.settings_leaving = None;
         self.skills.open = true;
         self.skills.notice = None;
         self.skills.confirm = None;
@@ -640,6 +643,7 @@ impl KeelWindow {
             div()
                 .flex()
                 .flex_row()
+                .flex_none()
                 .items_center()
                 .gap(zpx(8.))
                 .child(self.render_skills_search(t, cx))
@@ -678,7 +682,10 @@ impl KeelWindow {
                 }
                 if !needle.is_empty() {
                     let display_insert = display_command(&row.insert);
-                    let hit = row.name.to_lowercase().contains(&needle)
+                    let builtin_hit = builtin_skill_copy(row)
+                        .is_some_and(|(title, _)| title.to_lowercase().contains(&needle));
+                    let hit = builtin_hit
+                        || row.name.to_lowercase().contains(&needle)
                         || row.description.to_lowercase().contains(&needle)
                         || row.author.to_lowercase().contains(&needle)
                         || row.collection.to_lowercase().contains(&needle)
@@ -737,31 +744,17 @@ impl KeelWindow {
         let avatars = self.skills.catalog_avatars.clone();
         let tldr_map = self.catalog_tldr_map();
 
-        let mut group_map: std::collections::BTreeMap<String, Vec<SkillRow>> =
-            std::collections::BTreeMap::new();
-        for skill in matched {
-            group_map
-                .entry(infer_skill_usage(&skill).to_string())
-                .or_default()
-                .push(skill);
-        }
-        let mut groups: Vec<(String, Vec<SkillRow>)> = group_map.into_iter().collect();
-        groups.sort_by(|a, b| {
-            let a_other = a.0 == "General" || a.0 == "Other";
-            let b_other = b.0 == "General" || b.0 == "Other";
-            a_other
-                .cmp(&b_other)
-                .then_with(|| b.1.len().cmp(&a.1.len()))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-
-        let mut sections = div().flex().flex_col().gap(zpx(24.)).pb(zpx(24.));
-        for (group_name, items) in groups {
+        let groups = group_installed_skills(matched);
+        let mut builtin_panels = Vec::new();
+        let mut builtin_count = 0;
+        let mut installed_panels = Vec::new();
+        let mut installed_count = 0;
+        for (is_builtin, group_name, items) in groups {
             let mut list: Vec<gpui::Stateful<gpui::Div>> = Vec::with_capacity(items.len());
             for skill in &items {
                 let path = skill.path.clone();
                 let name = skill.name.clone();
-                let summary = tldr_map
+                let mut summary = tldr_map
                     .get(&name.to_ascii_lowercase())
                     .cloned()
                     .unwrap_or_else(|| clean_skill_summary(&skill.description));
@@ -777,10 +770,18 @@ impl KeelWindow {
                 } else {
                     cmd
                 };
-                let avatar = render_creator_avatar(&creator, &repo, &avatars, 20.0, t);
+                let title = if let Some((title, short_summary)) = builtin_skill_copy(skill) {
+                    summary = short_summary.to_string();
+                    title.to_string()
+                } else {
+                    name
+                };
+                let avatar = installed_skill_icon(skill, &creator, &repo, &avatars, 20.0, t);
                 let row_key = format!("skill-row-{path}");
 
-                let control: AnyElement = if let Some(label) = skill_scope_label(&scope) {
+                let control: AnyElement = if is_builtin {
+                    div().into_any_element()
+                } else if let Some(label) = skill_scope_label(&scope) {
                     div()
                         .t_caption()
                         .text_color(c(t.text_faint))
@@ -817,15 +818,16 @@ impl KeelWindow {
                     skill_list_row(
                         row_key,
                         avatar,
-                        name,
+                        title,
                         cmd,
-                        creator,
+                        if is_builtin { String::new() } else { creator },
                         summary,
                         !enabled,
-                        enabled,
+                        enabled && !is_builtin,
                         trailing.into_any_element(),
                         t,
                     )
+                    .when(is_builtin, |row| row.py(zpx(7.)))
                     .on_click(move |_, _, cx| {
                         let skill = skill_for_click.clone();
                         let _ = weak_row.update(cx, |this, cx| {
@@ -834,41 +836,74 @@ impl KeelWindow {
                     }),
                 );
             }
-            sections = sections.child(skill_section(&group_name, list, t));
+            let section = skill_section(&group_name, list, t);
+            if is_builtin {
+                builtin_count += items.len();
+                builtin_panels.push(section);
+            } else {
+                installed_count += items.len();
+                installed_panels.push(section);
+            }
         }
 
-        let filter_epoch = self.skills.filter_epoch as usize;
-        let filter_anim = self.recent_skill_filter_nav();
-        let filter_sign = if self.skills.filter_forward {
-            1.0
-        } else {
-            -1.0
-        };
-        let scroll_list = div()
-            .id("skills-installed-scroll")
-            .track_scroll(&self.skills.installed_scroll)
-            .flex_1()
-            .min_h_0()
+        let sections = div()
             .w_full()
-            .overflow_y_scroll()
-            .pr(zpx(4.))
-            .with_animation(
-                ("skills-filter-list", filter_epoch),
-                gpui::Animation::new(crate::motion::BASE)
-                    .with_easing(crate::motion::ease_out_strong),
-                move |el, delta| {
-                    if filter_anim {
-                        el.relative()
-                            .left(zpx(filter_sign * 8.0 * (1.0 - delta)))
-                            .opacity(delta)
-                    } else {
-                        el
-                    }
-                },
-            )
-            .child(sections);
+            // The viewport clips; this stack must keep its full natural height.
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(zpx(24.))
+            .pt(zpx(6.))
+            .pb(zpx(20.))
+            .when(!builtin_panels.is_empty(), |d| {
+                d.child(skill_collection(
+                    "Built-in skills",
+                    builtin_count,
+                    builtin_panels,
+                    false,
+                    t,
+                ))
+            })
+            .when(!installed_panels.is_empty(), |d| {
+                d.child(skill_collection(
+                    "Installed skills",
+                    installed_count,
+                    installed_panels,
+                    builtin_count > 0,
+                    t,
+                ))
+            });
 
-        body.child(scroll_list)
+        // Keep the scroll owner stable while search and filters change its children.
+        // Only the list scrolls; the title, tabs, search and filter remain pinned.
+        let scroll = &self.skills.installed_scroll;
+        body.child(
+            div()
+                .relative()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("skills-installed-scroll")
+                        .track_scroll(scroll)
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .pr(zpx(12.))
+                        .child(sections),
+                )
+                .child(
+                    gpui_base::Scrollbar::vertical(scroll)
+                        .id("skills-installed-scrollbar")
+                        .mode(gpui_base::ScrollbarMode::Always),
+                ),
+        )
     }
 
     fn render_skills_top_bar(
@@ -995,7 +1030,14 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap(zpx(16.))
-                    .child(div().t_title().text_color(c(t.text)).child("Skills"))
+                    .child(
+                        div()
+                            .text_size(zpx(19.))
+                            .line_height(zpx(24.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child("Skills"),
+                    )
                     .child(tabs),
             )
             .child(right_action)
@@ -2052,7 +2094,7 @@ impl KeelWindow {
         let repo = installed_skill_repo(&skill).unwrap_or_default();
         let usage = infer_skill_usage(&skill);
         let avatars = self.skills.catalog_avatars.clone();
-        let creator_avatar = render_creator_avatar(&author, &repo, &avatars, 28.0, t);
+        let skill_icon = installed_skill_icon(&skill, &author, &repo, &avatars, 28.0, t);
         let catalog_summary = self.catalog_summary_for_installed(&skill);
         let source_url = skill.source_url.clone();
         let slash_cmd = display_command(&skill.insert);
@@ -2146,7 +2188,7 @@ impl KeelWindow {
         };
         let header = render_detail_header(
             &name,
-            creator_avatar,
+            skill_icon,
             &author,
             &slash_cmd,
             &[(usage.to_string(), false), (repo, true)],
@@ -2748,6 +2790,43 @@ pub(super) fn empty_state(
                 })
                 .when_some(action, |d, a| d.child(div().pt(zpx(4.)).child(a))),
         )
+}
+
+fn skill_collection(
+    title: &'static str,
+    count: usize,
+    sections: Vec<gpui::Div>,
+    separated: bool,
+    t: Tokens,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(zpx(10.))
+        .when(separated, |d| {
+            d.pt(zpx(16.)).border_t_1().border_color(c(t.border))
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(zpx(8.))
+                .child(
+                    div()
+                        .t_body()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .t_caption()
+                        .text_color(c(t.text_faint))
+                        .child(count.to_string()),
+                ),
+        )
+        .children(sections)
 }
 
 /// Quiet group label above a card or strip.
@@ -3355,6 +3434,8 @@ impl KeelWindow {
 
         let mut card = div()
             .w_full()
+            // Keep the full instruction height in the detail viewport's scroll range.
+            .flex_none()
             .rounded(r_lg())
             .border_1()
             .border_color(c(t.border))
@@ -3568,9 +3649,126 @@ fn installed_creator_label(skill: &SkillRow) -> String {
     }
 }
 
+/// Shipped workflows use product categories and icons, not GitHub avatars or
+/// keyword guesses from the instructions. Only engine-marked built-ins qualify.
+fn builtin_skill_presentation(skill: &SkillRow) -> Option<(&'static str, Icon)> {
+    if skill.scope != "builtin" {
+        return None;
+    }
+    Some(match skill.name.as_str() {
+        "keel-docx" => ("Word", Icon::FileText),
+        "keel-pdf-create" => ("PDF", Icon::FilePlus),
+        "keel-pdf-edit" => ("PDF", Icon::FilePen),
+        "keel-pdf-extract" => ("PDF", Icon::ScanText),
+        "keel-pptx-create" => ("PowerPoint", Icon::Presentation),
+        "keel-pptx-edit" => ("PowerPoint", Icon::PanelTopPen),
+        "keel-pptx-extract" => ("PowerPoint", Icon::ListTree),
+        "keel-document-design" => ("Document design", Icon::LayoutTemplate),
+        _ => ("Other", Icon::LogoKeel),
+    })
+}
+
+/// Short, human-readable list copy. The detail view keeps the real name and
+/// full instructions, and search continues to match the underlying slash command.
+fn builtin_skill_copy(skill: &SkillRow) -> Option<(&'static str, &'static str)> {
+    if skill.scope != "builtin" {
+        return None;
+    }
+    Some(match skill.name.as_str() {
+        "keel-docx" => (
+            "Word documents",
+            "Create, edit, and convert Word documents and templates.",
+        ),
+        "keel-pdf-create" => (
+            "Create PDFs",
+            "Export authored content as a print-ready PDF.",
+        ),
+        "keel-pdf-edit" => (
+            "Edit PDFs",
+            "Combine, rearrange, stamp, or fill existing PDFs.",
+        ),
+        "keel-pdf-extract" => (
+            "Extract from PDFs",
+            "Pull out text, tables, and fields with page references.",
+        ),
+        "keel-pptx-create" => (
+            "Create presentations",
+            "Build editable PowerPoint decks with themes and notes.",
+        ),
+        "keel-pptx-edit" => (
+            "Edit presentations",
+            "Update slides, charts, tables, and notes without losing formatting.",
+        ),
+        "keel-pptx-extract" => (
+            "Extract from presentations",
+            "Read slide text, tables, charts, and speaker notes.",
+        ),
+        "keel-document-design" => (
+            "Document and deck design",
+            "Use layout examples for polished reports, decks, and more.",
+        ),
+        _ => return None,
+    })
+}
+
+fn installed_skill_icon(
+    skill: &SkillRow,
+    creator: &str,
+    repo: &str,
+    avatars: &std::collections::HashMap<String, std::path::PathBuf>,
+    size: f32,
+    t: Tokens,
+) -> Option<AnyElement> {
+    if let Some((_, icon)) = builtin_skill_presentation(skill) {
+        return Some(
+            icon.el(zpx(size.min(24.)))
+                .text_color(c(t.accent))
+                .into_any_element(),
+        );
+    }
+    render_creator_avatar(creator, repo, avatars, size, t)
+}
+
+type InstalledSkillGroup = (bool, &'static str, Vec<SkillRow>);
+
+fn group_installed_skills(skills: Vec<SkillRow>) -> Vec<InstalledSkillGroup> {
+    let mut grouped = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for skill in skills {
+        let is_builtin = skill.scope == "builtin";
+        grouped
+            .entry((is_builtin, infer_skill_usage(&skill)))
+            .or_default()
+            .push(skill);
+    }
+    let mut groups: Vec<_> = grouped
+        .into_iter()
+        .map(|((is_builtin, category), skills)| (is_builtin, category, skills))
+        .collect();
+    let builtin_order = ["Word", "PDF", "PowerPoint", "Document design"];
+    groups.sort_by(|a, b| match (a.0, b.0) {
+        (true, true) => {
+            let rank = |category| builtin_order.iter().position(|&name| name == category);
+            rank(a.1)
+                .unwrap_or(builtin_order.len())
+                .cmp(&rank(b.1).unwrap_or(builtin_order.len()))
+                .then_with(|| a.1.cmp(b.1))
+        }
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => matches!(a.1, "General" | "Other")
+            .cmp(&matches!(b.1, "General" | "Other"))
+            .then_with(|| b.2.len().cmp(&a.2.len()))
+            .then_with(|| a.1.cmp(b.1)),
+    });
+    groups
+}
+
 /// Infer a clean usage category for locally installed skills that don't carry
 /// catalog metadata.
 fn infer_skill_usage(skill: &SkillRow) -> &'static str {
+    if let Some((category, _)) = builtin_skill_presentation(skill) {
+        return category;
+    }
     let hay = format!(
         "{} {} {}",
         skill.name.to_lowercase(),
@@ -3896,7 +4094,68 @@ fn render_skill_instructions(text: &str, t: Tokens) -> gpui::Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{SEARCH_PILL_H, clean_skill_summary, skill_scope_label};
+    use super::{
+        Icon, SEARCH_PILL_H, SkillRow, builtin_skill_copy, builtin_skill_presentation,
+        clean_skill_summary, group_installed_skills, skill_scope_label,
+    };
+
+    fn skill(name: &str, scope: &str) -> SkillRow {
+        SkillRow::parse(&serde_json::json!({"name": name, "scope": scope, "enabled": true}))
+    }
+
+    #[test]
+    fn builtin_skills_are_grouped_separately_from_installed_skills() {
+        let groups = group_installed_skills(vec![
+            skill("local-pdf", "user"),
+            skill("keel-pptx-create", "builtin"),
+            skill("keel-document-design", "builtin"),
+            skill("keel-pdf-edit", "builtin"),
+            skill("keel-docx", "builtin"),
+            skill("keel-pdf-create", "builtin"),
+            skill("keel-pdf-extract", "builtin"),
+            skill("keel-pptx-edit", "builtin"),
+            skill("keel-pptx-extract", "builtin"),
+        ]);
+        let counts: Vec<_> = groups
+            .iter()
+            .map(|(builtin, label, rows)| (*builtin, *label, rows.len()))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                (true, "Word", 1),
+                (true, "PDF", 3),
+                (true, "PowerPoint", 3),
+                (true, "Document design", 1),
+                (false, "Documents", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn builtin_list_copy_is_scoped_to_shipped_skills() {
+        assert_eq!(
+            builtin_skill_copy(&skill("keel-pdf-edit", "builtin")).map(|(title, _)| title),
+            Some("Edit PDFs")
+        );
+        assert!(builtin_skill_copy(&skill("keel-pdf-edit", "user")).is_none());
+    }
+
+    #[test]
+    fn builtin_skill_icons_require_builtin_scope() {
+        assert_eq!(
+            builtin_skill_presentation(&skill("keel-pdf-edit", "builtin")),
+            Some(("PDF", Icon::FilePen))
+        );
+        assert_eq!(
+            builtin_skill_presentation(&skill("keel-pdf-edit", "user")),
+            None
+        );
+        assert_eq!(
+            builtin_skill_presentation(&skill("future-workflow", "builtin")),
+            Some(("Other", Icon::LogoKeel))
+        );
+    }
 
     #[test]
     fn built_in_and_package_skills_show_a_label_instead_of_a_toggle() {

@@ -1,4 +1,4 @@
-//! Stdio MCP shim for Keel's browser pane.
+//! Separate browser and Design Bank MCP surfaces on the same local socket.
 //!
 //! Keel's Pi spawns this (registered by a per-run extension). It speaks MCP
 //! on stdio and dials
@@ -11,6 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use keel_proto::DESIGN_BANK_TOOLS as DESIGN;
 use serde_json::{Value, json};
 
 const SNAP: &str = r#""snapshot":{"type":"string","enum":["diff","full","none"],"description":"Page state in the reply: diff (default; what changed since your last look), full, or none"}"#;
@@ -19,18 +20,9 @@ const REF: &str =
 const SEL: &str =
     r#""selector":{"type":"string","description":"CSS selector, when there is no ref"}"#;
 
-/// The tool list, kept short: models read every word of it on every turn.
-const DESIGN: &[&str] = &[
-    "design_search",
-    "design_view",
-    "design_inspect",
-    "design_save",
-];
-
-fn tools() -> Value {
-    let mut tools = browser_tools();
+fn design_tools() -> Value {
     let platform = json!({"type":"string","enum":["web","ios","android"]});
-    tools.as_array_mut().unwrap().extend([
+    json!([
         json!({"name":DESIGN[0],"description":"Search pre-indexed screenshots by keywords and platform. Call design_view on bank or saved IDs for visuals. Product-only results are uncaptured leads. Use scope bank for indexed results only.",
             "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"platform":platform,"scope":{"type":"string","enum":["all","bank","directory","saved"]},"viewport":{"type":"string","enum":["desktop","mobile-web","mobile"]},"limit":{"type":"integer","minimum":1,"maximum":20}}}}),
         json!({"name":DESIGN[1],"description":"Get a bank screenshot and measured web styles or promotional image palette by search ID, or retrieve a saved project image. Works offline.",
@@ -39,8 +31,7 @@ fn tools() -> Value {
             "inputSchema":{"type":"object","properties":{}}}),
         json!({"name":DESIGN[3],"description":"Only on user request, save a web viewport or attached screenshot to this project's design library. Re-saving the same image replaces its tags and title.",
             "inputSchema":{"type":"object","properties":{"title":{"type":"string"},"tags":{"type":"string","description":"Keywords for industry, screen, components and style"},"platform":platform,"source":{"type":"string","enum":["viewport","attachment"]},"attachment":{"type":"integer","minimum":1,"description":"Image number on the current message, starting at 1. Required for attachment."}},"required":["title","platform","source"]}})
-    ]);
-    tools
+    ])
 }
 
 fn browser_tools() -> Value {
@@ -64,7 +55,31 @@ fn browser_tools() -> Value {
     serde_json::from_str(&raw).expect("tool list is valid JSON")
 }
 
-pub fn run(socket: PathBuf) -> i32 {
+pub enum Surface {
+    Browser,
+    DesignBank,
+}
+
+impl Surface {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Browser => keel_proto::BROWSER_MCP_NAME,
+            Self::DesignBank => keel_proto::DESIGN_BANK_MCP_NAME,
+        }
+    }
+
+    fn tools(&self) -> Value {
+        match self {
+            Self::Browser => browser_tools(),
+            Self::DesignBank => design_tools(),
+        }
+    }
+}
+
+pub fn run(socket: PathBuf, surface: Surface) -> i32 {
+    let tools = surface.tools();
+    let advertised = tools.as_array().expect("MCP tool list");
+
     let link = Link {
         socket,
         token: std::env::var("KEEL_BROWSER_TOKEN").unwrap_or_default(),
@@ -94,14 +109,14 @@ pub fn run(socket: PathBuf) -> i32 {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "keel-browser", "version": env!("CARGO_PKG_VERSION") }
+                    "serverInfo": { "name": surface.name(), "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
             "ping" => json!({"jsonrpc":"2.0","id": id, "result": {}}),
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": tools() }
+                "result": { "tools": &tools }
             }),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
@@ -109,7 +124,12 @@ pub fn run(socket: PathBuf) -> i32 {
                 if let Some(obj) = args.as_object_mut() {
                     obj.remove("label");
                 }
-                match call_sock(&link, name, args) {
+                let outcome = if advertised.iter().any(|tool| tool["name"].as_str() == Some(name)) {
+                    call_sock(&link, name, args)
+                } else {
+                    Err(format!("Tool {name:?} is not offered by {}", surface.name()))
+                };
+                match outcome {
                     Ok(result) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -263,16 +283,17 @@ mod tests {
 
     #[test]
     fn lists_every_tool_and_each_maps_to_a_method() {
-        let all = tools();
+        let all = Surface::DesignBank.tools();
         let names: Vec<_> = all
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["name"].as_str())
-            .filter(|n| n.starts_with("design_"))
             .collect();
         assert_eq!(names, DESIGN);
-        let tools = browser_tools();
+        assert_eq!(Surface::DesignBank.name(), "keel-design-bank");
+        assert_eq!(Surface::Browser.name(), "keel-browser");
+        let tools = Surface::Browser.tools();
         let names: Vec<&str> = tools
             .as_array()
             .unwrap()

@@ -1330,6 +1330,52 @@ impl KeelWindow {
                         let _ = command.reply.send(answer);
                         continue;
                     }
+                    if let Some(arg) = command.line.strip_prefix("skills_wheel ") {
+                        let Ok(dy) = arg.trim().parse::<f32>() else {
+                            let _ = command.reply.send("expected a finite wheel delta".into());
+                            continue;
+                        };
+                        if !dy.is_finite() {
+                            let _ = command.reply.send("expected a finite wheel delta".into());
+                            continue;
+                        }
+                        let Ok(handle) = this.update(cx, |this, _| {
+                            (this.skills.open
+                                && this.skills.view_mode == settings::SkillsViewMode::Installed
+                                && this.skills.modal_skill.is_none()
+                                && this.skills.modal_catalog.is_none())
+                                .then(|| this.skills.installed_scroll.clone())
+                        }) else {
+                            break;
+                        };
+                        let Some(scroll) = handle else {
+                            let _ = command.reply.send("skills Installed list is not open".into());
+                            continue;
+                        };
+                        let dispatched = cx.update(|window, cx| {
+                            let before = f32::from(scroll.offset().y);
+                            let max = f32::from(scroll.max_offset().y);
+                            window.dispatch_event(
+                                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                    position: scroll.bounds().center(),
+                                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+                                    touch_phase: gpui::TouchPhase::Moved,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            window.draw(cx).clear(cx);
+                            serde_json::json!({
+                                "before": before,
+                                "after": f32::from(scroll.offset().y),
+                                "max": max,
+                            })
+                            .to_string()
+                        });
+                        let Ok(answer) = dispatched else { break };
+                        let _ = command.reply.send(answer);
+                        continue;
+                    }
                     if let Some(arg) = command.line.strip_prefix("browser_key ") {
                         let arg = arg.trim().to_string();
                         let focused_change = this.update_in(cx, |this, window, cx| {

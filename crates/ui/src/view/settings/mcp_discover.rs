@@ -471,6 +471,8 @@ fn home_dir() -> Option<String> {
 impl KeelWindow {
     pub(in crate::view) fn open_mcp_page(&mut self, cx: &mut Context<Self>) {
         self.close_pages();
+        // The full-page MCP view must not sit behind a faded Settings scrim.
+        self.settings_leaving = None;
         let mcp = &mut self.mcp;
         mcp.open = true;
         mcp.detail = None;
@@ -961,7 +963,7 @@ impl KeelWindow {
 
     fn render_mcp_top_bar(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
         let mode = self.mcp.mode;
-        let installed_count = Some(self.mcp.saved.len());
+        let installed_count = Some(self.mcp.saved.len() + super::mcp::BUILTIN_MCP_COUNT);
         let catalog_count = match &self.mcp.catalog {
             Some(Ok(rows)) => Some(rows.len()),
             _ => None,

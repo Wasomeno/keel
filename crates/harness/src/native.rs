@@ -1429,6 +1429,7 @@ fn auto_permission(
     ) || keel_proto::is_ui_tool(&req.tool)
         || (crate::is_browser_tool(&req.tool)
             && (crate::plan_mode_allows(&req.tool) || base == "browser_open_pane"))
+        || (crate::is_design_bank_tool(&req.tool) && crate::plan_mode_allows(&req.tool))
     {
         return Some(PermissionDecision::Allow);
     }
@@ -2407,20 +2408,26 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> M
         crate::browser_mcp(spec.browser_sock.as_deref(), spec.browser_chat.as_deref())
         && is_keel_mcp_exe(&browser.command)
     {
-        servers.insert(
-            crate::BROWSER_MCP_NAME.to_string(),
-            ServerConfig {
-                command: browser.command,
-                args: browser.args,
-                enabled: true,
-                env: Vec::new(),
-                parallel_safe: false,
-                startup_timeout_ms: 10_000,
-                url: None,
-                headers: BTreeMap::new(),
-                env_vars: browser.env.into_iter().collect(),
-            },
-        );
+        let design = crate::design_bank_mcp(&browser);
+        for (id, server) in [
+            (crate::BROWSER_MCP_NAME, browser),
+            (crate::DESIGN_BANK_MCP_NAME, design),
+        ] {
+            servers.insert(
+                id.to_string(),
+                ServerConfig {
+                    command: server.command,
+                    args: server.args,
+                    enabled: true,
+                    env: Vec::new(),
+                    parallel_safe: false,
+                    startup_timeout_ms: 10_000,
+                    url: None,
+                    headers: BTreeMap::new(),
+                    env_vars: server.env.into_iter().collect(),
+                },
+            );
+        }
     }
     let path = mcp_servers_path();
     let user = path

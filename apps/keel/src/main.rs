@@ -60,6 +60,12 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// Stdio MCP for Keel's design-reference library.
+    McpDesignBank {
+        /// Same local engine transport used for browser-backed capture and inspection.
+        #[arg(long)]
+        socket: PathBuf,
+    },
     /// Stdio MCP for chat cards (injected into harnesses). The agent calls a
     /// tool; this prints the card spec. The engine stores it. No socket.
     McpUi,
@@ -98,7 +104,10 @@ fn run() -> i32 {
         }
         Some(Command::Headless) => headless(data_dir, port),
         Some(Command::Daemon { action }) => daemon::handle_daemon(action, &data_dir, port),
-        Some(Command::McpBrowser { socket }) => mcp_browser::run(socket),
+        Some(Command::McpBrowser { socket }) => mcp_browser::run(socket, mcp_browser::Surface::Browser),
+        Some(Command::McpDesignBank { socket }) => {
+            mcp_browser::run(socket, mcp_browser::Surface::DesignBank)
+        }
         Some(Command::McpUi) => mcp_ui::run(),
         None => headed(data_dir, port),
     }

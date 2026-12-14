@@ -458,10 +458,7 @@ impl KeelWindow {
                 "ok"
             }
             "skills" => {
-                if !self.settings_open {
-                    self.open_settings(cx);
-                }
-                if !self.skills.open {
+                if !self.skills.open || self.settings_open {
                     self.open_skills(cx);
                 }
                 if !arg.is_empty() {

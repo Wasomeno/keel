@@ -1,4 +1,4 @@
-//! MCP page → Installed: the user's own MCP servers (a command Keel runs,
+//! MCP page → Installed: Keel’s built-in tools and the user's own MCP servers (a command Keel runs,
 //! or a URL), each with an on/off toggle, an inline edit form with a Test
 //! that lists the server's tools, and a two-click remove. Env and header
 //! values never come back from the engine: a saved one shows as an empty
@@ -13,12 +13,13 @@ use super::CustomFormTarget;
 use super::accounts::{chip_split, one_line};
 use super::controls::{ButtonKind, button, toggle};
 use super::mcp_discover::{CatalogMcp, McpAdd};
-use super::skills::{empty_state, icon_tile, skill_list_card, status_dot};
+use super::skills::{cmd_badge, icon_tile, section_label, skill_list_card, status_dot};
 use crate::icons::Icon;
 use crate::style::{INPUT_H, KeelStyled, MONO, c, r_md, zpx};
 
 const MCP_FOOTNOTE: &str = "Tools load in new chats. Env and header values stay on this Mac.";
 const TOOL_CHIPS: usize = 8;
+pub(super) const BUILTIN_MCP_COUNT: usize = 2;
 
 /// How Keel reaches a server, as the engine names it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -738,8 +739,8 @@ impl KeelWindow {
         .detach();
     }
 
-    /// Installed: the "new server" form when open, then one list-card row
-    /// per saved server, or an empty state that points at Discover.
+    /// Installed: built-ins are informational, separate from the user's
+    /// editable servers and the add-server form.
     pub(super) fn render_mcp_installed(
         &mut self,
         body: gpui::Div,
@@ -750,28 +751,6 @@ impl KeelWindow {
         let adding = mcp.form == Some(CustomFormTarget::New);
         let add_closing =
             mcp.form.is_none() && matches!(&mcp.closing, Some((CustomFormTarget::New, _)));
-        if mcp.saved.is_empty() && !adding && !add_closing {
-            return body.child(empty_state(
-                Icon::Plug,
-                "No MCP servers yet",
-                Some("Add one from Discover, or connect your own."),
-                Some(
-                    button(
-                        "mcp-empty-discover",
-                        "Browse Discover",
-                        ButtonKind::Secondary,
-                        true,
-                        t,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.set_mcp_mode(McpMode::Discover, cx)
-                    }))
-                    .into_any_element(),
-                ),
-                t,
-            ));
-        }
-
         let mut rows: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
         if adding || add_closing {
             let (seq, closing) = match &mcp.closing {
@@ -816,30 +795,53 @@ impl KeelWindow {
             );
         }
 
-        let list = div()
-            .id("mcp-installed-scroll")
-            .track_scroll(&self.mcp.installed_scroll)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .pr(zpx(4.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(8.))
-                    .pb(zpx(24.))
-                    .child(skill_list_card(rows, t))
-                    .child(
-                        div()
-                            .px(zpx(4.))
-                            .t_caption()
-                            .text_color(c(t.text_faint))
-                            .child(MCP_FOOTNOTE),
-                    ),
-            );
-        body.child(list)
+        let custom = if rows.is_empty() {
+            div()
+                .t_small()
+                .text_color(c(t.text_muted))
+                .child("No servers added. Browse Discover or connect your own.")
+        } else {
+            skill_list_card(rows, t)
+        };
+
+        body.child(
+            div()
+                .id("mcp-installed-scroll")
+                .track_scroll(&self.mcp.installed_scroll)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .pr(zpx(4.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(zpx(20.))
+                        .pb(zpx(24.))
+                        .child(builtin_mcp_section(t))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(section_label("Added by you", t))
+                                .child(custom)
+                                .when(!saved.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .pt(zpx(8.))
+                                            .t_caption()
+                                            .text_color(c(t.text_faint))
+                                            .child(MCP_FOOTNOTE),
+                                    )
+                                }),
+                        ),
+                ),
+        )
     }
 
     /// Icon tile, name, `target · status`, then the toggle, Edit and
@@ -1321,8 +1323,56 @@ impl KeelWindow {
 }
 
 /// An Installed row's top line: icon tile, name with an "on" dot, the
-/// `target · status` subline, then `rhs`. The form below indents to the
-/// name (28 px tile + 12 px gap).
+fn builtin_mcp_section(t: Tokens) -> gpui::Div {
+    let row = |id, icon: Icon, title: &str, summary: &str| {
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(zpx(10.))
+            .px(zpx(16.))
+            .py(zpx(12.))
+            .child(mcp_row_header(
+                icon_tile(
+                    Some(icon.el(zpx(16.)).text_color(c(t.text)).into_any_element()),
+                    28.,
+                    t,
+                ),
+                title.to_string(),
+                false,
+                summary.to_string(),
+                div().into_any_element(),
+                t,
+            ))
+    };
+    let browser = row(
+        keel_proto::BROWSER_MCP_NAME,
+        Icon::Globe,
+        "Keel Browser",
+        "Navigate, inspect, and interact with live pages.",
+    );
+    let design = row(
+        keel_proto::DESIGN_BANK_MCP_NAME,
+        Icon::LayoutTemplate,
+        "Design Bank",
+        "Search and reuse design references.",
+    )
+    .child(
+        div().flex().flex_wrap().gap(zpx(6.)).children(
+            keel_proto::DESIGN_BANK_TOOLS
+                .into_iter()
+                .map(|tool| cmd_badge(tool.to_string(), t)),
+        ),
+    );
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(section_label("Built-in", t))
+        .child(skill_list_card(vec![browser, design], t))
+}
+
 fn mcp_row_header(
     tile: gpui::Div,
     name: String,
