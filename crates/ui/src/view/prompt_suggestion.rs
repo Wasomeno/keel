@@ -80,8 +80,8 @@ impl KeelWindow {
                 });
             }));
         }
-        // The suggestion shows in the composer's own ghost-text layer (one
-        // line, under the shortcut pill), so the native placeholder steps aside.
+        // Wrapped ghost text and its inline shortcut replace the native
+        // placeholder while a recommendation is available.
         let placeholder = if self.prompt_suggestion.is_some() {
             ""
         } else {

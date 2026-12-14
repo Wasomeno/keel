@@ -1,6 +1,7 @@
 //! Offline product discovery and project-local reference previews.
 //! MCP imports only resolve attachments from this send.
 mod bank;
+mod relevance;
 mod seed;
 
 use std::io::Cursor;
@@ -158,23 +159,34 @@ impl Library {
             if !platform.is_empty() && !platforms.split_whitespace().any(|p| p == platform) {
                 return;
             }
-            let name = title.to_lowercase();
-            let keywords = tags.to_lowercase();
-            let score: usize = words
-                .iter()
-                .map(|w| {
-                    if name.contains(*w) {
-                        3
-                    } else if keywords
-                        .split(|c: char| !c.is_alphanumeric())
-                        .any(|t| t.starts_with(w))
-                    {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .sum();
+            let score = if data["kind"] == "bank" {
+                relevance::bank_score(
+                    &query,
+                    &words,
+                    title,
+                    tags,
+                    data["screen"].as_str().unwrap_or_default(),
+                    data["screen_annotation"].as_str(),
+                )
+            } else {
+                let name = title.to_lowercase();
+                let keywords = tags.to_lowercase();
+                words
+                    .iter()
+                    .map(|w| {
+                        if name.contains(*w) {
+                            3
+                        } else if keywords
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|t| t.starts_with(w))
+                        {
+                            1
+                        } else {
+                            0
+                        }
+                    })
+                    .sum()
+            };
             if score > 0 || words.is_empty() {
                 let priority = match data["kind"].as_str() {
                     Some("saved") => 3,
@@ -188,18 +200,20 @@ impl Library {
         if matches!(scope, "bank" | "all") {
             for row in self.entries()? {
                 let product = required(&row, "product")?;
-                let tags = required(&row, "tags")?;
+                // The capture can be useful through its screen label alone.
+                let tags = row["tags"].as_str().unwrap_or_default();
                 let p = required(&row, "platform")?;
-                add(
-                    product,
-                    tags,
-                    p,
-                    json!({
-                        "kind":"bank","id":row["id"],"product":product,"title":format!("{} · {}",product,row["screen"]),
-                        "tags":tags,"platform":p,"source":row["source"],"url":row["url"],
-                        "viewport":row["viewport"],"captured":row["captured"]
-                    }),
-                );
+                let screen = row["screen"].as_str().unwrap_or("");
+                let annotation = relevance::screen_annotation(&row);
+                let mut hit = json!({
+                    "kind":"bank","id":row["id"],"product":product,"title":format!("{product} · {screen}"),
+                    "screen":screen,"tags":tags,"platform":p,"source":row["source"],"url":row["url"],
+                    "viewport":row["viewport"],"captured":row["captured"]
+                });
+                if let Some(annotation) = annotation {
+                    hit["screen_annotation"] = json!(annotation);
+                }
+                add(product, tags, p, hit);
             }
         }
         if matches!(scope, "saved" | "all") && self.db.is_file() {

@@ -6,11 +6,11 @@ For design and critique in the native board, Keel can load its built-in
 reviews the native frame preview, and revises a meaningful issue before
 presenting the final frame link. The full workflow is not needed for a blank frame.
 
-These tools are built into Keel’s native agent runtime, which discovers
-`keel-design-frames` through its MCP registry. No separate agent, plugin, browser, or
-web server is needed. Keep the originating chat visible. Plan mode can list and
-inspect, but cannot change the board. Other restricted permission modes may ask
-for confirmation.
+These tools are built into Keel’s native agent runtime. See **Design Frames** under
+**Settings → MCP → Installed → Built-in**. No separate agent, plugin, browser, or web
+server is needed. Keep the originating desktop chat visible. Plan mode can list,
+inspect, and preview frames, but cannot change the board. Other restricted
+permission modes may ask for confirmation.
 
 Each chat has its own local Design Frames board. New chats start with an empty
 board, and frames created or edited in one chat do not appear in another. Open

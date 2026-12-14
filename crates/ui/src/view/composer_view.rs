@@ -1,5 +1,7 @@
 //! Composer dock: text area, picker chips, primary Send / Queue / Stop.
 
+mod suggestion_flow;
+
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::style::zpx;
 use gpui::{AnyElement, ClickEvent, Context, IntoElement, div, prelude::*, px};
@@ -10,6 +12,7 @@ use super::{KeelWindow, Tip, floating_menu_at, menu_item, menu_label, menu_separ
 use crate::composer::{PrimaryButtonAction, compute_button_action};
 use crate::icons::Icon;
 use crate::style::{KeelStyled, RADIUS_MD, c};
+use suggestion_flow::{SuggestionBadge, SuggestionFlow};
 
 /// Send button disc and icon ink: the same dark disc whether or not it can
 /// send; disabled only dims the whole button. Swaps at once (it follows
@@ -528,7 +531,7 @@ impl KeelWindow {
             .min_w_0()
             .t_reading()
             .child(self.composer.clone());
-        let input = self.ease_input_height(input, false, window);
+        let input = self.ease_input_height(input, false, false, window);
         let reply = self.render_reply_preview(t, accent, window, cx);
         let pending_images = self.render_pending_images(t, false, cx);
 
@@ -830,9 +833,8 @@ impl KeelWindow {
             .is_empty()
             .then(|| self.prompt_suggestion.clone())
             .flatten();
-        let hint = t.text_faint;
+        let showing_suggestion = suggestion.is_some();
         let pill = self.render_suggestion_pill(t, window, cx);
-        let has_pill = pill.is_some();
         // The field, drawing any inline `@bot` pills as the transcript's chip.
         let composer_field = self.composer_textarea(t, cx);
         let text_area = div()
@@ -842,9 +844,7 @@ impl KeelWindow {
             .min_w_0()
             .map(|d| match suggestion {
                 Some(text) => d
-                    // One line, so the box is the empty composer's height.
-                    .child(div().w_full().truncate().text_color(c(hint)).child(text))
-                    .child(div().absolute().inset_0().child(composer_field))
+                    .child(SuggestionFlow::new(text, c(t.text_faint), composer_field, pill))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.composer
                             .update(cx, |input, cx| input.focus(window, cx));
@@ -860,10 +860,8 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_start()
-            .when(has_pill, |d| d.gap(zpx(8.)))
-            .child(text_area)
-            .children(pill);
-        let input = self.ease_input_height(input, hero, window);
+            .child(text_area);
+        let input = self.ease_input_height(input, hero, showing_suggestion, window);
         // Hero: the text starts at the top of its area, growing down as it
         // wraps (eased).
         // Picked references: cards flowing in the text's own row, ahead of the
@@ -1434,17 +1432,14 @@ impl KeelWindow {
         )
     }
 
-    /// The shortcut pill on the suggestion's first line, aligned in-flow to the
-    /// right of the text area so neither placeholder nor suggestion text renders
-    /// behind it. Rises in when a suggestion arrives; sinks out when the
-    /// suggestion goes away or is taken by a click. Keyboard changes (typing,
-    /// the shortcut itself) remove it at once.
+    /// Measure the shortcut as an indivisible element after the ghost text.
+    /// It never reserves space in the editable textarea.
     fn render_suggestion_pill(
         &mut self,
         t: Tokens,
         window: &gpui::Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<SuggestionBadge> {
         let visible = self.can_accept_suggestion(cx);
         let exit = std::mem::take(&mut self.suggestion_pill_clicked)
             || self.composer.read(cx).value().is_empty();
@@ -1465,15 +1460,17 @@ impl KeelWindow {
             crate::keys::current_os(),
         )
         .unwrap_or_else(|| "Use".into());
+        let width = SuggestionBadge::measure(&shortcut, window);
         let pill = div()
             .id("prompt-suggestion-pill")
             .relative()
             .top(zpx(dy))
             .flex_none()
+            .w_full()
             .flex()
             .items_center()
             .h(zpx(SUGGESTION_PILL_H))
-            .px(zpx(6.))
+            .px(zpx(suggestion_flow::BADGE_PADDING))
             .rounded_full()
             .bg(c(mix_rgba(t.floating, t.text, PILL_TINT)))
             .t_caption()
@@ -1481,6 +1478,8 @@ impl KeelWindow {
             .opacity(opacity)
             .when(visible, |d| {
                 d.cursor_pointer()
+                    .role(gpui::Role::Button)
+                    .aria_label("Use suggestion")
                     .hover(|s| s.text_color(c(t.text)))
                     .hover_fade(c(t.hover), None)
                     .tooltip(move |_, cx| cx.new(|_| super::Tip::new("Use suggestion", t)).into())
@@ -1491,16 +1490,12 @@ impl KeelWindow {
                         this.accept_suggestion(window, cx)
                     }))
             })
-            .child(shortcut);
-        Some(
-            div()
-                .flex_none()
-                .h(zpx(crate::style::READING.line))
-                .flex()
-                .items_center()
-                .child(pill)
-                .into_any_element(),
-        )
+            .child(div().min_w_0().truncate().child(shortcut));
+        Some(SuggestionBadge {
+            width,
+            height: zpx(SUGGESTION_PILL_H),
+            child: pill.into_any_element(),
+        })
     }
 
     /// The `@` / `/` menu for this frame. The menu closes from many places
@@ -2347,6 +2342,7 @@ impl KeelWindow {
         &mut self,
         input: gpui::Stateful<gpui::Div>,
         hero: bool,
+        showing_suggestion: bool,
         window: &gpui::Window,
     ) -> gpui::Div {
         let now = std::time::Instant::now();
@@ -2358,7 +2354,10 @@ impl KeelWindow {
             natural.set(0.);
         }
         let measured = natural.get();
-        if measured > 0. && (self.composer_line_h == 0. || measured < self.composer_line_h) {
+        if !showing_suggestion
+            && measured > 0.
+            && (self.composer_line_h == 0. || measured < self.composer_line_h)
+        {
             self.composer_line_h = measured;
         }
         let reduced = self.reduced();
@@ -2382,10 +2381,13 @@ impl KeelWindow {
         .absolute()
         .inset_0();
         let input = input.flex_none().child(measure);
-        // Never taller than the editor's own most rows: a long suggestion (a
-        // plain text layer under the empty editor) once grew past it.
-        let cap = self.composer_line_h * COMPOSER_MAX_ROWS;
-        let cap = if cap > 0. { cap } else { f32::INFINITY };
+        // Only editable text has the textarea's eight-row limit. Suggestions
+        // use their natural height so the final word and badge stay visible.
+        let cap = if showing_suggestion || self.composer_line_h <= 0. {
+            f32::INFINITY
+        } else {
+            self.composer_line_h * COMPOSER_MAX_ROWS
+        };
         match self.composer_h {
             // Held at the eased height even when settled: new text is measured
             // a frame late, and an unheld box showed it at full height for that
@@ -2400,7 +2402,7 @@ impl KeelWindow {
                     .child(input)
             }
             None => div()
-                .when(cap > 0., |d| d.max_h(px(cap)).overflow_hidden())
+                .when(cap.is_finite(), |d| d.max_h(px(cap)).overflow_hidden())
                 .child(input),
         }
     }

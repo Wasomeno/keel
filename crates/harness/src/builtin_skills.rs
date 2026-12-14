@@ -275,11 +275,31 @@ mod tests {
         let catalog = keel_core::SkillCatalog::discover_roots([root.as_path()]);
         let listing = catalog.listing().unwrap();
         assert!(listing.contains(name));
-        assert!(!listing.contains("Look, critique, and revise"));
+        let directions = "Compare two genuinely different compositions";
+        let rejection = "Reject and rethink a templated result";
+        assert!(!listing.contains(directions));
+        assert!(!listing.contains(rejection));
         let instructions = catalog.load(name).unwrap().instructions();
-        assert!(instructions.contains("design_view"));
-        assert!(instructions.contains("frame_preview"));
-        assert!(instructions.contains("frame_reference"));
+        let phases = [
+            "## Choose a composition before building",
+            "## Build the chosen native layer tree",
+            "## Look, critique, and revise",
+        ];
+        assert!(
+            phases
+                .map(|phase| instructions.find(phase).unwrap())
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        for required in [
+            directions,
+            rejection,
+            "design_view",
+            "frame_preview",
+            "frame_reference",
+        ] {
+            assert!(instructions.contains(required), "{required}");
+        }
 
         fs::write(&path, "stale").unwrap();
         ensure_builtin_skills(&data);

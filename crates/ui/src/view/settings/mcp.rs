@@ -19,7 +19,43 @@ use crate::style::{INPUT_H, KeelStyled, MONO, c, r_md, zpx};
 
 const MCP_FOOTNOTE: &str = "Tools load in new chats. Env and header values stay on this Mac.";
 const TOOL_CHIPS: usize = 8;
-pub(super) const BUILTIN_MCP_COUNT: usize = 2;
+struct BuiltinMcp {
+    id: &'static str,
+    icon: Icon,
+    title: &'static str,
+    summary: &'static str,
+    tools: &'static [&'static str],
+    availability: Option<&'static str>,
+}
+
+const BUILTIN_MCPS: &[BuiltinMcp] = &[
+    BuiltinMcp {
+        id: keel_proto::BROWSER_MCP_NAME,
+        icon: Icon::Globe,
+        title: "Keel Browser",
+        summary: "Navigate, inspect, and interact with live pages.",
+        tools: &[],
+        availability: None,
+    },
+    BuiltinMcp {
+        id: keel_proto::DESIGN_BANK_MCP_NAME,
+        icon: Icon::LayoutTemplate,
+        title: "Design Bank",
+        summary: "Search and reuse design references.",
+        tools: &keel_proto::DESIGN_BANK_TOOLS,
+        availability: None,
+    },
+    BuiltinMcp {
+        id: keel_proto::design_frames::MCP_NAME,
+        icon: Icon::PanelTopPen,
+        title: "Design Frames",
+        summary: "Create, edit, and preview native frames.",
+        tools: &keel_proto::design_frames::TOOLS,
+        availability: Some("For the active desktop chat. Plan mode is read-only."),
+    },
+];
+
+pub(super) const BUILTIN_MCP_COUNT: usize = BUILTIN_MCPS.len();
 
 /// How Keel reaches a server, as the engine names it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1322,57 +1358,60 @@ impl KeelWindow {
     }
 }
 
-/// An Installed row's top line: icon tile, name with an "on" dot, the
+/// Keel-owned servers are listed separately from editable user connections.
 fn builtin_mcp_section(t: Tokens) -> gpui::Div {
-    let row = |id, icon: Icon, title: &str, summary: &str| {
-        div()
-            .id(id)
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(zpx(10.))
-            .px(zpx(16.))
-            .py(zpx(12.))
-            .child(mcp_row_header(
-                icon_tile(
-                    Some(icon.el(zpx(16.)).text_color(c(t.text)).into_any_element()),
-                    28.,
+    let rows = BUILTIN_MCPS
+        .iter()
+        .map(|server| {
+            div()
+                .id(server.id)
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(zpx(10.))
+                .px(zpx(16.))
+                .py(zpx(12.))
+                .child(mcp_row_header(
+                    icon_tile(
+                        Some(server.icon.el(zpx(16.)).text_color(c(t.text)).into_any_element()),
+                        28.,
+                        t,
+                    ),
+                    server.title.to_string(),
+                    false,
+                    server.summary.to_string(),
+                    div().into_any_element(),
                     t,
-                ),
-                title.to_string(),
-                false,
-                summary.to_string(),
-                div().into_any_element(),
-                t,
-            ))
-    };
-    let browser = row(
-        keel_proto::BROWSER_MCP_NAME,
-        Icon::Globe,
-        "Keel Browser",
-        "Navigate, inspect, and interact with live pages.",
-    );
-    let design = row(
-        keel_proto::DESIGN_BANK_MCP_NAME,
-        Icon::LayoutTemplate,
-        "Design Bank",
-        "Search and reuse design references.",
-    )
-    .child(
-        div().flex().flex_wrap().gap(zpx(6.)).children(
-            keel_proto::DESIGN_BANK_TOOLS
-                .into_iter()
-                .map(|tool| cmd_badge(tool.to_string(), t)),
-        ),
-    );
+                ))
+                .when_some(server.availability, |d, description| {
+                    d.child(
+                        div()
+                            .t_caption()
+                            .text_color(c(t.text_muted))
+                            .child(description),
+                    )
+                })
+                .when(!server.tools.is_empty(), |d| {
+                    d.child(
+                        div().flex().flex_wrap().gap(zpx(6.)).children(
+                            server
+                                .tools
+                                .iter()
+                                .map(|tool| cmd_badge((*tool).to_string(), t)),
+                        ),
+                    )
+                })
+        })
+        .collect();
     div()
         .w_full()
         .flex()
         .flex_col()
         .child(section_label("Built-in", t))
-        .child(skill_list_card(vec![browser, design], t))
+        .child(skill_list_card(rows, t))
 }
 
+/// An Installed row's icon, name, optional status dot, and summary.
 fn mcp_row_header(
     tile: gpui::Div,
     name: String,
@@ -1435,6 +1474,19 @@ fn confirm_key(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_catalog_lists_design_frames_once_with_the_native_tools() {
+        use keel_proto::design_frames::{MCP_NAME, TOOLS};
+
+        assert_eq!(BUILTIN_MCP_COUNT, 3);
+        let mut matches = BUILTIN_MCPS.iter().filter(|server| server.id == MCP_NAME);
+        let frames = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(frames.title, "Design Frames");
+        assert_eq!(frames.tools, TOOLS);
+        assert!(frames.availability.unwrap().contains("active desktop chat"));
+    }
 
     fn listed() -> Vec<SavedMcp> {
         SavedMcp::parse_list(&serde_json::json!({ "servers": [

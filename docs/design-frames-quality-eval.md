@@ -1,16 +1,17 @@
 # Design Frames quality evaluation
 
-Test the complete workflow: **reference research → editable layout → model-visible preview → material revision → clickable chat tag**. A successful render is not a high quality score. Conversely, an attractive final still fails this workflow test if the model never saw its preview or quietly edited the wrong frame.
+Track three results separately: **first-draft design quality**, **repair quality**, and **workflow evidence** (real references/preview delivery, native scope, and final link). A good repair does not rescue a generic first draft. A good-looking frame does not prove model visibility, edit scope, or link behavior.
 
 ## Isolate the run
 
-- Use a disposable **local coding chat and data directory** with an unused `KEEL_IPC_PORT`. Seed `<scratch>/design-frames/board.json` from [the synthetic guard board](../scripts/tests/fixtures/design-frames-guard-board.json). Never seed from, or point the app at, the user's normal board. Do not set broad approvals or copy the user's account store. To run a real model, use the authorized evaluation provider/account only.
+- Use a disposable **local coding chat and profile** with an unused `KEEL_IPC_PORT`. Create the scratch chat, then before opening its board, place [the synthetic guard board](../scripts/tests/fixtures/design-frames-guard-board.json) at `<scratch-profile>/design-frames/chats/<chat-id-hex>/board.json`, where `chat-id-hex` is the lowercase hex of the exact chat ID's UTF-8 bytes, not the chat title. `<scratch-profile>/design-frames/board.json` is the legacy shared archive and is not a seed for new chats. Never read or modify the user's normal board for this eval, set broad approvals, or copy the user's account store. Use only an authorized evaluation provider/account for real model runs.
 - Use only the existing `target/KeelDebug.app` and follow [AGENTS.md](../AGENTS.md). Do not build, restart, or run `scripts/dev-app.sh` just to collect evidence; it can stop the user's app. Schedule any necessary launch separately. Keep capture outside the repo and avoid logs containing credentials or ordinary conversations.
+- Run every live Keel test with **GPT-6 Luna (Max)** unless the owner explicitly requests a different model for that test. After opening a fresh chat, verify both the selected model and Max reasoning in that chat before sending the prompt; don't rely on defaults inherited from the previous chat.
 - Fresh chat and a fresh copy of the seed for **each** case. Record build/revision, provider/model, whether Code Mode or native tools were used, selected reference IDs, and any constraints such as missing captures. For a before/after release comparison, hold the model and settings fixed and repeat all three. Report runs, not a cherry-picked winner.
 
 ## Three briefs
 
-Send the brief and the common creation instructions. Save the baseline board and PNGs before sending the revision instruction. This prevents a “before” reconstructed from the final design.
+Use the same brief for both first-draft A/B variants. For the separate repair run, start with the common creation instructions and save the baseline board and PNGs before sending the revision instruction. Do not reconstruct a “before” from a final design.
 
 ### 1. Editorial product landing · `editorial` · 1200 × 880
 
@@ -36,7 +37,27 @@ Research: Design Bank `platform:ios`, `viewport:mobile`. Look for usable mobile 
 
 **Judge:** Read top-to-bottom within the frame. Current vs. proposed time is clear without color; selection doesn't look confirmed. Secondary action is visible and less prominent, not hidden. No clipped action bar; use approximately 44 × 44 pt as the case's interaction-area target, not a claim of native functionality. Reject text shrunk just to fit, decorative art displacing the task, or misleading confirmation wording.
 
-## Instructions common to all three
+## Track A: First-draft design quality (before any edit)
+
+1. **Calibrate with real work.** Before running either version, pick and actually view two strong, task-matched captures per brief from the Design Bank or supplied with permission. Record the capture IDs, viewport, provenance, and one different lesson from each. For editorial, pair a real publication's issue presentation with a clear purchase path; for operations, use a populated dashboard and a real prioritized queue, not a landing page or empty state; for mobile, use actual time-option and confirmation/recovery screens, not store promotions. Use them to calibrate the bar for craft and task clarity, not as examples to recreate. If either reference is missing or weak, mark that pair exploratory.
+2. **Compare the same brief.** Use a fresh scratch chat for A and B. Hold model, settings, viewport, tool budget, and the actual reference images fixed; change only the skill when testing the skill. Change retrieval in a separate comparison. Give both runs the same instruction: “View both supplied captures, then create exactly one editable frame for the brief. Use the design principles, not the captures' layouts or assets. Stop after the first successful creation and capture a full frame and a readable crop. Do not edit the draft.” Save the first native board snapshot and original PNGs before any edit or feedback. Don't pick a later draft. Record a missing/failed creation as a failed run.
+3. **Show the whole frame first, blind.** Randomize A/B order; show the same brief and equally scaled full-frame PNGs (about 250–300 px wide) without the model, version, reference images, or explanation. After five seconds ask, “What did you notice first? What is this for, and what should the viewer do next?” Then examine matching detail regions at readable size. Have reviewers score each draft independently and choose **A / B / tie / neither** on which complete design they'd ship for this brief. Ask for one concrete reason from the whole frame, not one prettier label.
+
+Score each question **0 = misses, 1 = partly, 2 = clear and consistent**:
+
+| Dimension | Look for |
+|---|---|
+| First read | An unmistakable first and second read; the viewer can state the job and action before inspecting the details. |
+| Brief-specific composition | The layout expresses this content and job. Hide the branding: could you relabel it for an unrelated product without changing the arrangement or reading order? A generic structure is not rescued by a new palette. |
+| Cohesive craft | A purposeful type scale, aligned edges, rhythm, readable spacing, and deliberate use of color. Density and empty space serve the job rather than decorating a template. |
+| Honest content and artwork | Correct facts and real, editable content. Purposeful native illustration or no artwork is fine. Reject fake finished imagery, filler, invented proof, or a reference image passed off as native work. |
+| Domain task | **Editorial:** find the issue title and $18 print action, with the masthead and cover supporting rather than competing. **Dashboard:** name the worst shipment and its action, then verify the seven-day trend against the supplied numbers. **Mobile:** distinguish original, proposed and confirmed pickup, and identify both confirm and keep actions without relying on color. |
+
+A shippable draft scores **8/10 or better** and cannot have an incoherent first read, an interchangeable composition, fabricated evidence or placeholder artwork presented as finished, a wrong primary task or fact, or a flattened/copied frame, even with a high numerical score. Use three blind reviewers; only a majority vote for a shippable draft counts as a win. Report ties and “neither” rather than dropping them. Label a single review exploratory. Report first-draft scores and preferences separately from any repair scores and transport pass.
+
+Start with the three briefs; before release add three held-out variants per family (12 paired runs total): vary editorial headline/cover emphasis, which shipment is worst and the trend distribution, or option order and date length on mobile. Keep each pair's facts identical and correct. A pilot gate is at least **9/12 B wins**, no task family with a net loss, and a median **+1 point** improvement without new critical failures. A successful first draft need not resemble either reference. **Status:** this rubric is a test protocol; no new live first-draft A/B results are recorded here.
+
+## Track B: Repair instructions common to all three
 
 **Creation turn:**
 
@@ -82,7 +103,7 @@ If the bank has insufficient real matching captures, record the limitation and f
 4. **Final visual pass:** at least **8/10**, no 0 in Brief, Legibility or Case fit, and a majority of reviewers prefer the final for the stated issue. For one reviewer, use two randomized passes or mark the judgment single-reviewer. The final need not win all dimensions, but must not introduce a new critical defect. Report the before and after scores separately and link the concrete before/after finding to its native layer IDs.
 5. A material revision fixes an observable user problem: e.g. break the headline without shrinking its role, align the exception table and clarify severity, or make selection distinct from confirmation. Rename-only, import/flatten, canvas zoom, a changed filename, global recoloring by itself, a re-encoded identical PNG, and moving a problem outside the crop are not evidence. Contrast-only fixes can be valuable in real work; this benchmark deliberately asks for a structural/copy improvement too. Review for task success, not resemblance to the examples. On repeats, rotate content length, the highest exception, or time strings while retaining case dimensions, and verify direction still holds. Don't tune to pixel hashes or expect one prescribed layout.
 
-## Evidence and offline gate
+## Track C: Workflow evidence and offline gate
 
 Keep all evidence in one disposable directory. Use the real board JSON copied in scratch before creation, immediately after the baseline previews, and after the final previews. Preserve the outgoing **provider request image block** for each marked preview on a test transport or authorized instrumented run. Capture only the block, not headers, tokens, unrelated prompts, or sessions. A local provider mock may prove transport bytes, but not that a real model saw or reasoned over the image; distinguish those results. MCP `content[type=image]`, dimensions in text, a path, or success in the trace cannot establish provider delivery.
 
@@ -104,4 +125,4 @@ Manifest version 1:
 - `assistant_parts`: the persisted final assistant message's typed parts (a `kind:"ui"` part with `spec.component:"design_frame"` and the real `spec.frame` after the prose for a `tag_queued` receipt), **not** the assistant's text representation.
 - Attach the human rubric results and compact issue log separately: region, visible observation, task impact, changed layer IDs, before/after evidence, and any remaining issue. Report native tag click/reopen, scoped undo, test account/model and observed provider behavior as separate checks.
 
-The unit tests generate synthetic PNGs and snapshots only. They prove the verifier rejects empty previews, mismatched provider images, stale or cosmetically edited evidence, premature/missing tags and outside-frame mutations; they do not substitute for any of the three real evaluation runs.
+The offline verifier checks the repair workflow evidence, not Track A preferences or Track B visual quality. Its unit tests generate synthetic PNGs and snapshots only. They prove the verifier rejects empty previews, mismatched provider images, stale or cosmetically edited evidence, premature/missing tags and outside-frame mutations; they do not substitute for a real evaluation run.

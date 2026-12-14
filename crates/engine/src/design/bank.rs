@@ -86,6 +86,179 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Metadata-only fixtures: never open a source, screenshot, or user's bank.
+    struct SearchFixture {
+        root: PathBuf,
+        lib: Library,
+    }
+
+    impl SearchFixture {
+        fn new(rows: &[Value]) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("keel-design-search-{}", uuid::Uuid::new_v4()));
+            let lib = Library::new(&root, Path::new("/test"), &[]);
+            std::fs::create_dir_all(&lib.bank).unwrap();
+            std::fs::write(
+                lib.bank.join("index.json"),
+                serde_json::to_vec(rows).unwrap(),
+            )
+            .unwrap();
+            Self { root, lib }
+        }
+
+        fn search(&self, args: Value) -> Value {
+            self.lib.call("design_search", &args, None).unwrap()
+        }
+    }
+
+    impl Drop for SearchFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn capture(product: &str, screen: &str, tags: &str, platform: &str, viewport: &str) -> Value {
+        let id = Sha256::digest(format!("{product}/{screen}/{platform}/{viewport}"));
+        json!({
+            "product": product, "screen": screen, "tags": tags, "platform": platform,
+            "viewport": viewport, "id": format!("bank-{id:x}"), "image": format!("{id:x}"),
+            "system": format!("{id:x}"), "captured": "2026-12-13T05:25:18.612Z",
+            "url": "https://example.test", "source": if platform == "web" { "website" } else { "store-promotion" },
+        })
+    }
+
+    #[test]
+    fn design_search_prioritizes_the_requested_state_in_the_requested_viewport() {
+        let fixture = SearchFixture::new(&[
+            capture(
+                "Selected Confirmation",
+                "landing",
+                "checkout hero",
+                "web",
+                "desktop",
+            ),
+            capture(
+                "Workshop",
+                "checkout selection",
+                "choose and review",
+                "web",
+                "desktop",
+            ),
+            capture(
+                "Fieldnote",
+                "checkout selected confirmation",
+                "",
+                "web",
+                "desktop",
+            ),
+            capture(
+                "Tablet Notes",
+                "checkout selected confirmation",
+                "",
+                "web",
+                "mobile-web",
+            ),
+            capture(
+                "Pocket Notes",
+                "checkout selected confirmation",
+                "",
+                "ios",
+                "mobile",
+            ),
+        ]);
+
+        let desktop = fixture.search(json!({
+            "scope": "bank", "query": "selected confirmation checkout",
+            "platform": "web", "viewport": "desktop",
+        }));
+        assert_eq!(desktop["matches"], 3);
+        assert_eq!(desktop["results"][0]["product"], "Fieldnote");
+        assert_eq!(
+            desktop["results"][0]["screen"],
+            "checkout selected confirmation"
+        );
+        assert_eq!(desktop["results"][1]["product"], "Workshop");
+        assert_eq!(desktop["results"][2]["product"], "Selected Confirmation");
+        assert!(
+            desktop["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["platform"] == "web" && r["viewport"] == "desktop")
+        );
+
+        let mobile_web = fixture.search(json!({
+            "scope": "bank", "query": "selected confirmation checkout",
+            "platform": "web", "viewport": "mobile-web",
+        }));
+        assert_eq!(mobile_web["results"][0]["product"], "Tablet Notes");
+        let mobile = fixture.search(json!({
+            "scope": "bank", "query": "selected confirmation checkout",
+            "platform": "ios", "viewport": "mobile",
+        }));
+        assert_eq!(mobile["results"][0]["product"], "Pocket Notes");
+        assert_eq!(
+            fixture.search(json!({
+                "scope": "bank", "query": "selected confirmation",
+                "platform": "ios", "viewport": "desktop",
+            }))["matches"],
+            0,
+        );
+    }
+
+    #[test]
+    fn design_search_uses_exact_digest_annotations_without_hiding_promos() {
+        let mut dashboard = capture("Northstar", "store-2", "productivity", "ios", "mobile");
+        // Existing digest-specific label in annotations.json. No image file is
+        // needed: search reads metadata, not the screenshot.
+        dashboard["image"] =
+            json!("e9f38ba49f5b6f83dc373fcbf3c9b2d9a7fb47fce8db28f1fc4817caad89daa7");
+        let fixture = SearchFixture::new(&[
+            capture(
+                "Dashboard Workflow",
+                "marketing",
+                "workflow dashboard demo",
+                "ios",
+                "mobile",
+            ),
+            capture(
+                "Northstar",
+                "store-1",
+                "dashboard productivity",
+                "ios",
+                "mobile",
+            ),
+            capture("Trail", "store-3", "productivity", "ios", "mobile"),
+            dashboard,
+        ]);
+
+        let workflow = fixture.search(json!({
+            "scope": "bank", "query": "workflow dashboard", "platform": "ios", "viewport": "mobile",
+        }));
+        let results = workflow["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["product"], "Northstar");
+        assert_eq!(results[0]["screen_annotation"], "work dashboard list");
+        assert_eq!(results[0]["source"], "store-promotion");
+        assert!(results[1]["screen_annotation"].is_null());
+        assert_eq!(results[1]["product"], "Dashboard Workflow");
+
+        let exact_product = fixture.search(json!({
+            "scope":"bank", "query":"Dashboard Workflow", "platform":"ios",
+        }));
+        assert_eq!(exact_product["results"][0]["product"], "Dashboard Workflow");
+        assert_eq!(
+            fixture.search(json!({"scope":"bank","query":"2","platform":"ios"}))["matches"],
+            0,
+            "an ordinal in a store capture ID isn't a screen keyword",
+        );
+        assert_eq!(
+            fixture.search(json!({"scope":"bank","platform":"ios","viewport":"mobile"}))["matches"],
+            4,
+            "no text filter still offers broad discovery",
+        );
+    }
+
     #[test]
     fn design_seed_is_self_contained() {
         let lib = Library::new(Path::new("unused"), Path::new("/test"), &[]);
