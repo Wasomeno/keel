@@ -1,6 +1,7 @@
 //! Render the selected subtree in design units, not the window or the current zoom.
-//! The SVG here is private drawing data: the only text comes through XML escaping,
-//! and the image resolver accepts only in-memory resources from this job.
+//! The SVG here contains drawing data only. Text is rasterized from GPUI glyphs;
+//! the image resolver accepts only in-memory resources from this job.
+mod glyphs;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -10,20 +11,19 @@ use keel_proto::design_frames::{PREVIEW_PNG_BYTES, PreviewArgs, PreviewCrop};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use gpui::{FontWeight, RenderImage, TextRun, TextSystem, WindowTextSystem, px};
+use gpui::{PlatformTextSystem, RenderImage, WindowTextSystem};
 use image::{ExtendedColorType, ImageEncoder};
 use resvg::{tiny_skia, usvg};
 
-use super::super::appearance::{TextAlignment, TextWeight};
 use super::super::model::{Document, Id, Kind, Node, Resolved};
 use super::super::viewport::{Rect, image_fit_rect};
 use super::super::{SAMPLE_IMAGE, decode_board_image, render_image, valid_image_key, vp_rect};
-use super::{FileExport, Format, Output, SaveDestination};
+use super::{ExportFonts, FileExport, Format, Output, SaveDestination};
 use crate::icons::HERO_BYTES;
-use crate::style::SANS;
 
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_BATCH_PIXELS: u64 = 256 * 1024 * 1024;
+const MAX_TEXT_TILE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn dimensions(r: Rect, scale: u32) -> Result<(u32, u32), String> {
     let w = (r.w * scale as f32).ceil() as u32;
@@ -41,7 +41,7 @@ pub(super) fn export(
     doc: &Document,
     selected: &HashSet<Id>,
     images: &HashMap<String, Arc<RenderImage>>,
-    fonts: Arc<TextSystem>,
+    fonts: ExportFonts,
     scale: u32,
     format: Format,
     destination: Option<&SaveDestination>,
@@ -70,7 +70,7 @@ pub(super) fn export(
     }
 
     // A separate layout cache avoids touching the live window's layout state.
-    let shaper = WindowTextSystem::new(fonts);
+    let shaper = WindowTextSystem::new(fonts.text);
     let mut assets = Assets::default();
     let mut last_file = None;
     for (done, &(index, root)) in frames.iter().enumerate() {
@@ -86,6 +86,7 @@ pub(super) fn export(
             images,
             &mut assets,
             &shaper,
+            fonts.platform.as_ref(),
             scale,
             format,
         ) {
@@ -207,6 +208,7 @@ fn render(
     images: &HashMap<String, Arc<RenderImage>>,
     assets: &mut Assets,
     shaper: &WindowTextSystem,
+    platform: &dyn PlatformTextSystem,
     scale: u32,
     format: Format,
 ) -> Result<Vec<u8>, String> {
@@ -219,7 +221,7 @@ fn render(
         w,
         h,
     };
-    let tree = render_tree(layers, nodes, images, assets, shaper, target)?;
+    let tree = render_tree(layers, nodes, images, assets, shaper, platform, target)?;
     encode(&tree, target, format)
 }
 
@@ -250,6 +252,7 @@ fn render_tree(
     images: &HashMap<String, Arc<RenderImage>>,
     assets: &mut Assets,
     shaper: &WindowTextSystem,
+    platform: &dyn PlatformTextSystem,
     target: RasterTarget,
 ) -> Result<usvg::Tree, String> {
     let root = vp_rect(layers[0].rect);
@@ -258,6 +261,9 @@ fn render_tree(
         r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{}" height="{}">"#,
         root.w, root.h
     );
+    let mut text_images = Vec::new();
+    let mut text_bytes = 0;
+    let mut glyphs = glyphs::GlyphRaster::new(shaper, platform, target);
     let mut groups = Vec::<usize>::new();
     let mut i = 0;
     while i < layers.len() {
@@ -301,9 +307,17 @@ fn render_tree(
             write!(svg, r#"<g opacity="{opacity}">"#).unwrap();
         }
         if n.kind == Kind::Text {
-            write!(svg, r#"<g clip-path="url(#{clip})">"#).unwrap();
-            draw_text(&mut svg, shaper, n, r)?;
-            svg.push_str("</g>");
+            if let Some(tile) = glyphs.layer(n, r)? {
+                text_bytes += tile.png.len();
+                if text_bytes > MAX_TEXT_TILE_BYTES {
+                    return Err("Too much text. Export a smaller selection.".into());
+                }
+                let index = text_images.len();
+                text_images.push(usvg::ImageKind::PNG(Arc::new(tile.png)));
+                let Rect { x, y, w, h } = tile.rect;
+                // Pre-rasterized tiles already match the output pixel grid.
+                write!(svg, r#"<g clip-path="url(#{clip})"><image xlink:href="t{index}" x="{x}" y="{y}" width="{w}" height="{h}" preserveAspectRatio="none" image-rendering="optimizeSpeed"/></g>"#).unwrap();
+            }
         } else if visible {
             write!(svg, r##"<rect {rect} fill="#{:06x}"/>"##, n.fill).unwrap();
             if n.kind == Kind::Image {
@@ -335,10 +349,15 @@ fn render_tree(
     }
     svg.push_str("</svg>");
     let options = usvg::Options {
-        fontdb: crate::mermaid::FONTS.clone(),
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|key, _| assets.data.get(key.parse::<usize>().ok()?).cloned()),
+            resolve_string: Box::new(|key, _| {
+                if let Some(index) = key.strip_prefix('t') {
+                    text_images.get(index.parse::<usize>().ok()?).cloned()
+                } else {
+                    assets.data.get(key.parse::<usize>().ok()?).cloned()
+                }
+            }),
         },
         ..Default::default()
     };
@@ -373,7 +392,7 @@ pub(in crate::design_frames) fn preview(
     args: PreviewArgs,
     images: &HashMap<String, Arc<RenderImage>>,
     source_folder: &Path,
-    fonts: Arc<TextSystem>,
+    fonts: ExportFonts,
 ) -> Result<Value, String> {
     args.validate()?;
     let root = doc
@@ -424,9 +443,20 @@ pub(in crate::design_frames) fn preview(
         source_folder: Some(source_folder.to_owned()),
         ..Default::default()
     };
-    let shaper = WindowTextSystem::new(fonts);
-    let tree = render_tree(layers, &nodes, images, &mut assets, &shaper, target)?;
-    let mut bytes = encode(&tree, target, Format::Png)?;
+    let shaper = WindowTextSystem::new(fonts.text);
+    let mut render_png = |target| {
+        let tree = render_tree(
+            layers,
+            &nodes,
+            images,
+            &mut assets,
+            &shaper,
+            fonts.platform.as_ref(),
+            target,
+        )?;
+        encode(&tree, target, Format::Png)
+    };
+    let mut bytes = render_png(target)?;
     // Compact photographic PNGs by reducing pixel dimensions, never by
     // advertising JPEG bytes as PNG or sending base64 beyond the RPC frame cap.
     for _ in 0..6 {
@@ -434,7 +464,7 @@ pub(in crate::design_frames) fn preview(
             break;
         }
         target = RasterTarget::preview(view, target.scale * 0.73, limit);
-        bytes = encode(&tree, target, Format::Png)?;
+        bytes = render_png(target)?;
     }
     if bytes.len() > PREVIEW_PNG_BYTES {
         return Err("Preview exceeds the image budget; request a smaller crop.".into());
@@ -459,91 +489,23 @@ fn rect_attrs(r: Rect, radius: f32) -> String {
     )
 }
 
-// Match the viewport's GPUI wrapping, explicit line breaks, weight, baseline and
-// 1.25× line height. Fontdb resolves the platform sans face for vector outlines.
-fn draw_text(svg: &mut String, shaper: &WindowTextSystem, n: &Node, r: Rect) -> Result<(), String> {
-    if n.text.is_empty() {
-        return Ok(());
-    }
-    if n.text.len() > 256 * 1024 || n.font_size > 16384. {
-        return Err("Text is too large to export.".into());
-    }
-    let mut font = gpui::font(SANS);
-    let (weight, value) = match n.appearance.text_weight {
-        TextWeight::Regular => (FontWeight::NORMAL, 400),
-        TextWeight::Semibold => (FontWeight::SEMIBOLD, 600),
-        TextWeight::Bold => (FontWeight::BOLD, 700),
-    };
-    font.weight = weight;
-    let size = n.font_size;
-    let step = size * 1.25;
-    let max_lines = ((r.h / step).ceil() as usize).max(1);
-    let run = TextRun {
-        len: n.text.len(),
-        font,
-        color: gpui::rgb(n.fill).into(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let lines = shaper
-        .shape_text(
-            n.text.clone().into(),
-            px(size),
-            &[run],
-            Some(px(r.w)),
-            Some(max_lines),
-        )
-        .map_err(|e| e.to_string())?;
-    let (x, anchor) = match n.appearance.text_align {
-        TextAlignment::Left => (r.x, "start"),
-        TextAlignment::Center => (r.x + r.w * 0.5, "middle"),
-        TextAlignment::Right => (r.x + r.w, "end"),
-    };
-    let mut row = 0;
-    for line in lines {
-        let baseline = (step + f32::from(line.ascent()) - f32::from(line.descent())) * 0.5;
-        let mut start = 0;
-        let breaks = line
-            .wrap_boundaries()
-            .iter()
-            .map(|b| line.runs()[b.run_ix].glyphs[b.glyph_ix].index)
-            .chain(std::iter::once(line.text.len()));
-        for end in breaks {
-            if row >= max_lines {
-                return Ok(());
-            }
-            let part = line
-                .text
-                .get(start..end)
-                .ok_or("Could not map a text line for export.")?;
-            let y = r.y + row as f32 * step + baseline;
-            write!(svg, r##"<text xml:space="preserve" x="{x}" y="{y}" text-anchor="{anchor}" font-family="'SF Pro', '.AppleSystemUIFont', 'Helvetica Neue', 'Segoe UI', 'DejaVu Sans', Arial, sans-serif" font-weight="{value}" font-size="{size}" fill="#{:06x}">"##, n.fill).unwrap();
-            for ch in part.chars() {
-                match ch {
-                    '&' => svg.push_str("&amp;"),
-                    '<' => svg.push_str("&lt;"),
-                    '>' => svg.push_str("&gt;"),
-                    c if c.is_control() => svg.push(' '),
-                    c => svg.push(c),
-                }
-            }
-            svg.push_str("</text>");
-            row += 1;
-            start = end;
-        }
-    }
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::super::super::model::Rect as DocumentRect;
     use super::*;
 
-    fn fonts() -> Arc<TextSystem> {
-        Arc::new(TextSystem::new(Arc::new(gpui::NoopTextSystem::new())))
+    fn fonts() -> ExportFonts {
+        #[cfg(target_os = "macos")]
+        let platform = Arc::new(gpui_apple::AppleTextSystem::new()) as Arc<dyn PlatformTextSystem>;
+        #[cfg(not(target_os = "macos"))]
+        let platform = Arc::new(gpui::NoopTextSystem::new()) as Arc<dyn PlatformTextSystem>;
+        ExportFonts {
+            text: Arc::new(gpui::TextSystem::new(platform.clone())),
+            platform,
+        }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn preview_has_real_text_and_frame_local_crop_without_neighbor_pixels() {
         let mut doc = Document::default();
@@ -640,6 +602,122 @@ mod tests {
                 fonts()
             )
             .is_err()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_preserves_native_weights_shaping_and_crop_pixels() {
+        use crate::design_frames::appearance::{TextAlignment, TextWeight};
+
+        let mut doc = Document::default();
+        let root = doc.add(Kind::Frame, None, DocumentRect::new(-90., 120., 296., 272.));
+        doc.node_mut(root).unwrap().fill = 0xffffff;
+        let text = "WiWi Fieldnote Café";
+        for (i, weight) in [TextWeight::Regular, TextWeight::Semibold, TextWeight::Bold]
+            .into_iter()
+            .enumerate()
+        {
+            let id = doc.add(
+                Kind::Text,
+                Some(root),
+                DocumentRect::new(19.25, 7. + 46. * i as f32, 254., 44.),
+            );
+            let n = doc.node_mut(id).unwrap();
+            n.text = text.into();
+            n.font_size = 25.;
+            n.fill = 0x101010;
+            n.appearance.text_weight = weight;
+        }
+        let multiline = doc.add(
+            Kind::Text,
+            Some(root),
+            DocumentRect::new(20., 148., 232., 114.),
+        );
+        let n = doc.node_mut(multiline).unwrap();
+        // Explicit break, a second line that wraps, fallback glyphs, emoji,
+        // and a fractional baseline share one native render path.
+        n.text = "Café 🌿 ﬁ\u{0301} — 好\nWide words that wrap in this native text box".into();
+        n.font_size = 21.;
+        n.fill = 0x101010;
+        n.appearance.text_align = TextAlignment::Center;
+        let images = HashMap::new();
+        let clipboard = |scale| {
+            let Output::Clipboard(image) = export(
+                &doc,
+                &HashSet::from([root]),
+                &images,
+                fonts(),
+                scale,
+                Format::Png,
+                None,
+            )
+            .unwrap() else {
+                panic!("expected PNG");
+            };
+            image::load_from_memory(&image.bytes).unwrap().into_rgba8()
+        };
+        for scale in [1, 2] {
+            let pixels = clipboard(scale);
+            assert_eq!(pixels.dimensions(), (296 * scale, 272 * scale));
+            let ink = |top: u32| -> u64 {
+                (top * scale..(top + 43) * scale)
+                    .flat_map(|y| (0..pixels.width()).map(move |x| (x, y)))
+                    .map(|(x, y)| u64::from(255 - pixels.get_pixel(x, y)[0]))
+                    .sum()
+            };
+            assert!(ink(7) > 10000);
+            assert!(ink(53) > ink(7), "semibold must have more ink than regular");
+            assert!(ink(99) > ink(53), "bold must have more ink than semibold");
+            assert!(
+                (148 * scale..185 * scale).any(|y| (20 * scale..252 * scale).any(|x| {
+                    let [r, g, b, _] = pixels.get_pixel(x, y).0;
+                    g > r.saturating_add(30) && g > b.saturating_add(10)
+                })),
+                "emoji fallback should keep its native color"
+            );
+            for top in [180, 208] {
+                assert!(
+                    (top * scale..(top + 25) * scale).any(|y| {
+                        (20 * scale..252 * scale).any(|x| pixels.get_pixel(x, y)[0] < 110)
+                    }),
+                    "both explicit and automatic wrapped rows are visible"
+                );
+            }
+            assert!(
+                (148 * scale..262 * scale)
+                    .all(|y| { (0..19 * scale).all(|x| pixels.get_pixel(x, y)[0] == 255) }),
+                "text may not escape its clip"
+            );
+        }
+
+        let crop = PreviewCrop {
+            x: 28.,
+            y: 47.,
+            width: 212.,
+            height: 174.,
+        };
+        let preview = preview(
+            &doc,
+            PreviewArgs {
+                frame_id: root,
+                crop: Some(crop),
+                max_side: None,
+            },
+            &images,
+            Path::new("/no-preview-assets"),
+            fonts(),
+        )
+        .unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(preview["image_base64"].as_str().unwrap())
+            .unwrap();
+        let actual = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        let full = clipboard(1);
+        let expected = image::imageops::crop_imm(&full, 28, 47, 212, 174).to_image();
+        assert_eq!(
+            actual, expected,
+            "integer crop must match the clipboard PNG's pixels"
         );
     }
 
@@ -758,6 +836,7 @@ mod tests {
                     assert!(at(0, 0).iter().all(|v| *v > 240));
                     assert!(at(20, 18)[0] > at(20, 18)[2] + 60);
                 }
+                #[cfg(target_os = "macos")]
                 assert!(
                     (32..69).any(|y| (10..90).any(|x| at(x, y)[0] < 220)),
                     "missing text"

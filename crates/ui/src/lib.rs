@@ -56,12 +56,17 @@ use gpui::{
     App, AppContext, BorrowAppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowOptions, point, px, size,
 };
-use gpui_platform::application;
 use keel_rpc::{RpcClient, ServerGuard};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 pub use state::AppState;
 pub use view::KeelWindow;
+
+// Keep the same backend that GPUI uses for the live app's font IDs. Export
+// workers can rasterize those IDs through PlatformTextSystem without a window.
+struct FrameFontBackend(Arc<dyn gpui::PlatformTextSystem>);
+
+impl gpui::Global for FrameFontBackend {}
 
 /// Launch the Keel window.
 /// `on_quit` runs once before the process exits (the engine shuts down there).
@@ -73,7 +78,9 @@ pub fn run(
 ) {
     let mut guard = guard;
     let mut on_quit = Some(on_quit);
-    let app = application().with_assets(icons::Assets);
+    let platform = gpui_platform::current_platform(false);
+    let frame_fonts = FrameFontBackend(platform.text_system());
+    let app = gpui::Application::with_platform(platform).with_assets(icons::Assets);
     // Debug builds: `ui-dev.sock` drives the window from a script (see `dev_control`).
     #[cfg(debug_assertions)]
     dev_control::start(&data_dir);
@@ -86,6 +93,7 @@ pub fn run(
         }
     });
     app.run(move |cx: &mut App| {
+        cx.set_global(frame_fonts);
         // The new-chat headline's face (see `view::main_pane`).
         let _ = cx
             .text_system()

@@ -27,7 +27,7 @@ impl DesignEditor {
         let snapshot = document.clone();
         let images = self.images.clone();
         let folder = self.preview_image_folder()?;
-        let fonts = cx.text_system().clone();
+        let fonts = export::ExportFonts::from_app(cx)?;
         Ok(Box::new(move || {
             export::preview(&snapshot, args, &images, &folder, fonts)
         }))

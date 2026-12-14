@@ -44,3 +44,8 @@ objc2-app-kit = { version = "0.3", features = ["NSView", "NSEvent", "NSColor", "
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNNotificationSettings"] }
 block2 = "0.6"
 raw-window-handle = "0.6"
+
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Exercise the actual macOS glyph rasterizer in tests without starting AppKit.
+gpui-apple = { package = "gpui-fast-apple", version = "=0.1.15", features = ["font-kit"] }

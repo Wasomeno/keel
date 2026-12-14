@@ -6,12 +6,34 @@ use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use gpui::{Context, ImageFormat, PathPromptOptions, prelude::*};
+use gpui::{
+    App, Context, ImageFormat, PathPromptOptions, PlatformTextSystem, TextSystem, prelude::*,
+};
 
 use super::model::Kind;
 use super::viewport::Rect;
 use super::{DesignEditor, Id};
+
+pub(super) struct ExportFonts {
+    text: Arc<TextSystem>,
+    platform: Arc<dyn PlatformTextSystem>,
+}
+
+impl ExportFonts {
+    pub(super) fn from_app(cx: &App) -> Result<Self, String> {
+        let platform = cx
+            .try_global::<crate::FrameFontBackend>()
+            .ok_or("Native Design Frames fonts are unavailable in this app context.")?
+            .0
+            .clone();
+        Ok(Self {
+            text: cx.text_system().clone(),
+            platform,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Format {
@@ -162,7 +184,14 @@ impl DesignEditor {
         // Snapshot before opening the dialog, not when the user returns.
         let document = self.document.clone();
         let images = self.images.clone();
-        let fonts = cx.text_system().clone();
+        let fonts = match ExportFonts::from_app(cx) {
+            Ok(fonts) => fonts,
+            Err(error) => {
+                self.export_state.feedback = Some(ExportFeedback::error(error));
+                cx.notify();
+                return true;
+            }
+        };
         let single = !copy && selected.len() == 1;
         let save_picker = single.then(|| {
             let frame = selected

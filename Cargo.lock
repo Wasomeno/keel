@@ -4468,6 +4468,7 @@ dependencies = [
  "cef",
  "gpui-base",
  "gpui-fast",
+ "gpui-fast-apple",
  "gpui-fast-platform",
  "image",
  "keel-proto",
