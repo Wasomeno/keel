@@ -1246,7 +1246,7 @@ impl KeelWindow {
                 .iter()
                 .all(|p| self.project_chats(&p.id).is_empty());
         let focused = self.state.space_filter.is_some();
-        let order: std::rc::Rc<Vec<String>> = std::rc::Rc::new(self.sidebar_row_ids());
+        let order: std::rc::Rc<Vec<String>> = std::rc::Rc::new(self.sidebar_order(&sections));
 
         // Lay the list out as keyed items with known heights, so a fold or a
         // re-sort can glide everything below from where it was drawn.

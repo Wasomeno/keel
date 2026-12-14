@@ -8,6 +8,31 @@ use serde_json::json;
 use super::KeelWindow;
 use super::composer_view::Picker;
 
+/// `wheel_frame <px>` times one wheel event and CPU draw without the
+/// screenshot command's redraw loop. Excludes presentation and vsync.
+pub(super) fn wheel_frame(
+    list: &gpui::ListState,
+    dy: f32,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) -> String {
+    let position = list.viewport_bounds().center();
+    let start = std::time::Instant::now();
+    window.dispatch_event(
+        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        }),
+        cx,
+    );
+    window.draw(cx).clear(cx);
+    let us = start.elapsed().as_micros();
+    let top = list.logical_scroll_top();
+    json!({"us": us, "row": top.item_ix, "offset": f32::from(top.offset_in_item)}).to_string()
+}
+
 /// `trace on`: one row per frame of the layout the chat column gets (the
 /// values render chose, and the bounds the last paint measured), so a
 /// slide can be checked for rewraps and pops by numbers, not by eye.
@@ -1110,15 +1135,16 @@ impl KeelWindow {
         cx.notify();
         // gpui draws no frames while the window is hidden: draw them here
         // until the change's animations settle, so a screenshot shows it.
-        cx.spawn(async move |_, cx| {
+        // A burst of scroll commands only needs one settling loop. Dropping
+        // the prior task cancels its remaining redraws.
+        self.dev_redraw = Some(cx.spawn(async move |_, cx| {
             for _ in 0..45 {
                 crate::dev_control::redraw();
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(16))
                     .await;
             }
-        })
-        .detach();
+        }));
         files_out.unwrap_or_else(|| answer.to_string())
     }
 

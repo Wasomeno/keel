@@ -273,6 +273,9 @@ pub struct KeelWindow {
     // the one whose session replaces the transcript, and what the harness
     // shows of them.
     subagents: BTreeMap<String, serde_json::Value>,
+    // The transcript needs to know when inline metadata changes without
+    // copying and comparing entire subagent conversations on every frame.
+    subagents_gen: u64,
     subagent_open: Option<String>,
     /// Active directional drill-in or back-out animation: `(started_at, leaving, id)`.
     subagent_drill: Option<(std::time::Instant, bool, String)>,
@@ -455,6 +458,7 @@ pub struct KeelWindow {
     right_panel_from: f32,
     /// Debug: the per-frame layout trace `ui-dev.sock`'s `trace` reads.
     geo_trace: std::rc::Rc<dev::GeoTrace>,
+    dev_redraw: Option<gpui::Task<()>>,
     /// Named groups of folders (`{data_dir}/projects.json`).
     projects: projects::Projects,
     bots: bots::BotsUi,
@@ -1306,6 +1310,26 @@ impl KeelWindow {
             let mut commands = crate::dev_control::commands();
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(command) = commands.recv().await {
+                    if let Some(arg) = command.line.strip_prefix("wheel_frame ") {
+                        let Some(dy) = arg.parse::<f32>().ok().filter(|v| v.is_finite()) else {
+                            let _ = command.reply.send("error: expected finite pixels".into());
+                            continue;
+                        };
+                        // Dispatch outside the root borrow: the wheel listener
+                        // may synchronously update the chat's follow state.
+                        let Ok(list) =
+                            this.update_in(cx, |this, _, _| this.transcript.list_state.clone())
+                        else {
+                            break;
+                        };
+                        let Ok(answer) =
+                            cx.update(|window, cx| dev::wheel_frame(&list, dy, window, cx))
+                        else {
+                            break;
+                        };
+                        let _ = command.reply.send(answer);
+                        continue;
+                    }
                     if let Some(arg) = command.line.strip_prefix("browser_key ") {
                         let arg = arg.trim().to_string();
                         let focused_change = this.update_in(cx, |this, window, cx| {
@@ -1596,6 +1620,7 @@ impl KeelWindow {
             mr_auto_hydrated: HashSet::new(),
             armed_runs: Default::default(),
             subagents: BTreeMap::new(),
+            subagents_gen: 0,
             subagent_open: None,
             subagent_drill: None,
             subagent_pill_anim: None,
@@ -1709,6 +1734,7 @@ impl KeelWindow {
             sidebar_anim: None,
             frame_now: Default::default(),
             geo_trace: Default::default(),
+            dev_redraw: None,
             projects,
             bots,
             automations: Default::default(),
@@ -2507,6 +2533,7 @@ impl KeelWindow {
         self.reply_presence.cut();
         self.invalidate_suggestion();
         self.subagents.clear();
+        self.subagents_gen = self.subagents_gen.wrapping_add(1);
         self.subagent_open = None;
         self.subagent_drill = None;
         self.subagent_pill_anim = None;
@@ -3129,7 +3156,8 @@ impl KeelWindow {
             }
             SubscribeEvent::MirrorDiff { path, view, .. } if path.starts_with("subagents.") => {
                 if let Some(id) = path.strip_prefix("subagents.") {
-                    self.subagents.insert(id.to_string(), view.clone());
+                    self.subagents.insert(id.to_string(), view);
+                    self.subagents_gen = self.subagents_gen.wrapping_add(1);
                 }
             }
             SubscribeEvent::MirrorDiff {
@@ -3887,11 +3915,10 @@ impl KeelWindow {
                             .any(|(_, at)| at.elapsed() < Duration::from_millis(360));
                     let running = !this.reduced()
                         && (this.running_subagent_count() > 0
-                            || this
-                                .transcript
-                                .items
-                                .iter()
-                                .any(crate::trace_view::row_animating));
+                            || this.transcript.row_motion.traces_active(
+                                &this.transcript.items,
+                                crate::trace_view::now_ms(),
+                            ));
                     // The model picker's skeleton, and its crossfade into rows.
                     let picker = this.show_model_picker
                         && (this.demo_model_loader

@@ -775,9 +775,11 @@ struct Cam3D {
     cy: f32,
     sx: f32,
     sy: f32,
-    yaw: f32,
     pitch: f32,
-    roll: f32,
+    // Every projected vertex uses the same three rotations for this pose.
+    yaw_sc: (f32, f32),
+    pitch_sc: (f32, f32),
+    roll_sc: (f32, f32),
 }
 
 impl Cam3D {
@@ -789,19 +791,19 @@ impl Cam3D {
         let mut z = v.z;
 
         // Roll (around Z)
-        let (sr, cr) = self.roll.sin_cos();
+        let (sr, cr) = self.roll_sc;
         let (x1, y1) = (x * cr - y * sr, x * sr + y * cr);
         x = x1;
         y = y1;
 
         // Pitch (around X): positive pitches top toward camera (nodding down).
-        let (sp, cp) = self.pitch.sin_cos();
+        let (sp, cp) = self.pitch_sc;
         let (y2, z2) = (y * cp - z * sp, y * sp + z * cp);
         y = y2;
         z = z2;
 
         // Yaw (around Y): positive turns face toward +X (viewer's right).
-        let (syaw, cyaw) = self.yaw.sin_cos();
+        let (syaw, cyaw) = self.yaw_sc;
         let (x3, z3) = (x * cyaw + z * syaw, -x * syaw + z * cyaw);
         Vec3::new(x3, y, z3)
     }
@@ -1497,9 +1499,10 @@ fn paint_bot_3d(
         cy: 12.1 + pose.bob_y + floor_anchor,
         sx: pose.sx,
         sy: pose.sy,
-        yaw: pose.yaw,
         pitch: pose.pitch,
-        roll: pose.roll,
+        yaw_sc: pose.yaw.sin_cos(),
+        pitch_sc: pose.pitch.sin_cos(),
+        roll_sc: pose.roll.sin_cos(),
     };
 
     let body_color = bot_body_palette(appearance.color, dark);
@@ -1781,9 +1784,10 @@ fn paint_trait_preview(
             cy: vp * 0.5 + cy_off,
             sx: 1.0,
             sy: 1.0,
-            yaw,
             pitch,
-            roll: 0.0,
+            yaw_sc: f32::sin_cos(yaw),
+            pitch_sc: pitch.sin_cos(),
+            roll_sc: (0., 1.),
         };
 
         let body_color = bot_body_palette(appearance.color, dark);
@@ -2474,7 +2478,7 @@ fn paint_3d_eyes(
 ) {
     let eye_y = -0.75 + gaze_y * 0.85;
     let xs = [-2.35 + gaze_x * 0.75, 2.35 + gaze_x * 0.75];
-    let yaw_foreshorten = cam.yaw.cos().max(0.65);
+    let yaw_foreshorten = cam.yaw_sc.1.max(0.65);
 
     match eyes {
         BotEyes::Dot | BotEyes::Specs => {

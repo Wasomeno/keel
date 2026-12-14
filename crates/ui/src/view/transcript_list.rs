@@ -157,6 +157,8 @@ impl RowHover {
 pub(super) struct TranscriptListProps {
     pub(super) list_state: ListState,
     pub(super) items: Rc<Vec<TranscriptRowItem>>,
+    pub(super) motion: Rc<crate::transcript::RowMotion>,
+    pub(super) previous: Rc<RefCell<HashMap<usize, Option<usize>>>>,
     pub(super) rc: Rc<RowContext>,
     pub(super) column: Pixels,
     pub(super) dock_h: f32,
@@ -174,6 +176,28 @@ pub(super) struct TranscriptListView {
     stick_flag: Rc<Cell<bool>>,
     glide_active: Rc<Cell<bool>>,
     on_wheel_sync: Rc<dyn Fn(Pixels, &mut gpui::App)>,
+}
+
+/// Hidden traces return before using their predecessor. Only cache gaps,
+/// scoped to these props so a bot/theme change cannot reuse stale visibility.
+fn previous_visible<'a, T>(
+    items: &'a [T],
+    ix: usize,
+    gaps: &RefCell<HashMap<usize, Option<usize>>>,
+    hidden: impl Fn(&T) -> bool,
+) -> Option<&'a T> {
+    let prev = ix.checked_sub(1)?;
+    if !hidden(&items[prev]) {
+        return Some(&items[prev]);
+    }
+    if hidden(&items[ix]) {
+        return None;
+    }
+    let index = *gaps
+        .borrow_mut()
+        .entry(ix)
+        .or_insert_with(|| items[..prev].iter().rposition(|item| !hidden(item)));
+    index.map(|i| &items[i])
 }
 
 impl TranscriptListView {
@@ -201,14 +225,7 @@ impl TranscriptListView {
         {
             return true;
         }
-        if !rc.reduced
-            && props.items.iter().any(|r| {
-                r.look(now, rc.reduced).is_some() || crate::trace_view::row_animating_at(r, now_ms)
-            })
-        {
-            return true;
-        }
-        false
+        !rc.reduced && props.motion.active(&props.items, now, now_ms)
     }
 
     /// Build the frame's `RowContext` using current timestamps even after
@@ -279,6 +296,7 @@ impl Render for TranscriptListView {
         };
 
         let items = props.items.clone();
+        let previous = props.previous.clone();
         let now = Instant::now();
         let now_ms = crate::trace_view::now_ms();
         if Self::is_animating(props, now, now_ms)
@@ -311,14 +329,14 @@ impl Render for TranscriptListView {
             .size_full()
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let dy = event.delta.pixel_delta(window.line_height()).y;
-                if dy.abs() > px(0.5) {
+                let Some(props) = this.props.as_ref() else {
+                    return;
+                };
+                if props.rc.bot_theme.is_none() && dy.abs() > px(0.5) {
                     this.timeline_scroll_until
                         .set(Some(Instant::now() + Duration::from_millis(420)));
                     gpui::App::notify(&mut **cx, this.timeline_id);
                 }
-                let Some(props) = this.props.as_ref() else {
-                    return;
-                };
                 let max = props.list_state.max_offset_for_scrollbar().y;
                 let was_sticky = this.stick_flag.get();
                 let next_sticky = if max <= zpx(0.) {
@@ -392,10 +410,9 @@ impl Render for TranscriptListView {
                             } else {
                                 None
                             };
-                            let prev = (0..ix)
-                                .rev()
-                                .filter_map(|p| items.get(p))
-                                .find(|p| !crate::transcript::is_hidden_bot_trace_row(p, &rc));
+                            let prev = previous_visible(&items, ix, &previous, |row| {
+                                crate::transcript::is_hidden_bot_trace_row(row, &rc)
+                            });
                             let rendered = crate::hover_fade::in_list_scope(|| {
                                 if handoff_row == Some(ix) {
                                     // Share the reply's layout slot. The outgoing layer
@@ -525,6 +542,32 @@ mod tests {
     use super::RowHover;
 
     #[test]
+    fn hidden_runs_only_scan_once_for_the_visible_reply() {
+        let mut items = vec![true; 1002];
+        items[0] = false;
+        items[1001] = false;
+        let gaps = Default::default();
+        let calls = std::cell::Cell::new(0);
+        let hidden = |v: &bool| {
+            calls.set(calls.get() + 1);
+            *v
+        };
+        for ix in 0..items.len() {
+            let prev = super::previous_visible(&items, ix, &gaps, hidden);
+            if !items[ix] {
+                assert_eq!(prev, ix.checked_sub(1).map(|_| &items[0]));
+            }
+        }
+        assert!(calls.get() < 4 * items.len());
+        calls.set(0);
+        assert_eq!(
+            super::previous_visible(&items, 1001, &gaps, hidden),
+            Some(&false)
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
     fn row_hover_tracks_message_across_rows() {
         let hover = RowHover::default();
         assert!(hover.enter(0, Some("m1")));
@@ -594,9 +637,11 @@ mod tests {
             plain_thinking: false,
         });
 
-        let props = super::TranscriptListProps {
+        let mut props = super::TranscriptListProps {
             list_state: gpui::ListState::new(0, gpui::ListAlignment::Bottom, gpui::px(400.)),
             items: std::rc::Rc::new(Vec::new()),
+            motion: Default::default(),
+            previous: Default::default(),
             rc,
             column: gpui::px(720.),
             dock_h: 80.,
@@ -638,5 +683,20 @@ mod tests {
         );
         assert!(end_fold.settled());
         assert!((end_fold.height - 1.0).abs() < 1e-4);
+
+        // A new generated label must wake a previously settled transcript.
+        let rc = std::rc::Rc::make_mut(&mut props.rc);
+        std::rc::Rc::make_mut(&mut rc.tool_from).insert(
+            "tool".into(),
+            crate::trace_view::StepSwap::fresh("Reading".into(), t_end, None),
+        );
+        assert!(super::TranscriptListView::is_animating(
+            &props, t_end, 1_400
+        ));
+        assert!(!super::TranscriptListView::is_animating(
+            &props,
+            t_end + std::time::Duration::from_secs(1),
+            2_400
+        ));
     }
 }

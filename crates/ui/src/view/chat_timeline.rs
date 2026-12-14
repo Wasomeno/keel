@@ -395,11 +395,11 @@ fn active_turn(
     if at_top {
         return Some(0);
     }
+    // User points are emitted in transcript row order.
     Some(
         points
-            .iter()
-            .rposition(|p| p.row_ix <= reading_row)
-            .unwrap_or(0),
+            .partition_point(|p| p.row_ix <= reading_row)
+            .saturating_sub(1),
     )
 }
 
@@ -630,8 +630,12 @@ fn timeline_slot_at(
     if total_items == 0 || pitch <= 0.0 || !hb.is_hovered(window) {
         return None;
     }
-    let y = f32::from(pos.y - strip.origin.y);
-    if y < 0.0 {
+    slot_at_y(pos.y - strip.origin.y, pitch, total_items)
+}
+
+fn slot_at_y(offset: Pixels, pitch: f32, total_items: usize) -> Option<usize> {
+    let y = f32::from(offset);
+    if y < 0.0 || pitch <= 0.0 {
         return None;
     }
     let ix = (y / pitch).floor() as usize;
@@ -751,9 +755,65 @@ impl Element for TimelineRail {
         let t = self.t;
         let pitch = self.pitch;
         let last_ix = self.points.len().saturating_sub(1);
-        let mut tick_rows: Vec<AnyElement> = Vec::with_capacity(total_items);
+        // Chat history shares a single hit target and paint pass. Keep the
+        // latest dash's pulse and every keyboard-focusable PDF tick as elements.
+        let batched = if self.keyboard { 0 } else { last_ix };
+        let mut tick_rows = Vec::with_capacity(total_items - batched + 1);
+        if batched > 0 {
+            let points = self.points.clone();
+            let on_jump = self.on_jump_row.clone();
+            let top = Rc::new(Cell::new(px(0.)));
+            let measured_top = top.clone();
+            let fades = state.clone();
+            let right_pad = zpx(6.);
+            let marks = gpui::canvas(
+                move |bounds, _, _| measured_top.set(bounds.top()),
+                move |bounds, _, window, _| {
+                    let st = fades.borrow();
+                    for ix in 0..batched {
+                        let (w, h, color) = dash_style(
+                            t,
+                            st.scratch_active_ts[ix],
+                            st.scratch_tick_ts[ix],
+                            wake,
+                            rail_t,
+                            !leaving && pressed_ix == Some(ix),
+                        );
+                        let height = zpx(h);
+                        let width = zpx(w);
+                        let x = bounds.right() - right_pad - width;
+                        let y = bounds.top() + px((ix as f32 + 0.5) * pitch) - height * 0.5;
+                        let rect = Bounds::new(point(x, y), size(width, height));
+                        window.paint_quad(gpui::fill(rect, color).corner_radii(height * 0.5));
+                    }
+                },
+            )
+            .size_full();
+            tick_rows.push(
+                div()
+                    .id("timeline-history")
+                    .w_full()
+                    .h(px(pitch * batched as f32))
+                    .cursor_pointer()
+                    .on_click(move |event: &ClickEvent, window, cx| {
+                        let slot = |y| slot_at_y(y - top.get(), pitch, batched);
+                        let Some(ix) = slot(event.position().y) else {
+                            return;
+                        };
+                        // Dragging between marks is not a click on either one.
+                        if let ClickEvent::Mouse(mouse) = event
+                            && slot(mouse.down.position.y) != Some(ix)
+                        {
+                            return;
+                        }
+                        on_jump(points[ix].row_ix, window, cx);
+                    })
+                    .child(marks)
+                    .into_any_element(),
+            );
+        }
 
-        for (ix, point) in self.points.iter().enumerate() {
+        for (ix, point) in self.points.iter().enumerate().skip(batched) {
             let hover_t = tick_ts.get(ix).copied().unwrap_or(0.0);
             let viewing_t = active_ts.get(ix).copied().unwrap_or(0.0);
             let is_pressed = !leaving && pressed_ix == Some(ix);
@@ -996,6 +1056,21 @@ mod tests {
                 preview: String::new(),
             })
             .collect()
+    }
+
+    #[test]
+    fn history_slots_match_hover_and_exclude_the_latest_dash() {
+        for pitch in [4., 7., 11.] {
+            assert_eq!(slot_at_y(px(-0.1), pitch, 500), None);
+            for ix in 0..500 {
+                assert_eq!(slot_at_y(px(ix as f32 * pitch), pitch, 500), Some(ix));
+                assert_eq!(
+                    slot_at_y(px((ix as f32 + 0.99) * pitch), pitch, 500),
+                    Some(ix)
+                );
+            }
+            assert_eq!(slot_at_y(px(500. * pitch), pitch, 500), None);
+        }
     }
 
     #[test]

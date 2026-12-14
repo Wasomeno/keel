@@ -1427,8 +1427,28 @@ fn build_tool_steps(tools: &[ToolEntry]) -> Vec<(TraceStep, String)> {
         .collect()
 }
 
-/// A run of tool calls: one line each, reads and searches folded into an
-/// "Explored" line once there are three in a row.
+fn tool_nodes(tools: &[ToolEntry]) -> Vec<TraceNode> {
+    // A single call cannot have nested script children or repeated siblings.
+    if let [tool] = tools {
+        return if tool.is_receipt() {
+            Vec::new()
+        } else {
+            vec![TraceNode::Step(step_of(tool))]
+        };
+    }
+    let steps = fold_repeats(build_tool_steps(tools))
+        .into_iter()
+        .map(|(mut step, _, n)| {
+            if n > 1 {
+                step.description = Some(format!("×{n}"));
+            }
+            step
+        })
+        .collect();
+    crate::trace::group_steps(steps)
+}
+
+/// A run of tool calls with nested script output and repeated browser actions.
 pub fn render_tool_group(
     item: &TranscriptRowItem,
     tools: &[ToolEntry],
@@ -1442,20 +1462,15 @@ pub fn render_tool_group(
             .find(|(id, _)| id == line)
             .map(|(_, open)| *open)
     };
-    let names: std::collections::HashMap<&str, &ToolEntry> =
-        tools.iter().map(|t| (t.tool_id.as_str(), t)).collect();
-    let steps = build_tool_steps(tools);
-    let folded = fold_repeats(steps);
-    let mut repeat: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut plain: Vec<TraceStep> = Vec::new();
-    for (mut step, _, n) in folded {
-        if n > 1 {
-            step.description = Some(format!("×{n}"));
-            repeat.insert(step.id.clone(), n);
-        }
-        plain.push(step);
-    }
-    let nodes = crate::trace::group_steps(plain);
+    // Most groups are one call or a script and its children. Skip the
+    // per-row index for small groups, keeping the same last-id-wins lookup.
+    let names = (tools.len() > 8).then(|| {
+        tools
+            .iter()
+            .map(|t| (t.tool_id.as_str(), t))
+            .collect::<std::collections::HashMap<_, _>>()
+    });
+    let nodes = tool_nodes(tools);
     let mut shimmers = 0usize;
     // Lines that started together cascade in.
     let mut last_start: Option<i64> = None;
@@ -1472,7 +1487,10 @@ pub fn render_tool_group(
     for node in nodes {
         match node {
             TraceNode::Step(step) => {
-                let tool = names.get(step.id.as_str());
+                let tool = match &names {
+                    Some(index) => index.get(step.id.as_str()).copied(),
+                    None => tools.iter().rev().find(|tool| tool.tool_id == step.id),
+                };
                 let line_id = crate::turn::line_id(&group_id, &step.id);
                 let running = step.status == StepStatus::Running;
                 let shimmer = running && shimmers < MAX_SHIMMERS;
@@ -2312,13 +2330,7 @@ fn format_short_duration(ms: u64) -> String {
     }
 }
 
-/// Does anything in this group move right now (a running line, a fold or an
-/// entry still inside its window)? The view's ticker asks this.
 /// The row has a running step or a transition still settling.
-pub fn row_animating(item: &TranscriptRowItem) -> bool {
-    row_animating_at(item, now_ms())
-}
-
 pub fn row_animating_at(item: &TranscriptRowItem, now_ms: i64) -> bool {
     use crate::markdown::TranscriptBlock;
     match &item.block {
@@ -2586,6 +2598,22 @@ mod tests {
             matches!(&parent.children[0].body, StepBody::Output { tail, error: false }
             if tail == "Command succeeded\ndeck.pptx")
         );
+    }
+
+    #[test]
+    fn single_tool_keeps_its_generated_label_and_output() {
+        for state in ["running", "done", "error"] {
+            let tool = ToolEntry {
+                tool_id: "call-1".into(),
+                name: "script".into(),
+                label: "Reading the project".into(),
+                state: state.into(),
+                output_tail: "result".into(),
+                ..Default::default()
+            };
+            let expected = build_tool_steps(std::slice::from_ref(&tool)).remove(0).0;
+            assert_eq!(tool_nodes(&[tool]), vec![TraceNode::Step(expected)]);
+        }
     }
 
     #[test]

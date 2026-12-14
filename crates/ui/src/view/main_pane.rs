@@ -50,7 +50,7 @@ pub(super) struct TranscriptSyncKey {
     open_lines_ptr: usize,
     plan_running: bool,
     plan_cards: std::collections::HashMap<String, crate::plan::CardState>,
-    subagents: std::collections::BTreeMap<String, serde_json::Value>,
+    subagents_gen: u64,
     geo_trace_on: bool,
     loader_row: Option<usize>,
     handoff_row: Option<usize>,
@@ -2153,29 +2153,6 @@ impl KeelWindow {
                     .filter(|m| !m.is_empty())
                     .unwrap_or(self.selected_model.as_str());
                 let plain_thinking = crate::trace_view::is_openai_6_model(chat_model);
-                let mention_bots = self.bots.store.bots.clone();
-                let bot_avatars: std::rc::Rc<
-                    std::collections::HashMap<String, std::path::PathBuf>,
-                > = std::rc::Rc::new(
-                    mention_bots
-                        .iter()
-                        .filter_map(|bot| {
-                            self.bot_avatar_path(bot).map(|path| (bot.id.clone(), path))
-                        })
-                        .collect(),
-                );
-                // A shared chat may hold replies from more than one bot.
-                let bot_messages: std::rc::Rc<
-                    std::collections::HashMap<String, crate::transcript::BotChatTheme>,
-                > = std::rc::Rc::new(
-                    self.messages
-                        .iter()
-                        .filter_map(|(id, entry)| {
-                            let bot = self.bots.store.by_id(entry.bot_id.as_deref()?)?;
-                            Some((id.clone(), self.bot_chat_theme(bot)))
-                        })
-                        .collect(),
-                );
                 let sync_key = TranscriptSyncKey {
                     items_gen,
                     tokens: t,
@@ -2203,7 +2180,7 @@ impl KeelWindow {
                     open_lines_ptr: std::rc::Rc::as_ptr(&open_lines) as usize,
                     plan_running,
                     plan_cards: self.plan_cards.clone(),
-                    subagents: self.subagents.clone(),
+                    subagents_gen: self.subagents_gen,
                     geo_trace_on: self.geo_trace.on.get(),
                     loader_row,
                     handoff_row,
@@ -2219,7 +2196,7 @@ impl KeelWindow {
                         .unwrap_or_default(),
                     bot_theme: bot_theme.clone(),
                     bot_messages_gen: self.bot_messages_gen,
-                    mention_bots: mention_bots.clone(),
+                    mention_bots: self.bots.store.bots.clone(),
                     plain_thinking,
                 };
                 let frame_now = std::time::Instant::now();
@@ -2228,6 +2205,29 @@ impl KeelWindow {
                     || self.transcript_sync_key.as_ref() != Some(&sync_key)
                     || self.transcript_list.read(cx).props.is_none();
                 if needs_sync {
+                    let mention_bots = self.bots.store.bots.clone();
+                    let bot_avatars: std::rc::Rc<
+                        std::collections::HashMap<String, std::path::PathBuf>,
+                    > = std::rc::Rc::new(
+                        mention_bots
+                            .iter()
+                            .filter_map(|bot| {
+                                self.bot_avatar_path(bot).map(|path| (bot.id.clone(), path))
+                            })
+                            .collect(),
+                    );
+                    // A shared chat may hold replies from more than one bot.
+                    let bot_messages: std::rc::Rc<
+                        std::collections::HashMap<String, crate::transcript::BotChatTheme>,
+                    > = std::rc::Rc::new(
+                        self.messages
+                            .iter()
+                            .filter_map(|(id, entry)| {
+                                let bot = self.bots.store.by_id(entry.bot_id.as_deref()?)?;
+                                Some((id.clone(), self.bot_chat_theme(bot)))
+                            })
+                            .collect(),
+                    );
                     self.transcript_sync_key = (!transcript_animating).then_some(sync_key);
                     self.measure_step_line(window);
                     let rc = std::rc::Rc::new(RowContext {
@@ -2561,7 +2561,7 @@ impl KeelWindow {
                         ),
                         bubble_menu: true,
                         bot_theme,
-                        bot_messages: bot_messages.clone(),
+                        bot_messages,
                         mention_bots: std::rc::Rc::new(mention_bots),
                         bot_avatars,
                         plain_thinking,
@@ -2587,6 +2587,8 @@ impl KeelWindow {
                         view.props = Some(super::transcript_list::TranscriptListProps {
                             list_state,
                             items,
+                            motion: self.transcript.row_motion.clone(),
+                            previous: Default::default(),
                             rc,
                             column,
                             dock_h,

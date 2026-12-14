@@ -157,6 +157,55 @@ impl TranscriptRowItem {
     }
 }
 
+/// For an immutable row snapshot, motion can only settle. Search newest first
+/// and skip the settled suffix on subsequent frames. The ticker only needs
+/// traces, while the list also draws staggered entrances and departing rows.
+#[derive(Default)]
+pub(crate) struct RowMotion {
+    traces: std::cell::Cell<usize>,
+    transitions: std::cell::Cell<usize>,
+    last_ms: std::cell::Cell<i64>,
+}
+
+impl RowMotion {
+    fn reset(&self, len: usize) {
+        self.traces.set(len);
+        self.transitions.set(len);
+    }
+
+    fn any(
+        end: &std::cell::Cell<usize>,
+        items: &[TranscriptRowItem],
+        moving: impl Fn(&TranscriptRowItem) -> bool,
+    ) -> bool {
+        let last = items[..end.get()].iter().rposition(moving);
+        end.set(last.map_or(0, |ix| ix + 1));
+        last.is_some()
+    }
+
+    pub(crate) fn traces_active(&self, items: &[TranscriptRowItem], now_ms: i64) -> bool {
+        // Tool timestamps use wall time, which may move backwards.
+        if self.last_ms.replace(now_ms) > now_ms {
+            self.traces.set(items.len());
+        }
+        Self::any(&self.traces, items, |r| {
+            crate::trace_view::row_animating_at(r, now_ms)
+        })
+    }
+
+    pub(crate) fn active(
+        &self,
+        items: &[TranscriptRowItem],
+        now: std::time::Instant,
+        now_ms: i64,
+    ) -> bool {
+        self.traces_active(items, now_ms)
+            || Self::any(&self.transitions, items, |r| {
+                (r.enter.is_some() || r.leaving.is_some()) && r.look(now, false).is_some()
+            })
+    }
+}
+
 /// Transcript component state and virtualized view logic.
 pub struct TranscriptState {
     /// Shared with the list's render closure: render clones the `Rc`, not
@@ -185,6 +234,7 @@ pub struct TranscriptState {
     pub row_heights: std::rc::Rc<std::cell::RefCell<HashMap<String, f32>>>,
     /// Monotonic counter bumped whenever `items` changes, used to invalidate derived caches.
     items_gen: u64,
+    pub(crate) row_motion: std::rc::Rc<RowMotion>,
     /// Cached `user_points()` result keyed by `items_gen`.
     user_points_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<(usize, String)>>)>>,
     /// Cached check for a live `TurnSummary` row keyed by `items_gen`.
@@ -276,6 +326,7 @@ impl TranscriptState {
             burst: None,
             row_heights: std::rc::Rc::default(),
             items_gen: 0,
+            row_motion: Default::default(),
             user_points_cache: std::cell::RefCell::new(None),
             live_turn_summary_cache: std::cell::Cell::new(None),
             stick_flag: std::rc::Rc::new(std::cell::Cell::new(true)),
@@ -290,6 +341,11 @@ impl TranscriptState {
 
     pub fn bump_items(&mut self) {
         self.items_gen = self.items_gen.wrapping_add(1);
+        // A retained list may still be drawing the previous snapshot.
+        if std::rc::Rc::get_mut(&mut self.row_motion).is_none() {
+            self.row_motion = Default::default();
+        }
+        self.row_motion.reset(self.items.len());
     }
 
     pub fn stick_flag(&self) -> std::rc::Rc<std::cell::Cell<bool>> {
@@ -10452,6 +10508,69 @@ mod tests {
             is_resume_error,
             "resume error must be detected for custom card rendering"
         );
+    }
+
+    #[test]
+    fn cached_tool_motion_follows_live_updates_and_completion() {
+        let mut state = TranscriptState::new(false);
+        for (status, ended_ms, active) in [
+            ("done", Some(0), false),
+            ("running", None, true),
+            ("done", Some(10_000), true),
+        ] {
+            let tool = ToolEntry {
+                tool_id: "read".into(),
+                state: status.into(),
+                ended_ms,
+                ..Default::default()
+            };
+            let block = TranscriptBlock::ToolGroup {
+                id: "a#tools".into(),
+                tools: vec![tool],
+                expanded: true,
+                overrides: vec![("a#tools~read".into(), true)],
+            };
+            state.upsert_message("a", "assistant", vec![block]);
+            assert_eq!(state.row_motion.traces_active(&state.items, 10_000), active);
+        }
+        assert!(!state.row_motion.traces_active(&state.items, 20_000));
+        assert!(state.row_motion.traces_active(&state.items, 10_001));
+    }
+
+    #[test]
+    fn motion_skips_settled_history_and_resets_on_changes() {
+        let mut state = TranscriptState::new(false);
+        let now = std::time::Instant::now();
+        let row = TranscriptRowItem::new("a", "assistant", para("a#0", "old"));
+        state.set_rows(vec![row.clone(); 4096]);
+        let old = state.row_motion.clone();
+        assert!(!old.active(&state.items, now, 1000));
+        assert_eq!((old.traces.get(), old.transitions.get()), (0, 0));
+
+        let mut entering = row.clone();
+        entering.enter = Some(now + std::time::Duration::from_millis(40));
+        state.append_row(entering);
+        assert!(state.row_motion.active(&state.items, now, 1000));
+        assert!(!state.row_motion.active(
+            &state.items,
+            now + std::time::Duration::from_secs(2),
+            3000
+        ));
+        assert_eq!(old.transitions.get(), 0);
+
+        let mut live = row;
+        live.block = TranscriptBlock::TurnSummary {
+            id: "a#worked".into(),
+            label: "Working".into(),
+            failed: false,
+            expanded: false,
+            live: true,
+        };
+        state.set_rows(vec![live]);
+        assert!(state.row_motion.traces_active(&state.items, 3100));
+        assert!(state.row_motion.traces_active(&state.items, 4100));
+        state.clear();
+        assert!(!state.row_motion.traces_active(&state.items, 4200));
     }
 
     #[test]

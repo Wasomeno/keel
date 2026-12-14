@@ -2432,30 +2432,27 @@ impl KeelWindow {
 
     /// Sidebar order: project sessions, then folder sessions, then chats with neither.
     pub(super) fn sidebar_row_ids(&self) -> Vec<String> {
+        let skip = self.linked_chat_ids();
+        let sections = self.state.sidebar_sections_skipping(AppState::now_ms(), &skip);
+        self.sidebar_order(&sections)
+    }
+
+    /// Share the exact visible sections with range selection. Recomputing
+    /// them sorts the entire chat list again and can disagree at a time boundary.
+    pub(super) fn sidebar_order(&self, sections: &[crate::state::SpaceSection]) -> Vec<String> {
         let mut rows = Vec::new();
         if self.state.space_filter.is_none() {
-            let ids: Vec<String> = self
-                .projects
-                .store
-                .projects
-                .iter()
-                .map(|p| p.id.clone())
-                .collect();
-            for id in ids {
+            for project in &self.projects.store.projects {
                 rows.extend(
-                    self.visible_project_chats(&id)
+                    self.visible_project_chats(&project.id)
                         .into_iter()
                         .map(|(chat, _)| chat.id),
                 );
             }
         }
-        let skip = self.linked_chat_ids();
-        rows.extend(
-            self.state
-                .sidebar_sections_skipping(AppState::now_ms(), &skip)
-                .into_iter()
-                .flat_map(|section| section.rows.into_iter().map(|(chat, _)| chat.id)),
-        );
+        for section in sections {
+            rows.extend(section.rows.iter().map(|(chat, _)| chat.id.clone()));
+        }
         rows
     }
 
