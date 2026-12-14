@@ -33,6 +33,7 @@ use keel_proto::bots::Bot;
 use keel_theme::{SyntaxPaintMap, Tokens};
 
 use crate::files::{FileKind, FileRef};
+use crate::frame_tag::FrameTag;
 use crate::icons::Icon;
 use crate::markdown::TranscriptBlock;
 use crate::markdown::{ColumnAlign, ImageRef, Inline, InlineSpan, ToolEntry};
@@ -921,6 +922,12 @@ impl TranscriptState {
                 px(CHOICE_HEADER_H + CHOICE_ROW_H * choices.options.len() as f32 + 12.0)
             }
             TranscriptBlock::Document { .. } => px(DOCUMENT_H + 10.),
+            TranscriptBlock::DesignFrames { tags, .. } => {
+                zpx(crate::frame_tag::estimated_strip_height(
+                    tags,
+                    f32::from(width) / crate::style::zoom(),
+                ))
+            }
             TranscriptBlock::FileChanges { card, expanded, .. } => {
                 let body_h = if card.files.len() == 1 && card.more == 0 {
                     0.0
@@ -989,6 +996,10 @@ pub enum RowAction {
     OpenFileAt {
         path: String,
         line: Option<u32>,
+    },
+    /// A frame tag: select its artboard in this window's Design Frames panel.
+    OpenDesignFrame {
+        frame: keel_proto::design_frames::FrameRef,
     },
     /// A changed file in FileChanges: open its diff in the right-side diffs panel.
     OpenFileDiff {
@@ -3240,6 +3251,37 @@ fn render_compare(
         4.,
         rc.reduced,
     ))
+}
+
+/// A quiet row of deliverables. Individual chip widths come from the actual
+/// label, with an ellipsis cap; the strip wraps as the transcript narrows.
+fn render_design_frames(
+    item: &TranscriptRowItem,
+    tags: &[crate::frame_tag::FrameTag],
+    rc: &RowContext,
+) -> gpui::Div {
+    use crate::frame_tag::{CHIP_GAP, CHIP_HEIGHT, STRIP_PAD_V};
+
+    let column_w = rc.column_w.min(rc.prose_max_w);
+    let width_limit = zpx(FrameTag::chip_width_limit(column_w));
+    div()
+        .w_full()
+        .max_w(zpx(column_w.max(1.)))
+        .min_w_0()
+        .pt(zpx(STRIP_PAD_V - 1.))
+        .pb(zpx(1.))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(zpx(CHIP_GAP))
+        .children(tags.iter().enumerate().map(|(ix, tag)| {
+            let title = tag.title();
+            // The ordinal disambiguates matching numeric IDs on different boards.
+            let id = format!("{}#frame-{ix}-{}", item.row_id(), tag.reference().id);
+            div().h(zpx(CHIP_HEIGHT)).flex().items_center().child(
+                design_frame_chip(id, tag, title, width_limit, rc),
+            )
+        }))
 }
 
 const DOCUMENT_H: f32 = 68.;
@@ -6251,6 +6293,9 @@ pub fn row_gap(prev: Option<&TranscriptRowItem>, cur: &TranscriptRowItem) -> f32
     if prev.role != cur.role {
         return 14.;
     }
+    if matches!(cur.block, TranscriptBlock::DesignFrames { .. }) {
+        return if prev.message_id == cur.message_id { 4. } else { 8. };
+    }
     let first = prev.message_id != cur.message_id
         && flow(&prev.block) != Flow::Trace
         && flow(&cur.block) != Flow::Trace;
@@ -6842,8 +6887,8 @@ fn render_row_body_inner(
             let id = format!("p-{}", item.row_id());
             let mut paragraph = prose(div());
             let mentions = bot_mention_ranges(content, spans, &rc.mention_bots);
-            if inside_bubble
-                && content.contains('\n')
+            if content.contains('\n')
+                && (inside_bubble || spans.iter().any(|span| span.frame_link.is_some()))
                 && needs_inline_chips_with(content, spans, &mentions)
             {
                 // The chip renderer wraps words in a flex row, which otherwise
@@ -6864,6 +6909,7 @@ fn render_row_body_inner(
                                         range: start - offset..stop - offset,
                                         style: span.style,
                                         link: span.link.clone(),
+                                        frame_link: span.frame_link.clone(),
                                     })
                                 })
                                 .collect::<Vec<_>>();
@@ -7000,6 +7046,7 @@ fn render_row_body_inner(
         TranscriptBlock::Choices { choices, .. } => render_choices(item, choices, rc),
         TranscriptBlock::Tests { run, .. } => render_tests(item, run, rc),
         TranscriptBlock::Document { document, .. } => render_document(item, document, rc),
+        TranscriptBlock::DesignFrames { tags, .. } => render_design_frames(item, tags, rc),
         TranscriptBlock::FileChanges { card, expanded, .. } => {
             render_file_changes(item, card, *expanded, rc)
         }
@@ -8465,7 +8512,7 @@ fn attach_punctuation(
     );
 }
 
-fn looks_like_file_path(s: &str, is_code: bool) -> Option<String> {
+pub(crate) fn looks_like_file_path(s: &str, is_code: bool) -> Option<String> {
     const EXTENSIONS: &[&str] = &[
         "go",
         "rs",
@@ -8778,7 +8825,7 @@ fn bot_mention_ranges<'a>(
         .into_iter()
         .filter(|(range, _)| {
             !spans.iter().any(|span| {
-                (span.style.code || span.link.is_some())
+                (span.style.code || span.link.is_some() || span.frame_link.is_some())
                     && span.range.start < range.end
                     && range.start < span.range.end
             }) && !mention_inside_url(text, range.start)
@@ -8792,8 +8839,8 @@ fn mention_inside_url(text: &str, at: usize) -> bool {
     text[token_start..at].contains("://")
 }
 
-/// Whether a paragraph needs the chip layout (links, file paths, or bot
-/// mentions). Path-like tokens inside a multi-word code span do not count:
+/// Whether a paragraph needs the chip layout (links, frame tags, file paths,
+/// or bot mentions). Path-like tokens inside a multi-word code span do not count:
 /// inline code stays one text run unless the whole span is a file path.
 #[cfg(test)]
 fn needs_inline_chips(text: &str, spans: &[InlineSpan]) -> bool {
@@ -8808,7 +8855,10 @@ fn needs_inline_chips_with(
     if !mentions.is_empty() {
         return true;
     }
-    if spans.iter().any(|s| s.link.is_some()) {
+    if spans
+        .iter()
+        .any(|s| s.link.is_some() || s.frame_link.is_some())
+    {
         return true;
     }
     if spans
@@ -9000,6 +9050,116 @@ fn styled_prose(text: &str, spans: &[InlineSpan], origin: usize, t: Tokens) -> g
     styled
 }
 
+/// Merge style fragments of a native link back into one activation range.
+fn frame_text_ranges(spans: &[InlineSpan]) -> Vec<(Range<usize>, FrameTag)> {
+    let mut ranges: Vec<(Range<usize>, FrameTag)> = Vec::new();
+    for span in spans {
+        let Some(tag) = &span.frame_link else { continue };
+        if let Some((range, last_tag)) = ranges.last_mut()
+            && range.end == span.range.start
+            && last_tag == tag
+        {
+            range.end = span.range.end;
+        } else {
+            ranges.push((span.range.clone(), tag.clone()));
+        }
+    }
+    ranges
+}
+
+fn design_frame_tip(tag: &FrameTag, t: Tokens, cx: &mut gpui::App) -> gpui::AnyView {
+    cx.new(|_| FileTip {
+        icon: Icon::LayoutTemplate,
+        title: tag.title(),
+        hint: format!("Open in Design Frames · {}", tag.coordinates()),
+        tokens: t,
+    }).into()
+}
+
+fn is_frame_activation(event: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App) -> bool {
+    match event {
+        gpui::ClickEvent::Mouse(mouse) => {
+            let delta = mouse.up.position - mouse.down.position;
+            mouse.down.click_count == 1
+                && !event.modifiers().modified()
+                && f32::from(delta.x).abs().max(f32::from(delta.y).abs()) <= 3.
+                && !gpui_base::TextSelection::has_selection(window, cx)
+        }
+        gpui::ClickEvent::Keyboard(_) => true,
+        gpui::ClickEvent::Touch(touch) => touch.tap_count == 1 && !touch.long_press,
+    }
+}
+
+/// Shared inline and fallback treatment. The layout glyph is decoration, not
+/// part of the selectable reply. The entire chip is one native link target.
+fn design_frame_chip(
+    id: String,
+    tag: &FrameTag,
+    label: impl IntoElement,
+    max_w: Pixels,
+    rc: &RowContext,
+) -> gpui::Stateful<gpui::Div> {
+    let t = rc.tokens;
+    let blue = c(t.info);
+    let frame = tag.reference().clone();
+    let tip = tag.clone();
+    let title = tag.title();
+    let on_action = rc.on_action.clone();
+    div()
+        .id(ElementId::Name(id.into()))
+        .role(gpui::Role::Link)
+        .focusable()
+        .tab_stop(true)
+        .aria_label(format!("Open in Design Frames: {title}"))
+        .aria_description(tag.coordinates())
+        .flex_none()
+        .h(zpx(21.))
+        .max_w(max_w)
+        .min_w_0()
+        .px(zpx(5.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(zpx(4.))
+        .rounded(RADIUS_SM)
+        .border_1()
+        .border_color(blue.opacity(0.22))
+        .bg(blue.opacity(0.10))
+        .text_color(blue)
+        .cursor_pointer()
+        .focus_visible(|s| s.border_color(c(t.focus)))
+        .hover(|s| s.bg(blue.opacity(0.16)).border_color(blue.opacity(0.38)))
+        .tooltip(move |_, cx| design_frame_tip(&tip, t, cx))
+        .on_click(move |event, window, cx| {
+            if is_frame_activation(event, window, cx) {
+                on_action(RowAction::OpenDesignFrame { frame: frame.clone() }, cx);
+            }
+        })
+        .child(div().flex_none().child(Icon::LayoutTemplate.el(zpx(12.))))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(zpx(13.))
+                .line_height(zpx(18.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(label),
+        )
+}
+
+/// Closing punctuation belongs beside the tag, but outside its interactive
+/// boundary. The pair should wrap atomically, even in a narrow main chat.
+/// Only adjacent marks count; carry a tight suffix such as `’s` or `—new`
+/// with the punctuation so selecting or wrapping a sentence doesn't split it.
+fn frame_attached_suffix(text: &str) -> &str {
+    const CLOSING: &str = ",.:;!?)]}］\"'”’»›…—–，。！？：；）】》」』、";
+    if text.starts_with(|ch| CLOSING.contains(ch)) {
+        &text[..text.find(char::is_whitespace).unwrap_or(text.len())]
+    } else {
+        ""
+    }
+}
+
 /// Text with its inline styles: bold, italic, strikethrough, inline code,
 /// links, and clickable file chips.
 fn inline_text(
@@ -9012,6 +9172,7 @@ fn inline_text(
     let t = rc.tokens;
     let chip_max = inline_chip_max_w(rc);
     let mentions = bot_mention_ranges(text, spans, &rc.mention_bots);
+    let frames = frame_text_ranges(spans);
 
     if !needs_inline_chips_with(text, spans, &mentions) {
         let key = format!("sel-{id}");
@@ -9029,29 +9190,39 @@ fn inline_text(
         return selectable(key, text, order, rc, |s| s.into_any_element(), styled);
     }
 
-    // A citation or link still breaks the paragraph into words. gpui's Display
+    // A citation, link, or frame tag breaks the paragraph into words. GPUI's Display
     // is Flex, Block, or Grid: a StyledText run is one flex item, and once it
     // wraps its box is as wide as the measure, so a marker after the run starts
     // on the next line instead of in the leftover space of the last one.
     // HighlightStyle cannot shrink a run or shift its baseline, so the marker
     // cannot live inside the text either. Words keep the marker in the sentence.
-    let mut slices: Vec<(Range<usize>, crate::markdown::InlineStyle, Option<String>)> = Vec::new();
+    let mut slices: Vec<(Range<usize>, crate::markdown::InlineStyle, Option<String>, Option<&FrameTag>)> = Vec::new();
     let mut cursor = 0;
     for span in spans {
+        if span.range.start < cursor {
+            continue; // a mixed-style fragment inside an emitted frame link
+        }
         if span.range.start > cursor {
             slices.push((
                 cursor..span.range.start,
                 crate::markdown::InlineStyle::default(),
                 None,
+                None,
             ));
         }
-        slices.push((span.range.clone(), span.style, span.link.clone()));
-        cursor = span.range.end;
+        if let Some((range, frame)) = frames.iter().find(|(range, _)| range.start == span.range.start) {
+            slices.push((range.clone(), span.style, None, Some(frame)));
+            cursor = range.end;
+        } else {
+            slices.push((span.range.clone(), span.style, span.link.clone(), None));
+            cursor = span.range.end;
+        }
     }
     if cursor < text.len() {
         slices.push((
             cursor..text.len(),
             crate::markdown::InlineStyle::default(),
+            None,
             None,
         ));
     }
@@ -9063,8 +9234,13 @@ fn inline_text(
         crate::markdown::InlineStyle,
         Option<String>,
         Option<&Bot>,
+        Option<&FrameTag>,
     )> = Vec::new();
-    for (range, style, link) in slices {
+    for (range, style, link, frame) in slices {
+        if let Some(frame) = frame {
+            pieces.push((range, style, None, None, Some(frame)));
+            continue;
+        }
         if range.start >= range.end {
             continue;
         }
@@ -9074,13 +9250,13 @@ fn inline_text(
             .filter(|(mention, _)| mention.start >= range.start && mention.end <= range.end)
         {
             if mention.start > cursor {
-                pieces.push((cursor..mention.start, style, link.clone(), None));
+                pieces.push((cursor..mention.start, style, link.clone(), None, None));
             }
-            pieces.push((mention.clone(), style, None, Some(*bot)));
+            pieces.push((mention.clone(), style, None, Some(*bot), None));
             cursor = mention.end;
         }
         if cursor < range.end {
-            pieces.push((cursor..range.end, style, link, None));
+            pieces.push((cursor..range.end, style, link, None, None));
         }
     }
 
@@ -9089,7 +9265,51 @@ fn inline_text(
     let mut item_ix = 0;
     let mut hug_next = false;
     let mut prev_is_marker = false;
-    for (range, style, link, bot) in pieces {
+    let mut frame_end = None;
+    for (mut range, style, link, bot, frame) in pieces {
+        let follows_frame = frame_end.take() == Some(range.start);
+        if let Some(frame) = frame {
+            let label = &text[range.clone()];
+            let space_before = text[..range.start].ends_with(char::is_whitespace);
+            let max_w = zpx((rc.column_w.min(rc.prose_max_w) - 24.).clamp(1., 260.));
+            let chip = design_frame_chip(
+                format!("frame-flow-{id}-{item_ix}"),
+                frame,
+                flow_text(label.to_owned(), space_before, &runs),
+                max_w,
+                rc,
+            );
+            if !space_before && let Some(before) = elements.pop() {
+                // Keep an immediately preceding opening quote/bracket with
+                // its referenced name instead of leaving it on the last line.
+                elements.push(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(before)
+                        .child(chip)
+                        .into_any_element(),
+                );
+            } else {
+                elements.push(chip.into_any_element());
+            }
+            item_ix += 1;
+            frame_end = Some(range.end);
+            hug_next = false;
+            prev_is_marker = false;
+            continue;
+        }
+        if follows_frame && link.is_none() && bot.is_none() && !style.code {
+            let punct = frame_attached_suffix(&text[range.clone()]);
+            if !punct.is_empty() {
+                attach_punctuation(&mut elements, punct, 0., t, &runs);
+                range.start += punct.len();
+                if range.is_empty() {
+                    continue;
+                }
+            }
+        }
         if let Some(bot) = bot {
             elements.push(
                 bot_mention_chip(&format!("{id}-{item_ix}"), bot, t, chip_max, rc, &runs)
@@ -9465,9 +9685,18 @@ type FlowRuns = std::rc::Rc<std::cell::RefCell<Vec<std::rc::Rc<FlowRunSlot>>>>;
 
 fn flow_text(text: String, space_before: bool, runs: &FlowRuns) -> AnyElement {
     let styled = gpui::StyledText::new(text.clone());
+    flow_styled_text(styled, &text, space_before, runs)
+}
+
+fn flow_styled_text(
+    styled: gpui::StyledText,
+    text: &str,
+    space_before: bool,
+    runs: &FlowRuns,
+) -> AnyElement {
     let layout = styled.layout().clone();
     let slot = std::rc::Rc::new(FlowRunSlot {
-        text: text.into(),
+        text: text.to_owned().into(),
         layout,
         bounds: std::cell::Cell::new(gpui::Bounds::default()),
         space_before,
@@ -10376,6 +10605,7 @@ mod tests {
                 ..Default::default()
             },
             link: None,
+            frame_link: None,
         }];
         let mentions = bot_mention_ranges(text, &spans, &bots);
         assert_eq!(mentions.len(), 1);
@@ -10389,6 +10619,7 @@ mod tests {
             range: 0..8,
             style: Default::default(),
             link: Some("https://example.com".into()),
+            frame_link: None,
         }];
         assert!(bot_mention_ranges("@Scalpel", &linked, &bots).is_empty());
     }
@@ -11142,6 +11373,15 @@ mod tests {
         assert_eq!(row_gap(Some(&p1), &h2), 36.);
         assert_eq!(row_gap(Some(&h2), &p2), 13.);
         assert!(row_gap(Some(&p1), &h2) > row_gap(Some(&h2), &p2) * 2.);
+        let frames = row(
+            "a",
+            "assistant",
+            TranscriptBlock::DesignFrames {
+                id: "a#ui-design-frames".into(),
+                tags: Vec::new(),
+            },
+        );
+        assert_eq!(row_gap(Some(&p2), &frames), 4.);
         // Lists take the same air as paragraphs against the surrounding prose.
         let list = row(
             "a",
@@ -11374,6 +11614,7 @@ mod tests {
                 ..Default::default()
             },
             link: None,
+            frame_link: None,
         }
     }
 
@@ -11401,8 +11642,57 @@ mod tests {
             range: 0..4,
             style: Default::default(),
             link: Some("https://example.com".into()),
+            frame_link: None,
         };
         assert!(needs_inline_chips("here", &[linked]));
+    }
+
+    #[test]
+    fn trusted_frame_mentions_use_one_inline_chip_across_style_changes() {
+        let text = "Open (Café Intro), then Café Intro.";
+        let title = "Café Intro";
+        let start = text.find(title).unwrap();
+        let split = start + "Café ".len();
+        let tag = FrameTag::from_spec(&serde_json::json!({
+            "component": "design_frame",
+            "frame": { "id": 1, "name": title, "x": 12, "y": 24 }
+        }))
+        .unwrap();
+        let spans = [
+            InlineSpan {
+                range: start..split,
+                style: crate::markdown::InlineStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+                link: None,
+                frame_link: Some(tag.clone()),
+            },
+            InlineSpan {
+                range: split..start + title.len(),
+                style: Default::default(),
+                link: None,
+                frame_link: Some(tag.clone()),
+            },
+        ];
+
+        assert!(!needs_inline_chips(text, &[]), "a name alone is just text");
+        assert!(needs_inline_chips(text, &spans));
+        assert_eq!(
+            frame_text_ranges(&spans),
+            vec![(start..start + title.len(), tag)],
+        );
+        assert_eq!(frame_attached_suffix(&text[start + title.len()..]), "),");
+    }
+
+    #[test]
+    fn frame_tag_carries_adjacent_punctuation_but_not_separated_words() {
+        assert_eq!(frame_attached_suffix("」。 次です"), "」。");
+        assert_eq!(frame_attached_suffix("’s name"), "’s");
+        assert_eq!(frame_attached_suffix("—revised today"), "—revised");
+        assert_eq!(frame_attached_suffix(" ) then"), "");
+        assert_eq!(frame_attached_suffix("next"), "");
+        assert_eq!(frame_attached_suffix(""), "");
     }
 
     #[test]

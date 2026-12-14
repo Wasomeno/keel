@@ -6,6 +6,7 @@ mod browser_panel;
 mod chat_timeline;
 mod composer_todo;
 mod composer_view;
+mod design_frame_agent;
 mod dev;
 mod dotify;
 mod dotify_ui;
@@ -2512,6 +2513,9 @@ impl KeelWindow {
             self.state.active_tab = self.state.ui_settings.open_tabs.first().cloned();
         }
         let want = self.state.active_tab.clone();
+        // GPUI dispatches focus loss after rendering; settle the outgoing
+        // board before that same render can drop its editor.
+        self.finish_design_board_switch(want.as_deref(), window, cx);
         if want == self.current_chat {
             return;
         }
@@ -2969,6 +2973,10 @@ impl KeelWindow {
             SubscribeEvent::StreamClosed { .. } => return,
             SubscribeEvent::TerminalOutput { .. } | SubscribeEvent::TerminalExit { .. } => {
                 self.on_terminal_event(item, cx);
+                return;
+            }
+            SubscribeEvent::DesignFrameRequest { .. } => {
+                self.on_design_frame_request(item.event, cx);
                 return;
             }
             SubscribeEvent::BrowserRequest { .. } => {
@@ -3555,6 +3563,11 @@ impl KeelWindow {
         }
         if !streaming {
             settle_stale_live_rows(&mut rows);
+        }
+        if last_turn && matches!(status, Some(ChatStatus::AwaitingInput | ChatStatus::Aborted)) {
+            // This turn hasn't finished successfully; don't graft even an
+            // older stored preview reference into an in-progress reply.
+            rows.retain(|row| !matches!(row, TranscriptBlock::DesignFrames { .. }));
         }
         self.resolve_reply_images(turn, &mut rows);
         #[cfg(debug_assertions)]
@@ -8522,6 +8535,78 @@ mod turn_tests {
     }
 
     #[test]
+    fn old_frame_tags_across_messages_make_one_strip_after_settled_prose() {
+        use crate::markdown::TranscriptBlock;
+        let chip = |message: &str, id: u64, name: &str| TranscriptBlock::DesignFrames {
+            id: format!("{message}#ui-design-frames"),
+            tags: vec![
+                crate::frame_tag::FrameTag::from_spec(&serde_json::json!({
+                    "component": "design_frame",
+                    "frame": {"id": id, "name": name, "x": 30, "y": -25},
+                }))
+                .unwrap(),
+            ],
+        };
+        let answer = |message: &str| TranscriptBlock::Paragraph {
+            id: format!("{message}#reply"),
+            content: "The desktop and mobile designs are ready.".into(),
+            spans: Vec::new(),
+        };
+        let rows = vec![
+            chip("first", 7, "Desktop"),
+            chip("second", 8, "Mobile"),
+            answer("third"),
+        ];
+        let live = super::present_turn_rows("first", rows.clone(), None, false, false, true);
+        assert!(!live.iter().any(|row| matches!(row, TranscriptBlock::DesignFrames { .. })));
+        let mut settled = super::present_turn_rows("first", rows, None, false, false, false);
+        assert_eq!(settled.len(), 2);
+        assert_eq!(settled[0].id(), "third#reply");
+        assert!(matches!(&settled[1], TranscriptBlock::DesignFrames { id, tags }
+            if id == "first#ui-design-frames" && tags.iter().map(|tag| tag.reference().id).eq([7, 8])));
+
+        let next = super::present_turn_rows(
+            "fourth",
+            vec![answer("fourth"), chip("fifth", 9, "Tablet")],
+            None,
+            false,
+            false,
+            false,
+        );
+        settled.extend(next);
+        assert_eq!(settled[3].id(), "fourth#ui-design-frames");
+    }
+
+    #[test]
+    fn frame_links_prefer_final_prose_to_an_identical_trace_mention() {
+        use crate::markdown::TranscriptBlock;
+
+        let tag = crate::frame_tag::FrameTag::from_spec(&serde_json::json!({
+            "component": "design_frame",
+            "frame": {"id": 7, "name": "Desktop", "x": 30, "y": -25},
+        })).unwrap();
+        let para = |id: &str, content: &str| TranscriptBlock::Paragraph {
+            id: id.into(), content: content.into(), spans: Vec::new(),
+        };
+        let rows = vec![
+            para("draft", "I will make Desktop."),
+            TranscriptBlock::ToolGroup {
+                id: "tool".into(),
+                tools: vec![crate::markdown::ToolEntry {name:"frame_create".into(), ..Default::default()}],
+                expanded: false,
+                overrides: Vec::new(),
+            },
+            para("final", "You can open Desktop now."),
+            TranscriptBlock::DesignFrames { id: "tag".into(), tags: vec![tag] },
+        ];
+        let finished = super::present_turn_rows("first", rows, None, false, false, false);
+        assert!(matches!(&finished[0], TranscriptBlock::Paragraph { spans, .. } if spans.is_empty()));
+        assert!(matches!(&finished[2], TranscriptBlock::Paragraph { spans, .. }
+            if spans.iter().any(|span| span.frame_link.is_some())));
+        assert!(!finished.iter().any(|row| matches!(row, TranscriptBlock::DesignFrames { .. })));
+    }
+
+    #[test]
     fn fold_turn_rows_keeps_the_reply_and_hides_the_steps() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let done_tool = ToolEntry {
@@ -10215,6 +10300,23 @@ fn present_turn_rows(
     let callouts: Vec<_> = rows
         .extract_if(.., |row| matches!(row, TranscriptBlock::Callout { .. }))
         .collect();
+    // Historical frame references can live across several assistant
+    // messages in this turn. Never merge across turns; present them together
+    // under the settled reply just like newly deferred frame references.
+    let mut frame_tags = Vec::new();
+    for row in rows.extract_if(.., |row| matches!(row, TranscriptBlock::DesignFrames { .. })) {
+        if let TranscriptBlock::DesignFrames { tags, .. } = row {
+            for tag in tags {
+                tag.push_into(&mut frame_tags);
+            }
+        }
+    }
+    if !streaming && !frame_tags.is_empty() {
+        // Decide where the finished answer starts before folding or dropping
+        // narration, independently of whether the user has opened the trace.
+        let reply_start = rows.iter().rposition(is_step_row).map_or(0, |ix| ix + 1);
+        frame_tags = crate::turn::attach_reply_frame_links(&mut rows[reply_start..], frame_tags);
+    }
     if is_bot_turn {
         rows = group_bot_reply_rows(head, rows);
     } else if let Some(summary) = summary {
@@ -10225,6 +10327,12 @@ fn present_turn_rows(
         rows.retain(|row| !is_trace_text(row));
     }
     if !streaming {
+        if !frame_tags.is_empty() {
+            rows.push(TranscriptBlock::DesignFrames {
+                id: format!("{head}#ui-design-frames"),
+                tags: frame_tags,
+            });
+        }
         rows.extend(callouts);
     }
     rows
@@ -10398,6 +10506,7 @@ mod image_gallery_tests {
                             ..Default::default()
                         },
                         link: None,
+                        frame_link: None,
                     }],
                     task: None,
                 },

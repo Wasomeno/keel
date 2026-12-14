@@ -3893,7 +3893,7 @@ fn icon_chip(id: &'static str, icon: Icon, t: Tokens) -> gpui::Stateful<gpui::Di
 /// Borderless control in the composer's picker row.
 /// Harness logos sit 1 px under the text beside them (menu rows are `t_body`,
 /// 13 px), centered on it. The logo SVGs are padded to one optical size, so a
-/// solid mark (Pi) doesn't read bigger than line art.
+/// solid mark doesn't read bigger than line art.
 const MENU_LOGO: f32 = 12.;
 
 impl KeelWindow {

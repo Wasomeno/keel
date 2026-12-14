@@ -101,6 +101,8 @@ icons! {
     CloudOff => "cloud-off",
     Eye => "eye",
     EyeOff => "eye-off",
+    LayerLock => "lock-keyhole",
+    LayerUnlock => "lock-keyhole-open",
     Clipboard => "clipboard",
     Search => "search",
     FilePen => "file-pen",
@@ -151,7 +153,7 @@ impl Icon {
 }
 
 impl Icon {
-    /// The logo for a Pi provider id (Settings → Accounts); a bot for any other.
+    /// The logo for a model provider ID (Settings → Accounts); a bot for any other.
     pub fn provider(id: &str) -> Icon {
         match id {
             "anthropic" => Icon::LogoClaude,

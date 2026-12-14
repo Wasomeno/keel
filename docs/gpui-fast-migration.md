@@ -160,7 +160,7 @@ the table and are not claimed as verified.
 | Sidebar | open/collapse, five-toggle animation, spaces/chats and attention rows render | pass for these; folding, hover, and context menus not scripted. |
 | Transcript | markdown, code table, tool and file-change cards, user message, images, Mermaid viewer, lightbox in both themes | pass for these; selection/copy, stick-to-bottom, and syntax-highlight detail not scripted. |
 | Composer | typing; send; running/steer render; permission, effort, and slash-command menus; prompt suggestion | partial. Stop, IME, selection, and question panel not exercised; pickers render but values were not changed. |
-| Settings | settings page (theme, reduced motion, updates, notifications), skills page after restoring Pi, dark/light, zoom | rendered; toggles and settings-list scroll not exercised. |
+| Settings | settings page (theme, reduced motion, updates, notifications), skills page, dark/light, zoom | rendered; toggles and settings-list scroll not exercised. |
 | Right panels | browser/CEF, terminal prompt, changes panel, new-tab launcher, file tab | partial. The changes panel reported that the chat's files are on another device; GitLab/MR, Dotify, and memory panels not scripted. |
 | CEF | pane opens, example.com navigates, tab bar and new-tab launcher, screenshot | pass for these; upload, dialog, agent tools, close/park not scripted. |
 | Accessibility | launched with `GPUI_A11Y_ACTIVE=1`; window, engine, and dev socket up | launch-only; VoiceOver navigation not performed. |

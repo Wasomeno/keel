@@ -601,7 +601,7 @@ mod tests {
             space_id: "space".into(),
             harness: HarnessId::Keel,
             cwd: "/tmp/work".into(),
-            model: "pi".into(),
+            model: "test-model".into(),
             reasoning: String::new(),
             native_session: String::new(),
             created_at: 10,
@@ -701,7 +701,7 @@ mod tests {
             store
                 .put_native_session(&NativeSession {
                     chat_id: chat_id.into(),
-                    harness: "pi".into(),
+                    harness: "keel".into(),
                     native_id: "native".into(),
                     file_path: Some("session.jsonl".into()),
                 })

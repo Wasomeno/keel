@@ -54,7 +54,7 @@ Download the latest pre-built application for macOS:
 
 **Keel** is a local-first control plane and native workspace for coding agents. It is not an LLM wrapper or web-based chat client; it is an operating environment for developer agents running directly on your Mac.
 
-One local engine owns and supervises child agent processes (a bundled agent runtime powered by a pinned [Pi](https://pi.dev) release with extensions for web access, subagents, and model providers), normalizes agent outputs into a structured `AgentEvent` stream, and persists conversation histories to durable [Loro CRDT](https://loro.dev) documents backed by SQLite. A native macOS GPUI window acts as an ultra-fast, responsive viewport onto that engine.
+One local engine runs Keel’s native Rust agent, routes model and tool calls, streams structured `AgentEvent` output, and persists conversation histories to [Loro CRDT](https://loro.dev) documents backed by SQLite. A native macOS GPUI window acts as an ultra-fast, responsive viewport onto that engine.
 
 - **Local-Only & Private:** No cloud account or external servers required. All session histories, transcripts, and workspaces stay strictly on your local machine.
 - **Process Supervision:** Manages the full agent lifecycle, process groups, watchdog timers, and signal escalation (`SIGTERM` / `SIGKILL`).
@@ -65,7 +65,7 @@ One local engine owns and supervises child agent processes (a bundled agent runt
 
 ## Key Features
 
-- **Unified Agent Runtime:** Runs a bundled agent engine (powered by a pinned Pi core) with native multi-provider sign-ins (Claude Pro/Max, OpenAI ChatGPT/Codex, GitHub Copilot, xAI, Command Code), extension UI, and subagent delegation.
+- **Unified Agent Runtime:** Runs an in-process Rust agent with multiple model providers, built-in and user-configured MCP tools, and subagent delegation.
 - **Virtualized High-Performance Transcript:** Smooth scrolling with bottom stickiness, partial re-parse streaming markdown via `pulldown-cmark`, and background syntax highlighting with `syntect`.
 - **Structured Tool Call Rendering:** Full tool inputs and outputs are preserved in host-local run journals, while concise summaries are stored in the CRDT document to maintain lightweight document sizes.
 - **Interactive Question & Approval System:** First-class permission panels and interactive choices (`UserInputQuestion`) mapped directly from agent approval flows.
@@ -99,9 +99,9 @@ Keel is architected around a clean separation between the engine supervisor and 
 │ │         SQLite Snapshots (Profiles / Local)        │ │
 │ └────────────────────────────────────────────────────┘ │
 └───────────────────────────┬────────────────────────────┘
-                            │ Stdio RPC
+                            │ In-process agent events
 ┌───────────────────────────▼────────────────────────────┐
-│      Bundled Agent Process (Pi Core + Packages)        │
+│        Native Rust Agent (keel-core + tools)           │
 └────────────────────────────────────────────────────────┘
 ```
 

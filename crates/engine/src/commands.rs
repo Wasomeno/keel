@@ -1,6 +1,6 @@
-//! Slash commands and skills Keel's Pi picks up from disk, for the
+//! Slash commands and skills Keel discovers from disk, for the
 //! composer's `/` menu. The entry carries the exact text to put in the
-//! message, and Pi expands it when the message arrives: `prompts/*.md` as
+//! message, and Keel expands it when the message arrives: `prompts/*.md` as
 //! `/name` (a subfolder namespaces the name, `a/b.md` → `/a:b`). Skills
 //! come from the same scan as Settings (`skills`): enabled ones only,
 //! including manual-only skills, since `/name` is how those run.
@@ -30,7 +30,7 @@ const MAX_ENTRIES: usize = 500;
 /// Deepest a commands folder is walked for namespaced commands.
 const MAX_DEPTH: usize = 4;
 
-/// The commands and skills Pi would pick up in `cwd` with `agent` as its
+/// The commands and skills Keel would pick up in `cwd` with `agent` as its
 /// folder. Commands are project then user; skills follow, enabled only.
 pub fn list_commands_sync(cwd: Option<&Path>, agent: &Path) -> Vec<CommandEntry> {
     list_commands_at(cwd, agent, &crate::skills::home_dir())
@@ -39,7 +39,10 @@ pub fn list_commands_sync(cwd: Option<&Path>, agent: &Path) -> Vec<CommandEntry>
 pub(crate) fn list_commands_at(cwd: Option<&Path>, agent: &Path, home: &Path) -> Vec<CommandEntry> {
     let mut sources: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(cwd) = cwd {
-        sources.push((cwd.join(".pi").join("prompts"), "project"));
+        sources.push((
+            cwd.join(keel_harness::PROJECT_AGENT_DIR).join("prompts"),
+            "project",
+        ));
     }
     sources.push((agent.join("prompts"), "user"));
     let mut seen = HashSet::new();
@@ -86,8 +89,7 @@ pub(crate) fn list_commands_at(cwd: Option<&Path>, agent: &Path, home: &Path) ->
     out
 }
 
-/// Translates a leading `/{skill_name}` to `/skill:{skill_name}` for Pi so
-/// that Pi's internal CLI/RPC expands the skill instructions.
+/// Translates a leading `/{skill_name}` to the native agent’s `/skill:{skill_name}` invocation.
 pub fn translate_skill_for_harness(text: &str, cwd: Option<&Path>, agent: &Path) -> String {
     translate_skill_at(text, cwd, agent, &crate::skills::home_dir())
 }
@@ -213,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_pi_commands_and_skills_project_first() {
+    fn finds_native_commands_and_skills_project_first() {
         let tmp = std::env::temp_dir().join(format!("keel-commands-{}", uuid::Uuid::new_v4()));
         let (agent, project) = (tmp.join("agent"), tmp.join("project"));
         write(
@@ -224,9 +226,9 @@ mod tests {
             &agent.join("prompts/deploy.md"),
             "# Deploy to staging\nsteps",
         );
-        write(&project.join(".pi/prompts/review.md"), "Project review");
+        write(&project.join(".keel/prompts/review.md"), "Project review");
         write(
-            &project.join(".pi/prompts/frontend/component.md"),
+            &project.join(".keel/prompts/frontend/component.md"),
             "Make a component",
         );
         write(&project.join(".git"), "");
@@ -277,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_document_skills_appear_as_slash_skills() {
+    fn visible_builtin_skills_appear_as_slash_skills() {
         let tmp = std::env::temp_dir().join(format!("keel-commands-{}", uuid::Uuid::new_v4()));
         let data = tmp.join("data");
         let agent = data.join("harnesses").join("keel").join("agent");
@@ -299,11 +301,22 @@ mod tests {
             translate_skill_at("/keel-docx draft a memo", None, &agent, &home),
             "/skill:keel-docx draft a memo"
         );
+        let design = got.iter().find(|c| c.name == "keel-design-frames").unwrap();
+        assert_eq!((design.kind, design.scope), ("skill", "builtin"));
+        assert_eq!(
+            translate_skill_at(
+                "/keel-design-frames design an onboarding screen",
+                None,
+                &agent,
+                &home
+            ),
+            "/skill:keel-design-frames design an onboarding screen"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn translates_skill_to_pi_command() {
+    fn translates_skill_to_native_command() {
         let tmp = std::env::temp_dir().join(format!("keel-commands-{}", uuid::Uuid::new_v4()));
         let (agent, project) = (tmp.join("agent"), tmp.join("project"));
         write(

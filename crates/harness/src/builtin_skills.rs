@@ -3,8 +3,8 @@
 //! Each skill's `SKILL.md` is compiled into the binary and written to the
 //! profile's built-in skills folder at startup. The folder is managed by Keel:
 //! files are rewritten when their embedded text changes, and nothing here
-//! reads or removes a project skill. The document skills live in their own
-//! subfolder so the engine can list them without exposing the Indonesian
+//! reads or removes a project skill. The document and design skills live in
+//! separate subfolders so the engine can list them without exposing the Indonesian
 //! writing skill, which stays available only through the agent's own
 //! discovery and slash surfaces that already knew about it.
 
@@ -15,6 +15,10 @@ use crate::keel::KeelProfile;
 
 /// Bundled skill for natural Bahasa Indonesia prose, loaded on demand via `skill`.
 pub const INDONESIAN_SKILL: &str = include_str!("../../../prompts/indonesian.md");
+
+pub const DESIGN_SKILLS_DIR: &str = "design";
+pub const DESIGN_FRAMES_SKILL_NAME: &str = "keel-design-frames";
+const DESIGN_FRAMES_SKILL: &str = include_str!("../../../prompts/skills/keel-design-frames.md");
 
 const KEEL_DOCX_SKILL: &str = include_str!("../../../prompts/skills/keel-docx.md");
 const KEEL_DOCX_INSPECTOR: &str = include_str!("../../../prompts/skills/keel-docx-inspect.py");
@@ -89,12 +93,22 @@ pub fn document_skills_root(data_dir: &Path) -> PathBuf {
     builtin_skills_root(data_dir).join("documents")
 }
 
+/// {data_dir}/harnesses/keel/builtin-skills/design, for native interface design.
+pub fn design_skills_root(data_dir: &Path) -> PathBuf {
+    builtin_skills_root(data_dir).join(DESIGN_SKILLS_DIR)
+}
+
 /// Write every managed skill, replacing a copy only when its text differs.
 /// Runs at engine start and again before a native session, so the files exist
 /// before the first chat and after a data folder is moved or restored.
 pub fn ensure_builtin_skills(data_dir: &Path) {
     let root = builtin_skills_root(data_dir);
     write_skill(&root, "indonesian-natural", INDONESIAN_SKILL);
+    write_skill(
+        &design_skills_root(data_dir),
+        DESIGN_FRAMES_SKILL_NAME,
+        DESIGN_FRAMES_SKILL,
+    );
     let document_root = document_skills_root(data_dir);
     for skill in DOCUMENT_SKILLS {
         write_skill(&document_root, skill.name, skill.source);
@@ -246,6 +260,31 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn design_frames_skill_is_materialized_discoverable_and_loaded_on_demand() {
+        let data = std::env::temp_dir().join(format!("keel-design-skill-{}", uuid::Uuid::new_v4()));
+        ensure_builtin_skills(&data);
+        let name = DESIGN_FRAMES_SKILL_NAME;
+        let root = design_skills_root(&data);
+        let path = root.join(name).join("SKILL.md");
+        assert_eq!(frontmatter(DESIGN_FRAMES_SKILL).0, name);
+        assert_eq!(fs::read_to_string(&path).unwrap(), DESIGN_FRAMES_SKILL);
+
+        let catalog = keel_core::SkillCatalog::discover_roots([root.as_path()]);
+        let listing = catalog.listing().unwrap();
+        assert!(listing.contains(name));
+        assert!(!listing.contains("Look, critique, and revise"));
+        let instructions = catalog.load(name).unwrap().instructions();
+        assert!(instructions.contains("design_view"));
+        assert!(instructions.contains("frame_preview"));
+        assert!(instructions.contains("frame_reference"));
+
+        fs::write(&path, "stale").unwrap();
+        ensure_builtin_skills(&data);
+        assert_eq!(fs::read_to_string(&path).unwrap(), DESIGN_FRAMES_SKILL);
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]

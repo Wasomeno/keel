@@ -1,6 +1,6 @@
 //! Separate browser and Design Bank MCP surfaces on the same local socket.
 //!
-//! Keel's Pi spawns this (registered by a per-run extension). It speaks MCP
+//! Keel’s native agent spawns this as a built-in tool server. It speaks MCP
 //! on stdio and dials
 //! `{data_dir}/browser.sock`. Each call carries the per-launch token from
 //! `KEEL_BROWSER_TOKEN` and the chat id from `KEEL_BROWSER_CHAT`, both set
@@ -58,6 +58,7 @@ fn browser_tools() -> Value {
 pub enum Surface {
     Browser,
     DesignBank,
+    DesignFrames,
 }
 
 impl Surface {
@@ -65,6 +66,7 @@ impl Surface {
         match self {
             Self::Browser => keel_proto::BROWSER_MCP_NAME,
             Self::DesignBank => keel_proto::DESIGN_BANK_MCP_NAME,
+            Self::DesignFrames => keel_proto::design_frames::MCP_NAME,
         }
     }
 
@@ -72,6 +74,7 @@ impl Surface {
         match self {
             Self::Browser => browser_tools(),
             Self::DesignBank => design_tools(),
+            Self::DesignFrames => super::mcp_frames::tools(),
         }
     }
 }
@@ -82,7 +85,12 @@ pub fn run(socket: PathBuf, surface: Surface) -> i32 {
 
     let link = Link {
         socket,
-        token: std::env::var("KEEL_BROWSER_TOKEN").unwrap_or_default(),
+        token: std::env::var(if matches!(surface, Surface::DesignFrames) {
+            "KEEL_DESIGN_FRAMES_TOKEN"
+        } else {
+            "KEEL_BROWSER_TOKEN"
+        })
+        .unwrap_or_default(),
         chat: std::env::var("KEEL_BROWSER_CHAT").unwrap_or_default(),
     };
     let stdin = std::io::stdin();
@@ -124,12 +132,27 @@ pub fn run(socket: PathBuf, surface: Surface) -> i32 {
                 if let Some(obj) = args.as_object_mut() {
                     obj.remove("label");
                 }
-                let outcome = if advertised.iter().any(|tool| tool["name"].as_str() == Some(name)) {
+                let outcome = if matches!(surface, Surface::DesignFrames)
+                    && args.to_string().len() > keel_proto::design_frames::ARG_BYTES
+                {
+                    Err("Frame command too large. Use fewer layers per operation.".into())
+                } else if advertised
+                    .iter()
+                    .any(|tool| tool["name"].as_str() == Some(name))
+                {
                     call_sock(&link, name, args)
                 } else {
-                    Err(format!("Tool {name:?} is not offered by {}", surface.name()))
+                    Err(format!(
+                        "Tool {name:?} is not offered by {}",
+                        surface.name()
+                    ))
                 };
                 match outcome {
+                    Ok(result) if matches!(surface, Surface::DesignFrames) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": frame_reply(result)
+                    }),
                     Ok(result) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -206,6 +229,22 @@ fn content(mut result: Value) -> Value {
     Value::Array(out)
 }
 
+fn frame_reply(mut result: Value) -> Value {
+    // Keep the high-entropy payload once. Code Mode forwards an actual MCP
+    // image attachment to the model; structuredContent is only the metadata.
+    let image_fields = result.as_object_mut().and_then(|object| {
+        let data = object.remove("image_base64")?;
+        let mime = object.remove("image_mime")?;
+        Some((data, mime))
+    });
+    let mut payload = result.clone();
+    if let Some((data, mime)) = image_fields {
+        payload["image_base64"] = data;
+        payload["image_mime"] = mime;
+    }
+    json!({"content":content(payload), "structuredContent":result, "isError":false})
+}
+
 struct Link {
     socket: PathBuf,
     token: String,
@@ -236,6 +275,11 @@ fn call_sock(link: &Link, tool: &str, args: Value) -> Result<Value, String> {
         .strip_prefix("browser_")
         .filter(|m| METHODS.contains(m))
         .or_else(|| DESIGN.contains(&tool).then_some(tool))
+        .or_else(|| {
+            keel_proto::design_frames::TOOLS
+                .contains(&tool)
+                .then_some(tool)
+        })
     else {
         return Err(format!("unknown tool: {tool}"));
     };
@@ -250,8 +294,21 @@ fn call_sock(link: &Link, tool: &str, args: Value) -> Result<Value, String> {
         .set_write_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     let mut req = json!({"id": 1, "method": method, "params": args});
-    if !link.token.is_empty() {
-        req["token"] = json!(link.token);
+    let token = if keel_proto::design_frames::TOOLS.contains(&tool) {
+        let grant = keel_proto::design_frames::grant_path(socket, &link.token)
+            .ok_or("No Design Frames capability for this chat.")?;
+        let token = std::fs::read_to_string(grant).map_err(
+            |_| "No active Design Frames grant. Run this tool during the originating chat's turn.",
+        )?;
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid active Design Frames grant.".into());
+        }
+        token
+    } else {
+        link.token.clone()
+    };
+    if !token.is_empty() {
+        req["token"] = json!(token);
     }
     if !link.chat.is_empty() {
         req["chat"] = json!(link.chat);
@@ -263,7 +320,7 @@ fn call_sock(link: &Link, tool: &str, args: Value) -> Result<Value, String> {
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| match e.kind() {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
-            "the browser didn't answer in time".to_string()
+            "Keel's local tool did not answer in time".to_string()
         }
         _ => e.to_string(),
     })?;
@@ -318,6 +375,30 @@ mod tests {
             "{}",
             tools.to_string().len()
         );
+    }
+
+    #[test]
+    fn native_preview_is_one_actual_mcp_image_and_no_base64_in_metadata() {
+        let response = frame_reply(json!({
+            "frame":{"id":42,"name":"Fieldnote","x":2,"y":3},
+            "crop":{"x":0,"y":0,"width":640,"height":400},
+            "image_width":640,"image_height":400,
+            "image_mime":"image/png","image_base64":"iVBORw0KGgo="
+        }));
+        let content = response["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(
+            content[0],
+            json!({"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"})
+        );
+        assert_eq!(content[1]["type"], "text");
+        assert!(!content[1]["text"].as_str().unwrap().contains("iVBOR"));
+        let metadata = &response["structuredContent"];
+        assert_eq!(metadata["frame"]["id"], 42);
+        assert_eq!(metadata["crop"]["height"], 400);
+        assert!(metadata["image_base64"].is_null());
+        assert!(metadata["image_mime"].is_null());
+        assert_eq!(response["isError"], false);
     }
 
     #[test]

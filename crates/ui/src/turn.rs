@@ -75,6 +75,11 @@ pub enum Step {
     PlanCard { id: String, plan: crate::plan::Plan },
     /// Inline image gallery the engine's generative UI added (a `ui` part with `component: "images"`).
     Images { id: String, paths: Vec<String> },
+    /// A verified local frame reference persisted as a UI part.
+    DesignFrame {
+        id: String,
+        tag: crate::frame_tag::FrameTag,
+    },
     /// The agent's plan (a `plan` part); one per message, replaced whole.
     Plan(Vec<crate::trace::PlanItem>),
 }
@@ -135,6 +140,10 @@ pub enum DocStep {
     Images {
         id: String,
         paths: Vec<String>,
+    },
+    DesignFrame {
+        id: String,
+        tag: crate::frame_tag::FrameTag,
     },
     Plan(Vec<crate::trace::PlanItem>),
 }
@@ -357,6 +366,13 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
                     out.push(DocStep::PlanCard { id: s("id"), plan });
                 } else if let Some(paths) = parse_images_spec(spec) {
                     out.push(DocStep::Images { id: s("id"), paths });
+                } else if view.get("role").and_then(|v| v.as_str()) != Some("user")
+                    && let Some(tag) = crate::frame_tag::FrameTag::from_spec(spec)
+                {
+                    let id = s("id");
+                    if !id.is_empty() {
+                        out.push(DocStep::DesignFrame { id, tag });
+                    }
                 }
             }
             _ => {}
@@ -408,6 +424,7 @@ fn kind(step: &Step) -> u8 {
         Step::Diagram { .. } => 14,
         Step::PlanCard { .. } => 15,
         Step::Images { .. } => 16,
+        Step::DesignFrame { .. } => 17,
     }
 }
 
@@ -420,7 +437,7 @@ fn text_count(steps: &[Step]) -> usize {
 /// ordinal. Live steps past the doc's (it lags the stream) stay at the end.
 pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Step> {
     // Old steps by kind, in order.
-    let mut by_kind: [std::collections::VecDeque<Step>; 17] = Default::default();
+    let mut by_kind: [std::collections::VecDeque<Step>; 18] = Default::default();
     for step in old {
         by_kind[kind(&step) as usize].push_back(step);
     }
@@ -516,6 +533,10 @@ pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Ste
                 by_kind[16].pop_front();
                 Step::Images { id, paths }
             }
+            DocStep::DesignFrame { id, tag } => {
+                by_kind[17].pop_front();
+                Step::DesignFrame { id, tag }
+            }
         });
     }
     // Live-only text and thinking (tools, subagents and charts only ever come from the doc).
@@ -583,6 +604,7 @@ impl Step {
                 | Step::Diagram { .. }
                 | Step::PlanCard { .. }
                 | Step::Images { .. }
+                | Step::DesignFrame { .. }
         )
     }
 }
@@ -694,6 +716,7 @@ pub fn push_rows(
 ) {
     let (mut reasoning_ix, mut tools_ix) = (0usize, 0usize);
     let mut placed: Vec<&String> = Vec::new();
+    let mut frame_tags: Vec<crate::frame_tag::FrameTag> = Vec::new();
     let runs: Vec<&(String, crate::runnable::Run)> = steps
         .iter()
         .filter_map(|step| match step {
@@ -755,6 +778,7 @@ pub fn push_rows(
             Step::Images { id, paths } => {
                 push_reply_shots(out, format!("{message_id}#ui-{id}"), paths.clone());
             }
+            Step::DesignFrame { tag, .. } => tag.clone().push_into(&mut frame_tags),
             Step::Subagent {
                 subagent_id,
                 name,
@@ -978,6 +1002,114 @@ pub fn push_rows(
             }
         }
     }
+    if !frame_tags.is_empty() {
+        // Old history can contain frame references between tool and text
+        // parts. Present them as deliverables after this reply either way.
+        out.push(TranscriptBlock::DesignFrames {
+            id: format!("{message_id}#ui-design-frames"),
+            tags: frame_tags,
+        });
+    }
+}
+
+/// Turn plain, unambiguous text in the final reply into native frame links.
+/// Bold/italic survive: split at existing style boundaries rather than replacing
+/// Markdown. No user, tool, quote, code, table, or existing link is rewritten.
+pub(crate) fn attach_reply_frame_links(
+    rows: &mut [TranscriptBlock],
+    tags: Vec<crate::frame_tag::FrameTag>,
+) -> Vec<crate::frame_tag::FrameTag> {
+    if tags.is_empty() {
+        return tags;
+    }
+    let mut attached = vec![false; tags.len()];
+    for row in rows {
+        match row {
+            TranscriptBlock::Paragraph { content, spans, .. }
+            | TranscriptBlock::Heading { content, spans, .. } => {
+                attach_frame_names(content, spans, &tags, &mut attached);
+            }
+            TranscriptBlock::List { items, .. } => {
+                for item in items {
+                    attach_frame_names(&item.text, &mut item.spans, &tags, &mut attached);
+                }
+            }
+            _ => {}
+        }
+    }
+    tags.into_iter()
+        .zip(attached)
+        .filter_map(|(tag, used)| (!used).then_some(tag))
+        .collect()
+}
+
+fn attach_frame_names(
+    text: &str,
+    spans: &mut Vec<crate::markdown::InlineSpan>,
+    tags: &[crate::frame_tag::FrameTag],
+    attached: &mut [bool],
+) {
+    use crate::markdown::InlineSpan;
+    if attached.iter().all(|used| *used) {
+        return;
+    }
+    let mut excluded: Vec<_> = spans
+        .iter()
+        .filter(|span| span.style.code || span.link.is_some() || span.frame_link.is_some())
+        .map(|span| span.range.clone())
+        .collect();
+    // Bare URI/path destinations can become native file/link chips in the
+    // renderer even when there is no explicit Markdown link span.
+    let mut rest = text;
+    while let Some(token) = rest.split_whitespace().next() {
+        let start = text.len() - rest.len() + rest.find(token).unwrap_or(0);
+        let end = start + token.len();
+        if token.contains("://") || crate::transcript::looks_like_file_path(token, false).is_some() {
+            excluded.push(start..end);
+        }
+        rest = &text[end..];
+    }
+    // Reserve every match, including repeats, before selecting one occurrence:
+    // otherwise a repeated longer frame name could link to a shorter name.
+    let links: Vec<_> = crate::frame_tag::find_plain_frame_tags(text, tags, &excluded)
+        .into_iter()
+        .filter(|(_, ix)| !std::mem::replace(&mut attached[*ix], true))
+        .collect();
+    if links.is_empty() {
+        return;
+    }
+    let mut edges = Vec::with_capacity((spans.len() + links.len()) * 2);
+    for range in spans.iter().map(|span| &span.range).chain(links.iter().map(|(range, _)| range)) {
+        edges.extend([range.start, range.end]);
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let mut styled = spans.iter().peekable();
+    let mut links = links.into_iter().peekable();
+    let annotated = edges
+        .windows(2)
+        .filter_map(|edge| {
+            let (start, end) = (edge[0], edge[1]);
+            while styled.peek().is_some_and(|span| span.range.end <= start) {
+                styled.next();
+            }
+            while links.peek().is_some_and(|(range, _)| range.end <= start) {
+                links.next();
+            }
+            let old = styled.peek().filter(|span| span.range.start <= start).copied();
+            let tag_index = links.peek().filter(|(range, _)| range.start <= start).map(|(_, i)| *i);
+            if old.is_none() && tag_index.is_none() {
+                return None;
+            }
+            Some(InlineSpan {
+                range: start..end,
+                style: old.map(|span| span.style).unwrap_or_default(),
+                link: old.and_then(|span| span.link.clone()),
+                frame_link: tag_index.map(|i| tags[i].clone()).or_else(|| old.and_then(|span| span.frame_link.clone())),
+            })
+        })
+        .collect();
+    *spans = annotated;
 }
 
 /// Approvals the user allowed, matched to the calls they cleared.
@@ -1786,6 +1918,149 @@ mod tests {
             kinds(&rows),
             ["Looking it up.Here is what I found.", "tools1"]
         );
+    }
+
+    #[test]
+    fn persisted_frame_reference_renders_one_native_tag_after_reload() {
+        let spec = serde_json::json!({
+            "component": "design_frame",
+            "frame": { "id": 17, "name": "Checkout", "x": -25.5, "y": 320 }
+        });
+        let view: serde_json::Value = serde_json::from_str(
+            &serde_json::json!({
+                "role": "assistant",
+                "parts": [
+                    {"kind": "text", "body": spec.to_string()},
+                    {"kind": "ui", "id": "frame-tag-1", "spec": spec }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let doc = doc_steps(&view);
+        assert_eq!(
+            doc.iter()
+                .filter(|step| matches!(step, DocStep::DesignFrame { .. }))
+                .count(),
+            1
+        );
+        let mut steps = merge_doc("m", Vec::new(), doc.clone());
+        steps = merge_doc("m", steps, doc);
+        let mut rows = Vec::new();
+        push_rows("m", &steps, &|_| false, &mut rows);
+        let Some(TranscriptBlock::DesignFrames { id, tags }) = rows.last() else {
+            panic!("missing frame deliverables");
+        };
+        assert_eq!(id, "m#ui-design-frames");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].reference().id, 17);
+        assert_eq!(tags[0].coordinates(), "X -25.5 · Y 320");
+        let mut user_view = view;
+        user_view["role"] = serde_json::json!("user");
+        assert!(
+            !doc_steps(&user_view)
+                .iter()
+                .any(|step| matches!(step, DocStep::DesignFrame { .. }))
+        );
+    }
+
+    #[test]
+    fn native_frame_names_link_once_in_bold_prose_but_not_code_or_links() {
+        let tag = |id: u64, name: &str| {
+            crate::frame_tag::FrameTag::from_spec(&serde_json::json!({
+                "component": "design_frame",
+                "frame": { "id": id, "name": name, "x": -25, "y": 84 },
+            })).unwrap()
+        };
+        let mut rows = crate::markdown::parse_markdown_blocks(
+            "final",
+            "- `Desktop` [Desktop](https://example.test/) **Desktop** is ready. Desktop stays plain here.\n- Mobile is ready.\n\n> Unused was in a quote.",
+        );
+        let leftovers = attach_reply_frame_links(
+            &mut rows,
+            vec![tag(17, "Desktop"), tag(18, "Mobile"), tag(19, "Unused")],
+        );
+        let TranscriptBlock::List { items, .. } = &rows[0] else {
+            panic!("expected the final reply list");
+        };
+        let first = &items[0];
+        let annotations: Vec<_> = first
+            .spans.iter()
+            .filter_map(|span| span.frame_link.as_ref().map(|tag| (span, tag)))
+            .collect();
+        assert_eq!(annotations.len(), 1);
+        let (span, desktop) = annotations[0];
+        assert_eq!(&first.text[span.range.clone()], "Desktop");
+        assert!(span.style.bold);
+        assert_eq!(desktop.reference().id, 17);
+        assert!(first.spans.iter().any(|s| s.style.code && s.frame_link.is_none()));
+        assert!(first.spans.iter().any(|s| s.link.is_some() && s.frame_link.is_none()));
+        assert!(items[1].spans.iter().any(|s| s.frame_link.as_ref().is_some_and(|tag| tag.reference().id == 18)));
+        assert_eq!(leftovers[0].title(), "Unused");
+        assert_eq!(leftovers.len(), 1);
+    }
+
+    #[test]
+    fn native_frame_link_preserves_partial_emphasis_and_raw_text() {
+        let text = "Mobile Checkout!";
+        let mut spans = vec![crate::markdown::InlineSpan {
+            range: 0..6,
+            style: crate::markdown::InlineStyle { bold: true, ..Default::default() },
+            link: None,
+            frame_link: None,
+        }];
+        let tag = crate::frame_tag::FrameTag::from_spec(&serde_json::json!({
+            "component": "design_frame",
+            "frame": { "id": 3, "name": "Mobile Checkout", "x": 1, "y": 2 },
+        })).unwrap();
+        let mut used = [false];
+        attach_frame_names(text, &mut spans, &[tag.clone()], &mut used);
+        assert_eq!(spans.len(), 2);
+        assert!(spans[0].style.bold && !spans[1].style.bold);
+        assert_eq!(spans[0].frame_link.as_ref(), Some(&tag));
+        assert_eq!(spans[1].frame_link.as_ref(), Some(&tag));
+        assert_eq!(spans[0].range, 0..6);
+        assert_eq!(spans[1].range, 6..15);
+        assert_eq!(used, [true]);
+    }
+
+    #[test]
+    fn design_frames_form_one_trailing_strip_in_each_message() {
+        let frame = |part_id: &str, id, name: &str| serde_json::json!({
+            "kind": "ui", "id": part_id, "spec": {
+                "component": "design_frame",
+                "frame": {"id":id, "name":name, "x":3682.144132, "y":80}
+            }
+        });
+        let view = serde_json::json!({"role":"assistant","parts":[
+            frame("a", 17, "Old title"),
+            {"kind":"text","body":"Here are the finished screens."},
+            frame("b", 18, "Mobile"),
+            frame("c", 17, "Desktop"),
+        ]});
+        let part_steps = doc_steps(&view);
+        let mut rows = Vec::new();
+        for message in ["first", "second"] {
+            let steps = parsed_steps(merge_doc(message, Vec::new(), part_steps.clone()));
+            push_rows(message, &steps, &|_| false, &mut rows);
+        }
+        assert_eq!(rows.len(), 4);
+        for (ix, message) in ["first", "second"].into_iter().enumerate() {
+            assert!(
+                matches!(&rows[2 * ix], TranscriptBlock::Paragraph { content, .. }
+                    if content == "Here are the finished screens.")
+            );
+            let TranscriptBlock::DesignFrames { id, tags } = &rows[2 * ix + 1] else {
+                panic!("expected one separate deliverables strip after each reply");
+            };
+            assert_eq!(id, &format!("{message}#ui-design-frames"));
+            assert_eq!(
+                tags.iter().map(|t| t.reference().id).collect::<Vec<_>>(),
+                [17, 18]
+            );
+            assert_eq!(tags[0].title(), "Desktop");
+            assert_eq!(tags[0].coordinates(), "X 3682.1 · Y 80");
+        }
     }
 
     #[test]

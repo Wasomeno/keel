@@ -2701,6 +2701,7 @@ mod tests {
                 code: false,
             },
             link: None,
+            frame_link: None,
         };
         let t = keel_theme::Tokens::dark();
         let bold = thought_highlight_style(&span, t, true).expect("bold highlight");
@@ -2716,6 +2717,7 @@ mod tests {
                 code: false,
             },
             link: None,
+            frame_link: None,
         };
         let plain_italic = thought_highlight_style(&bold_italic, t, false).expect("italic remains");
         assert_eq!(plain_italic.font_weight, None);

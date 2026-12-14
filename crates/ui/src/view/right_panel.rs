@@ -1,11 +1,12 @@
 //! Unified right side panel: one top tab bar, launcher home, resize handle,
 //! and fullscreen expand shared across Changes, Browser, Terminal, File, and Sidechats.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClickEvent, Context, ElementId, FocusHandle, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, SharedString, Window, div, prelude::*, px,
+    MouseDownEvent, PromptLevel, SharedString, Window, div, prelude::*, px,
 };
 use keel_theme::Tokens;
 
@@ -24,6 +25,7 @@ const TAB_SEP_W: f32 = 5.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LauncherAction {
+    DesignFrames,
     Changes,
     Browser,
     Terminal,
@@ -37,6 +39,7 @@ pub(super) enum RightTabKind {
     Changes,
     File,
     Subagents,
+    DesignFrames,
     Sidechat(String),
     Browser(u64),
     Terminal(String),
@@ -91,6 +94,27 @@ impl TabTransition {
     }
 }
 
+type DesignEditorHandle = gpui::Entity<crate::design_frames::DesignEditor>;
+
+/// Finish work while the outgoing editor still exists. Only editors holding
+/// unsaved changes need to survive leaving a chat.
+fn settle_design_editor<E>(
+    active: &mut Option<(String, E)>,
+    unsaved: &mut HashMap<String, E>,
+    next_chat: Option<&str>,
+    finish: impl FnOnce(&E) -> bool,
+) -> bool {
+    let Some((owner, editor)) = active.take_if(|(owner, _)| Some(owner.as_str()) != next_chat)
+    else {
+        return false;
+    };
+    let keep = finish(&editor);
+    if keep {
+        unsaved.insert(owner, editor);
+    }
+    keep
+}
+
 pub(super) struct RightPanel {
     pub(super) open: bool,
     pub(super) expanded: bool,
@@ -101,6 +125,8 @@ pub(super) struct RightPanel {
     browser_recovery_at: Option<Instant>,
     pub(super) tips: super::tooltip::HoverTips,
     pub(super) focus: FocusHandle,
+    design_editor: Option<(String, DesignEditorHandle)>,
+    unsaved_design_editors: HashMap<String, DesignEditorHandle>,
     pub(super) tabs: Vec<RightTab>,
     pub(super) active: usize,
     next_id: u64,
@@ -129,6 +155,8 @@ impl RightPanel {
             browser_recovery_at: None,
             tips: Default::default(),
             focus,
+            design_editor: None,
+            unsaved_design_editors: HashMap::new(),
             tabs: vec![RightTab {
                 id: 1,
                 kind: RightTabKind::Launcher,
@@ -215,6 +243,7 @@ impl KeelWindow {
             RightTabKind::Launcher
             | RightTabKind::Changes
             | RightTabKind::File
+            | RightTabKind::DesignFrames
             | RightTabKind::Subagents => true,
             RightTabKind::Sidechat(id) => self
                 .sidechat_parent(id)
@@ -243,6 +272,7 @@ impl KeelWindow {
         let mut seen_changes = false;
         let mut seen_file = false;
         let mut seen_subagents = false;
+        let mut seen_design_frames = false;
         let mut seen_browser = Vec::new();
         let mut seen_terminal = Vec::new();
         let browser = &self.browser;
@@ -250,6 +280,7 @@ impl KeelWindow {
         let chats = &self.state.chats;
         self.right_panel.tabs.retain(|tab| match &tab.kind {
             RightTabKind::Launcher => true,
+            RightTabKind::DesignFrames => !std::mem::replace(&mut seen_design_frames, true),
             RightTabKind::Sidechat(id) => chats.get(id).is_some_and(|chat| !chat.tombstoned),
             RightTabKind::Changes => {
                 if seen_changes {
@@ -507,11 +538,49 @@ impl KeelWindow {
         cx.notify();
     }
 
+    pub(super) fn design_inline_text_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.right_panel
+            .design_editor
+            .as_ref()
+            .is_some_and(|(owner, editor)| {
+                self.current_chat.as_deref() == Some(owner.as_str())
+                    && editor.read(cx).inline_text_focused(window, cx)
+            })
+    }
+
+    pub(super) fn finish_design_board_switch(
+        &mut self,
+        next_chat: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = settle_design_editor(
+            &mut self.right_panel.design_editor,
+            &mut self.right_panel.unsaved_design_editors,
+            next_chat,
+            |editor| {
+                editor.update(cx, |editor, cx| {
+                    editor.end_interaction(Some(window), cx);
+                    editor.has_unsaved_changes()
+                })
+            },
+        );
+        if pending {
+            self.report(
+                "Design Frames could not save",
+                "Your edits are still on the previous chat's board in this window.",
+            );
+        }
+    }
+
     pub(super) fn close_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.right_panel.open {
             return;
         }
         self.end_browser_resize();
+        if let Some((_, editor)) = &self.right_panel.design_editor {
+            editor.update(cx, |editor, cx| editor.end_interaction(Some(window), cx));
+        }
         self.update_right_panel_anim();
         let rp = &mut self.right_panel;
         rp.tips.clear();
@@ -556,6 +625,14 @@ impl KeelWindow {
         self.end_browser_resize();
         self.normalize_right_tabs();
         let kind = self.right_panel_active_kind().cloned();
+        let mut window = window;
+        if kind != Some(RightTabKind::DesignFrames)
+            && let Some((_, editor)) = &self.right_panel.design_editor
+        {
+            editor.update(cx, |editor, cx| {
+                editor.end_interaction(window.as_deref_mut(), cx)
+            });
+        }
         let is_browser = matches!(kind, Some(RightTabKind::Browser(_)));
         if !is_browser {
             self.browser.release_focus();
@@ -585,6 +662,13 @@ impl KeelWindow {
                 self.files_refresh(cx);
                 if let Some(window) = window {
                     window.focus(&self.files.focus, cx);
+                }
+            }
+            Some(RightTabKind::DesignFrames) => {
+                if let Some(window) = window
+                    && let Some(editor) = self.design_editor(window, cx)
+                {
+                    editor.update(cx, |editor, cx| editor.focus(window, cx));
                 }
             }
             Some(RightTabKind::Subagents) => {
@@ -743,6 +827,92 @@ impl KeelWindow {
         }
     }
 
+    /// A transcript click is still dispatching; switch the pane after it
+    /// has completed, in the same window as the clicked tag.
+    pub(super) fn defer_open_design_frame(
+        owner: gpui::WeakEntity<Self>,
+        handle: gpui::AnyWindowHandle,
+        frame: keel_proto::design_frames::FrameRef,
+        cx: &mut gpui::App,
+    ) {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                owner.update(cx, |view, cx| {
+                    view.open_design_frame_result(&frame, window, cx)
+                })
+            });
+        });
+    }
+
+    fn open_design_frame_result(
+        &mut self,
+        frame: &keel_proto::design_frames::FrameRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.browser_allowed() {
+            self.report(
+                "Could not open the design frame",
+                "the right panel is unavailable here.",
+            );
+            cx.notify();
+            return;
+        }
+        if frame.board_chat_id.is_none() {
+            self.show_shared_board_archive(window, cx);
+            return;
+        }
+        if !self
+            .current_chat
+            .as_deref()
+            .is_some_and(|chat| frame.belongs_to_chat(chat))
+        {
+            self.report(
+                "Could not open the design frame",
+                "This frame belongs to another chat’s board.",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(editor) = self.design_editor(window, cx) else {
+            return;
+        };
+        if let Err(reason) =
+            editor.update(cx, |editor, cx| editor.open_design_frame(frame, window, cx))
+        {
+            self.report("Could not open the design frame", reason);
+            cx.notify();
+            return;
+        }
+        self.right_panel.pending_terminal_launcher = None;
+        self.open_right_tab(RightTabKind::DesignFrames, window, cx);
+    }
+
+    fn show_shared_board_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::design_frames::shared_board_exists(&self.state.data_dir) {
+            self.report(
+                "Could not open the design frame",
+                "This link belonged to the old shared board, which isn’t available here.",
+            );
+            cx.notify();
+            return;
+        }
+        let archive = crate::design_frames::shared_board_path(&self.state.data_dir);
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "This frame is on the archived shared board",
+            Some("Chats now use their own boards. The previous board and its images are still on this computer."),
+            &["Cancel", "Show Archive"],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, _| {
+            if answer.await.ok() == Some(1) {
+                super::settings::reveal_in_finder(&archive.to_string_lossy());
+            }
+        })
+        .detach();
+    }
+
     /// Open or focus the right side panel's Subagents tab.
     pub(super) fn open_subagents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_right_tab(RightTabKind::Subagents, window, cx);
@@ -866,6 +1036,10 @@ impl KeelWindow {
             self.open_right_panel(window, cx);
         }
         match action {
+            LauncherAction::DesignFrames => {
+                self.right_panel.pending_terminal_launcher = None;
+                self.right_ensure_kind(RightTabKind::DesignFrames, true, true, Some(window), cx);
+            }
             LauncherAction::Changes => {
                 self.right_panel.pending_terminal_launcher = None;
                 self.right_ensure_kind(RightTabKind::Changes, true, true, Some(window), cx);
@@ -945,6 +1119,7 @@ impl KeelWindow {
             }
             RightTabKind::Launcher
             | RightTabKind::Changes
+            | RightTabKind::DesignFrames
             | RightTabKind::Subagents
             | RightTabKind::Sidechat(_) => {}
         }
@@ -1200,6 +1375,31 @@ impl KeelWindow {
             && matches!(self.right_panel_active_kind(), Some(RightTabKind::File))
     }
 
+    pub(super) fn design_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DesignEditorHandle> {
+        let chat = self.current_chat.as_deref()?;
+        if let Some((owner, editor)) = &self.right_panel.design_editor
+            && owner == chat
+        {
+            return Some(editor.clone());
+        }
+        let editor = self
+            .right_panel
+            .unsaved_design_editors
+            .remove(chat)
+            .unwrap_or_else(|| {
+                let dir = self.state.data_dir.clone();
+                cx.new(|cx| {
+                    crate::design_frames::DesignEditor::new_for_chat(&dir, chat, window, cx)
+                })
+            });
+        self.right_panel.design_editor = Some((chat.to_owned(), editor.clone()));
+        Some(editor)
+    }
+
     fn render_right_tab_body(
         &mut self,
         kind: RightTabKind,
@@ -1211,6 +1411,32 @@ impl KeelWindow {
     ) -> AnyElement {
         match kind {
             RightTabKind::Launcher => self.render_right_launcher(t, cx).into_any_element(),
+            RightTabKind::DesignFrames => {
+                let Some(editor) = self.design_editor(window, cx) else {
+                    return div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(c(t.text_muted))
+                        .t_small()
+                        .child("Open a chat to use its Design Frames board.")
+                        .into_any_element();
+                };
+                if !editor.read(cx).matches_panel(content_w, t, dark) {
+                    editor.update(cx, |editor, cx| {
+                        editor.configure_panel(content_w, t, dark, cx)
+                    });
+                }
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(editor)
+                    .into_any_element()
+            }
             RightTabKind::Changes => div()
                 .id("right-files-scope")
                 .track_focus(&self.files.focus)
@@ -1375,6 +1601,13 @@ impl KeelWindow {
                                 )
                             }
                         }
+                        RightTabKind::DesignFrames => (
+                            Some(Icon::LayoutTemplate),
+                            "Design Frames".into(),
+                            None,
+                            None,
+                            false,
+                        ),
                         RightTabKind::Subagents => {
                             let running = self.running_subagent_count();
                             let total = self.subagents.len();
@@ -1642,6 +1875,11 @@ impl KeelWindow {
             (LauncherAction::Browser, Icon::Globe, "Browser"),
             (LauncherAction::Terminal, Icon::Tool, "Terminal"),
             (LauncherAction::File, Icon::File, "File"),
+            (
+                LauncherAction::DesignFrames,
+                Icon::LayoutTemplate,
+                "Design Frames",
+            ),
             (LauncherAction::Sidechat, Icon::Branch, "Sidechat"),
         ];
         let show_sidechats = self.sidechat_launcher_parent().is_some();
@@ -1668,7 +1906,7 @@ impl KeelWindow {
                             .t_caption()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c(t.text_muted))
-                            .child("Open in panel"),
+                            .child("Open a tool"),
                     )
                     .children(
                         actions
@@ -2151,6 +2389,10 @@ impl KeelWindow {
             copied_at: self.copied.as_ref().map(|(_, at)| *at),
             on_action: std::rc::Rc::new(move |action, cx| {
                 use crate::transcript::RowAction;
+                if let RowAction::OpenDesignFrame { frame } = action {
+                    Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
+                    return;
+                }
                 if let RowAction::OpenFile { path } = action {
                     let weak = weak.clone();
                     cx.defer(move |cx| {
@@ -2535,6 +2777,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_switch_finishes_only_the_outgoing_board() {
+        let mut active = Some(("chat-a".into(), "editor A"));
+        let mut unsaved = HashMap::new();
+        assert!(!settle_design_editor(
+            &mut active,
+            &mut unsaved,
+            Some("chat-a"),
+            |_| panic!("re-rendering the same chat must not interrupt an edit"),
+        ));
+        let mut finished = None;
+        assert!(!settle_design_editor(
+            &mut active,
+            &mut unsaved,
+            Some("chat-b"),
+            |editor| {
+                finished = Some(*editor);
+                false
+            },
+        ));
+        assert_eq!(finished, Some("editor A"));
+        assert!(active.is_none());
+        assert!(unsaved.is_empty(), "a saved editor can be released");
+    }
+
+    #[test]
+    fn failed_board_saves_stay_separate_and_survive_closing_the_last_chat() {
+        let mut active = Some(("chat-a".into(), "unsaved A"));
+        let mut unsaved = HashMap::new();
+        assert!(settle_design_editor(
+            &mut active,
+            &mut unsaved,
+            Some("chat-b"),
+            |_| true,
+        ));
+        active = Some(("chat-b".into(), "unsaved B"));
+        assert!(settle_design_editor(
+            &mut active,
+            &mut unsaved,
+            None,
+            |_| true,
+        ));
+        assert!(active.is_none());
+        assert_eq!(unsaved.remove("chat-a"), Some("unsaved A"));
+        assert_eq!(unsaved.remove("chat-b"), Some("unsaved B"));
+        assert!(unsaved.is_empty());
+    }
+
+    #[test]
     fn subagent_assignment_uses_one_chat_bubble() {
         let prompt = "Check the docs.\n\nList the gaps.";
         let rows = subagent_assignment("task", prompt);
@@ -2598,6 +2888,7 @@ mod tests {
                 RightTabKind::Launcher
                 | RightTabKind::Changes
                 | RightTabKind::File
+                | RightTabKind::DesignFrames
                 | RightTabKind::Subagents => true,
                 RightTabKind::Browser(id) => visible_browsers.contains(id),
                 RightTabKind::Terminal(id) => visible_terminals.iter().any(|s| *s == id),

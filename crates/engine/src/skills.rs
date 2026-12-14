@@ -1,15 +1,8 @@
-//! Skills Pi 1.5.0 would load for a chat, and the edits that turn one on or
-//! off. One scan serves Settings and the composer's `/` menu. Pi is not
-//! shelled out to: the rules are the ones in its package manager
-//! (`addAutoDiscoveredResources`, `isEnabledByOverrides`, name collision
-//! keeps the first enabled skill).
+//! Native skill discovery for Settings and the composer’s slash menu.
 //!
-//! Default places, first match wins: the project's `.pi/skills`, then
-//! `.agents/skills` from the chat folder up to the git root, then the agent
-//! `skills` folder, then `~/.agents/skills`, then skills declared by
-//! installed packages. A `skills` array adds plain paths and filters with
-//! `!pattern`, `+path`, and `-path`. A skill with no description, or a
-//! `SKILL.md` whose front matter doesn't close, is not a row.
+//! Project settings and skills live under `.keel/`. Shared `.agents/skills`,
+//! the user’s Keel profile, and installed packs remain available. Skill
+//! overrides use a `skills` array; duplicate enabled names favor the first match.
 
 use std::collections::HashSet;
 use std::fs;
@@ -39,7 +32,7 @@ pub struct SkillRow {
 const MAX_DEPTH: usize = 12;
 
 /// Skills for `cwd` (a chat folder; none if the chat has no folder) with
-/// `agent` as Pi's config directory.
+/// `agent` as Keel’s config directory.
 pub fn list_skills(cwd: Option<&Path>, agent: &Path) -> Result<Vec<SkillRow>, String> {
     list_skills_at(cwd, agent, &home_dir())
 }
@@ -50,13 +43,16 @@ pub(crate) fn list_skills_at(
     home: &Path,
 ) -> Result<Vec<SkillRow>, String> {
     let user = read_entries(&agent.join("settings.json"))?;
-    let project_file = cwd.map(|cwd| cwd.join(".pi").join("settings.json"));
+    let project_file = cwd.map(|cwd| {
+        cwd.join(keel_harness::PROJECT_AGENT_DIR)
+            .join("settings.json")
+    });
     let project = match &project_file {
         Some(path) => read_entries(path)?,
         None => Vec::new(),
     };
     let user_base = agent.to_path_buf();
-    let project_base = cwd.map(|cwd| cwd.join(".pi"));
+    let project_base = cwd.map(|cwd| cwd.join(keel_harness::PROJECT_AGENT_DIR));
 
     let mut found: Vec<Found> = Vec::new();
     if let Some(base) = &project_base {
@@ -74,12 +70,14 @@ pub(crate) fn list_skills_at(
             push_tree(&mut found, &dir, "project", false, &project, &base_dir)?;
         }
     }
-    // Keel's own document skills sit between project skills and the user's
+    // Keel's own visible skills sit between project skills and the user's
     // folders: a project copy with the same name still wins, and the rows are
     // listed in Settings and the `/` menu before any chat has run.
     if let Some(root) = agent.parent() {
-        let builtin = root.join("builtin-skills").join("documents");
-        push_tree(&mut found, &builtin, "builtin", false, &[], &builtin)?;
+        for group in ["documents", keel_harness::builtin_skills::DESIGN_SKILLS_DIR] {
+            let builtin = root.join("builtin-skills").join(group);
+            push_tree(&mut found, &builtin, "builtin", false, &[], &builtin)?;
+        }
     }
     push_plain(&mut found, &user, &user_base, "user", cwd)?;
     push_tree(
@@ -109,7 +107,12 @@ pub(crate) fn list_skills_at(
     for row in &mut rows {
         let path = Path::new(&row.path);
         row.removable = inside(&agent.join("skills"), path)
-            || cwd.is_some_and(|cwd| inside(&cwd.join(".pi").join("skills"), path));
+            || cwd.is_some_and(|cwd| {
+                inside(
+                    &cwd.join(keel_harness::PROJECT_AGENT_DIR).join("skills"),
+                    path,
+                )
+            });
     }
     let mut locks = read_skill_lock_file(&home.join(".agents").join(".skill-lock.json"));
     locks.extend(read_skill_lock_file(&agent.join("skill-lock.json")));
@@ -353,9 +356,9 @@ fn name_prefix(name: &str) -> Option<String> {
         .then(|| prefix.to_string())
 }
 
-/// Turn the skill at `path` on or off by editing Pi's `skills` array.
+/// Turn the skill at `path` on or off by editing Keel’s `skills` array.
 /// Yours and Shared write the agent `settings.json`. This project writes
-/// `{cwd}/.pi/settings.json`. Every other key is left alone.
+/// `{cwd}/.keel/settings.json`. Every other key is left alone.
 pub fn set_skill_enabled(
     agent: &Path,
     cwd: Option<&Path>,
@@ -415,8 +418,8 @@ pub fn set_skill_enabled(
 }
 
 /// Copy `source` into the agent skills folder (`user`) or the chat's
-/// `.pi/skills` (`project`). Fails without copying when the skill is not
-/// one Pi would accept. `exists:<name>` means the folder is already there.
+/// `.keel/skills` (`project`). Fails without copying when the skill is not
+/// a valid skill. `exists:<name>` means the folder is already there.
 pub fn add_skill(
     agent: &Path,
     cwd: Option<&Path>,
@@ -462,7 +465,10 @@ pub fn add_skill(
         "user" => (agent.join("skills"), agent.to_path_buf()),
         "project" => {
             let cwd = cwd.ok_or_else(|| "This chat has no project folder.".to_string())?;
-            (cwd.join(".pi").join("skills"), cwd.to_path_buf())
+            (
+                cwd.join(keel_harness::PROJECT_AGENT_DIR).join("skills"),
+                cwd.to_path_buf(),
+            )
         }
         _ => return Err("Pick Every chat or This project.".into()),
     };
@@ -494,14 +500,14 @@ pub fn add_skill(
 }
 
 /// Delete a skill folder. Only a folder under the agent `skills` directory
-/// or the chat's `.pi/skills` can be deleted.
+/// or the chat's `.keel/skills` can be deleted.
 pub fn remove_skill(agent: &Path, cwd: Option<&Path>, path: &Path) -> Result<(), String> {
     let path = canonicalize(path).map_err(|_| "That skill is no longer there.".to_string())?;
     if !path.is_dir() {
         return Err("That skill is no longer there.".into());
     }
     let user_root = agent.join("skills");
-    let project_root = cwd.map(|cwd| cwd.join(".pi").join("skills"));
+    let project_root = cwd.map(|cwd| cwd.join(keel_harness::PROJECT_AGENT_DIR).join("skills"));
     let allowed = inside(&user_root, &path)
         || project_root
             .as_ref()
@@ -700,7 +706,7 @@ fn push_packages(out: &mut Vec<Found>, base: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Where a package actually lives. npm and git use Pi's install folders
+/// Where a package actually lives. npm and git packs are located relative to the profile
 /// under the settings directory. Anything else is a local path. Missing
 /// layouts are skipped, not guessed.
 fn resolve_package(source: &str, base: &Path) -> Option<PathBuf> {
@@ -728,7 +734,7 @@ fn npm_package_name(spec: &str) -> Option<String> {
 }
 
 /// `git:github.com/owner/repo` → `{base}/git/github.com/owner/repo`, the
-/// folder Pi's package manager clones into.
+/// folder containing the installed checkout.
 fn git_checkout(base: &Path, spec: &str) -> Option<PathBuf> {
     let spec = spec.trim().trim_end_matches(".git");
     let (host, path) = spec.split_once('/')?;
@@ -742,12 +748,12 @@ fn package_skills(root: &Path) -> Vec<(PathBuf, Matter)> {
     let manifest = fs::read_to_string(root.join("package.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&strip_bom(&text)).ok());
-    if let Some(pi) = manifest
+    if let Some(keel) = manifest
         .as_ref()
-        .and_then(|doc| doc.get("pi"))
+        .and_then(|doc| doc.get("keel"))
         .filter(|v| v.is_object())
     {
-        let Some(entries) = pi.get("skills").and_then(Value::as_array) else {
+        let Some(entries) = keel.get("skills").and_then(Value::as_array) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -1155,7 +1161,9 @@ fn plus_of(entry: &str, dir: &Path, base: &Path) -> bool {
 fn settings_file(agent: &Path, cwd: Option<&Path>, scope: &str) -> Result<PathBuf, String> {
     if scope == "project" {
         let cwd = cwd.ok_or_else(|| "This chat has no project folder.".to_string())?;
-        return Ok(cwd.join(".pi").join("settings.json"));
+        return Ok(cwd
+            .join(keel_harness::PROJECT_AGENT_DIR)
+            .join("settings.json"));
     }
     Ok(agent.join("settings.json"))
 }
@@ -1173,7 +1181,7 @@ fn override_base(agent: &Path, cwd: Option<&Path>, dir: &Path, scope: &str) -> P
         }
     }
     if scope == "project" {
-        cwd.map(|cwd| cwd.join(".pi"))
+        cwd.map(|cwd| cwd.join(keel_harness::PROJECT_AGENT_DIR))
             .unwrap_or_else(|| agent.to_path_buf())
     } else {
         agent.to_path_buf()
@@ -1405,7 +1413,7 @@ mod tests {
         write(&project.join(".git"), "");
         skill(&agent.join("skills/pdf"), "pdf-tools", "User copy", "");
         skill(
-            &project.join(".pi/skills/pdf"),
+            &project.join(".keel/skills/pdf"),
             "pdf-tools",
             "Project copy",
             "",
@@ -1440,13 +1448,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_document_skills_are_listed_in_settings_and_scratch() {
+    fn visible_builtin_skills_are_listed_in_settings_and_scratch() {
         let root = tmp();
         let (_data, agent) = builtin_agent(&root);
         // `None` is the Settings page and a scratch chat: no project folder.
         let got = list_skills_at(None, &agent, &root.join("home")).unwrap();
         let builtins: Vec<&SkillRow> = got.iter().filter(|row| row.scope == "builtin").collect();
-        assert_eq!(builtins.len(), 8);
+        assert_eq!(builtins.len(), keel_harness::DOCUMENT_SKILLS.len() + 1);
         for row in builtins {
             assert!(row.enabled, "{}", row.name);
             assert!(!row.removable, "{}", row.name);
@@ -1456,6 +1464,8 @@ mod tests {
         let names: Vec<&str> = got.iter().map(|row| row.name.as_str()).collect();
         assert!(names.contains(&"keel-docx"));
         assert!(names.contains(&"keel-document-design"));
+        assert!(names.contains(&keel_harness::builtin_skills::DESIGN_FRAMES_SKILL_NAME));
+        assert!(!names.contains(&"indonesian-natural"));
         assert!(names.contains(&"keel-pdf-create"));
         assert!(names.contains(&"keel-pptx-extract"));
         let _ = fs::remove_dir_all(&root);
@@ -1480,7 +1490,7 @@ mod tests {
         let project = root.join("project");
         write(&project.join(".git"), "");
         skill(
-            &project.join(".pi/skills/keel-docx"),
+            &project.join(".keel/skills/keel-docx"),
             "keel-docx",
             "Project copy",
             "",

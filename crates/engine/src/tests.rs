@@ -1156,7 +1156,10 @@ fn obsolete_chat_streams_do_not_accumulate() {
         assert!(state.subs.iter().any(|s| s.stream == unrelated));
         assert!(state.subs.iter().any(|s| s.stream == parallel));
         assert!(
-            state.subs.iter().any(|s| Some(s.stream.as_str()) == registry.as_str())
+            state
+                .subs
+                .iter()
+                .any(|s| Some(s.stream.as_str()) == registry.as_str())
         );
     }
     drop(other_rx);
@@ -1878,14 +1881,17 @@ async fn native_session_file_is_the_next_resume() {
     let harness = Arc::new(MockHarness::echo());
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let chat_id = chat(&engine);
-    engine.testing_put_native(&chat_id, "sess-1", "/tmp/pi-session.jsonl");
+    engine.testing_put_native(&chat_id, "sess-1", "/tmp/native-session.jsonl");
     assert_eq!(
         engine.testing_native_meta(&chat_id),
-        "/tmp/pi-session.jsonl"
+        "/tmp/native-session.jsonl"
     );
     engine.queue_command(&chat_id, send("resume")).unwrap();
     until(&engine, || harness.runs() >= 1).await;
-    assert_eq!(harness.resumed().as_deref(), Some("/tmp/pi-session.jsonl"));
+    assert_eq!(
+        harness.resumed().as_deref(),
+        Some("/tmp/native-session.jsonl")
+    );
 }
 
 #[tokio::test]
@@ -2577,7 +2583,7 @@ async fn models_options_and_create_chat_validation() {
         "bad_params"
     );
     assert_eq!(
-        bad(json!({ "space_id": space_id, "harness": "pi", "model": "" })),
+        bad(json!({ "space_id": space_id, "harness": "retired_driver", "model": "" })),
         "bad_params"
     );
     assert_eq!(
@@ -4149,7 +4155,7 @@ fn harness_ids_round_trip_and_old_ones_are_gone() {
         );
     }
     for old in [
-        "pi",
+        "retired_driver",
         "claude_code",
         "codex",
         "grok",
@@ -5034,7 +5040,10 @@ async fn main_agent_reply_mentioning_multiple_bots_fans_out_in_parallel() {
     );
 
     engine
-        .queue_command(&chat, send("bring the bots in and have them say hi to each other"))
+        .queue_command(
+            &chat,
+            send("bring the bots in and have them say hi to each other"),
+        )
         .expect("send");
     until(&engine, || {
         harness.runs() == 3 && engine.chat_status(&chat).as_deref() == Some("idle")
@@ -5229,7 +5238,10 @@ async fn a_completed_main_reply_handoffs_its_mention_to_the_bot() {
     );
     let context = harness.chat_context().expect("bot context");
     assert!(context.contains("Main agent: @Rivet Hi."), "{context}");
-    assert!(context.contains("User: can you say hi to @Rivet"), "{context}");
+    assert!(
+        context.contains("User: can you say hi to @Rivet"),
+        "{context}"
+    );
 
     let state = engine.lock();
     let view = state.store.session(&chat).expect("session").view();
@@ -5361,7 +5373,9 @@ async fn a_bot_mentioning_itself_does_not_start_another_turn() {
     let chat = chat(&engine);
     write_bot(&tmp.path().join("profile"), "rivet", "Rivet");
 
-    engine.queue_command(&chat, send("ask the bots to say hi")).expect("send");
+    engine
+        .queue_command(&chat, send("ask the bots to say hi"))
+        .expect("send");
     until(&engine, || harness.runs() == 2).await;
     until(&engine, || {
         engine.chat_status(&chat).as_deref() == Some("idle")
@@ -5808,4 +5822,332 @@ async fn automation_runs_bypass_permissions_and_never_plan() {
         engine.chat_status(&chat_id).as_deref() == Some("idle")
     })
     .await;
+}
+
+/// Queue through the same validated stage used by the native RPC, without
+/// starting a real harness or creating a Design Frames board.
+fn stage_frame_for_test(engine: &Engine, chat: &str, run: &str, id: u64, name: &str) -> Value {
+    use super::browser::frames::{FrameLease, FrameOrigin};
+    use keel_proto::design_frames::FrameOp;
+
+    let (outbound, _rx) = Outbound::pair();
+    let lease = FrameLease {
+        origin: FrameOrigin {
+            chat: chat.into(),
+            run: run.into(),
+            confirm: false,
+        },
+        op: FrameOp::Reference,
+        frame_id: Some(id),
+        outbound,
+    };
+    engine
+        .queue_frame_reference(
+            &mut engine.lock(),
+            &lease,
+            &json!({
+                "frame":{"id":id,"name":name,"x":-42.,"y":65.,"board_chat_id":"untrusted-other-chat"},
+            "width":1440.,"height":1280.
+            }),
+        )
+        .unwrap()
+}
+
+fn local_frame_turn(engine: &Engine, chat: &str, now: i64) -> String {
+    let mut state = engine.lock();
+    let doc = state.store.session(chat).unwrap();
+    doc.append_command(DEVICE, DEVICE, &send("Make a frame"), now)
+        .unwrap();
+    let command = doc.view().commands.last().unwrap().clone();
+    engine
+        .begin_run(&mut state, chat, &command, now)
+        .unwrap()
+        .run_id
+}
+
+fn engine_frame_event(engine: &Engine, chat: &str, run: &str, event: AgentEvent) {
+    engine.apply(super::RunEvent::Agent {
+        chat_id: chat.into(),
+        run_id: run.into(),
+        event,
+    });
+}
+
+fn emitted_frame_ids(parts: &[PartView]) -> Vec<(u64, String)> {
+    parts
+        .iter()
+        .filter_map(|part| {
+            let PartView::Ui { spec, .. } = part else {
+                return None;
+            };
+            let json: Value = serde_json::from_str(spec).unwrap();
+            if json["component"] != "design_frame" {
+                return None;
+            }
+            Some((
+                json["frame"]["id"].as_u64().unwrap(),
+                json["frame"]["name"].as_str().unwrap().into(),
+            ))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn design_frame_tags_publish_only_after_done_and_after_final_prose() {
+    let tmp = Tmp::new("frame-tag-turn");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = engine
+        .create_chat(tmp.path().to_str().unwrap(), "mock", "mock")
+        .unwrap();
+    let (outbound, mut receive) = Outbound::pair();
+    engine.rpc_subscribe_chat("test", &json!({"chat_id":chat}), &outbound);
+    let run = local_frame_turn(&engine, &chat, 5_000);
+    let doc = engine.ensure_session(&chat).unwrap();
+
+    let before = doc.view().messages;
+    let queued = stage_frame_for_test(&engine, &chat, &run, 21, "Before rename");
+    assert_eq!(queued["tag_queued"], true);
+    assert!(queued.get("tag_shown").is_none());
+    assert!(
+        queued["frame"].get("board_chat_id").is_none(),
+        "queued tool results must stay unscoped"
+    );
+    assert_eq!(
+        doc.view().messages,
+        before,
+        "referencing a frame does not allocate an assistant message"
+    );
+    engine_frame_event(
+        &engine,
+        &chat,
+        &run,
+        AgentEvent::Text {
+            message_id: "draft".into(),
+            part_id: "text".into(),
+            delta: "The preliminary sketch.".into(),
+            subagent: None,
+        },
+    );
+    let _ = stage_frame_for_test(&engine, &chat, &run, 22, "Mobile");
+    let _ = stage_frame_for_test(&engine, &chat, &run, 21, "Desktop");
+    engine_frame_event(
+        &engine,
+        &chat,
+        &run,
+        AgentEvent::Text {
+            message_id: "final".into(),
+            part_id: "text".into(),
+            delta: "Here are the final designs.".into(),
+            subagent: None,
+        },
+    );
+    engine_frame_event(
+        &engine,
+        &chat,
+        &run,
+        AgentEvent::Reasoning {
+            message_id: "reasoning-after".into(),
+            part_id: "thinking".into(),
+            delta: "Internal housekeeping.".into(),
+            subagent: None,
+        },
+    );
+
+    assert!(
+        doc.view()
+            .messages
+            .iter()
+            .all(|m| emitted_frame_ids(&m.parts).is_empty())
+    );
+    let live_frames: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok()).collect();
+    assert!(
+        live_frames
+            .iter()
+            .all(|wire| !wire.contains("design-frame-21") && !wire.contains("design-frame-22"))
+    );
+
+    engine_frame_event(
+        &engine,
+        &chat,
+        &run,
+        AgentEvent::Done {
+            status: TurnStatus::Completed {},
+        },
+    );
+    assert_eq!(engine.live_runs(), 0);
+    let view = doc.view();
+    let prose = view
+        .messages
+        .iter()
+        .find(|m| m.text == "Here are the final designs.")
+        .unwrap();
+    assert!(
+        matches!(&prose.parts[0], PartView::Text { body,.. } if body == "Here are the final designs.")
+    );
+    assert_eq!(
+        emitted_frame_ids(&prose.parts[1..]),
+        vec![(21, "Desktop".into()), (22, "Mobile".into())]
+    );
+    assert!(
+        view.messages
+            .iter()
+            .filter(|m| m.id != prose.id)
+            .all(|m| emitted_frame_ids(&m.parts).is_empty())
+    );
+
+    let frames: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok())
+        .map(|wire| serde_json::from_str::<Value>(&wire).unwrap())
+        .collect();
+    let done = frames
+        .iter()
+        .position(|item| item["event"]["agent_event"]["type"] == "done")
+        .unwrap();
+    let published = frames
+        .iter()
+        .position(|item| item.to_string().contains("design-frame-21"))
+        .unwrap();
+    assert!(
+        done < published,
+        "clients see the Done event before native frame parts"
+    );
+    assert!(
+        frames[published].to_string().contains("design-frame-22"),
+        "publish the ordered group in one mirror update"
+    );
+}
+
+#[tokio::test]
+async fn unfinished_interrupted_errored_and_watchdog_turns_never_publish_staged_frames() {
+    let tmp = Tmp::new("frame-tag-discard");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = engine
+        .create_chat(tmp.path().to_str().unwrap(), "mock", "mock")
+        .unwrap();
+    let doc = engine.ensure_session(&chat).unwrap();
+    for scenario in [
+        "interrupted",
+        "errored",
+        "closed",
+        "stopped-before-completed",
+        "watchdog-before-completed",
+    ] {
+        let run = local_frame_turn(&engine, &chat, 5_000);
+        let _ = stage_frame_for_test(&engine, &chat, &run, 8, scenario);
+        match scenario {
+            "closed" => engine.apply(super::RunEvent::Closed {
+                chat_id: chat.clone(),
+                run_id: run.clone(),
+            }),
+            "interrupted" => engine_frame_event(
+                &engine,
+                &chat,
+                &run,
+                AgentEvent::Done {
+                    status: TurnStatus::Interrupted {},
+                },
+            ),
+            "errored" => engine_frame_event(
+                &engine,
+                &chat,
+                &run,
+                AgentEvent::Done {
+                    status: TurnStatus::Errored {
+                        message: "failed".into(),
+                    },
+                },
+            ),
+            _ => {
+                {
+                    let mut state = engine.lock();
+                    let live = state.live_run_mut(&chat, &run).unwrap();
+                    live.interrupt_sent = scenario == "stopped-before-completed";
+                    live.watchdog = scenario == "watchdog-before-completed";
+                }
+                engine_frame_event(
+                    &engine,
+                    &chat,
+                    &run,
+                    AgentEvent::Done {
+                        status: TurnStatus::Completed {},
+                    },
+                );
+            }
+        }
+        assert_eq!(engine.live_runs(), 0);
+        assert!(
+            doc.view()
+                .messages
+                .iter()
+                .all(|m| emitted_frame_ids(&m.parts).is_empty()),
+            "{scenario}"
+        );
+    }
+
+    let run = local_frame_turn(&engine, &chat, 5_000);
+    let _ = stage_frame_for_test(&engine, &chat, &run, 9, "Reference only");
+    engine_frame_event(
+        &engine,
+        &chat,
+        &run,
+        AgentEvent::Done {
+            status: TurnStatus::Completed {},
+        },
+    );
+    let messages = doc.view().messages;
+    assert_eq!(
+        emitted_frame_ids(&messages.last().unwrap().parts),
+        vec![(9, "Reference only".into())],
+        "an otherwise empty successful turn still publishes its tag"
+    );
+}
+
+#[tokio::test]
+async fn identical_layer_ids_in_two_chats_get_distinct_trusted_board_scopes() {
+    use keel_proto::design_frames::FrameRef;
+    let tmp = Tmp::new("frame-chat-scopes");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let mut frame_refs = Vec::new();
+    for name in ["First board", "Second board"] {
+        let chat = engine
+            .create_chat(tmp.path().to_str().unwrap(), "mock", "mock")
+            .unwrap();
+        let run = local_frame_turn(&engine, &chat, 5_000);
+        let ack = stage_frame_for_test(&engine, &chat, &run, 21, name);
+        assert!(ack["frame"].get("board_chat_id").is_none());
+        engine_frame_event(
+            &engine,
+            &chat,
+            &run,
+            AgentEvent::Done {
+                status: TurnStatus::Completed {},
+            },
+        );
+        let doc = engine.ensure_session(&chat).unwrap();
+        let view = doc.view();
+        let stored = view
+            .messages
+            .last()
+            .unwrap()
+            .parts
+            .iter()
+            .find_map(|part| match part {
+                PartView::Ui { spec, .. } => Some(serde_json::from_str::<Value>(spec).unwrap()),
+                _ => None,
+            })
+            .unwrap();
+        let frame: FrameRef = serde_json::from_value(stored["frame"].clone()).unwrap();
+        assert_eq!(frame.id, 21);
+        assert_eq!(frame.name, name);
+        assert!(frame.belongs_to_chat(&chat));
+        assert!(!frame.belongs_to_chat("untrusted-other-chat"));
+        frame_refs.push((chat, frame));
+    }
+    assert!(!frame_refs[0].1.belongs_to_chat(&frame_refs[1].0));
+    assert!(!frame_refs[1].1.belongs_to_chat(&frame_refs[0].0));
 }

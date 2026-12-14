@@ -1,7 +1,7 @@
 //! In-process Keel harness driver built directly on `keel-core`, `keel-tools`,
 //! `keel-mcp`, `keel-llm-catalog`, and `keel-llm-route`.
 //!
-//! Replaces the external `pi --mode rpc` subprocess with the native Rust agent
+//! Runs the native Rust agent
 //! loop while preserving the [`Harness`] contract expected by `keel-engine`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -17,9 +17,10 @@ use futures::{Stream, stream};
 use keel_bot_harness::{BotEvent, BotHarness, BotHarnessConfig, BotProfile, NapEvent, NapMode};
 use keel_core::store::{SessionLog, SessionMeta, new_id as new_session_id};
 use keel_core::{
-    AGENT_TOOL_NAME, SPAWN_TOOL_NAME, SubagentStopper, Harness as CoreHarness, HookConfig, ProjectInstructions, RunEvent, RunStop,
-    Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentDefinition, SubagentEvent,
-    SubagentSource, ToolMode, WorkspaceIsolation, build_openai_codex_route, build_route,
+    AGENT_TOOL_NAME, Harness as CoreHarness, HookConfig, ProjectInstructions, RunEvent, RunStop,
+    SPAWN_TOOL_NAME, Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentDefinition,
+    SubagentEvent, SubagentSource, SubagentStopper, ToolMode, WorkspaceIsolation,
+    build_openai_codex_route, build_route,
 };
 use keel_llm_catalog::{AuthSpec, Catalog, CompatOverrides, LoadedCatalog, ModelSpec, Provider};
 use keel_llm_route::{
@@ -45,7 +46,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::keel::{KEEL_SYSTEM_PROMPT, KeelProfile, PiProfile};
+use crate::keel::{KEEL_SYSTEM_PROMPT, KeelProfile, PROJECT_AGENT_DIR};
 use crate::{
     AuthAccount, BotSessionSpec, ControlMsg, CustomEndpoint, CustomProtocol, Harness, HarnessError,
     McpServer, Model, ModelId, ModelMetadata, NativeSessionId, ProbedModels, ReasoningLevel,
@@ -117,15 +118,12 @@ const DEFAULT_MODEL_CANDIDATES: [(&str, &str); 8] = [
 ];
 
 /// In-process Rust harness implementing [`Harness`] on `keel-core`.
-pub struct PiHarness {
-    profile: PiProfile,
+pub struct KeelHarness {
     max_turns: usize,
     active_cancels: Arc<Mutex<HashMap<u64, CancellationToken>>>,
     next_run_id: AtomicU64,
     cache_probes: Mutex<VecDeque<(String, Arc<CacheProbe>)>>,
 }
-
-pub type KeelHarness = PiHarness;
 
 struct ActiveCancelGuard {
     id: u64,
@@ -141,7 +139,7 @@ impl Drop for ActiveCancelGuard {
     }
 }
 
-impl PiHarness {
+impl KeelHarness {
     /// Keel's in-process harness.
     pub fn keel() -> Self {
         let max_turns = std::env::var("KEEL_MAX_TURNS")
@@ -150,7 +148,6 @@ impl PiHarness {
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_MAX_TURNS);
         Self {
-            profile: PiProfile::keel(),
             max_turns,
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
             next_run_id: AtomicU64::new(1),
@@ -162,7 +159,10 @@ impl PiHarness {
         const MAX_TRACKED_CHATS: usize = 64;
         let mut probes = self.cache_probes.lock().unwrap_or_else(|e| e.into_inner());
         let probe = if let Some(index) = probes.iter().position(|(id, _)| id == chat_id) {
-            probes.remove(index).expect("index came from the same queue").1
+            probes
+                .remove(index)
+                .expect("index came from the same queue")
+                .1
         } else {
             if probes.len() == MAX_TRACKED_CHATS {
                 probes.pop_front();
@@ -191,13 +191,13 @@ impl PiHarness {
 }
 
 #[async_trait]
-impl Harness for PiHarness {
+impl Harness for KeelHarness {
     fn id(&self) -> HarnessId {
-        self.profile.id
+        HarnessId::Keel
     }
 
     fn display_name(&self) -> &str {
-        self.profile.display_name
+        "Keel"
     }
 
     fn installed(&self) -> bool {
@@ -221,7 +221,7 @@ impl Harness for PiHarness {
     }
 
     fn description(&self) -> &'static str {
-        self.profile.description
+        "Keel’s in-process Rust agent."
     }
 
     fn has_one_shot(&self, _model: &ModelId) -> bool {
@@ -394,7 +394,7 @@ impl Harness for PiHarness {
         let store = credential_store().ok_or_else(|| {
             HarnessError::Failed("cannot locate keel credential store".to_string())
         })?;
-        remove_credential_with(&store, crate::pi_agent_dir(), provider)
+        remove_credential_with(&store, crate::agent_dir(), provider)
     }
 
     async fn custom_endpoints(&self) -> Result<Vec<SavedCustomEndpoint>, HarnessError> {
@@ -546,8 +546,9 @@ impl Harness for PiHarness {
                 "Grok x-grok-conv-id cache affinity"
             );
         }
-        let session_cache_key = grok_cache_key
-            .or_else(|| custom_cache_key(&provider.id, route.protocol_id(), spec.chat_id.as_deref()));
+        let session_cache_key = grok_cache_key.or_else(|| {
+            custom_cache_key(&provider.id, route.protocol_id(), spec.chat_id.as_deref())
+        });
         let mut client = Client::with_resolver(resolver).map_err(failed)?;
         if matches!(
             route.protocol_id(),
@@ -735,14 +736,14 @@ async fn run_session(
                 );
             }
         }
-        let profile_prompt = KeelProfile::default().system_prompt;
+        let profile_prompt = Some(KEEL_SYSTEM_PROMPT);
         if provider.id == "grok" || is_custom_provider(&provider.id) {
             // Keep top-level system/instructions strictly static so prefix
             // caches stay hot across chats on xAI, vLLM/SGLang, DeepSeek,
             // OpenRouter, and Anthropic-compatible custom endpoints.
             grok_dynamic_context = configure_fresh_system_prompt_split(
                 &mut session,
-                profile_prompt.as_deref(),
+                profile_prompt,
                 has_ui_tools,
                 spec.scratch,
                 spec.project.as_ref(),
@@ -752,7 +753,7 @@ async fn run_session(
         } else {
             configure_fresh_system_prompt(
                 &mut session,
-                profile_prompt.as_deref(),
+                profile_prompt,
                 has_ui_tools,
                 spec.scratch,
                 spec.project.as_ref(),
@@ -1430,6 +1431,7 @@ fn auto_permission(
         || (crate::is_browser_tool(&req.tool)
             && (crate::plan_mode_allows(&req.tool) || base == "browser_open_pane"))
         || (crate::is_design_bank_tool(&req.tool) && crate::plan_mode_allows(&req.tool))
+        || crate::is_readonly_design_frames_tool(&req.tool)
     {
         return Some(PermissionDecision::Allow);
     }
@@ -1667,11 +1669,19 @@ impl EventTranslator {
                     self.pending_diffs.remove(call_id);
                     None
                 };
-                let mut all_images: Vec<String> = images
-                    .iter()
-                    .map(|img| format!("data:{};base64,{}", img.mime, img.data))
-                    .collect();
-                all_images.extend(crate::saved_paths(output));
+                let all_images = if keel_proto::design_frames::is_frame_preview_tool(name) {
+                    // The model still receives ImageAttachment via keel-core.
+                    // Do not turn this private inspection into a screenshot file
+                    // or a public tool-row thumbnail in the desktop transcript.
+                    Vec::new()
+                } else {
+                    let mut visible: Vec<String> = images
+                        .iter()
+                        .map(|img| format!("data:{};base64,{}", img.mime, img.data))
+                        .collect();
+                    visible.extend(crate::saved_paths(output));
+                    visible
+                };
                 let summary_src = if output.is_empty() && !preview.is_empty() {
                     preview
                 } else {
@@ -2289,21 +2299,36 @@ impl Tool for ReadToolOutput {
 
     fn execute<'a>(&'a self, arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
-            let Some(id) = arguments.get("call_id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
-                return ToolOutcome::error("Expected a non-empty call_id from a tool result preview.");
+            let Some(id) = arguments
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                return ToolOutcome::error(
+                    "Expected a non-empty call_id from a tool result preview.",
+                );
             };
             let offset = match arguments.get("offset") {
                 None | Some(Value::Null) => 0,
-                Some(value) => match value.as_u64().and_then(|offset| usize::try_from(offset).ok()) {
+                Some(value) => match value
+                    .as_u64()
+                    .and_then(|offset| usize::try_from(offset).ok())
+                {
                     Some(offset) => offset,
                     None => return ToolOutcome::error("Expected a non-negative byte offset."),
                 },
             };
             let path = self.0.clone();
             let id = id.to_owned();
-            match tokio::task::spawn_blocking(move || keel_core::store::read_tool_output(&path, &id)).await {
+            match tokio::task::spawn_blocking(move || {
+                keel_core::store::read_tool_output(&path, &id)
+            })
+            .await
+            {
                 Ok(Ok(Some(output))) => tool_output_page(&output, offset),
-                Ok(Ok(None)) => ToolOutcome::error("No recorded result with that call ID in this chat."),
+                Ok(Ok(None)) => {
+                    ToolOutcome::error("No recorded result with that call ID in this chat.")
+                }
                 _ => ToolOutcome::error("Could not read this chat’s recorded tool results."),
             }
         })
@@ -2313,7 +2338,9 @@ impl Tool for ReadToolOutput {
 fn tool_output_page(output: &str, offset: usize) -> ToolOutcome {
     const PAGE_BYTES: usize = 4 * 1024;
     if !output.is_char_boundary(offset) {
-        return ToolOutcome::error("Invalid byte offset. Use 0 or the next offset from a previous page.");
+        return ToolOutcome::error(
+            "Invalid byte offset. Use 0 or the next offset from a previous page.",
+        );
     }
     let mut end = offset.saturating_add(PAGE_BYTES).min(output.len());
     while !output.is_char_boundary(end) {
@@ -2340,15 +2367,16 @@ fn discover_skills(cwd: &Path, data_dir: Option<&Path>, scratch: bool) -> SkillC
         roots.push(home.join(".agents/skills"));
         roots.push(home.join(".claude/skills"));
     }
-    if let Some(agent) = crate::pi_agent_dir() {
+    if let Some(agent) = crate::agent_dir() {
         roots.push(agent.join("skills"));
     }
     if let Some(dir) = data_dir {
         roots.push(crate::builtin_skills::builtin_skills_root(dir));
         roots.push(crate::builtin_skills::document_skills_root(dir));
+        roots.push(crate::builtin_skills::design_skills_root(dir));
     }
     if !scratch {
-        roots.push(cwd.join(".pi/skills"));
+        roots.push(cwd.join(PROJECT_AGENT_DIR).join("skills"));
         roots.push(cwd.join(".agents/skills"));
         roots.push(cwd.join(".claude/skills"));
     }
@@ -2409,10 +2437,14 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> M
         && is_keel_mcp_exe(&browser.command)
     {
         let design = crate::design_bank_mcp(&browser);
+        let frames = crate::design_frames_mcp(&browser);
         for (id, server) in [
             (crate::BROWSER_MCP_NAME, browser),
             (crate::DESIGN_BANK_MCP_NAME, design),
-        ] {
+        ]
+        .into_iter()
+        .chain(frames.map(|server| (crate::DESIGN_FRAMES_MCP_NAME, server)))
+        {
             servers.insert(
                 id.to_string(),
                 ServerConfig {
@@ -3494,7 +3526,10 @@ fn custom_cache_key(
     chat_id: Option<&str>,
 ) -> Option<String> {
     if is_custom_provider(provider_id)
-        && matches!(protocol, ProtocolId::OpenAiChat | ProtocolId::OpenAiResponses)
+        && matches!(
+            protocol,
+            ProtocolId::OpenAiChat | ProtocolId::OpenAiResponses
+        )
         && let Some(chat_id) = chat_id.map(str::trim).filter(|id| !id.is_empty())
     {
         return Some(format!("keel-custom-{chat_id}"));
@@ -3509,7 +3544,9 @@ fn set_codex_affinity(route: &mut keel_llm_route::Route, chat_id: Option<&str>) 
         && matches!(&route.auth, keel_llm_route::Auth::OpenAiCodexBearer { .. })
         && let Some(chat_id) = chat_id.filter(|id| !id.is_empty())
     {
-        route.headers.push(("session-id".to_owned(), chat_id.to_owned()));
+        route
+            .headers
+            .push(("session-id".to_owned(), chat_id.to_owned()));
         return true;
     }
     false
@@ -3518,7 +3555,9 @@ fn set_codex_affinity(route: &mut keel_llm_route::Route, chat_id: Option<&str>) 
 fn codex_affinity_control(cwd: &Path) -> bool {
     cfg!(debug_assertions)
         && env_flag("KEEL_CODEX_AFFINITY_EXPERIMENT")
-        && cwd.file_name().and_then(|name| name.to_str())
+        && cwd
+            .file_name()
+            .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("keel-codex-affinity-control-"))
         && std::env::current_exe()
             .is_ok_and(|exe| exe.ends_with("KeelDebug.app/Contents/MacOS/keel"))
@@ -3898,7 +3937,7 @@ fn credential_store() -> Option<CredentialStore> {
     if std::env::var_os(keel_llm_route::CREDENTIALS_ENV).is_some_and(|v| !v.is_empty()) {
         return CredentialStore::discover().ok();
     }
-    credential_store_in(crate::pi_agent_dir())
+    credential_store_in(crate::agent_dir())
 }
 
 fn credential_store_in(agent_dir: Option<&Path>) -> Option<CredentialStore> {
@@ -4896,7 +4935,9 @@ impl<'a> KnownModelIndex<'a> {
                 continue;
             }
             let key = spec.id.to_ascii_lowercase();
-            by_protocol.entry((spec.protocol, key.clone())).or_insert(spec);
+            by_protocol
+                .entry((spec.protocol, key.clone()))
+                .or_insert(spec);
             any_protocol.entry(key).or_insert(spec);
         }
         Self {
@@ -7654,10 +7695,14 @@ mod tests {
     /// run-time path) and call `call` with `args` end to end.
     async fn real_round_trip(server: McpServer, call: &str, args: Value, want: &str) {
         let tmp = real_store("real");
-        let harness = PiHarness::keel();
+        let harness = KeelHarness::keel();
         let started = std::time::Instant::now();
         let tools = harness.probe_mcp_server(&server).await.expect("probe");
-        eprintln!("probe: {} tools in {:?}: {tools:?}", tools.len(), started.elapsed());
+        eprintln!(
+            "probe: {} tools in {:?}: {tools:?}",
+            tools.len(),
+            started.elapsed()
+        );
         assert!(tools.iter().any(|t| t == call), "{tools:?}");
 
         let saved = harness.save_mcp_server(&server).await.expect("save");
@@ -7675,9 +7720,15 @@ mod tests {
             .into_iter()
             .filter(|n| n.starts_with(&format!("{}__", saved.id)))
             .collect();
-        eprintln!("registered {} tools, e.g. {:?}", registered.len(), &registered[..registered.len().min(5)]);
+        eprintln!(
+            "registered {} tools, e.g. {:?}",
+            registered.len(),
+            &registered[..registered.len().min(5)]
+        );
         assert!(registered.len() >= tools.len().min(1), "{registered:?}");
-        let tool = registry.get(&name).unwrap_or_else(|| panic!("{name} registered"));
+        let tool = registry
+            .get(&name)
+            .unwrap_or_else(|| panic!("{name} registered"));
         let context = keel_tools::ToolContext {
             workspace: keel_tools::Workspace::open(tmp.path()).unwrap(),
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -7690,7 +7741,12 @@ mod tests {
         args["label"] = "Calling a real MCP tool".into();
         let started = std::time::Instant::now();
         let outcome = tool.execute(args, &context).await;
-        eprintln!("call {name}: {:?} error={} text={:?}", started.elapsed(), outcome.is_error, outcome.text);
+        eprintln!(
+            "call {name}: {:?} error={} text={:?}",
+            started.elapsed(),
+            outcome.is_error,
+            outcome.text
+        );
         assert!(!outcome.is_error, "{}", outcome.text);
         assert!(outcome.text.contains(want), "{}", outcome.text);
     }
@@ -7699,7 +7755,10 @@ mod tests {
     #[ignore = "real: needs npx and the network"]
     async fn real_mcp_stdio_server_everything_probe_register_and_call() {
         real_round_trip(
-            real_stdio("Everything", &["-y", "@modelcontextprotocol/server-everything"]),
+            real_stdio(
+                "Everything",
+                &["-y", "@modelcontextprotocol/server-everything"],
+            ),
             "echo",
             json!({"message": "hello from keel"}),
             "hello from keel",
@@ -7725,16 +7784,27 @@ mod tests {
     #[ignore = "real: needs internet (mcp.deepwiki.com)"]
     async fn real_mcp_http_deepwiki_probe_and_register() {
         let tmp = real_store("deep");
-        let harness = PiHarness::keel();
+        let harness = KeelHarness::keel();
         let server = real_http("DeepWiki", "https://mcp.deepwiki.com/mcp", 20_000);
         let started = std::time::Instant::now();
         let tools = harness.probe_mcp_server(&server).await.expect("probe");
-        eprintln!("deepwiki probe: {} tools in {:?}: {tools:?}", tools.len(), started.elapsed());
-        assert!(tools.iter().any(|t| t == "read_wiki_structure"), "{tools:?}");
+        eprintln!(
+            "deepwiki probe: {} tools in {:?}: {tools:?}",
+            tools.len(),
+            started.elapsed()
+        );
+        assert!(
+            tools.iter().any(|t| t == "read_wiki_structure"),
+            "{tools:?}"
+        );
         let saved = harness.save_mcp_server(&server).await.unwrap();
         let mut registry = build_builtin_registry();
         connect_keel_mcps(&mut registry, &real_spec(tmp.path())).await;
-        assert!(registry.get(&format!("{}__read_wiki_structure", saved.id)).is_some());
+        assert!(
+            registry
+                .get(&format!("{}__read_wiki_structure", saved.id))
+                .is_some()
+        );
         let tool = registry
             .get(&format!("{}__read_wiki_structure", saved.id))
             .unwrap();
@@ -7752,7 +7822,10 @@ mod tests {
                 &context,
             )
             .await;
-        eprintln!("deepwiki call error={} text={:.200}", outcome.is_error, outcome.text);
+        eprintln!(
+            "deepwiki call error={} text={:.200}",
+            outcome.is_error, outcome.text
+        );
         assert!(!outcome.is_error, "{}", outcome.text);
     }
 
@@ -7760,10 +7833,18 @@ mod tests {
     #[ignore = "real: timing and messages; some cases use the network"]
     async fn real_mcp_error_cases_say_why_and_stay_inside_the_timeout() {
         let _tmp = real_store("errs");
-        let harness = PiHarness::keel();
+        let harness = KeelHarness::keel();
         let cases = [
-            ("bad command", real_stdio("Nope", &[]), "no-such-mcp-binary-xyz"),
-            ("exits at once", real_stdio("Quits", &["-e", "process.exit(3)"]), "node"),
+            (
+                "bad command",
+                real_stdio("Nope", &[]),
+                "no-such-mcp-binary-xyz",
+            ),
+            (
+                "exits at once",
+                real_stdio("Quits", &["-e", "process.exit(3)"]),
+                "node",
+            ),
             (
                 "closed port",
                 real_http("Closed", "http://127.0.0.1:9/mcp", 5_000),
@@ -7786,7 +7867,10 @@ mod tests {
             ),
         ];
         for (label, mut server, command) in cases {
-            if let crate::McpTransport::Stdio { command: c, args, .. } = &mut server.transport {
+            if let crate::McpTransport::Stdio {
+                command: c, args, ..
+            } = &mut server.transport
+            {
                 *c = match label {
                     "bad command" => command.to_string(),
                     _ => "node".to_string(),
@@ -7803,11 +7887,19 @@ mod tests {
             let took = started.elapsed();
             eprintln!("{label}: {took:?} -> {result:?}");
             let why = result.expect_err(label).to_string();
-            assert!(!why.is_empty() && why.lines().count() <= 2, "{label}: {why}");
+            assert!(
+                !why.is_empty() && why.lines().count() <= 2,
+                "{label}: {why}"
+            );
             assert!(took < Duration::from_secs(35), "{label} took {took:?}");
         }
         // Bad URLs are refused before anything starts.
-        for url in ["not a url", "ftp://x.test/mcp", "https://user:pw@x.test/mcp", "http://"] {
+        for url in [
+            "not a url",
+            "ftp://x.test/mcp",
+            "https://user:pw@x.test/mcp",
+            "http://",
+        ] {
             let err = harness
                 .probe_mcp_server(&real_http("U", url, 5_000))
                 .await
@@ -7823,15 +7915,28 @@ mod tests {
     async fn real_mcp_minimal_path_finds_npx_through_the_login_shell() {
         let path = std::env::var("PATH").unwrap_or_default();
         eprintln!("PATH in this process: {path}");
-        assert!(!path.contains("pnpm") && !path.contains("homebrew"), "start with PATH=/usr/bin:/bin");
-        assert!(!std::env::split_paths(&path).any(|d| d.join("npx").exists()), "npx must not be on the bare PATH");
+        assert!(
+            !path.contains("pnpm") && !path.contains("homebrew"),
+            "start with PATH=/usr/bin:/bin"
+        );
+        assert!(
+            !std::env::split_paths(&path).any(|d| d.join("npx").exists()),
+            "npx must not be on the bare PATH"
+        );
         let _tmp = real_store("minp");
         let started = std::time::Instant::now();
-        let tools = PiHarness::keel()
-            .probe_mcp_server(&real_stdio("Everything", &["-y", "@modelcontextprotocol/server-everything"]))
+        let tools = KeelHarness::keel()
+            .probe_mcp_server(&real_stdio(
+                "Everything",
+                &["-y", "@modelcontextprotocol/server-everything"],
+            ))
             .await
             .expect("probe with a bare PATH");
-        eprintln!("bare-PATH probe: {} tools in {:?}", tools.len(), started.elapsed());
+        eprintln!(
+            "bare-PATH probe: {} tools in {:?}",
+            tools.len(),
+            started.elapsed()
+        );
         assert!(tools.iter().any(|t| t == "echo"));
     }
 
@@ -7898,7 +8003,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_models_and_reasoning_levels_resolve() {
-        let harness = PiHarness::keel();
+        let harness = KeelHarness::keel();
         assert!(harness.installed());
         assert_eq!(harness.id(), HarnessId::Keel);
         assert!(harness.has_one_shot(&ModelId("anthropic/claude-opus-5-5".into())));
@@ -7942,7 +8047,7 @@ mod tests {
         assert!(!models.iter().any(|m| m.id.0.starts_with("commandcode/")));
         assert!(!models.iter().any(|m| m.id.0.starts_with("minimax/")));
 
-        async fn levels_of(harness: &PiHarness, model: &str) -> Vec<String> {
+        async fn levels_of(harness: &KeelHarness, model: &str) -> Vec<String> {
             harness
                 .reasoning_levels(&ModelId(model.into()))
                 .await
@@ -8200,6 +8305,8 @@ mod tests {
             assert!(scratch.get(skill.name).is_some(), "{}", skill.name);
         }
         assert!(scratch.get("indonesian-natural").is_some());
+        let native_design = crate::builtin_skills::DESIGN_FRAMES_SKILL_NAME;
+        assert!(scratch.get(native_design).is_some());
 
         let project_skill = project.join(".agents/skills/keel-docx/SKILL.md");
         fs::create_dir_all(project_skill.parent().unwrap()).unwrap();
@@ -8209,6 +8316,7 @@ mod tests {
         )
         .unwrap();
         let with_project = discover_skills(&project, Some(&data), false);
+        assert!(with_project.get(native_design).is_some());
         assert_eq!(
             with_project.get("keel-docx").unwrap().description,
             "Project copy"
@@ -9062,7 +9170,7 @@ mod tests {
 
         configure_fresh_system_prompt(
             &mut session,
-            KeelProfile::default().system_prompt.as_deref(),
+            Some(KEEL_SYSTEM_PROMPT),
             true,
             true,
             None,
@@ -9097,9 +9205,16 @@ mod tests {
         let one = "<keel_mcp_servers>\none\n</keel_mcp_servers>";
         push_mcp_servers(&mut session, Some(one));
         push_mcp_servers(&mut session, Some(one));
-        assert_eq!(session.history.len(), 1, "same list on resume is not repeated");
+        assert_eq!(
+            session.history.len(),
+            1,
+            "same list on resume is not repeated"
+        );
 
-        push_mcp_servers(&mut session, Some("<keel_mcp_servers>\ntwo\n</keel_mcp_servers>"));
+        push_mcp_servers(
+            &mut session,
+            Some("<keel_mcp_servers>\ntwo\n</keel_mcp_servers>"),
+        );
         assert_eq!(session.history.len(), 2, "a changed list is sent again");
 
         push_mcp_servers(&mut session, None);
@@ -9153,7 +9268,11 @@ mod tests {
                 .find(|n| n.id == id)
                 .unwrap_or_else(|| panic!("no note for {id}: {:?}", registration.servers))
         };
-        assert_eq!(note("ghost").tools, None, "a server that cannot start has no tools");
+        assert_eq!(
+            note("ghost").tools,
+            None,
+            "a server that cannot start has no tools"
+        );
         assert!(!note("ghost").http && !note("ghost").built_in);
         assert_eq!(note("web").tools, None);
         assert!(note("web").http);
@@ -9172,11 +9291,23 @@ mod tests {
         }
 
         let text = crate::mcp_servers::servers_prompt(&registration.servers, true).unwrap();
-        for leaked in ["sk-ku24-env", "sk-ku24-header", "Authorization", "API_KEY", "127.0.0.1"] {
+        for leaked in [
+            "sk-ku24-env",
+            "sk-ku24-header",
+            "Authorization",
+            "API_KEY",
+            "127.0.0.1",
+        ] {
             assert!(!text.contains(leaked), "{leaked} leaked: {text}");
         }
-        assert!(text.contains("- ghost: added by the user, stdio, failed to connect"), "{text}");
-        assert!(text.contains("- web: added by the user, http, failed to connect"), "{text}");
+        assert!(
+            text.contains("- ghost: added by the user, stdio, failed to connect"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- web: added by the user, http, failed to connect"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -9327,7 +9458,10 @@ mod tests {
     fn main_agent_always_gets_fresh_subagents_with_limits() {
         let cfg = main_subagent_config(&[]);
         assert!(cfg.fresh);
-        assert!(cfg.catalog.is_empty(), "no bots unless the turn carries a team");
+        assert!(
+            cfg.catalog.is_empty(),
+            "no bots unless the turn carries a team"
+        );
         assert_eq!(cfg.max_depth, 1);
         assert_eq!(cfg.max_concurrent, SUBAGENT_MAX_CONCURRENT);
         assert_eq!(SUBAGENT_MAX_CONCURRENT, 4);
@@ -9993,7 +10127,12 @@ mod tests {
         let (catalog, _) = Catalog::builtin()
             .with_overlay_and_warnings(KEEL_APP_CATALOG_OVERLAY)
             .expect("bundled overlay parses");
-        for model_id in ["xai/grok-4.7", "xai/grok-4.6", "xai/grok-4.5", "xai/grok-4.3"] {
+        for model_id in [
+            "xai/grok-4.7",
+            "xai/grok-4.6",
+            "xai/grok-4.5",
+            "xai/grok-4.3",
+        ] {
             let (_provider, spec) =
                 resolve_model(&catalog, &EnvResolver, None, model_id).expect(model_id);
             assert!(
@@ -10153,11 +10292,7 @@ mod tests {
         let mut total_requests = 0usize;
 
         for (turn_idx, prompt) in prompts.iter().enumerate() {
-            let resume = saved_session
-                .lock()
-                .unwrap()
-                .clone()
-                .map(NativeSessionId);
+            let resume = saved_session.lock().unwrap().clone().map(NativeSessionId);
             let session_slot = Arc::clone(&saved_session);
             let spec = SessionSpec {
                 cwd: tmp.path().to_path_buf(),
@@ -10168,8 +10303,8 @@ mod tests {
                 chat_context: None,
                 sidechat_context: None,
                 available_bots: None,
-            team_bots: Vec::new(),
-            team_dispatch: None,
+                team_bots: Vec::new(),
+                team_dispatch: None,
                 attachments: Vec::new(),
                 report_session: Some(Arc::new(move |id, _path| {
                     *session_slot.lock().unwrap() = Some(id);
@@ -10357,7 +10492,7 @@ mod tests {
 
     #[test]
     fn custom_endpoint_strips_tags_clears_cross_protocol_overrides_and_respects_smaller_probed_window()
-    {
+     {
         let mut catalog = base_catalog().0.clone();
         let mut windows = std::collections::BTreeMap::new();
         // Local server hosting a known model at a smaller 32K context window.
@@ -10437,8 +10572,12 @@ mod tests {
             Some("keel-custom-chat-9".to_string())
         );
         assert!(
-            custom_cache_key("custom-anthropic", ProtocolId::AnthropicMessages, Some("chat-9"))
-                .is_none()
+            custom_cache_key(
+                "custom-anthropic",
+                ProtocolId::AnthropicMessages,
+                Some("chat-9")
+            )
+            .is_none()
         );
         assert!(custom_cache_key("openai", ProtocolId::OpenAiChat, Some("chat-9")).is_none());
     }
@@ -10465,11 +10604,7 @@ mod tests {
         ];
 
         for (turn_idx, prompt) in prompts.iter().enumerate() {
-            let resume = saved_session
-                .lock()
-                .unwrap()
-                .clone()
-                .map(NativeSessionId);
+            let resume = saved_session.lock().unwrap().clone().map(NativeSessionId);
             let session_slot = Arc::clone(&saved_session);
             let spec = SessionSpec {
                 cwd: tmp.path().to_path_buf(),
@@ -10480,8 +10615,8 @@ mod tests {
                 chat_context: None,
                 sidechat_context: None,
                 available_bots: None,
-            team_bots: Vec::new(),
-            team_dispatch: None,
+                team_bots: Vec::new(),
+                team_dispatch: None,
                 attachments: Vec::new(),
                 report_session: Some(Arc::new(move |id, _path| {
                     *session_slot.lock().unwrap() = Some(id);

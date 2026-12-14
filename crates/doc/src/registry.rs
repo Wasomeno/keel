@@ -873,8 +873,8 @@ mod tests {
             last_seen_at: 1,
             last_message_preview: String::new(),
             last_message_at: 1,
-            harness: "pi".into(),
-            model: "pi".into(),
+            harness: "keel".into(),
+            model: "test-model".into(),
             reasoning: String::new(),
             permission: String::new(),
             plan_mode: false,
@@ -890,7 +890,7 @@ mod tests {
         registry.put_space(&space("s2", "host")).unwrap();
         registry.put_chat(&chat("c1", "s1", "host")).unwrap();
         registry.put_chat(&chat("c2", "s2", "host")).unwrap();
-        registry.set_chat_model("c1", "pi", "high").unwrap();
+        registry.set_chat_model("c1", "test-model", "high").unwrap();
         assert_eq!(
             registry
                 .view()
@@ -908,7 +908,7 @@ mod tests {
             space_id: "s1".into(),
             harness: HarnessId::Keel,
             cwd: "/work/s1".into(),
-            model: "pi".into(),
+            model: "test-model".into(),
             reasoning: String::new(),
             native_session: String::new(),
             created_at: 1,
@@ -1111,14 +1111,14 @@ mod tests {
         // put_chat (a rename, a re-create) leaves the totals alone.
         registry.put_chat(&chat("c1", "s1", "host")).unwrap();
         let usage = registry.view().chats[0].usage.clone();
-        // An empty model is the chat's own ("pi").
+        // An empty model is the chat's own ("test-model").
         assert_eq!(
             usage
                 .models
                 .iter()
                 .map(|m| (m.model.as_str(), m.input, m.output, m.cache_read))
                 .collect::<Vec<_>>(),
-            [("other", 1, 10, 100), ("pi", 12, 20, 200),]
+            [("other", 1, 10, 100), ("test-model", 12, 20, 200),]
         );
         assert_eq!((usage.context_used, usage.context_window), (300, 1000));
     }

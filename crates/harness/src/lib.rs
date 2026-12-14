@@ -21,12 +21,10 @@ use keel_proto::{HarnessId, PermissionMode, UserInputAnswer};
 use tokio::sync::mpsc;
 
 pub use builtin_skills::{DOCUMENT_SKILLS, document_skills_root, ensure_builtin_skills};
-pub use keel::{KeelProfile, PI_VERSION, PiProfile, pi_agent_dir, set_pi_agent_dir};
+pub use keel::{KeelProfile, PROJECT_AGENT_DIR, agent_dir, set_agent_dir};
 pub use mcp_servers::{McpServer, McpTransport};
 pub use mock::{MockHarness, Step};
-pub use native::{
-    KeelHarness, LABEL_DESC, MEMORY_PREAMBLE, MEMORY_PROTO, MEMORY_UNAVAILABLE, PiHarness,
-};
+pub use native::{KeelHarness, LABEL_DESC, MEMORY_PREAMBLE, MEMORY_PROTO, MEMORY_UNAVAILABLE};
 
 /// Reports a CLI session id and, when the CLI has one, its session file.
 pub type SessionReport = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
@@ -43,7 +41,7 @@ pub enum HarnessError {
 /// One signed-in check: an account or a provider of a CLI.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AuthAccount {
-    /// Pi's provider id (`anthropic`, `commandcode`, …).
+    /// The provider id (`anthropic`, `commandcode`, …).
     pub id: String,
     pub name: String,
     /// What signing in to it takes, for Settings. Empty for unlisted providers.
@@ -282,15 +280,21 @@ pub struct NativeSessionId(pub String);
 /// What the engine sends the task that owns the child.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMsg {
-    Steer { text: String },
+    Steer {
+        text: String,
+    },
     Interrupt,
-    Answer { answers: Vec<UserInputAnswer> },
+    Answer {
+        answers: Vec<UserInputAnswer>,
+    },
     /// Change the policy used for the next tool permission check.
     SetPermission(PermissionMode),
     /// Stop one subagent of the run by its `subagent_id`; the run and the
     /// other subagents keep going. Drivers without per-subagent control
     /// ignore it.
-    StopSubagent { id: String },
+    StopSubagent {
+        id: String,
+    },
 }
 
 /// Receiver half. It moves into the child task inside [`Harness::run`].
@@ -347,7 +351,7 @@ pub struct SessionSpec {
     /// roots, the first being `cwd`. Drivers tell the agent about them out of
     /// sight of the chat and, where the CLI can, allow them as working dirs.
     pub project: Option<ProjectRoots>,
-    /// Opt-in: extended prompt cache retention (PI_CACHE_RETENTION=long).
+    /// Opt-in: extended prompt cache retention.
     pub longer_cache: bool,
     /// Keep prompt cache warm between turns (cacheWarming: "idle" vs "streaming").
     pub keep_cache_warm: bool,
@@ -484,8 +488,7 @@ pub fn spawn_meta(args: &serde_json::Value) -> (Option<String>, Option<String>) 
     )
 }
 
-/// One of Keel's browser pane tools: `mcp__keel-browser__browser_click` as
-/// Pi names it, another spelling of the server, or a bare `browser_…`.
+/// One of Keel’s browser pane tools, with an MCP server prefix or a bare `browser_…`.
 pub fn is_browser_tool(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase().replace('-', "_");
     n.contains(&BROWSER_MCP_NAME.replace('-', "_")) || n.starts_with("browser_")
@@ -1103,9 +1106,10 @@ pub fn saved_paths(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Server name for Keel's browser pane tools. Pi shows them as
+/// Server name for Keel's browser pane tools. They are exposed as
 /// `mcp__keel-browser__browser_navigate`.
 pub use keel_proto::{BROWSER_MCP_NAME, DESIGN_BANK_MCP_NAME};
+pub const DESIGN_FRAMES_MCP_NAME: &str = "keel-design-frames";
 
 /// Server name for the chat-card tools (`show_chart`, `show_choices`, …).
 pub const UI_MCP_NAME: &str = "keel-ui";
@@ -1153,169 +1157,25 @@ pub fn tool_base(name: &str) -> String {
 /// Whether Plan mode lets this tool run. UI cards (including `show_plan`) are
 /// allowed. Edit, write, shell, exec, memory write, and browser click or type
 /// are not.
+fn is_readonly_design_frames_tool(name: &str) -> bool {
+    let Some((server, name)) = name.trim().rsplit_once("__") else {
+        return false;
+    };
+    matches!(
+        server.strip_prefix("mcp__").unwrap_or(server),
+        DESIGN_FRAMES_MCP_NAME | "keel_design_frames"
+    ) && matches!(name, "frame_list" | "frame_inspect" | "frame_preview")
+}
+
 pub fn plan_mode_allows(name: &str) -> bool {
+    if is_readonly_design_frames_tool(name) {
+        return true;
+    }
     let base = tool_base(name);
     if keel_proto::is_ui_tool(&base) {
         return true;
     }
     plan_readonly_tools().contains(&base.as_str())
-}
-
-/// While Plan mode is on, answer a Pi confirm or an Antigravity `select`
-/// here instead of asking. Reads are allowed. Mutating calls are denied.
-/// `None` leaves the question for the user (a real question, not a tool ask).
-pub fn plan_mode_ui_reply(value: &serde_json::Value) -> Option<serde_json::Value> {
-    if value.get("type").and_then(|t| t.as_str()) != Some("extension_ui_request") {
-        return None;
-    }
-    let method = value.get("method").and_then(|m| m.as_str())?;
-    let id = value
-        .get("id")
-        .and_then(|id| id.as_str())
-        .unwrap_or("pi-question");
-    let title = value.get("title").and_then(|t| t.as_str()).unwrap_or("");
-    let message = value.get("message").and_then(|m| m.as_str()).unwrap_or("");
-    match method {
-        "confirm" => {
-            let name = confirm_tool_name(title).or_else(|| confirm_tool_name(message))?;
-            let allow = plan_mode_allows(&name);
-            Some(serde_json::json!({
-                "type": "extension_ui_response",
-                "id": id,
-                "confirmed": allow,
-            }))
-        }
-        "select" if title.starts_with("agy requests") || message.starts_with("agy requests") => {
-            let text = if title.starts_with("agy requests") {
-                title
-            } else {
-                message
-            };
-            let allow = agy_request_is_read(text);
-            let options = select_labels(value);
-            if allow {
-                let picked = options
-                    .iter()
-                    .find(|o| o.to_ascii_lowercase().contains("allow"))
-                    .cloned()
-                    .or_else(|| options.first().cloned())
-                    .unwrap_or_default();
-                if picked.is_empty() {
-                    Some(serde_json::json!({
-                        "type": "extension_ui_response",
-                        "id": id,
-                        "cancelled": true,
-                    }))
-                } else {
-                    Some(serde_json::json!({
-                        "type": "extension_ui_response",
-                        "id": id,
-                        "value": picked,
-                    }))
-                }
-            } else {
-                let reject = options.into_iter().find(|o| {
-                    let l = o.to_ascii_lowercase();
-                    l.contains("reject") || l.contains("deny") || l.contains("cancel") || l == "no"
-                });
-                match reject {
-                    Some(picked) => Some(serde_json::json!({
-                        "type": "extension_ui_response",
-                        "id": id,
-                        "value": picked,
-                    })),
-                    None => Some(serde_json::json!({
-                        "type": "extension_ui_response",
-                        "id": id,
-                        "cancelled": true,
-                    })),
-                }
-            }
-        }
-        _ => None,
-    }
-}
-
-fn confirm_tool_name(text: &str) -> Option<String> {
-    let rest = text.trim().strip_prefix("Allow ")?;
-    let name = rest.trim().trim_end_matches(['?', '.', ' ']);
-    let name = name.split_whitespace().next().unwrap_or("");
-    (!name.is_empty()).then(|| name.to_string())
-}
-
-fn select_labels(value: &serde_json::Value) -> Vec<String> {
-    value
-        .get("options")
-        .and_then(|o| o.as_array())
-        .map(|options| {
-            options
-                .iter()
-                .filter_map(|item| {
-                    item.as_str()
-                        .map(str::to_string)
-                        .or_else(|| {
-                            item.get("label")
-                                .and_then(|l| l.as_str())
-                                .map(str::to_string)
-                        })
-                        .filter(|s| !s.is_empty())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// An Antigravity permission title is a read when it names a read and no
-/// mutating verb. Unknown requests are denied.
-fn agy_request_is_read(text: &str) -> bool {
-    let words: Vec<String> = text
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_string())
-        .collect();
-    // A bare "memory" word must not deny memory_read. Deny the pair.
-    let mutating = words.windows(2).any(|w| {
-        matches!(
-            (w[0].as_str(), w[1].as_str()),
-            ("memory", "write") | ("apply", "patch") | ("str", "replace")
-        )
-    }) || words.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "edit"
-                | "write"
-                | "bash"
-                | "shell"
-                | "exec"
-                | "execute"
-                | "click"
-                | "type"
-                | "delete"
-                | "remove"
-                | "mkdir"
-        )
-    });
-    if mutating {
-        return false;
-    }
-    words.iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "read"
-                | "grep"
-                | "search"
-                | "list"
-                | "glob"
-                | "find"
-                | "fetch"
-                | "snapshot"
-                | "navigate"
-                | "web"
-                | "ls"
-                | "cat"
-        )
-    })
 }
 
 /// Told to the agent only while Plan mode is on.
@@ -1334,8 +1194,7 @@ pub const BOT_DM_PROMPT: &str = include_str!("../../../prompts/bot-dm.md").trim_
 pub const UI_CARDS_PROMPT: &str = include_str!("../../../prompts/cards.md").trim_ascii_end();
 
 /// The stdio MCP server behind Keel's browser pane:
-/// `<keel exe> mcp-browser --socket <sock>`, registered with Pi by a per-run
-/// extension calling `registerMcpServer`.
+/// `<keel exe> mcp-browser --socket <sock>`, registered by Keel’s native agent.
 ///
 /// `env` carries the per-launch socket token and the chat id. Each dialect
 /// hands it only to the shim's own environment, never to argv, and the
@@ -1355,7 +1214,7 @@ impl std::fmt::Debug for BrowserMcp {
             .map(|(k, v)| {
                 (
                     k.as_str(),
-                    if k == BROWSER_TOKEN_ENV {
+                    if k == BROWSER_TOKEN_ENV || k == DESIGN_FRAMES_TOKEN_ENV {
                         "<redacted>"
                     } else {
                         v.as_str()
@@ -1422,6 +1281,100 @@ pub fn design_bank_mcp(browser: &BrowserMcp) -> BrowserMcp {
     let mut design = browser.clone();
     design.args[0] = "mcp-design-bank".to_string();
     design
+}
+
+/// Credential unique to the originating chat, never passed on the command line.
+pub const DESIGN_FRAMES_TOKEN_ENV: &str = "KEEL_DESIGN_FRAMES_TOKEN";
+static DESIGN_FRAMES_TOKENS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub fn set_design_frames_token(chat: &str, token: &str) {
+    if chat.is_empty() {
+        return;
+    }
+    if let Ok(mut tokens) = DESIGN_FRAMES_TOKENS.write() {
+        if token.is_empty() {
+            tokens.remove(chat);
+        } else {
+            tokens.insert(chat.to_string(), token.to_string());
+        }
+    }
+}
+
+pub fn design_frames_mcp(browser: &BrowserMcp) -> Option<BrowserMcp> {
+    let (_, chat) = browser
+        .env
+        .iter()
+        .find(|(key, value)| key == BROWSER_CHAT_ENV && !value.is_empty())?;
+    let token = DESIGN_FRAMES_TOKENS.read().ok()?.get(chat)?.clone();
+    let mut args = browser.args.clone();
+    *args.first_mut()? = "mcp-design-frames".into();
+    Some(BrowserMcp {
+        command: browser.command.clone(),
+        args,
+        env: vec![
+            (BROWSER_CHAT_ENV.into(), chat.clone()),
+            (DESIGN_FRAMES_TOKEN_ENV.into(), token),
+        ],
+    })
+}
+
+#[cfg(test)]
+mod design_frames_mcp_tests {
+    use super::*;
+
+    #[test]
+    fn frame_shim_gets_only_its_scoped_token_and_redacts_it() {
+        let chat = "frame-registration-test";
+        let browser = BrowserMcp {
+            command: "keel".into(),
+            args: vec![
+                "mcp-browser".into(),
+                "--socket".into(),
+                "browser.sock".into(),
+            ],
+            env: vec![
+                (BROWSER_CHAT_ENV.into(), chat.into()),
+                (BROWSER_TOKEN_ENV.into(), "browser-wide-test-secret".into()),
+            ],
+        };
+        assert!(design_frames_mcp(&browser).is_none());
+        set_design_frames_token(chat, "scoped-test-secret");
+        let frames = design_frames_mcp(&browser).unwrap();
+        set_design_frames_token(chat, "");
+        assert_eq!(
+            frames.args,
+            ["mcp-design-frames", "--socket", "browser.sock"]
+        );
+        assert_eq!(
+            frames.env,
+            [
+                (BROWSER_CHAT_ENV.into(), chat.into()),
+                (DESIGN_FRAMES_TOKEN_ENV.into(), "scoped-test-secret".into())
+            ]
+        );
+        assert!(!format!("{frames:?}").contains("scoped-test-secret"));
+        assert!(design_frames_mcp(&browser).is_none());
+    }
+
+    #[test]
+    fn plan_allows_only_scoped_frame_reads() {
+        assert!(plan_mode_allows("mcp__keel_design_frames__frame_list"));
+        assert!(plan_mode_allows("keel-design-frames__frame_inspect"));
+        assert!(plan_mode_allows("keel-design-frames__frame_preview"));
+        for name in [
+            "frame_list",
+            "other__frame_inspect",
+            "frame_preview",
+            "other__frame_preview",
+            "keel-design-frames__frame_edit",
+            "keel-design-frames__frame_create",
+            "keel-design-frames__frame_reference",
+        ] {
+            assert!(!plan_mode_allows(name), "{name}");
+        }
+    }
 }
 
 /// The stdio MCP server for chat cards: `<keel exe> mcp-ui`. No socket and
@@ -1521,10 +1474,7 @@ pub trait Harness: Send + Sync {
         let models = self.models().await?;
         let mut out = Vec::with_capacity(models.len());
         for model in models {
-            let reasoning_levels = self
-                .reasoning_levels(&model.id)
-                .await
-                .unwrap_or_default();
+            let reasoning_levels = self.reasoning_levels(&model.id).await.unwrap_or_default();
             out.push(ModelMetadata {
                 model,
                 reasoning_levels,
@@ -1972,49 +1922,15 @@ mod browser_mcp_tests {
 
 #[cfg(test)]
 mod plan_mode_tests {
-    use serde_json::json;
 
     #[test]
-    fn plan_mode_permission_allows_reads_and_denies_mutations() {
-        let allow = super::plan_mode_ui_reply(&json!({
-            "type": "extension_ui_request",
-            "method": "confirm",
-            "id": "c1",
-            "title": "Allow read?",
-        }));
-        assert_eq!(allow.unwrap()["confirmed"], true);
-        let deny = super::plan_mode_ui_reply(&json!({
-            "type": "extension_ui_request",
-            "method": "confirm",
-            "id": "c2",
-            "title": "Allow edit?",
-        }));
-        assert_eq!(deny.unwrap()["confirmed"], false);
-        let agy = super::plan_mode_ui_reply(&json!({
-            "type": "extension_ui_request",
-            "method": "select",
-            "id": "s1",
-            "title": "agy requests: Edit src/lib.rs",
-            "options": ["Allow once", "Reject"],
-        }));
-        assert_eq!(agy.unwrap()["value"], "Reject");
-        let read = super::plan_mode_ui_reply(&json!({
-            "type": "extension_ui_request",
-            "method": "select",
-            "id": "s2",
-            "title": "agy requests: Read src/lib.rs",
-            "options": ["Allow once", "Reject"],
-        }));
-        assert_eq!(read.unwrap()["value"], "Allow once");
-        assert!(
-            super::plan_mode_ui_reply(&json!({
-                "type": "extension_ui_request",
-                "method": "input",
-                "id": "q",
-                "title": "What next?",
-            }))
-            .is_none()
-        );
+    fn native_plan_mode_allows_reads_and_denies_mutations() {
+        for read in ["read", "search", "list", "web_fetch", "show_plan"] {
+            assert!(super::plan_mode_allows(read), "{read}");
+        }
+        for write in ["edit", "write", "bash", "browser_click", "memory_write"] {
+            assert!(!super::plan_mode_allows(write), "{write}");
+        }
         assert!(super::PLAN_MODE_PROMPT.contains("Research"));
         assert!(super::PLAN_MODE_PROMPT.contains("exactly one plan card"));
         assert!(super::PLAN_MODE_PROMPT.contains("stop"));

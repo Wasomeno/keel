@@ -1,8 +1,10 @@
 //! Keel-owned browser host: one pane API the agent reaches through MCP.
 //!
 //! The headed UI subscribes and executes ops against the WKWebView pane.
-//! The Pi driver registers `keel mcp-browser`, pointed at
+//! The native agent registers `keel mcp-browser`, pointed at
 //! `{data_dir}/browser.sock`, through a per-run `--extension`.
+
+pub(crate) mod frames;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -411,6 +413,7 @@ impl Default for BrowserHost {
                 token,
                 roots: Mutex::new(HashMap::new()),
                 designs: Mutex::new(HashMap::new()),
+                frames: frames::Frames::default(),
             }),
         }
     }
@@ -424,6 +427,7 @@ struct Inner {
     /// Each chat's project folder, for uploads.
     roots: Mutex<HashMap<String, PathBuf>>,
     designs: Mutex<HashMap<String, crate::design::Library>>,
+    frames: frames::Frames,
     pending: Mutex<HashMap<String, Pending>>,
     client: Mutex<Option<ClientSub>>,
     /// Screenshots saved and not yet tied to a tool row, newest last.
@@ -516,6 +520,7 @@ impl BrowserHost {
 
     /// The chat was stopped: its queued and running browser work ends.
     pub fn cancel_chat(&self, chat: &str) {
+        self.cancel_frames_for_chat(chat);
         self.push(SubscribeEvent::BrowserCancel {
             request_id: String::new(),
             chat: chat.to_string(),
@@ -681,6 +686,7 @@ impl Drop for CancelOnDrop<'_> {
 pub async fn serve_sock(
     path: PathBuf,
     host: BrowserHost,
+    engine: crate::Engine,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let _ = std::fs::remove_file(&path);
@@ -712,7 +718,8 @@ pub async fn serve_sock(
                     Ok((stream, _)) => {
                         let host = host.clone();
                         let shots = path.parent().map(screenshots_dir);
-                        tokio::spawn(async move { handle_client(stream, host, shots).await });
+                        let engine = engine.clone();
+                        tokio::spawn(async move { handle_client(stream, host, engine, shots).await });
                     }
                     Err(err) => {
                         tracing::warn!(target: "keel_engine", error = %err, "browser.sock accept failed");
@@ -725,7 +732,12 @@ pub async fn serve_sock(
     let _ = std::fs::remove_file(&path);
 }
 
-async fn handle_client(stream: UnixStream, host: BrowserHost, shots: Option<PathBuf>) {
+async fn handle_client(
+    stream: UnixStream,
+    host: BrowserHost,
+    engine: crate::Engine,
+    shots: Option<PathBuf>,
+) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -733,6 +745,28 @@ async fn handle_client(stream: UnixStream, host: BrowserHost, shots: Option<Path
             continue;
         }
         let reply = match serde_json::from_str::<SockReq>(&line) {
+            Ok(req)
+                if let Some(op) = keel_proto::design_frames::FrameOp::from_tool(&req.method) =>
+            {
+                let chat = req.chat.as_deref().unwrap_or_default();
+                if let Some(run) =
+                    host.frame_socket_run(chat, req.token.as_deref().unwrap_or_default())
+                {
+                    let call = host.call_frame(&engine, chat, &run, op, req.params);
+                    tokio::pin!(call);
+                    match tokio::select! {
+                        result = &mut call => result,
+                        _ = lines.next_line() => return,
+                    } {
+                        Ok(value) => serde_json::json!({"id":req.id,"result":value}),
+                        Err(message) => {
+                            serde_json::json!({"id":req.id,"error":{"message":message}})
+                        }
+                    }
+                } else {
+                    frames::denied(&req.id)
+                }
+            }
             Ok(req) if !token_matches(req.token.as_deref().unwrap_or(""), host.token()) => {
                 tracing::warn!(target: "keel_engine", "browser.sock request refused: bad or missing token");
                 serde_json::json!({"id": req.id, "error": {"message": "unauthorized: this browser socket needs Keel's per-launch token (restart the agent's session)"}})
@@ -1266,11 +1300,22 @@ mod tests {
     #[tokio::test]
     async fn the_socket_refuses_requests_without_the_token() {
         let host = BrowserHost::default();
+        let profile =
+            std::env::temp_dir().join(format!("keel-browser-auth-{}", uuid::Uuid::new_v4()));
+        let engine = crate::Engine::open(crate::EngineConfig {
+            store: keel_store::DocsStore::open(&profile).unwrap(),
+            device_id: uuid::Uuid::new_v4().to_string(),
+            scope: "local".into(),
+            clock: std::sync::Arc::new(crate::ManualClock::new(1_000)),
+            harnesses: Vec::new(),
+            compaction_bytes: crate::COMPACTION_BYTES,
+        });
         let ask = |line: String| {
             let host = host.clone();
+            let engine = engine.clone();
             async move {
                 let (client, server) = UnixStream::pair().unwrap();
-                tokio::spawn(handle_client(server, host, None));
+                tokio::spawn(handle_client(server, host, engine, None));
                 let (r, mut w) = client.into_split();
                 w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
                 let mut lines = BufReader::new(r).lines();
@@ -1313,6 +1358,9 @@ mod tests {
                 .contains("not available"),
             "{right}"
         );
+        engine.shutdown();
+        drop(engine);
+        let _ = std::fs::remove_dir_all(profile);
     }
 
     /// A shim that hangs up mid-request cancels it in the UI; a stopped

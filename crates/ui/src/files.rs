@@ -199,7 +199,7 @@ pub fn may_write_files(name: &str, state: &str) -> bool {
 }
 
 /// Paths a finished file-writing tool names, in its title or result line
-/// (pi: "Successfully wrote to /a/b.svg"; Claude: "File created successfully at: /a/b.svg").
+/// (for example, "Successfully wrote to /a/b.svg").
 pub fn candidates_in_tool(name: &str, state: &str, summary: &str) -> Vec<String> {
     if state != "done" || !writes_files(name) {
         return Vec::new();

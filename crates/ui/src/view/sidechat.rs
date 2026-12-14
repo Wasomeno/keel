@@ -1310,6 +1310,7 @@ impl KeelWindow {
                     .map(|swap| (id.clone(), swap))
             })
             .collect();
+        let handle = window.window_handle();
         let rc = RowContext {
             tokens: t,
             syntax: keel_theme::resolve_syntax_theme(self.state.ui_settings.theme, system_dark),
@@ -1321,6 +1322,9 @@ impl KeelWindow {
             copied: None,
             copied_at: None,
             on_action: Rc::new(move |action, cx| match action {
+                RowAction::OpenDesignFrame { frame } => {
+                    Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
+                }
                 RowAction::OpenUrl { url } => cx.open_url(&url),
                 RowAction::Copy { content, .. } => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(content))

@@ -22,7 +22,7 @@ pub fn output_tail(raw: &str) -> String {
 #[serde(rename_all = "snake_case")]
 pub enum HarnessId {
     Mock,
-    /// Keel's own harness, built on a bundled Pi.
+    /// Keel’s in-process agent harness.
     Keel,
 }
 
@@ -165,8 +165,7 @@ pub enum AgentEvent {
         /// A diff the tool carried. Absent in older journals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<ToolDiff>,
-        /// How long the tool ran, when the harness says (Pi and Codex
-        /// `durationMs`). Absent: the engine times start to finish itself.
+        /// How long the tool ran, when available from the harness. Absent: the engine times start to finish itself.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
     },
@@ -237,7 +236,7 @@ pub struct TokenUsage {
     pub cache_read: u64,
     #[serde(default)]
     pub cache_write: u64,
-    /// Tokens spent on cache warming (Pi `usage` entry with `kind: "cache_warm"`).
+    /// Tokens spent on cache warming.
     #[serde(default)]
     pub cache_warm: u64,
     /// Tokens in the context after the latest call, when the CLI says.

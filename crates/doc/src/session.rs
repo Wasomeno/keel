@@ -1771,7 +1771,7 @@ mod tests {
             space_id: "space".into(),
             harness: HarnessId::Keel,
             cwd: "/tmp/work".into(),
-            model: "pi".into(),
+            model: "test-model".into(),
             reasoning: String::new(),
             native_session: String::new(),
             created_at: 10,

@@ -7,7 +7,7 @@ Applies to every agent and workstream that works in this repository. Ask the hum
 - Build and check from the repository root, `/Users/kevinananda/Codes/keel`. Its `target/` is the one shared Cargo target. `.cargo/config.toml` sets no `target-dir`, so this is Cargo's default.
 - From any other checkout or worktree, run cargo with `CARGO_TARGET_DIR=/Users/kevinananda/Codes/keel/target`. Do not create per-agent, per-worktree, or per-task target directories.
 - Use the shared aliases: `cargo t` for tests and `cargo app` to run Keel. Avoid bare `cargo check`, `--workspace`, and single-crate `test -p` runs that pull in gpui. `.cargo/config.toml` notes that each of these rebuilds gpui under new hashes, gigabytes each time.
-- Prefer the smallest check that covers the change. Reuse `target/debug/pi` and `target/debug/pi-packages`. Run `scripts/fetch-pi.sh target/debug` only when they are missing.
+- Prefer the smallest check that covers the change.
 
 ### Target storage budget
 
@@ -23,5 +23,5 @@ Applies to every agent and workstream that works in this repository. Ask the hum
 
 - Release packages: `scripts/dist-mac.sh`, `scripts/publish-mac.sh`, DMG, ZIP, or update archives. `dist-mac.sh` also deletes its per-arch build directories when it finishes, unless `KEEL_KEEP_BUILD` is set.
 - `scripts/bundle-mac.sh`, which writes `~/Applications/Keel.app` by default.
-- Cleanup: `cargo clean`, deleting `target/` contents, or deleting `.cef/` or `target/pi-cache`. If disk space is short, report it instead.
+- Cleanup: `cargo clean`, deleting `target/` contents, or deleting `.cef/`. If disk space is short, report it instead.
 - Changes to runtime config, scripts, or CI and release workflows made to work around this policy. The release scripts' `target/` paths are intentional, so leave them alone.

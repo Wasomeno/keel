@@ -140,7 +140,7 @@ pub fn render_plist(binary_path: &Path, data_dir: &Path, path_env: &str) -> Stri
         .replace("{{LOG_PATH}}", &xml_escape(&log_path.to_string_lossy()))
 }
 
-/// Login + interactive zsh, like the Pi driver, so `~/.zshrc` PATH edits count.
+/// Login + interactive zsh, so `~/.zshrc` PATH edits count.
 /// Falls back to this process's PATH on error or timeout.
 #[cfg(target_os = "macos")]
 fn capture_login_shell_path() -> String {

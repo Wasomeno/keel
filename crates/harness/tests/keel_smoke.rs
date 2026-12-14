@@ -1,6 +1,5 @@
-//! A real turn through the Keel harness, with the bundled Pi (or
-//! `PI_EXECUTABLE`) and its default model. Needs that Pi signed in to a
-//! provider, so it is ignored by default. Run with:
+//! A real turn through the native Keel agent. Requires provider sign-in
+//! and is ignored by default. Run with:
 //! `cargo test -p keel-harness --test keel_smoke -- --ignored --nocapture`
 
 use std::sync::{Arc, Mutex};
@@ -8,19 +7,16 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use keel_harness::{
-    Harness, KeelProfile, ModelId, PiHarness, RunControls, SessionReport, SessionSpec,
+    Harness, KeelHarness, KeelProfile, ModelId, RunControls, SessionReport, SessionSpec,
 };
 use keel_proto::{AgentEvent, HarnessId, PermissionMode, TurnStatus};
 
 #[tokio::test]
-#[ignore = "real pi turn; needs pi installed and signed in"]
+#[ignore = "live native turn; requires a configured model provider"]
 async fn keel_harness_answers_a_real_read_only_prompt() {
-    let keel = PiHarness::keel();
+    let keel = KeelHarness::keel();
     assert_eq!(keel.id(), HarnessId::Keel);
-    if !keel.installed() {
-        eprintln!("pi not installed; skipping");
-        return;
-    }
+    assert!(keel.installed());
     let root = std::env::temp_dir().join(format!("keel-smoke-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let (data, work) = (root.join("data"), root.join("work"));
@@ -33,7 +29,7 @@ async fn keel_harness_answers_a_real_read_only_prompt() {
     };
     let spec = SessionSpec {
         cwd: work.clone(),
-        model: ModelId(String::new()), // Pi's default model.
+        model: ModelId(String::new()), // Keel’s default model.
         reasoning: None,
         resume: None,
         initial_text: "Reply with the word ok and nothing else. Do not use any tools.".into(),

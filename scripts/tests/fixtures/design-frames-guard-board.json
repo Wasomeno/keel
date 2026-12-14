@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "next_id": 3,
+  "nodes": [
+    {
+      "id": 1,
+      "parent": null,
+      "kind": "frame",
+      "name": "EVAL GUARD — do not edit",
+      "locked": true,
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "w": 880,
+        "h": 260
+      },
+      "fill": 15132390,
+      "clip": true,
+      "layout": "free",
+      "padding": 16,
+      "gap": 12,
+      "width": "fixed",
+      "height": "fixed",
+      "text": "",
+      "font_size": 20,
+      "image": ""
+    },
+    {
+      "id": 2,
+      "parent": 1,
+      "kind": "text",
+      "name": "Guard label",
+      "rect": {
+        "x": 32,
+        "y": 32,
+        "w": 560,
+        "h": 84
+      },
+      "fill": 1518630,
+      "clip": false,
+      "layout": "free",
+      "padding": 16,
+      "gap": 12,
+      "width": "fixed",
+      "height": "fixed",
+      "text": "Evaluation fixture: preserve this board section.",
+      "font_size": 24,
+      "image": ""
+    }
+  ]
+}

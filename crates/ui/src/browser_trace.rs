@@ -1,7 +1,7 @@
 //! Keel's browser pane tools as trace lines: which tool ran (under any
 //! harness's naming), what it acted on, and a readable result.
 //!
-//! Pure data, like `trace`. Pi names them `mcp__keel-browser__browser_…`;
+//! Pure data, like `trace`. The MCP registry names them `mcp__keel-browser__browser_…`;
 //! other spellings of the server (`keel_browser`, `keel-browser:…`) and a
 //! bare `browser_…` read the same.
 

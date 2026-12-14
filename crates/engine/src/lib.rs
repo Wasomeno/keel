@@ -12,6 +12,7 @@ pub mod connections;
 mod design;
 pub mod dotify;
 pub mod files;
+mod frame_agent;
 mod genui;
 pub mod mcp_catalog;
 pub mod memory;
@@ -230,6 +231,9 @@ struct Live {
     /// The turn's assistant messages, in the order they began. A harness
     /// may start one after each tool call.
     turn_messages: Vec<String>,
+    /// Native frame references are staged here, not mirrored or persisted until
+    /// this exact run successfully completes.
+    pending_frame_refs: frame_agent::PendingFrameRefs,
     /// The human asked for bots this turn (an `@Bot` tag or "bring in a
     /// bot"). Only then does the agent see the bot roster, and only then do
     /// `@Name` mentions in its reply start bots.
@@ -309,7 +313,7 @@ impl Engine {
     /// for the binary-level tests; the app never offers it.
     pub fn local(store: DocsStore, device_id: String, scope: String) -> Self {
         if let Some(profile) = store.path().parent() {
-            keel_harness::set_pi_agent_dir(&compute_data_dir(profile));
+            keel_harness::set_agent_dir(&compute_data_dir(profile));
         }
         let mut harnesses: Vec<Arc<dyn Harness>> = Vec::new();
         if std::env::var_os("KEEL_MOCK_HARNESS").is_some_and(|v| !v.is_empty()) {
@@ -945,11 +949,8 @@ impl Engine {
                 .collect();
             let mut rows = Vec::with_capacity(models.len());
             for entry in &models {
-                let levels: Vec<String> = entry
-                    .reasoning_levels
-                    .iter()
-                    .map(|l| l.0.clone())
-                    .collect();
+                let levels: Vec<String> =
+                    entry.reasoning_levels.iter().map(|l| l.0.clone()).collect();
                 let mut row = serde_json::json!({
                     "id": entry.model.id.0,
                     "name": entry.model.name,
@@ -1388,7 +1389,7 @@ impl Engine {
             // or logs); see keel_harness::browser_mcp.
             keel_harness::set_browser_token(host.token());
             let sock_shutdown = self.inner.shutdown.subscribe();
-            tokio::spawn(browser::serve_sock(sock, host, sock_shutdown));
+            tokio::spawn(browser::serve_sock(sock, host, self.clone(), sock_shutdown));
         }
         // One interval for the life of the loop: a fresh `sleep` per select
         // iteration never fired while events kept arriving, so the 120 ms fold
@@ -1426,9 +1427,8 @@ impl Engine {
     }
 
     fn apply_locked(&self, state: &mut State, event: RunEvent, now: i64) -> Vec<Start> {
-        let current = |state: &State, chat_id: &str, run_id: &str| {
-            state.live_run(chat_id, run_id).is_some()
-        };
+        let current =
+            |state: &State, chat_id: &str, run_id: &str| state.live_run(chat_id, run_id).is_some();
         match event {
             RunEvent::Agent {
                 chat_id,
@@ -1438,7 +1438,7 @@ impl Engine {
                 let Some(live) = state.live_run_mut(&chat_id, &run_id) else {
                     return Vec::new();
                 };
-                // Drivers may reuse a message id every turn (Pi has none, the
+                // Drivers may reuse a message id every turn (the
                 // mock uses "m"); scope it to the run so turns never merge.
                 // A subagent's own message ids are scoped to it as well.
                 match &mut event {
@@ -1791,7 +1791,13 @@ impl Engine {
                                 .then(|| serde_json::from_str::<Value>(spec).ok())
                                 .flatten()
                         })
-                        .filter(|spec| spec.get("component").and_then(Value::as_str).is_some())
+                        .filter(|spec| {
+                            // A Design Frames tag requires a native, claimed
+                            // frame_reference, never a generic UI tool result.
+                            spec.get("component")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| name != "design_frame")
+                        })
                     && let Some(doc) = state.store.session(chat_id)
                 {
                     let id = spec["component"].as_str().unwrap_or("ui");
@@ -2403,6 +2409,10 @@ impl Engine {
             .map(|live| live.watchdog)
             .unwrap_or(false);
         let completed = matches!(&status, TurnStatus::Completed {});
+        if completed && !stopped && !watchdog {
+            self.publish_frame_references(state, chat_id, run_id, &turn_messages, now);
+        }
+        self.inner.browser.finish_frame_run(chat_id, run_id);
         let (removed_run_id, carry) = state
             .remove_live_run(chat_id, run_id)
             .map(|live| (live.run_id, live.carry))
@@ -2481,8 +2491,7 @@ impl Engine {
                 .iter()
                 .find(|message| &message.id == id && message.role == "assistant")?;
             let mut unique: Vec<keel_proto::bots::Bot> = Vec::new();
-            for (_, bot) in
-                keel_proto::bots::mentioned_bots(&message.text, created.iter().copied())
+            for (_, bot) in keel_proto::bots::mentioned_bots(&message.text, created.iter().copied())
             {
                 if !unique.iter().any(|existing| existing.id == bot.id) {
                     unique.push(bot.clone());
@@ -2660,6 +2669,7 @@ impl Engine {
             }
         }
         let mut carry = Vec::new();
+        self.inner.browser.finish_frame_run(chat_id, run_id);
         if let Some(mut live) = state.remove_live_run(chat_id, run_id) {
             let event = AgentEvent::Done {
                 status: journal_status,
@@ -2791,7 +2801,13 @@ impl Engine {
         self.write_receipts(state, chat_id, run_id, receipts, now);
     }
 
-    fn assistant_message(&self, state: &mut State, chat_id: &str, run_id: &str, now: i64) -> String {
+    fn assistant_message(
+        &self,
+        state: &mut State,
+        chat_id: &str,
+        run_id: &str,
+        now: i64,
+    ) -> String {
         if let Some(id) = state
             .live_run(chat_id, run_id)
             .and_then(|live| live.assistant_id.clone())
@@ -3070,7 +3086,7 @@ impl Engine {
                         .and_then(|doc| doc.view().meta.sidechat_project);
                     let steer_text =
                         self.resolve_project_mentions(chat_id, &command.text, inherited.as_ref());
-                    let steer_text = if let Some(agent) = keel_harness::pi_agent_dir() {
+                    let steer_text = if let Some(agent) = keel_harness::agent_dir() {
                         let cwd = state.store.session(chat_id).map(|d| d.view().meta.cwd);
                         let cwd = cwd.as_deref().map(Path::new);
                         commands::translate_skill_for_harness(&steer_text, cwd, agent)
@@ -3181,7 +3197,9 @@ impl Engine {
                     let id = command.text.trim().to_string();
                     if let Some(runs) = state.live.get_mut(chat_id) {
                         for run in runs.iter_mut() {
-                            let _ = run.control.send(ControlMsg::StopSubagent { id: id.clone() });
+                            let _ = run
+                                .control
+                                .send(ControlMsg::StopSubagent { id: id.clone() });
                         }
                     }
                     status = QueueStatus::Processed;
@@ -3265,7 +3283,8 @@ impl Engine {
                 }
             }
         }
-        self.begin_run(state, chat_id, command, now).map(|s| vec![s])
+        self.begin_run(state, chat_id, command, now)
+            .map(|s| vec![s])
     }
 
     fn begin_run(
@@ -3422,6 +3441,7 @@ impl Engine {
                 assistant_id: None,
                 segments: Segments::default(),
                 turn_messages: Vec::new(),
+                pending_frame_refs: frame_agent::PendingFrameRefs::default(),
                 bots_requested,
                 carry: Vec::new(),
                 asked: Vec::new(),
@@ -3481,7 +3501,7 @@ impl Engine {
             ),
             None => command.text.clone(),
         };
-        let initial_text = if let Some(agent) = keel_harness::pi_agent_dir() {
+        let initial_text = if let Some(agent) = keel_harness::agent_dir() {
             let skill_cwd = (!is_scratch).then(|| Path::new(&meta.cwd));
             commands::translate_skill_for_harness(&initial_text, skill_cwd, agent)
         } else {
@@ -3568,7 +3588,7 @@ impl Engine {
                 engine_for_usage.push_registry_chat(&mut state, &reported_chat_for_usage);
             }));
         // Token-optimal prompt cache configuration:
-        // - keep_cache_warm: true (Pi cacheWarming: "idle" maintains KV cache during idle gaps)
+        // - keep_cache_warm: true while the provider cache remains active
         // - longer_cache: false (Standard retention avoids Anthropic's +25% write penalty while idle warming keeps cache hot)
         // - idle_eviction_timeout_secs: 15 minutes (balances fast response availability vs background memory/warming costs)
         let longer_cache = false;
@@ -3586,6 +3606,16 @@ impl Engine {
                 &command.attachments,
             ),
         );
+        if dm_bot.is_none()
+            && tagged_bot_id.is_none()
+            && let Some(handle) = self.inner.browser.start_frame_run(
+                &browser::BrowserHost::path(&data_dir),
+                chat_id,
+                &run_id,
+            )
+        {
+            keel_harness::set_design_frames_token(chat_id, &handle);
+        }
         let bot = dm_bot.clone().or_else(|| target_bot.clone());
         // The roster only when the human asked for bots: the main agent
         // never brings bots in on its own initiative.
@@ -4014,10 +4044,10 @@ impl Engine {
                     );
                 }
                 (ChatStatus::Running, AutomationReviewState::NeedsApproval) => {
-                    let _ = state.store.registry().set_chat_automation_review_state(
-                        chat_id,
-                        AutomationReviewState::Unread,
-                    );
+                    let _ = state
+                        .store
+                        .registry()
+                        .set_chat_automation_review_state(chat_id, AutomationReviewState::Unread);
                 }
                 _ => {}
             }
@@ -4435,7 +4465,7 @@ impl Engine {
         success(id, serde_json::json!({ "harnesses": rows }))
     }
 
-    /// Start a provider sign-in on Keel's Pi and answer at once; the UI
+    /// Start a provider sign-in on Keel’s native agent and answer at once; the UI
     /// follows it with `sign_in_status` (`starting`, `browser` + `url`,
     /// `device` + `code` + `url`, `working` + `message`, `done`, `failed` +
     /// `message`). One at a time: a browser sign-in holds a callback port.
@@ -4448,7 +4478,11 @@ impl Engine {
             .find(|h| h.id() == HarnessId::Keel)
             .cloned()
         else {
-            return failure(id, RpcErrorCode::BadParams, "Keel's Pi is not available");
+            return failure(
+                id,
+                RpcErrorCode::BadParams,
+                "Keel’s native agent is not available",
+            );
         };
         if tokio::runtime::Handle::try_current().is_err() {
             return failure(id, RpcErrorCode::Internal, "engine runtime is not running");
@@ -4498,7 +4532,7 @@ impl Engine {
                 let result = harness.sign_in(&provider, &on).await;
                 tracing::info!(target: "keel_engine", provider, ok = result.is_ok(), "sign-in finished");
                 if result.is_ok() {
-                    // A new provider brings its models; the next `list_models` asks Pi again.
+                    // A new provider brings its models; the next `list_models` queries the agent again.
                     engine
                         .inner
                         .models
@@ -6355,18 +6389,22 @@ impl Engine {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute() && p.is_dir()),
         );
-        let Some(agent) = keel_harness::pi_agent_dir() else {
+        let Some(agent) = keel_harness::agent_dir() else {
             return success(id, serde_json::json!({ "commands": [] }));
         };
         let commands = commands::list_commands_sync(cwd.as_deref(), agent);
         success(id, serde_json::json!({ "commands": commands }))
     }
 
-    /// Skills Pi would load for this chat, including ones switched off.
+    /// Skills Keel would load for this chat, including ones switched off.
     fn rpc_list_skills(&self, id: &str, params: &Value) -> String {
         let cwd = self.non_scratch_cwd(absolute_dir(params.get("cwd")));
-        let Some(agent) = keel_harness::pi_agent_dir() else {
-            return failure(id, RpcErrorCode::Internal, "Keel's bundled Pi is missing");
+        let Some(agent) = keel_harness::agent_dir() else {
+            return failure(
+                id,
+                RpcErrorCode::Internal,
+                "Keel’s agent profile is unavailable",
+            );
         };
         match skills::list_skills(cwd.as_deref(), agent) {
             Ok(skills) => success(id, serde_json::json!({ "skills": skills })),
@@ -6849,8 +6887,7 @@ impl Engine {
 
             for cfg in &configs {
                 if !cfg.enabled
-                    || cfg.schedule.kind
-                        == keel_proto::automations::AutomationScheduleKind::Manual
+                    || cfg.schedule.kind == keel_proto::automations::AutomationScheduleKind::Manual
                 {
                     state.automation_next_run.remove(&cfg.id);
                     continue;
@@ -6877,8 +6914,7 @@ impl Engine {
                 // Respect missed_policy: if we woke far past the slot (> 2 min) and policy is Skip, skip it.
                 let missed_by_ms = now - next;
                 if missed_by_ms > 120_000
-                    && cfg.schedule.missed_policy
-                        == keel_proto::automations::MissedPolicy::Skip
+                    && cfg.schedule.missed_policy == keel_proto::automations::MissedPolicy::Skip
                 {
                     continue;
                 }
@@ -7118,10 +7154,9 @@ impl Engine {
             Ok(c) => c,
             Err(err) => return failure(id, RpcErrorCode::BadParams, &err),
         };
-        match self.trigger_automation_run(
-            &cfg,
-            keel_proto::automations::AutomationTriggerKind::Manual,
-        ) {
+        match self
+            .trigger_automation_run(&cfg, keel_proto::automations::AutomationTriggerKind::Manual)
+        {
             Ok((chat_id, run_id)) => success(
                 id,
                 serde_json::json!({ "chat_id": chat_id, "run_id": run_id }),
@@ -7149,12 +7184,13 @@ impl Engine {
             {
                 return engine_failure(id, err.into());
             }
-            let cleanups =
-                if params.review_state == keel_proto::automations::AutomationReviewState::Archived {
-                    self.worktree_removals(&state, |c| c.id == params.chat_id)
-                } else {
-                    Vec::new()
-                };
+            let cleanups = if params.review_state
+                == keel_proto::automations::AutomationReviewState::Archived
+            {
+                self.worktree_removals(&state, |c| c.id == params.chat_id)
+            } else {
+                Vec::new()
+            };
             state.dirty = true;
             let _ = save(&mut state, now, false, self.inner.compaction_bytes);
             let updated = state
@@ -7486,8 +7522,12 @@ impl Engine {
             return failure(id, RpcErrorCode::BadParams, "bad params");
         };
         let cwd = self.non_scratch_cwd(absolute_dir(params.get("cwd")));
-        let Some(agent) = keel_harness::pi_agent_dir() else {
-            return failure(id, RpcErrorCode::Internal, "Keel's bundled Pi is missing");
+        let Some(agent) = keel_harness::agent_dir() else {
+            return failure(
+                id,
+                RpcErrorCode::Internal,
+                "Keel’s agent profile is unavailable",
+            );
         };
         match skills::set_skill_enabled(agent, cwd.as_deref(), Path::new(path), enabled) {
             Ok(()) => success(id, serde_json::json!({})),
@@ -7507,8 +7547,12 @@ impl Engine {
             .get("replace")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let Some(agent) = keel_harness::pi_agent_dir() else {
-            return failure(id, RpcErrorCode::Internal, "Keel's bundled Pi is missing");
+        let Some(agent) = keel_harness::agent_dir() else {
+            return failure(
+                id,
+                RpcErrorCode::Internal,
+                "Keel’s agent profile is unavailable",
+            );
         };
         match skills::add_skill(agent, cwd.as_deref(), Path::new(source), dest, replace) {
             Ok(()) => success(id, serde_json::json!({})),
@@ -7521,8 +7565,12 @@ impl Engine {
             return failure(id, RpcErrorCode::BadParams, "bad params");
         };
         let cwd = self.non_scratch_cwd(absolute_dir(params.get("cwd")));
-        let Some(agent) = keel_harness::pi_agent_dir() else {
-            return failure(id, RpcErrorCode::Internal, "Keel's bundled Pi is missing");
+        let Some(agent) = keel_harness::agent_dir() else {
+            return failure(
+                id,
+                RpcErrorCode::Internal,
+                "Keel’s agent profile is unavailable",
+            );
         };
         match skills::remove_skill(agent, cwd.as_deref(), Path::new(path)) {
             Ok(()) => success(id, serde_json::json!({})),
@@ -7531,8 +7579,12 @@ impl Engine {
     }
 
     fn rpc_browse_skills(&self, id: &str, params: &Value, outbound: &keel_rpc::Outbound) -> String {
-        let Some(agent) = keel_harness::pi_agent_dir().map(PathBuf::from) else {
-            return failure(id, RpcErrorCode::Internal, "Keel's bundled Pi is missing");
+        let Some(agent) = keel_harness::agent_dir().map(PathBuf::from) else {
+            return failure(
+                id,
+                RpcErrorCode::Internal,
+                "Keel’s agent profile is unavailable",
+            );
         };
         let force = params
             .get("force")
@@ -7617,8 +7669,12 @@ impl Engine {
         params: &Value,
         outbound: &keel_rpc::Outbound,
     ) -> String {
-        let Some(agent) = keel_harness::pi_agent_dir().map(PathBuf::from) else {
-            return failure(id, RpcErrorCode::Internal, "Keel's bundled Pi is missing");
+        let Some(agent) = keel_harness::agent_dir().map(PathBuf::from) else {
+            return failure(
+                id,
+                RpcErrorCode::Internal,
+                "Keel’s agent profile is unavailable",
+            );
         };
         let Ok(entry) =
             serde_json::from_value::<skill_catalog::CatalogEntry>(params["skill"].clone())
@@ -8218,6 +8274,10 @@ impl EngineHost for Engine {
             "write_workspace_file" => self.rpc_write_workspace_file(&request.id, &request.params),
             "subscribe_browser" => self.rpc_subscribe_browser(&request.id, outbound),
             "browser_complete" => self.rpc_browser_complete(&request.id, &request.params),
+            "design_frame_claim" => self.rpc_frame_claim(&request.id, &request.params, outbound),
+            "design_frame_complete" => {
+                self.rpc_frame_complete(&request.id, &request.params, outbound)
+            }
             "close_chat" | "evict_chat" => {
                 if let Some(chat_id) = request.params.get("chat_id").and_then(Value::as_str) {
                     self.evict_chat(chat_id);
@@ -9390,12 +9450,12 @@ fn parse_answers(raw: &str) -> Vec<UserInputAnswer> {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
-/// Keel's one harness: Keel's agent on the bundled Pi.
+/// Keel’s one production harness: the in-process agent.
 fn cli_harnesses() -> Vec<Arc<dyn Harness>> {
-    vec![Arc::new(keel_harness::PiHarness::keel())]
+    vec![Arc::new(keel_harness::KeelHarness::keel())]
 }
 
-/// `None` for the harnesses Keel no longer has (`pi`, `claude_code`, …);
+/// `None` for unsupported historical harness IDs;
 /// [`Engine::boot`] drops their chats.
 fn parse_harness(name: &str) -> Option<HarnessId> {
     match name {

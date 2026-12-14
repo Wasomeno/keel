@@ -2256,6 +2256,10 @@ impl KeelWindow {
                                 });
                                 return;
                             }
+                            if let RowAction::OpenDesignFrame { frame } = action {
+                                Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
+                                return;
+                            }
                             // Opening a file needs the window (the browser pane);
                             // the click is still dispatching, so do it right after.
                             if let RowAction::OpenFile { path } = action {
@@ -2446,7 +2450,8 @@ impl KeelWindow {
                                         cx,
                                     );
                                 }
-                                RowAction::OpenFile { .. }
+                                RowAction::OpenDesignFrame { .. }
+                                | RowAction::OpenFile { .. }
                                 | RowAction::OpenFileAt { .. }
                                 | RowAction::OpenFileDiff { .. }
                                 | RowAction::Run { .. }

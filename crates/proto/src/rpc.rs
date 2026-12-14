@@ -121,6 +121,14 @@ pub enum SubscribeEvent {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         chat: String,
     },
+    /// Ask the local desktop to run a bounded operation on its native design editor.
+    DesignFrameRequest {
+        request_id: String,
+        chat: String,
+        op: crate::design_frames::FrameOp,
+        args: Value,
+        confirm: bool,
+    },
     /// Stop browser work nobody waits for any more: one request (its shim
     /// went away or timed out), or everything for a chat (it was stopped).
     BrowserCancel {

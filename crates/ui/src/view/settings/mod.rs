@@ -24,8 +24,8 @@ use crate::icons::Icon;
 use crate::style::{HEADER_H, KeelStyled, NAV_ITEM_H, c, r_md, zpx};
 
 pub(super) use controls::{
-    ButtonKind, button, icon_button, section_header, setting_row_info, settings_close_motion,
-    settings_list, settings_open_motion, toggle,
+    ButtonKind, button, icon_button, reveal_in_finder, section_header, setting_row_info,
+    settings_close_motion, settings_list, settings_open_motion, toggle,
 };
 pub(in crate::view) use mcp::McpUi;
 pub(in crate::view) use mcp_discover::MCP_MAX_SECRETS;
@@ -269,7 +269,9 @@ pub(in crate::view) enum CustomCheck {
 }
 
 /// Parse `{ "model-id": 131072, ... }` context window maps from engine RPCs.
-pub(crate) fn parse_context_windows(v: &serde_json::Value) -> std::collections::BTreeMap<String, u32> {
+pub(crate) fn parse_context_windows(
+    v: &serde_json::Value,
+) -> std::collections::BTreeMap<String, u32> {
     v.as_object()
         .map(|map| {
             map.iter()
@@ -1171,8 +1173,8 @@ mod tests {
             "display_name": "Keel",
             "description": "Keel's agent",
             "installed": true,
-            "version": "1.0.5",
-            "path": "/Applications/Keel.app/Contents/Resources/pi/pi",
+            "version": "0.3.0-beta.12",
+            "path": "/Applications/Keel.app/Contents/MacOS/keel",
             "accounts": [
                 {
                     "id": "anthropic",

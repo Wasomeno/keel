@@ -19,7 +19,7 @@ pulldown-cmark.workspace = true
 # `mermaid` fences: Mermaid's own layout as SVG, no JS runtime (Zed uses it too).
 merman = { version = "0.9", default-features = false, features = ["all-diagrams", "svg"] }
 # Rasterizes those SVGs at their drawn size (the version gpui already builds).
-resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 serde.workspace = true
 serde_json.workspace = true
 # Terminal panel: grid + escape-sequence parsing (DESIGN L5).

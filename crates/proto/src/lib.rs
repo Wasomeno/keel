@@ -3,6 +3,7 @@
 pub mod automations;
 pub mod bots;
 pub mod command;
+pub mod design_frames;
 pub mod dotify;
 pub mod effort;
 pub mod event;

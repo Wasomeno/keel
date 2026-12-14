@@ -397,16 +397,18 @@ impl AppState {
         runs.sort_by(|a, b| {
             let rank = |c: &ChatItem| -> u8 {
                 let needs = c.status == ChatStatus::AwaitingInput
-                    || c.automation_source.as_ref().is_some_and(|s| {
-                        s.review_state == AutomationReviewState::NeedsApproval
-                    });
+                    || c.automation_source
+                        .as_ref()
+                        .is_some_and(|s| s.review_state == AutomationReviewState::NeedsApproval);
                 if needs {
                     0
                 } else if c.status == ChatStatus::Running {
                     1
-                } else if c.automation_source.as_ref().is_some_and(|s| {
-                    s.review_state == AutomationReviewState::Unread
-                }) {
+                } else if c
+                    .automation_source
+                    .as_ref()
+                    .is_some_and(|s| s.review_state == AutomationReviewState::Unread)
+                {
                     2
                 } else {
                     3
@@ -952,7 +954,10 @@ mod tests {
     #[test]
     fn a_row_without_reasoning_does_not_count_as_the_harness_default() {
         let mut state = test_app(Path::new("/tmp"), "dev");
-        state.update_chat_from_view("c1", &serde_json::json!({ "model": "m", "harness": "pi" }));
+        state.update_chat_from_view(
+            "c1",
+            &serde_json::json!({ "model": "m", "harness": "keel" }),
+        );
         let chat = state.chats.get("c1").unwrap();
         assert!(!chat.reasoning_known);
         assert!(chat.reasoning.is_empty());

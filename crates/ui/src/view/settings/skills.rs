@@ -513,7 +513,7 @@ impl KeelWindow {
     }
 
     fn render_skills_body(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
-        let missing = self.pi_missing();
+        let missing = self.agent_unavailable();
         let mut body = div().size_full().flex().flex_col().gap(zpx(16.));
 
         if missing {
@@ -2458,7 +2458,7 @@ impl KeelWindow {
     }
 
     fn choose_skill_folder(&mut self, cx: &mut Context<Self>) {
-        if self.pi_missing() {
+        if self.agent_unavailable() {
             return;
         }
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {

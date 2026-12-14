@@ -22,9 +22,6 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Framewor
 cp "$BIN" "$APP/Contents/MacOS/.keel.new"
 mv -f "$APP/Contents/MacOS/.keel.new" "$APP/Contents/MacOS/keel"
 
-# Keel now runs its in-process Rust harness; remove any legacy bundled Pi from older installs.
-rm -rf "$APP/Contents/Resources/pi" "$APP/Contents/Resources/pi-packages" 2>/dev/null || true
-
 # CEF framework and helpers
 # cd -P resolves a symlinked framework: cp -R would copy the link itself.
 CEF_SRC="$(cd -P ".cef/cef_macos_aarch64/Chromium Embedded Framework.framework" 2>/dev/null && pwd || true)"

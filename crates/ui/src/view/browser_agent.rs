@@ -264,7 +264,7 @@ impl KeelWindow {
 
     /// Run `f` with the window (the native page needs it), even when
     /// nothing renders.
-    fn agent_defer(
+    pub(in crate::view) fn agent_defer(
         &self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,

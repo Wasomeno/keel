@@ -18,6 +18,7 @@
 mod daemon;
 mod log;
 mod mcp_browser;
+mod mcp_frames;
 mod mcp_ui;
 
 use std::path::{Path, PathBuf};
@@ -54,7 +55,7 @@ enum Command {
         #[command(subcommand)]
         action: daemon::DaemonAction,
     },
-    /// Stdio MCP for the browser pane (registered with Keel's Pi).
+    /// Stdio MCP for the browser pane (registered by the native agent).
     McpBrowser {
         /// Unix socket the engine serves (`{data_dir}/browser.sock`).
         #[arg(long)]
@@ -63,6 +64,12 @@ enum Command {
     /// Stdio MCP for Keel's design-reference library.
     McpDesignBank {
         /// Same local engine transport used for browser-backed capture and inspection.
+        #[arg(long)]
+        socket: PathBuf,
+    },
+    /// Native editable design board tools (stdio MCP).
+    #[command(hide = true)]
+    McpDesignFrames {
         #[arg(long)]
         socket: PathBuf,
     },
@@ -104,9 +111,14 @@ fn run() -> i32 {
         }
         Some(Command::Headless) => headless(data_dir, port),
         Some(Command::Daemon { action }) => daemon::handle_daemon(action, &data_dir, port),
-        Some(Command::McpBrowser { socket }) => mcp_browser::run(socket, mcp_browser::Surface::Browser),
+        Some(Command::McpBrowser { socket }) => {
+            mcp_browser::run(socket, mcp_browser::Surface::Browser)
+        }
         Some(Command::McpDesignBank { socket }) => {
             mcp_browser::run(socket, mcp_browser::Surface::DesignBank)
+        }
+        Some(Command::McpDesignFrames { socket }) => {
+            mcp_browser::run(socket, mcp_browser::Surface::DesignFrames)
         }
         Some(Command::McpUi) => mcp_ui::run(),
         None => headed(data_dir, port),

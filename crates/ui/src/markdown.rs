@@ -38,6 +38,9 @@ pub struct InlineSpan {
     pub range: Range<usize>,
     pub style: InlineStyle,
     pub link: Option<String>,
+    /// Added only from verified frame results on a settled assistant reply.
+    /// Markdown, including ordinary link destinations, never sets this.
+    pub frame_link: Option<crate::frame_tag::FrameTag>,
 }
 
 /// Text with its inline spans (a table cell).
@@ -97,6 +100,7 @@ impl InlineBuf {
             range: start..end,
             style,
             link: link.cloned(),
+            frame_link: None,
         });
     }
 
@@ -170,6 +174,7 @@ fn autolink(text: &str, spans: &mut Vec<InlineSpan>) {
                 range,
                 style: InlineStyle::default(),
                 link: Some(url.to_string()),
+                frame_link: None,
             });
         }
     }
@@ -506,6 +511,11 @@ pub enum TranscriptBlock {
         id: String,
         document: crate::file_changes::Document,
     },
+    /// A compact strip of trusted references to local editable design frames.
+    DesignFrames {
+        id: String,
+        tags: Vec<crate::frame_tag::FrameTag>,
+    },
     /// The files a turn changed, with line counts.
     FileChanges {
         id: String,
@@ -560,6 +570,7 @@ impl TranscriptBlock {
             | Self::Tests { id, .. }
             | Self::MrCard { id, .. }
             | Self::Document { id, .. }
+            | Self::DesignFrames { id, .. }
             | Self::FileChanges { id, .. }
             | Self::Steps { id, .. }
             | Self::Callout { id, .. }
@@ -593,6 +604,7 @@ impl TranscriptBlock {
             | Self::Tests { id, .. }
             | Self::MrCard { id, .. }
             | Self::Document { id, .. }
+            | Self::DesignFrames { id, .. }
             | Self::FileChanges { id, .. }
             | Self::Steps { id, .. }
             | Self::Callout { id, .. }
@@ -680,6 +692,10 @@ impl TranscriptBlock {
             Self::Tests { run, .. } => run.content_len(),
             Self::MrCard { card, .. } => card.content_len(),
             Self::Document { document, .. } => document.path.len() + 1,
+            Self::DesignFrames { tags, .. } => tags
+                .iter()
+                .map(|tag| tag.reference().name.len() + 1)
+                .sum(),
             Self::FileChanges { card, expanded, .. } => card.content_len() + usize::from(*expanded),
             Self::Steps { steps, .. } => steps.content_len(),
             Self::Callout { callout, .. } => callout.content_len(),

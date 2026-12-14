@@ -24,7 +24,9 @@ impl KeelWindow {
             // Before a focused input's own Cmd-C, which swallows it even when
             // empty: selected transcript text wins (unless the browser page has focus).
             .capture_action(cx.listener(|this, _: &gpui_base::input::Copy, window, cx| {
-                if this.browser_viewport_focused(window) {
+                if this.browser_viewport_focused(window)
+                    || this.design_inline_text_focused(window, cx)
+                {
                     return;
                 }
                 let text = gpui_base::TextSelection::selected_text(window, cx);

@@ -122,7 +122,7 @@ pub(super) fn custom_row_header(
 }
 
 impl KeelWindow {
-    /// Keel's Pi and which providers it is signed in to.
+    /// Keel’s native agent and its connected providers.
     pub(in crate::view) fn load_agent_status(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -628,11 +628,7 @@ impl KeelWindow {
     /// Toggle manual / curated model id entry. When turning it on after a
     /// successful check, pre-fill the input with the discovered models so the
     /// user can trim a large gateway list down to the models they want.
-    fn toggle_custom_manual_models(
-        &mut self,
-        window: &mut gpui::Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn toggle_custom_manual_models(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         self.custom.manual_models = !self.custom.manual_models;
         self.custom.save_error = None;
         if self.custom.manual_models {
@@ -898,9 +894,7 @@ impl KeelWindow {
 
     /// Re-probe a saved custom endpoint's models and context windows in place.
     fn refresh_custom_endpoint(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.custom.refreshing.is_some()
-            || self.account_busy.as_deref() == Some(id.as_str())
-        {
+        if self.custom.refreshing.is_some() || self.account_busy.as_deref() == Some(id.as_str()) {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -996,7 +990,7 @@ impl KeelWindow {
         .detach();
     }
 
-    pub(super) fn pi_missing(&self) -> bool {
+    pub(super) fn agent_unavailable(&self) -> bool {
         self.harness_status
             .as_ref()
             .is_some_and(|rows| rows.first().is_some_and(|row| !row.installed))
@@ -2354,7 +2348,9 @@ mod custom_endpoint_tests {
     #[test]
     fn manual_models_split_trim_and_deduplicate_in_order() {
         assert_eq!(
-            super::parse_manual_models(" qwen3-coder, llama-3.3-70b ; qwen3-coder\n deepseek-r1 , "),
+            super::parse_manual_models(
+                " qwen3-coder, llama-3.3-70b ; qwen3-coder\n deepseek-r1 , "
+            ),
             vec!["qwen3-coder", "llama-3.3-70b", "deepseek-r1"]
         );
         assert!(super::parse_manual_models(" , ; \n ").is_empty());

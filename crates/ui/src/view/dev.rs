@@ -529,6 +529,9 @@ impl KeelWindow {
                 match arg {
                     "" => self.toggle_right_panel(window, cx),
                     "launcher" => self.right_new_tab(window, cx),
+                    "design_frames" => {
+                        self.right_launch(super::right_panel::LauncherAction::DesignFrames, window, cx)
+                    }
                     "changes" => {
                         self.right_launch(super::right_panel::LauncherAction::Changes, window, cx)
                     }
@@ -873,6 +876,7 @@ impl KeelWindow {
                     "right_panel_open_now": right_open,
                     "right_panel_tab": self.right_panel_active_kind().map(|k| match k {
                         super::right_panel::RightTabKind::Launcher => "launcher",
+                        super::right_panel::RightTabKind::DesignFrames => "design_frames",
                         super::right_panel::RightTabKind::Changes => "changes",
                         super::right_panel::RightTabKind::File => "file",
                         super::right_panel::RightTabKind::Subagents => "subagents",
