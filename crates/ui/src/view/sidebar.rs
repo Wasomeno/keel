@@ -525,6 +525,7 @@ impl KeelWindow {
                     .px(zpx(4.))
                     .child(div().h(zpx(1.)).w_full().bg(c(t.border).opacity(0.55))),
             )
+            .children(self.render_sidebar_update(t, cx))
             .child(
                 div()
                     .id("sidebar-settings-btn")

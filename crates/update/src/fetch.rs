@@ -130,12 +130,13 @@ pub fn download(
         }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(unreachable)?;
-        if let Some(len) = length {
-            let step = (total * 100 / len.max(1)) as i64;
-            if step != last_step {
-                last_step = step;
-                progress(Some(total as f32 / len.max(1) as f32));
-            }
+        // The manifest declares the exact byte count even for a chunked
+        // response. The length cap and digest must still pass before staging.
+        let expected = asset.size.max(1);
+        let step = (total * 100 / expected) as i64;
+        if step != last_step {
+            last_step = step;
+            progress(Some(total as f32 / expected as f32));
         }
     }
     file.flush().map_err(unreachable)?;

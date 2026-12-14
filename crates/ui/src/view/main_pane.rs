@@ -533,7 +533,6 @@ impl Render for KeelWindow {
             // A link tooltip fading out (gpui drops the real one at once).
             .children(crate::transcript::url_tip_ghosts(window))
             .children(self.render_notice(t, cx))
-            .children(self.render_update_line(t, cx))
             .children(self.render_timer_menu(t, cx))
             .children(if self.dotify_visible() {
                 self.render_dotify_overlay(t, window, cx)

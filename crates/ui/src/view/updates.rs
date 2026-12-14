@@ -1,5 +1,4 @@
-//! Settings → Updates, its relaunch confirm, and the "ready" line in the
-//! window chrome (`UPDATER.md`, "Check, download, install" and "Settings
+//! Settings → Updates, its relaunch confirm, and the sidebar update status (`UPDATER.md`, "Check, download, install" and "Settings
 //! and UI"). The blocking work lives in `keel-update` and runs on the
 //! background executor; this file owns the state machine and the drawing.
 
@@ -7,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gpui::{AnimationExt as _, ClickEvent, Context, ElementId, IntoElement, div, prelude::*, px};
+use gpui::{AnimationExt as _, ClickEvent, Context, IntoElement, div, prelude::*, px};
 use keel_theme::Tokens;
 use keel_update::{Check, GateError, Offer, Ready, Status, UpdateError, msg};
 
@@ -17,7 +16,7 @@ use super::settings::{
 };
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
-use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_SM, c, zpx};
+use crate::style::{KeelStyled, c, zpx};
 
 /// `fraction` slot for the download thread: f32 bits, or this for unknown.
 const NO_FRACTION: u32 = u32::MAX;
@@ -37,10 +36,8 @@ pub(super) struct UpdateUi {
     pub confirm: bool,
     pub confirm_gen: u64,
     pub confirm_leaving: Option<u64>,
-    /// The chrome line was closed this launch (the build stays staged).
-    pub line_dismissed: bool,
-    pub line_gen: u64,
-    pub line_leaving: Option<u64>,
+    /// The last sampled width; ease toward the new byte count from here.
+    progress_from: f32,
 }
 
 impl Default for UpdateUi {
@@ -54,9 +51,7 @@ impl Default for UpdateUi {
             confirm: false,
             confirm_gen: 0,
             confirm_leaving: None,
-            line_dismissed: false,
-            line_gen: 0,
-            line_leaving: None,
+            progress_from: 0.,
         }
     }
 }
@@ -256,6 +251,7 @@ impl KeelWindow {
             version: version.clone(),
             fraction: None,
         };
+        self.updates.progress_from = 0.;
         let progress = Arc::new(AtomicU32::new(NO_FRACTION));
         // Progress: read on a slow timer while the download runs.
         let seen = progress.clone();
@@ -275,8 +271,12 @@ impl KeelWindow {
                         return false;
                     }
                     if *shown != fraction {
+                        this.updates.progress_from = shown.unwrap_or(0.);
                         *shown = fraction;
-                        if this.settings_open {
+                        if this.settings_open
+                            || !this.state.ui_settings.sidebar_collapsed
+                            || this.sidebar_peek
+                        {
                             cx.notify();
                         }
                     }
@@ -299,7 +299,6 @@ impl KeelWindow {
                 match res {
                     Ok(ready) => {
                         tracing::info!("update: {} is staged", ready.version);
-                        this.updates.line_dismissed = false;
                         this.updates_set_ready(ready);
                     }
                     // A refused archive or signature always shows, even
@@ -423,29 +422,6 @@ impl KeelWindow {
         .detach();
     }
 
-    fn dismiss_update_line(&mut self, cx: &mut Context<Self>) {
-        if self.updates.line_dismissed {
-            return;
-        }
-        self.updates.line_dismissed = true;
-        self.updates.line_gen += 1;
-        let n = self.updates.line_gen;
-        self.updates.line_leaving = Some(n);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(super::NOTICE_EXIT + Duration::from_millis(20))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.updates.line_leaving == Some(n) {
-                    this.updates.line_leaving = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn update_sentence(&self) -> String {
         if let Some(Err(gate)) = &self.updates.gate {
             return gate.message().to_string();
@@ -461,9 +437,11 @@ impl KeelWindow {
             Status::Downloading {
                 version,
                 fraction: Some(f),
-            } => {
-                format!("Downloading Keel {version}… {}%", (f * 100.).floor() as u32)
-            }
+            } if *f >= 1. => format!("Verifying Keel {version}…"),
+            Status::Downloading {
+                version,
+                fraction: Some(f),
+            } => format!("Downloading Keel {version}… {}%", download_percent(*f)),
             Status::Downloading {
                 version,
                 fraction: None,
@@ -715,123 +693,282 @@ impl KeelWindow {
         )
     }
 
-    /// The one-line "ready" note under the header while Settings is closed.
-    /// Its action opens Settings, where Updates sits near the top. Closing
-    /// it keeps the staged build; the next launch shows it again.
-    pub(super) fn render_update_line(
-        &mut self,
+    /// Shared by the docked and peeking sidebars. Only a verified, staged
+    /// update is actionable; the existing confirmation owns the relaunch.
+    pub(super) fn render_sidebar_update(
+        &self,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let Status::Ready { version } = &self.updates.status else {
-            return None;
-        };
-        let leaving = self.updates.line_dismissed;
-        if self.settings_open
-            || self.settings_leaving.is_some()
-            || self.status_message.is_some()
-            || (leaving && self.updates.line_leaving.is_none())
-        {
-            return None;
-        }
-        let generation = self.updates.line_gen;
-        let accent = c(t.accent);
-        let card = div()
-            .id("update-line")
-            .max_w(zpx(440.))
-            .min_w_0()
-            .pl(zpx(10.))
-            .pr(zpx(6.))
-            .py(zpx(6.))
-            .floating_surface(t)
-            .rounded(zpx(12.))
+        let status = sidebar_update(&self.updates.status, self.updates.ready.is_some())?;
+        let reduced = self.reduced();
+        let signal = c(if matches!(status, SidebarUpdate::Ready(_)) {
+            t.success
+        } else {
+            t.accent
+        });
+        let surface = div()
+            .mx(zpx(3.))
+            .mb(zpx(6.))
+            .px(zpx(8.))
+            .py(zpx(7.))
+            .min_h(zpx(50.))
+            .rounded(zpx(9.))
+            .border_1()
+            .border_color(signal.opacity(0.19))
+            .bg(signal.opacity(0.055))
             .flex()
             .flex_row()
             .items_center()
-            .gap(zpx(10.))
-            .child(
-                div()
-                    .size(zpx(22.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(accent.opacity(0.14))
-                    .text_color(accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(Icon::Reload.el(zpx(12.))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .t_small()
-                    .text_color(c(t.text))
-                    .truncate()
-                    .child(format!("Keel {version} is ready to install.")),
-            )
-            .child(
-                button(
-                    "update-line-open",
-                    "Open Settings",
-                    ButtonKind::Ghost,
-                    true,
-                    t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.open_settings(cx);
-                    this.dotify
-                        .settings_scroll
-                        .set_offset(gpui::point(px(0.), px(0.)));
-                })),
-            )
-            .child(
-                div()
-                    .id("update-line-close")
-                    .size(zpx(22.))
-                    .flex_none()
-                    .rounded(RADIUS_SM)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(c(t.text_faint))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(c(t.text)))
-                    .hover_fade(c(t.hover), None)
-                    .child(Icon::Close.el(zpx(11.)))
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_update_line(cx)),
-                    ),
-            );
-        // The error notice's motion: drop in on a strong ease-out, lift out faster.
-        let travel = if self.reduced() { 0. } else { 1. };
-        let card: gpui::AnyElement = if leaving {
-            card.with_animation(
-                ElementId::Name(format!("update-line-out-{generation}").into()),
-                gpui::Animation::new(super::NOTICE_EXIT).with_easing(crate::motion::ease_out),
-                move |el, d| el.opacity(1. - d).relative().top(zpx(-6. * d * travel)),
-            )
-            .into_any_element()
-        } else {
-            card.with_animation(
-                ElementId::Name(format!("update-line-in-{generation}").into()),
-                gpui::Animation::new(super::NOTICE_ENTER)
-                    .with_easing(crate::motion::ease_out_strong),
-                move |el, d| el.opacity(d).relative().top(zpx(-10. * (1. - d) * travel)),
-            )
-            .into_any_element()
-        };
-        Some(
+            .gap(zpx(8.));
+        let glyph = |icon: gpui::AnyElement| {
             div()
-                .absolute()
-                .top(HEADER_HEIGHT + px(8.))
-                .left_0()
-                .right_0()
-                .px_4()
+                .size(zpx(26.))
+                .flex_none()
+                .rounded(zpx(7.))
+                .bg(signal.opacity(0.11))
+                .text_color(signal)
                 .flex()
+                .items_center()
                 .justify_center()
-                .child(card)
+                .child(icon)
+        };
+        let headline = |text: &'static str| {
+            div()
+                .t_small()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(c(t.text))
+                .truncate()
+                .child(text)
+        };
+        let caption = |text: &'static str| {
+            div()
+                .t_small()
+                .text_color(c(t.text_muted))
+                .truncate()
+                .child(text)
+        };
+        let view = match status {
+            SidebarUpdate::Ready(version) => {
+                let ready = surface
+                    .id("sidebar-update-ready")
+                    .aria_label(format!("Keel {version} ready. Relaunch to update."))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.border_color(c(t.focus)))
+                    .cursor_pointer()
+                    .hover_fade(signal.opacity(0.10), None)
+                    .active(|s| s.opacity(0.8))
+                    .child(glyph(Icon::Check.el(zpx(14.)).into_any_element()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(headline("Update ready"))
+                            .child(caption("Relaunch to install")),
+                    )
+                    .child(Icon::ArrowUpRight.el(zpx(13.)).text_color(signal))
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.open_update_confirm(cx)),
+                    );
+                if reduced {
+                    ready.into_any_element()
+                } else {
+                    ready
+                        .with_animation(
+                            ("sidebar-update-ready-in", self.updates.ticket as usize),
+                            gpui::Animation::new(crate::motion::BASE)
+                                .with_easing(crate::motion::ease_out_strong),
+                            |el, d| el.opacity(d),
+                        )
+                        .into_any_element()
+                }
+            }
+            SidebarUpdate::Progress(fraction) => {
+                // The displayed percent is sampled bytes, not a time estimate.
+                // Ease only the small fill, leaving the labels and footer fixed.
+                let fill = div()
+                    .h_full()
+                    .w(gpui::relative(fraction))
+                    .rounded_full()
+                    .bg(signal);
+                let from = self.updates.progress_from.clamp(0., fraction);
+                let fill = if reduced || from == fraction {
+                    fill.into_any_element()
+                } else {
+                    fill.with_animation(
+                        ("sidebar-update-fill", fraction.to_bits() as usize),
+                        gpui::Animation::new(crate::motion::FAST),
+                        move |el, d| el.w(gpui::relative(from + (fraction - from) * d)),
+                    )
+                    .into_any_element()
+                };
+                let percent = download_percent(fraction);
+                surface
+                    .id("sidebar-update-progress")
+                    .aria_label(format!("Downloading update, {percent} percent"))
+                    .child(glyph(Icon::ArrowDown.el(zpx(14.)).into_any_element()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(zpx(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(zpx(4.))
+                                    .child(headline("Downloading update"))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .t_small()
+                                            .text_color(c(t.text_muted))
+                                            .child(format!("{percent}%")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(zpx(3.))
+                                    .w_full()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(signal.opacity(0.16))
+                                    .child(fill),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            SidebarUpdate::Working(label, detail) => surface
+                .id("sidebar-update-working")
+                .aria_label(format!("{label}. {detail}"))
+                .child(glyph(crate::motion::spin(
+                    Icon::Reload.el(zpx(13.)),
+                    "sidebar-update-spin",
+                    reduced,
+                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(headline(label))
+                        .child(caption(detail)),
+                )
                 .into_any_element(),
-        )
+        };
+        Some(view)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SidebarUpdate<'a> {
+    Working(&'static str, &'static str),
+    Progress(f32),
+    Ready(&'a str),
+}
+
+fn download_percent(fraction: f32) -> u32 {
+    (fraction.clamp(0., 1.) * 100.).floor() as u32
+}
+
+fn sidebar_update(status: &Status, staged: bool) -> Option<SidebarUpdate<'_>> {
+    match status {
+        Status::Downloading {
+            fraction: Some(f), ..
+        } if f.is_finite() && *f >= 1. => Some(SidebarUpdate::Working(
+            "Verifying update",
+            "Preparing to install",
+        )),
+        Status::Downloading {
+            fraction: Some(f), ..
+        } if f.is_finite() => Some(SidebarUpdate::Progress(f.clamp(0., 1.))),
+        Status::Downloading { .. } => {
+            Some(SidebarUpdate::Working("Downloading update", "Connecting…"))
+        }
+        Status::Ready { version } if staged => Some(SidebarUpdate::Ready(version)),
+        Status::Installing => Some(SidebarUpdate::Working(
+            "Installing update",
+            "Keel will relaunch",
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod sidebar_update_tests {
+    use super::*;
+
+    #[test]
+    fn never_promises_an_update_until_it_is_staged() {
+        let version = "0.3.0-beta.12".to_string();
+        assert_eq!(sidebar_update(&Status::Checking, false), None);
+        assert_eq!(
+            sidebar_update(
+                &Status::Available {
+                    version: version.clone()
+                },
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            sidebar_update(
+                &Status::Downloading {
+                    version: version.clone(),
+                    fraction: Some(1.)
+                },
+                false
+            ),
+            Some(SidebarUpdate::Working(
+                "Verifying update",
+                "Preparing to install"
+            )),
+        );
+        let ready = Status::Ready { version };
+        assert_eq!(sidebar_update(&ready, false), None);
+        assert_eq!(
+            sidebar_update(&ready, true),
+            Some(SidebarUpdate::Ready("0.3.0-beta.12"))
+        );
+        assert_eq!(
+            sidebar_update(
+                &Status::Failed {
+                    message: "Bad signature".into()
+                },
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn shows_measured_progress_and_an_indeterminate_start() {
+        let download = |fraction| Status::Downloading {
+            version: "next".into(),
+            fraction,
+        };
+        assert_eq!(
+            sidebar_update(&download(None), false),
+            Some(SidebarUpdate::Working("Downloading update", "Connecting…")),
+        );
+        assert_eq!(
+            sidebar_update(&download(Some(0.42)), false),
+            Some(SidebarUpdate::Progress(0.42))
+        );
+        assert_eq!(download_percent(0.425), 42);
+        assert_eq!(
+            sidebar_update(&Status::Installing, true),
+            Some(SidebarUpdate::Working(
+                "Installing update",
+                "Keel will relaunch"
+            )),
+        );
     }
 }

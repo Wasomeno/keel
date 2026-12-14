@@ -234,3 +234,52 @@ fn check_download_verify_stage_install() {
     let _ = std::fs::remove_dir_all(&bad_dir);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn chunked_download_reports_manifest_progress() {
+    let data = vec![42_u8; 256 * 1024];
+    let hash = sha2::Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asset = keel_update::Asset {
+        url: format!("http://127.0.0.1:{port}/update.tar.xz"),
+        sha256: hash,
+        size: data.len() as u64,
+        signature: String::new(),
+    };
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        for chunk in data.chunks(64 * 1024) {
+            write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+            stream.write_all(chunk).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+        }
+        stream.write_all(b"0\r\n\r\n").unwrap();
+    });
+
+    let dir = keel_update::new_work_dir().unwrap();
+    let mut events = Vec::new();
+    let result = keel_update::download(&asset, &dir, |f| events.push(f));
+    std::fs::remove_dir_all(&dir).unwrap();
+    server.join().unwrap();
+    result.unwrap();
+    assert_eq!(events.first(), Some(&None));
+    assert_eq!(events.last(), Some(&Some(1.)));
+    assert!(events.iter().flatten().any(|f| 0. < *f && *f < 1.));
+    assert!(events.windows(2).all(|w| w[0] <= w[1]), "{events:?}");
+}

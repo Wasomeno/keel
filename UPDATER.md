@@ -192,9 +192,9 @@ Settings home, in `render_settings_home`, gets an Updates section after Appearan
 - Button: `Check Now` when idle or up to date, disabled while checking or downloading, `Relaunch to Update` when `Ready`.
 - A notes link when `notes_url` is present, opened with the same URL opener the rest of the app uses.
 
-When a download reaches `Ready` and Settings is closed, show one dismissible line in the window chrome, not a macOS notification banner. Those banners are for agent events (`NotifySettings`). The line's action opens Settings on the Updates section. Dismissing it does not delete the staged archive. The next launch shows it again while `Ready` is still true.
+The sidebar footer, just above Settings, shows the download percentage from the archive bytes. If the download has not started, show an indeterminate loader. Once all bytes are downloaded, show verification instead of announcing that the update is ready. Failures remain in Settings.
 
-Copy stays short. No progress percentage in the chrome line. The Settings row shows the fraction during `Downloading`.
+Only a verified and staged update gets the “Update ready” badge. Clicking it opens the same relaunch confirmation as Settings; it never installs automatically. The next launch also shows the badge if a staged update is still ready. No macOS notification is sent.
 
 ## Release script
 
