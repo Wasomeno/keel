@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="currentColor">
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" fill="currentColor">
   <path d="M9 1h14v9a4 4 0 0 0 4 4h9v20a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V6a5 5 0 0 1 5-5Z"/>
   <path d="M25 1.5 35.5 12H27a2 2 0 0 1-2-2Z" opacity=".68"/>
 </svg>

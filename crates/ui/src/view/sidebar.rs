@@ -13,7 +13,7 @@ use super::{
 };
 use crate::icons::Icon;
 use crate::state::{AppState, SPACE_ROW_CAP, SpaceSection};
-use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_MD, RADIUS_SM, c};
+use crate::style::{HEADER_HEIGHT, KeelStyled, c};
 use keel_proto::AttentionChat;
 
 /// Height of one chat row plus the list gap: 5 + 1 + 18 + 2 + 15 + 1 + 5, + 1.
@@ -118,7 +118,7 @@ fn empty_row(
                 .cursor_pointer()
                 .hover(|s| s.text_color(c(t.text_muted)))
                 .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(0.8))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
         .child(
             div()
@@ -155,12 +155,11 @@ pub(super) fn header_button(id: String, icon: Icon, t: Tokens) -> gpui::Stateful
         .flex()
         .items_center()
         .justify_center()
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .text_color(c(t.text_faint))
         .cursor_pointer()
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), Some(c(t.selected)))
-        .active(|s| s.text_color(c(t.text)).opacity(0.85))
         .child(icon.el(zpx(13.)))
 }
 
@@ -188,47 +187,46 @@ impl KeelWindow {
         &mut self,
         t: Tokens,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    ) -> Option<AnyElement> {
         use gpui::AnimationExt as _;
-        if !((self.sidebar_peek || self.peek_closing) && self.state.ui_settings.sidebar_collapsed) {
+        let reduced = self.reduced();
+        let leaving = self.peek_closing;
+        if !self.state.ui_settings.sidebar_collapsed
+            || !(self.sidebar_peek || (leaving && !reduced))
+        {
             return None;
         }
-        // In: 160 ms, decelerating. Out: 120 ms, accelerating away, so it
-        // leaves quicker than it came.
-        let leaving = self.peek_closing;
-        let duration = match (self.reduced(), leaving) {
-            (true, _) => std::time::Duration::from_millis(1),
-            (false, false) => crate::motion::BASE,
-            (false, true) => crate::motion::FAST,
-        };
+        let panel = div()
+            .id("sidebar-peek")
+            .absolute()
+            .top(HEADER_HEIGHT)
+            .bottom(zpx(8.))
+            .w(px(self.state.sidebar_width()))
+            .occlude()
+            .floating_surface(t)
+            .bg(c(t.sidebar))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .pt_1()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.peek_hover(*hovered, cx)))
+            .child(self.render_sidebar_body(t, cx));
+        if reduced {
+            return Some(panel.left(px(8.)).into_any_element());
+        }
+        // A quick ease-out in both directions; exiting takes less time.
+        let duration = if leaving { crate::motion::FAST } else { crate::motion::BASE };
         Some(
-            div()
-                .id("sidebar-peek")
-                .absolute()
-                .top(HEADER_HEIGHT)
-                .bottom(zpx(8.))
-                .w(px(self.state.sidebar_width()))
-                .occlude()
-                .floating_surface(t)
-                .bg(c(t.sidebar))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .pt_1()
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.peek_hover(*hovered, cx)))
-                .child(self.render_sidebar_body(t, cx))
+            panel
                 .with_animation(
                     ("sidebar-peek", self.peek_gen as usize),
-                    gpui::Animation::new(duration).with_easing(if leaving {
-                        crate::motion::ease_in
-                    } else {
-                        crate::motion::ease_out
-                    }),
+                    gpui::Animation::new(duration).with_easing(crate::motion::ease_out),
                     move |el, delta| {
                         let shown = if leaving { 1. - delta } else { delta };
                         el.left(px(8. - 16. * (1. - shown))).opacity(shown)
                     },
-                ),
+                )
+                .into_any_element(),
         )
     }
 
@@ -248,15 +246,13 @@ impl KeelWindow {
     }
 
     fn render_sidebar_pages_nav(&mut self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
-        let bots_active = (self.bots.page_open || self.active_bot().is_some())
-            && !self.settings_open
-            && !self.projects.home_open()
-            && !self.skills.open
-            && !self.mcp.open
-            && !self.automations.open;
-        let skills_active = self.skills.open && !self.settings_open;
-        let mcp_active = self.mcp.open && !self.settings_open;
-        let automations_active = self.automations.open && !self.settings_open;
+        use super::main_route::MainRoute;
+        let route = self.main_route();
+        let bots_active = matches!(route, MainRoute::Bots | MainRoute::BotChat)
+            && !self.settings_surface.is_open();
+        let skills_active = route == MainRoute::Skills && !self.settings_surface.is_open();
+        let mcp_active = route == MainRoute::Mcp && !self.settings_surface.is_open();
+        let automations_active = route == MainRoute::Automations && !self.settings_surface.is_open();
         let auto_unread = self.state.automation_unread_count();
         let reduced = self.reduced();
         let (_coworkers, running, awaiting) = self.bots_fleet_counts();
@@ -413,7 +409,7 @@ impl KeelWindow {
                     d.hover(|s| s.text_color(c(t.text)))
                         .hover_fade(c(t.hover), None)
                 })
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         };
 
         div()
@@ -435,7 +431,7 @@ impl KeelWindow {
                 nav_row("sidebar-bots-btn", Icon::Creature, "Bots", bots_active)
                     .children(bots_indicator)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if this.bots.page_open && !this.settings_open {
+                        if this.main_page() == crate::view::main_route::MainPage::Bots && !this.settings_surface.is_open() {
                             if this.bots.selected_bot.is_some() {
                                 this.bots.selected_bot = None;
                                 this.bots.show_header_menu = false;
@@ -453,7 +449,7 @@ impl KeelWindow {
             .child(
                 nav_row("sidebar-skills-btn", Icon::Puzzle, "Skills", skills_active).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if this.skills.open && !this.settings_open {
+                        if this.main_page() == crate::view::main_route::MainPage::Skills && !this.settings_surface.is_open() {
                             this.close_pages();
                             cx.notify();
                         } else {
@@ -465,7 +461,7 @@ impl KeelWindow {
             .child(
                 nav_row("sidebar-mcp-btn", Icon::Plug, "MCP", mcp_active).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
-                        if this.mcp.open && !this.settings_open {
+                        if this.main_page() == crate::view::main_route::MainPage::Mcp && !this.settings_surface.is_open() {
                             this.close_pages();
                             cx.notify();
                         } else {
@@ -495,7 +491,7 @@ impl KeelWindow {
                     )
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if this.automations.open && !this.settings_open {
+                    if this.main_page() == crate::view::main_route::MainPage::Automations && !this.settings_surface.is_open() {
                         this.close_pages();
                         cx.notify();
                     } else {
@@ -545,7 +541,7 @@ impl KeelWindow {
                     .text_color(c(t.text_muted))
                     .hover(|s| s.text_color(c(t.text)))
                     .hover_fade(c(t.hover), None)
-                    .active(|s| s.opacity(0.75))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .child(
                         div()
                             .size(zpx(16.))
@@ -620,13 +616,7 @@ impl KeelWindow {
         t: Tokens,
     ) -> AnyElement {
         let reduced = self.reduced();
-        let turn = |folded: bool| {
-            if folded {
-                -std::f32::consts::FRAC_PI_2
-            } else {
-                0.
-            }
-        };
+        let turn = |folded: bool| crate::motion::chevron_radians(if folded { 0. } else { 1. });
         let chevron = Icon::ChevronDown.el(zpx(12.)).text_color(c(t.text_faint));
         match self.space_fold_gen.get(fold_key) {
             Some(&generation) if !reduced => {
@@ -635,8 +625,8 @@ impl KeelWindow {
                 chevron
                     .with_animation(
                         ElementId::Name(format!("{anim_prefix}-{generation}").into()),
-                        gpui::Animation::new(crate::motion::FAST)
-                            .with_easing(crate::motion::ease_out),
+                        gpui::Animation::new(crate::motion::fold_duration(!collapsed, true))
+                            .with_easing(move |t| crate::motion::fold_easing(!collapsed, t)),
                         move |icon, delta| {
                             icon.with_transformation(gpui::Transformation::rotate(gpui::radians(
                                 from + (to - from) * delta,
@@ -805,7 +795,7 @@ impl KeelWindow {
                                 .id("unfocus-space-btn")
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded(RADIUS_MD)
+                                .rounded(crate::style::r_md())
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -970,7 +960,7 @@ impl KeelWindow {
                 .child(if in_select {
                     "Exit selection"
                 } else {
-                    "Select sessions"
+                    "Select chats"
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.state.show_overflow_menu = false;
@@ -1029,7 +1019,7 @@ impl KeelWindow {
                     div()
                         .px_2()
                         .py_1()
-                        .rounded(RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .bg(c(t.input))
                         .border_1()
                         .border_color(c(t.focus))
@@ -1077,11 +1067,12 @@ impl KeelWindow {
                 .w(zpx(360.))
                 .max_w(gpui::relative(0.9))
                 .p_4()
-                .rounded(crate::style::RADIUS_LG)
+                .rounded(crate::style::r_lg())
                 .bg(c(t.surface))
                 .border_1()
                 .border_color(c(t.border))
                 .floating_surface(t)
+                .shadow(crate::style::elevation_modal(t))
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -1151,11 +1142,11 @@ impl KeelWindow {
             .pl_2p5()
             .pr_1p5()
             .h(zpx(36.))
-            .rounded(crate::style::RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .bg(c(t.surface))
             .border_1()
             .border_color(c(t.border))
-            .shadow_md()
+            .shadow(crate::style::elevation_raised(t))
             .flex()
             .flex_row()
             .items_center()
@@ -1175,7 +1166,7 @@ impl KeelWindow {
                     } else if is_proj {
                         "Select projects".into()
                     } else {
-                        "Select sessions".into()
+                        "Select chats".into()
                     }),
             )
             .when(count > 0, |d| {
@@ -1920,7 +1911,7 @@ impl KeelWindow {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(RADIUS_SM)
+                                    .rounded(crate::style::r_sm())
                                     .text_color(c(t.text_faint))
                                     .hover(|s| s.text_color(c(t.text)))
                                     .hover_fade(c(t.hover), None)
@@ -1943,7 +1934,7 @@ impl KeelWindow {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(RADIUS_SM)
+                                    .rounded(crate::style::r_sm())
                                     .text_color(c(t.text_faint))
                                     .hover(|s| s.text_color(c(t.danger)))
                                     .hover_fade(c(t.hover), None)
@@ -2210,7 +2201,7 @@ fn inline_card(t: Tokens, edge: u32) -> gpui::Div {
         .mx_2()
         .mb_2()
         .p_2()
-        .rounded(crate::style::RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .bg(c(t.surface))
         .border_1()
         .border_color(c(edge))
@@ -2241,13 +2232,12 @@ pub(super) fn text_button(
         .id(id)
         .px_2()
         .py_0p5()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .t_small()
         .text_color(c(t.text_muted))
         .cursor_pointer()
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), Some(c(t.selected)))
-        .active(|s| s.opacity(0.85))
         .child(label)
 }
 
@@ -2261,14 +2251,14 @@ pub(super) fn filled_button(
         .id(id)
         .px_2()
         .py_0p5()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(fill))
         .t_small()
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(c(t.text_on_accent))
         .cursor_pointer()
         .hover(|s| s.opacity(0.9))
-        .active(|s| s.opacity(0.75))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         .child(label)
 }
 

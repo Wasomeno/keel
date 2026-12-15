@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use keel_proto::mcp::{MCP_SERVER_NAME_MAX, valid_user_mcp_server_id};
 use serde::{Deserialize, Serialize};
 
 use crate::skill_catalog;
@@ -145,16 +146,11 @@ impl McpCatalogEntry {
 
     /// Why this entry can't be offered, if it can't.
     pub fn problem(&self) -> Option<String> {
-        let id_ok = !self.id.is_empty()
-            && self.id.len() <= 32
-            && self
-                .id
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        if !id_ok {
+        if !valid_user_mcp_server_id(&self.id) {
             return Some(format!("bad id {:?}", self.id));
         }
-        if self.name.trim().is_empty() || self.name.len() > 48 {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > MCP_SERVER_NAME_MAX {
             return Some(format!("{}: bad name", self.id));
         }
         if self.description.trim().is_empty() {
@@ -475,6 +471,24 @@ mod tests {
             "id": "deepwiki", "name": "DeepWiki", "description": "Docs",
             "transport": { "type": "http", "url": "https://mcp.deepwiki.com/mcp" }
         })
+    }
+
+    #[test]
+    fn catalog_names_match_install_limits_and_reserved_namespaces() {
+        let mut entry: McpCatalogEntry = serde_json::from_value(deepwiki()).unwrap();
+        entry.name = format!(" {} ", "界".repeat(MCP_SERVER_NAME_MAX));
+        assert!(entry.problem().is_none());
+        entry.name.push('界');
+        assert!(entry.problem().is_some());
+        entry.name = "Valid".into();
+        for id in ["keel-ui", "keel-browser", "keel-design-bank", "keel-design-frames", "bad--id", "bad-"] {
+            entry.id = id.into();
+            assert!(entry.problem().is_some(), "{id}");
+        }
+        entry.id = "a".repeat(keel_proto::mcp::MCP_SERVER_ID_MAX);
+        assert!(entry.problem().is_none());
+        entry.id.push('a');
+        assert!(entry.problem().is_some());
     }
 
     #[test]

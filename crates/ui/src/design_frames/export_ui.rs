@@ -1,11 +1,13 @@
 //! Clipboard and file export are separate actions. Only the file sheet owns
 //! persistent-in-this-editor format and scale preferences.
+use crate::style::{KeelStyled, zpx};
+use crate::view::tooltip::TooltipExt;
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, Bounds, Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseDownEvent, Pixels,
-    Role, Stateful, Window, div, prelude::*, px,
+    Anchor, AnyElement, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, KeyDownEvent,
+    MouseDownEvent, Pixels, Role, Stateful, Window, div, prelude::*,
 };
 use gpui_base::Popup;
 use keel_theme::Tokens;
@@ -28,10 +30,28 @@ enum Sheet {
     File,
 }
 
+#[derive(Default)]
+struct SheetMotion {
+    generation: u64,
+    opening: Option<u64>,
+}
+
+impl SheetMotion {
+    fn open(&mut self, pointer: bool, reduced: bool) {
+        self.generation = self.generation.wrapping_add(1);
+        self.opening = (pointer && !reduced).then_some(self.generation);
+    }
+
+    fn cut(&mut self) {
+        self.opening = None;
+    }
+}
+
 pub(super) struct ExportUiState {
     file_format: Format,
     file_scale: u32,
     sheet: Option<Sheet>,
+    motion: SheetMotion,
     copy_trigger: FocusHandle,
     jpeg_item: FocusHandle,
     file_trigger: FocusHandle,
@@ -44,6 +64,7 @@ impl ExportUiState {
             file_format: Format::Png,
             file_scale: 1,
             sheet: None,
+            motion: SheetMotion::default(),
             copy_trigger: cx.focus_handle(),
             jpeg_item: cx.focus_handle(),
             file_trigger: cx.focus_handle(),
@@ -52,7 +73,12 @@ impl ExportUiState {
     }
 
     pub(super) fn close(&mut self) -> bool {
+        self.cut_motion();
         self.sheet.take().is_some()
+    }
+
+    pub(super) fn cut_motion(&mut self) {
+        self.motion.cut();
     }
 
     fn trigger(&self, sheet: Sheet) -> &FocusHandle {
@@ -114,7 +140,7 @@ impl DesignEditor {
         let row = div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(crate::style::Space::Xs.px())
             .when(matches!(selection, ExportSelection::Single { .. }), |d| {
                 d.child(self.copy_image_button(enabled, t, cx))
             })
@@ -128,9 +154,9 @@ impl DesignEditor {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .px_2()
-                .py_2()
+                .gap(crate::style::Space::Xs.px())
+                .px(crate::style::Space::Md.px())
+                .py(crate::style::Space::Md.px())
                 .border_t_1()
                 .border_color(c(t.border))
                 .child(row)
@@ -153,7 +179,7 @@ impl DesignEditor {
                                 Role::Status
                             })
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_size(zpx(crate::style::CAPTION.size))
                             .line_clamp(3)
                             .text_color(c(if feedback.warning {
                                 t.warning
@@ -174,8 +200,8 @@ impl DesignEditor {
                                 enabled,
                                 t,
                             )
-                            .px_1()
-                            .h(px(21.))
+                            .px(crate::style::Space::Xs.px())
+                            .h(zpx(21.))
                             .self_start()
                             .text_color(c(t.text_muted))
                             .on_click(move |_, _, cx| cx.reveal_path(&path)),
@@ -188,15 +214,15 @@ impl DesignEditor {
     fn copy_image_button(&self, enabled: bool, t: Tokens, cx: &mut Context<Self>) -> Popup {
         let expanded = self.export_ui.sheet == Some(Sheet::Clipboard);
         let direct = action("copy-frame-image", "Copy as PNG", enabled, t)
-            .px_1()
-            .rounded_r(px(0.))
+            .px(crate::style::Space::Xs.px())
+            .rounded_r(zpx(0.))
             .aria_description("Copy the selected frame as a PNG image at 2×, not editable layers.")
             .aria_keyshortcuts(if cfg!(target_os = "macos") {
                 "Shift+Meta+C"
             } else {
                 "Ctrl+Shift+C"
             })
-            .tooltip(move |_, cx| cx.new(|_| EditorHint(COPY_HINT, t)).into())
+            .keel_tooltip(move |_, cx| cx.new(|_| EditorHint::new(COPY_HINT, t)).into())
             .when(enabled, |b| {
                 b.on_click(cx.listener(|this, _, _, cx| {
                     this.export_ui.close();
@@ -205,25 +231,29 @@ impl DesignEditor {
                 }))
             });
         let drop = action("copy-frame-options", "", enabled, t)
-            .w(px(21.))
-            .px_0()
-            .rounded_l(px(0.))
+            .w(zpx(21.))
+            .px(zpx(0.))
+            .rounded_l(zpx(0.))
             .border_l_1()
             .border_color(c(t.border))
             .aria_label("Other clipboard formats")
             .aria_expanded(expanded)
             .when(expanded, |b| b.bg(c(t.selected)))
-            .child(Icon::ChevronDown.el(px(10.)).text_color(c(t.text_muted)))
+            .child(
+                Icon::ChevronDown
+                    .sized(crate::icons::IconSize::Xs)
+                    .text_color(c(t.text_muted)),
+            )
             .when(enabled, |b| {
                 b.track_focus(&self.export_ui.copy_trigger)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_export_sheet(Sheet::Clipboard, window, cx)
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.toggle_export_sheet(Sheet::Clipboard, !event.is_keyboard(), window, cx)
                     }))
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                         if e.keystroke.key == "down"
                             && this.export_ui.sheet != Some(Sheet::Clipboard)
                         {
-                            this.toggle_export_sheet(Sheet::Clipboard, window, cx);
+                            this.toggle_export_sheet(Sheet::Clipboard, false, window, cx);
                             stop_key(window, cx);
                         }
                         this.export_escape(e, window, cx);
@@ -231,7 +261,7 @@ impl DesignEditor {
             });
         let split = div()
             .flex()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .border_1()
             .border_color(c(t.border))
             .child(direct)
@@ -241,36 +271,35 @@ impl DesignEditor {
         Popup::new("clipboard-format-popup", split)
             .flex_none()
             .anchor(Anchor::BottomLeft)
-            .offset(px(5.))
+            .offset(zpx(5.))
             .on_position(move |_, trigger| measure.set(Some(trigger)))
             .when(expanded, |popup| {
-                popup.content(
-                    sheet_surface(
-                        "clipboard-format-menu",
-                        "Clipboard format",
-                        Role::Menu,
-                        Sheet::Clipboard,
-                        anchor,
-                        t,
-                        cx,
-                    )
-                    .w(px(156.))
-                    .p_1()
-                    .child(
-                        action("copy-frame-jpeg", "Copy as JPEG", enabled, t)
-                            .role(Role::MenuItem)
-                            .w_full()
-                            .justify_start()
-                            .track_focus(&self.export_ui.jpeg_item)
-                            .aria_description("Copy an image at 2× with a white background.")
-                            .child(div().flex_1())
-                            .child(hint("2×", t))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_export_sheet(window, cx, true);
-                                this.start_frame_clipboard_export(Format::Jpeg, COPY_SCALE, cx);
-                            })),
-                    ),
+                let menu = sheet_surface(
+                    "clipboard-format-menu",
+                    "Clipboard format",
+                    Role::Menu,
+                    Sheet::Clipboard,
+                    anchor,
+                    t,
+                    cx,
                 )
+                .w(zpx(156.))
+                .p(crate::style::Space::Xs.px())
+                .child(
+                    action("copy-frame-jpeg", "Copy as JPEG", enabled, t)
+                        .role(Role::MenuItem)
+                        .w_full()
+                        .justify_start()
+                        .track_focus(&self.export_ui.jpeg_item)
+                        .aria_description("Copy an image at 2× with a white background.")
+                        .child(div().flex_1())
+                        .child(hint("2×", t))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_export_sheet(window, cx, true);
+                            this.start_frame_clipboard_export(Format::Jpeg, COPY_SCALE, cx);
+                        })),
+                );
+                popup.content(self.export_popup_enter("clipboard-format", menu))
             })
     }
 
@@ -284,16 +313,16 @@ impl DesignEditor {
         let expanded = self.export_ui.sheet == Some(Sheet::File);
         let label = selection.button_label();
         let trigger = action("export-frames", label, enabled, t)
-            .h(px(27.))
+            .h(zpx(27.))
             .w_full()
-            .px_1()
+            .px(crate::style::Space::Xs.px())
             .aria_expanded(expanded)
             .aria_description("Choose settings for image files.")
             .bg(c(t.selected))
             .when(enabled, |b| {
                 b.track_focus(&self.export_ui.file_trigger)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_export_sheet(Sheet::File, window, cx)
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        this.toggle_export_sheet(Sheet::File, !event.is_keyboard(), window, cx)
                     }))
                     .on_key_down(cx.listener(Self::export_escape))
             });
@@ -303,10 +332,11 @@ impl DesignEditor {
             .flex_1()
             .min_w_0()
             .anchor(Anchor::BottomRight)
-            .offset(px(5.))
+            .offset(zpx(5.))
             .on_position(move |_, trigger| measure.set(Some(trigger)))
             .when(expanded, |popup| {
-                popup.content(self.file_export_sheet(selection, anchor, t, cx))
+                let sheet = self.file_export_sheet(selection, anchor, t, cx);
+                popup.content(self.export_popup_enter("frame-file-options", sheet))
             })
     }
 
@@ -337,12 +367,12 @@ impl DesignEditor {
             t,
             cx,
         )
-        .w(px(SHEET_WIDTH))
-        .p_2()
-        .gap_2()
+        .w(zpx(SHEET_WIDTH))
+        .p(crate::style::Space::Md.px())
+        .gap(crate::style::Space::Md.px())
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(zpx(crate::style::SMALL.size))
                 .font_weight(FontWeight::SEMIBOLD)
                 .min_w_0()
                 .truncate()
@@ -393,21 +423,21 @@ impl DesignEditor {
             div()
                 .flex()
                 .items_center()
-                .gap_1()
-                .pt_1()
+                .gap(crate::style::Space::Xs.px())
+                .pt(crate::style::Space::Xs.px())
                 .border_t_1()
                 .border_color(c(t.border))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(10.))
+                        .text_size(zpx(10.))
                         .text_color(c(if warning { t.warning } else { t.text_muted }))
                         .child(copy),
                 )
                 .child(
                     action("save-frame-files", "Save…", save, t)
-                        .px_1()
+                        .px(crate::style::Space::Xs.px())
                         .bg(c(t.input))
                         .font_weight(FontWeight::MEDIUM)
                         .aria_description("Pick a destination using the system file browser.")
@@ -423,12 +453,36 @@ impl DesignEditor {
         )
     }
 
-    fn toggle_export_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
+    fn export_popup_enter(&self, id: &str, surface: Stateful<Div>) -> AnyElement {
+        if let Some(generation) = self.export_ui.motion.opening {
+            // Both footer popups open upward. Keep geometry and viewport snapping
+            // in GPUI Popup, and animate only its already-anchored content.
+            crate::motion::popover(
+                surface,
+                &format!("{id}-{generation}"),
+                true,
+                None,
+                self.reduced_motion(),
+            )
+        } else {
+            surface.into_any_element()
+        }
+    }
+
+    fn toggle_export_sheet(
+        &mut self,
+        sheet: Sheet,
+        pointer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.export_ui.sheet == Some(sheet) {
             self.close_export_sheet(window, cx, true);
             return;
         }
         self.menu = None;
+        let reduced = self.reduced_motion();
+        self.export_ui.motion.open(pointer, reduced);
         self.export_ui.sheet = Some(sheet);
         match sheet {
             Sheet::Clipboard => &self.export_ui.jpeg_item,
@@ -445,6 +499,9 @@ impl DesignEditor {
         restore_focus: bool,
     ) {
         if let Some(sheet) = self.export_ui.sheet.take() {
+            // Cut on dismissal. Retaining Copy/Save controls could retain
+            // keyboard focus or display another selection's export settings.
+            self.export_ui.cut_motion();
             if restore_focus {
                 self.export_ui.trigger(sheet).focus(window, cx);
             }
@@ -488,7 +545,7 @@ fn action(
     button(id, label, enabled, t)
         .accessibility_id(id)
         .justify_center()
-        .text_size(px(11.))
+        .text_size(zpx(crate::style::CAPTION.size))
         .when(enabled, |b| {
             b.tab_index(0)
                 .focus(|b| b.border_1().border_color(c(t.focus)))
@@ -499,8 +556,8 @@ fn option_row(name: &'static str, control: Div, t: Tokens) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_1()
-        .child(div().w(px(38.)).flex_none().child(hint(name, t)))
+        .gap(crate::style::Space::Xs.px())
+        .child(div().w(zpx(38.)).flex_none().child(hint(name, t)))
         .child(control)
 }
 
@@ -519,11 +576,7 @@ fn sheet_surface(
         .aria_label(label)
         .role(role)
         .tab_group()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(c(t.border))
-        .bg(c(t.floating))
-        .shadow_xl()
+        .floating_surface(t)
         .flex()
         .flex_col()
         .on_action(cx.listener(DesignEditor::dismiss_export_sheet))
@@ -544,6 +597,26 @@ fn sheet_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_sheet_motion_only_enters_from_pointer_without_reduced_motion() {
+        let mut state = SheetMotion::default();
+        state.open(true, false);
+        let first = state.opening.expect("pointer entrance");
+        state.cut();
+        assert_eq!(state.opening, None);
+        state.open(false, false);
+        assert_eq!(state.opening, None);
+        state.open(true, true);
+        assert_eq!(state.opening, None);
+        state.open(true, false);
+        assert_ne!(
+            state.opening,
+            Some(first),
+            "reopening needs a fresh animation"
+        );
+        assert!(state.opening.is_some());
+    }
 
     #[test]
     fn file_options_announce_same_rounded_dimensions_as_exporter() {

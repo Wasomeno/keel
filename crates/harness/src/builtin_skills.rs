@@ -14,20 +14,20 @@ use std::path::{Path, PathBuf};
 use crate::keel::KeelProfile;
 
 /// Bundled skill for natural Bahasa Indonesia prose, loaded on demand via `skill`.
-pub const INDONESIAN_SKILL: &str = include_str!("../../../prompts/indonesian.md");
+pub const INDONESIAN_SKILL: &str = include_str!("../../../prompts/skills/indonesian-natural/SKILL.md");
 
 pub const DESIGN_SKILLS_DIR: &str = "design";
 pub const DESIGN_FRAMES_SKILL_NAME: &str = "keel-design-frames";
-const DESIGN_FRAMES_SKILL: &str = include_str!("../../../prompts/skills/keel-design-frames.md");
+const DESIGN_FRAMES_SKILL: &str = include_str!("../../../prompts/skills/keel-design-frames/SKILL.md");
 
-const KEEL_DOCX_SKILL: &str = include_str!("../../../prompts/skills/keel-docx.md");
-const KEEL_DOCX_INSPECTOR: &str = include_str!("../../../prompts/skills/keel-docx-inspect.py");
-const KEEL_PDF_CREATE_SKILL: &str = include_str!("../../../prompts/skills/keel-pdf-create.md");
-const KEEL_PDF_EDIT_SKILL: &str = include_str!("../../../prompts/skills/keel-pdf-edit.md");
-const KEEL_PDF_EXTRACT_SKILL: &str = include_str!("../../../prompts/skills/keel-pdf-extract.md");
-const KEEL_PPTX_CREATE_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-create.md");
-const KEEL_PPTX_EDIT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-edit.md");
-const KEEL_PPTX_EXTRACT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-extract.md");
+const KEEL_DOCX_SKILL: &str = include_str!("../../../prompts/skills/keel-docx/SKILL.md");
+const KEEL_DOCX_INSPECTOR: &str = include_str!("../../../prompts/skills/keel-docx/scripts/inspect.py");
+const KEEL_PDF_CREATE_SKILL: &str = include_str!("../../../prompts/skills/keel-pdf-create/SKILL.md");
+const KEEL_PDF_EDIT_SKILL: &str = include_str!("../../../prompts/skills/keel-pdf-edit/SKILL.md");
+const KEEL_PDF_EXTRACT_SKILL: &str = include_str!("../../../prompts/skills/keel-pdf-extract/SKILL.md");
+const KEEL_PPTX_CREATE_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-create/SKILL.md");
+const KEEL_PPTX_EDIT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-edit/SKILL.md");
+const KEEL_PPTX_EXTRACT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-extract/SKILL.md");
 
 const DESIGN_FILES: &[(&str, &str)] = &[
     (
@@ -82,6 +82,45 @@ pub const DOCUMENT_SKILLS: &[BuiltinSkill] = &[
     },
 ];
 
+/// One registered discovery group. Keep its managed path stable across upgrades.
+struct BuiltinGroup {
+    directory: Option<&'static str>,
+    visible: bool,
+    skills: &'static [BuiltinSkill],
+}
+
+const BUILTIN_GROUPS: &[BuiltinGroup] = &[
+    BuiltinGroup {
+        directory: None,
+        visible: false,
+        skills: &[BuiltinSkill {
+            name: "indonesian-natural",
+            source: INDONESIAN_SKILL,
+        }],
+    },
+    BuiltinGroup {
+        directory: Some("documents"),
+        visible: true,
+        skills: DOCUMENT_SKILLS,
+    },
+    BuiltinGroup {
+        directory: Some(DESIGN_SKILLS_DIR),
+        visible: true,
+        skills: &[BuiltinSkill {
+            name: DESIGN_FRAMES_SKILL_NAME,
+            source: DESIGN_FRAMES_SKILL,
+        }],
+    },
+];
+
+/// Directory names the Settings and composer catalogs can expose as built-ins.
+pub fn visible_skill_directories() -> impl Iterator<Item = &'static str> {
+    BUILTIN_GROUPS
+        .iter()
+        .filter(|group| group.visible)
+        .filter_map(|group| group.directory)
+}
+
 /// `{data_dir}/harnesses/keel/builtin-skills`.
 pub fn builtin_skills_root(data_dir: &Path) -> PathBuf {
     KeelProfile::home(data_dir).join("builtin-skills")
@@ -103,16 +142,15 @@ pub fn design_skills_root(data_dir: &Path) -> PathBuf {
 /// before the first chat and after a data folder is moved or restored.
 pub fn ensure_builtin_skills(data_dir: &Path) {
     let root = builtin_skills_root(data_dir);
-    write_skill(&root, "indonesian-natural", INDONESIAN_SKILL);
-    write_skill(
-        &design_skills_root(data_dir),
-        DESIGN_FRAMES_SKILL_NAME,
-        DESIGN_FRAMES_SKILL,
-    );
-    let document_root = document_skills_root(data_dir);
-    for skill in DOCUMENT_SKILLS {
-        write_skill(&document_root, skill.name, skill.source);
+    for group in BUILTIN_GROUPS {
+        let directory = group
+            .directory
+            .map_or_else(|| root.clone(), |name| root.join(name));
+        for skill in group.skills {
+            write_skill(&directory, skill.name, skill.source);
+        }
     }
+    let document_root = document_skills_root(data_dir);
     let design = document_root.join("keel-document-design");
     for &(name, source) in DESIGN_FILES {
         write_skill_file(&design.join(name), source);

@@ -5,6 +5,7 @@
 //! over 360 ms. Nothing here starts a gpui animation, so a frame is requested
 //! only while that window is open: no nested animation id, no repeat.
 
+use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::HoverFadeExt;
 use std::ops::Range;
 use std::rc::Rc;
@@ -18,7 +19,7 @@ use keel_theme::{SyntaxPaintMap, Tokens};
 
 use crate::icons::Icon;
 use crate::motion::glide_curve;
-use crate::style::{CODE, KeelStyled, MONO, RADIUS_MD, TypeStep, c, zoom, zpx};
+use crate::style::{CODE, KeelStyled, MONO, TypeStep, c, zoom, zpx};
 use crate::syntax::{Spans, SyntaxKind};
 
 /// Collapsed compact body, logical px. `max-h-64`.
@@ -620,7 +621,7 @@ pub fn render(
         .min_w_0()
         .flex()
         .flex_col()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(bg))
         .border_1()
         .border_color(border)
@@ -1431,7 +1432,7 @@ fn floating_copy(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(surface(t, props.variant)))
         .border_1()
         .border_color(border_of(t, props.variant))
@@ -1562,14 +1563,14 @@ fn icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .text_color(color)
         .focusable();
     let button = if enabled {
         button
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .active(move |s| s.bg(hover_bg).opacity(0.75))
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
             .on_click(on_click)
     } else {
         drop(on_click);
@@ -1577,8 +1578,7 @@ fn icon_button(
     };
     let button = match tip.filter(|_| enabled) {
         Some((text, t)) => button
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(text.clone(), t)).into())
-            .tooltip_show_delay(crate::view::tooltip::delay()),
+            .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(text.clone(), t)).into()),
         None => button,
     };
     button.child(icon).into_any_element()
@@ -1697,7 +1697,6 @@ fn more_row(
         .cursor_pointer()
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), Some(c(t.selected)))
-        .active(|s| s.opacity(0.85))
         .on_click(on_click)
         .child(label.to_string())
         .when(chevron, |d| {

@@ -15,8 +15,8 @@ use gpui::{
 use crate::code_block::{self, CodeAction, CodeBlockProps, CodeSize, CodeVariant, LineVariant};
 use crate::icons::Icon;
 use crate::markdown::ToolEntry;
-use crate::motion::{ease_in_out, ease_out, glide_curve};
-use crate::style::{KeelStyled, MONO, RADIUS_MD, c, zpx};
+use crate::motion::{ease_in_out, ease_out};
+use crate::style::{KeelStyled, MONO, c, zpx};
 use crate::trace::{PlanItem, StepBody, StepKind, StepStatus, TraceNode, TraceStep};
 use crate::transcript::{RowAction, RowContext, TranscriptRowItem};
 
@@ -26,9 +26,9 @@ pub const LINE_H: f32 = 26.;
 /// prose edge.
 pub const INSET: f32 = 8.;
 /// Expand / collapse / line entry, ms.
-pub const OPEN_MS: f32 = 220.;
+pub const OPEN_MS: f32 = crate::motion::FOLD_OPEN.as_millis() as f32;
 /// Closing is quicker than opening.
-pub const CLOSE_MS: f32 = 160.;
+pub const CLOSE_MS: f32 = crate::motion::FOLD_CLOSE.as_millis() as f32;
 /// A live line arriving: fade and a 5 px rise on (0.2, 0.8, 0.2, 1), while
 /// its height glides open so what's below slides rather than jumps.
 pub const ENTER_MS: f32 = 220.;
@@ -84,40 +84,21 @@ impl Fold {
         }
     }
 
-    /// `open` reached `elapsed_ms` ago. Opening glides (0.32,0.72,0,1) over
-    /// 220 ms with the fade on its first 60%; closing eases in-out over 220 ms
-    /// with the fade on its first 160 ms.
+    /// `open` reached `elapsed_ms` ago. Timing and movement are shared
+    /// with native tree folds; trace keeps its early text fade.
     pub fn at(open: bool, elapsed_ms: Option<f32>, reduced: bool) -> Self {
-        let Some(ms) = elapsed_ms.filter(|ms| *ms >= 0.) else {
+        let Some(ms) = elapsed_ms.filter(|ms| *ms >= 0. && !reduced) else {
             return Self::rest(open);
         };
-        if reduced {
-            // Opacity only, 120 ms.
-            let p = progress(ms, 120.);
-            let o = if open { p } else { 1. - p };
-            return Self {
-                open,
-                height: if open || p < 1. { 1. } else { 0. },
-                opacity: o,
-                chevron: if open { 1. } else { 0. },
-            };
-        }
-        if open {
-            let h = glide_curve(progress(ms, OPEN_MS));
-            Self {
-                open,
-                height: h,
-                opacity: ease_out(progress(ms, OPEN_MS * 0.6)),
-                chevron: h,
-            }
-        } else {
-            let h = 1. - ease_out(progress(ms, CLOSE_MS));
-            Self {
-                open,
-                height: h,
-                opacity: (1. - ease_out(progress(ms, CLOSE_MS * 0.8))).powf(1.2),
-                chevron: h,
-            }
+        Self {
+            open,
+            height: crate::motion::fold_fraction(open, ms, false),
+            opacity: if open {
+                ease_out(progress(ms, OPEN_MS * 0.6))
+            } else {
+                (1. - ease_out(progress(ms, CLOSE_MS * 0.8))).powf(1.2)
+            },
+            chevron: crate::motion::fold_fraction(open, ms, true),
         }
     }
 
@@ -261,7 +242,7 @@ pub fn dot_opacity(clock_ms: f32, phase: f32) -> f32 {
 /// Opacity and rise of a line that arrived `age_ms` ago, `k`-th of a burst.
 pub fn entry(age_ms: f32, k: usize, reduced: bool) -> (f32, f32) {
     if reduced {
-        return (progress(age_ms, 120.), 0.);
+        return (1., 0.);
     }
     let t = progress(age_ms - STAGGER_MS * k.min(STAGGER_CAP) as f32, ENTER_MS);
     if t >= 1. {
@@ -430,7 +411,7 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
         StepStatus::Cancelled => (
             t.text_faint,
             t.text_faint,
-            t.text_faint & 0xFFFF_FF00 | 0x99,
+            crate::style::with_alpha(t.text_faint, 0x99),
         ),
         StepStatus::Done => (t.text_muted, t.text_muted, t.text_faint),
     };
@@ -663,7 +644,7 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
         .flex_row()
         .items_center()
         .gap(zpx(8.))
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .when(expandable, |d| {
             d.hover_fade(c(t.hover), Some(c(t.selected)))
         })
@@ -1125,7 +1106,7 @@ fn render_thought_markdown(text: &str, t: keel_theme::Tokens, allow_bold: bool) 
         TranscriptBlock::Code { content, .. } => div()
             .px(zpx(6.))
             .py(zpx(4.))
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .bg(c(t.input))
             .font_family(MONO)
             .text_size(zpx(11.5))
@@ -1206,7 +1187,7 @@ fn browser_body(
             .flex()
             .items_center()
             .gap(zpx(4.))
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .cursor_pointer()
             .t_caption()
             .text_color(c(t.text_faint))
@@ -1686,10 +1667,10 @@ pub fn render_turn_summary(
             live_status_chrome(words, Some(fold.chevron), t, rc.reduced)
                 .id(ElementId::Name(group.clone()))
                 .group(group)
-                .rounded(crate::style::RADIUS_SM)
+                .rounded(crate::style::r_sm())
                 .cursor_pointer()
                 .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .on_click(move |_, _, cx| {
                     on_action(
                         RowAction::Toggle {
@@ -1716,6 +1697,24 @@ pub fn render_turn_summary(
             div()
                 .id(ElementId::Name(group.clone()))
                 .group(group.clone())
+                .role(gpui::Role::Button)
+                .aria_label(label.to_owned())
+                .aria_expanded(expanded)
+                // The macOS bridge exposes value but not expanded.
+                .when(cfg!(target_os = "macos"), |d| {
+                    d.aria_value(if expanded { "Expanded" } else { "Collapsed" })
+                })
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| {
+                    style.shadow(vec![gpui::BoxShadow {
+                        color: c(t.focus),
+                        offset: gpui::point(zpx(0.), zpx(0.)),
+                        blur_radius: zpx(0.),
+                        spread_radius: zpx(1.),
+                        inset: true,
+                    }])
+                })
                 .h(zpx(LINE_H))
                 .max_w_full()
                 .px(zpx(4.))
@@ -1723,10 +1722,10 @@ pub fn render_turn_summary(
                 .flex_row()
                 .items_center()
                 .gap(zpx(6.))
-                .rounded(crate::style::RADIUS_SM)
+                .rounded(crate::style::r_sm())
                 .cursor_pointer()
                 .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .on_click(move |_, _, cx| {
                     on_action(
                         RowAction::Toggle {
@@ -2100,12 +2099,12 @@ pub fn render_subagent(
             .flex()
             .items_center()
             .justify_center()
-            .rounded(crate::style::RADIUS_SM)
+            .rounded(crate::style::r_sm())
             .cursor_pointer()
             .text_color(c(t.text_faint))
             .hover(|s| s.text_color(c(t.text)))
             .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(0.75))
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
@@ -2127,7 +2126,7 @@ pub fn render_subagent(
             .relative()
             .w_full()
             .pr(zpx(20.))
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .cursor_pointer()
             .hover_fade(c(t.hover), None)
             .on_click(move |_, _, cx| {
@@ -2282,10 +2281,10 @@ pub fn render_subagent_group(
             .flex_row()
             .items_center()
             .gap(zpx(6.))
-            .rounded(crate::style::RADIUS_SM)
+            .rounded(crate::style::r_sm())
             .cursor_pointer()
             .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(0.75))
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
             .on_click(move |_, _, cx| {
                 on_action(
                     RowAction::Toggle {
@@ -2402,10 +2401,10 @@ mod tests {
     }
 
     #[test]
-    fn reduced_motion_is_a_short_fade() {
-        let f = Fold::at(true, Some(60.), true);
-        assert_eq!(f.height, 1.);
-        assert!(f.opacity > 0.4 && f.opacity < 0.6);
+    fn reduced_motion_cuts_trace_height_opacity_and_chevron_at_frame_zero() {
+        assert_eq!(Fold::at(true, Some(0.), true), Fold::rest(true));
+        assert_eq!(Fold::at(false, Some(0.), true), Fold::rest(false));
+        assert_eq!(entry(0., 3, true), (1., 0.));
     }
 
     #[test]

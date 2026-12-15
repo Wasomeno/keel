@@ -7,7 +7,8 @@ use keel_theme::Tokens;
 
 use super::super::KeelWindow;
 use super::controls::{
-    ButtonKind, button, card_group_header, setting_row_info, settings_card, toggle,
+    ButtonKind, SegmentedGroup, button, card_group_header, labeled_toggle, setting_row_info,
+    settings_card,
 };
 use crate::icons::Icon;
 use crate::style::{KeelStyled, c, r_md, zpx};
@@ -90,7 +91,7 @@ impl KeelWindow {
                 "Theme",
                 None,
                 self.render_segmented_control(
-                    "theme",
+                    SegmentedGroup::labeled("theme", "Theme"),
                     &theme_options,
                     current_theme,
                     58.0,
@@ -106,16 +107,20 @@ impl KeelWindow {
                 t,
                 "Reduced motion",
                 None,
-                toggle("settings-motion".into(), is_reduced, t)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                labeled_toggle(
+                    "settings-motion".into(),
+                    "Reduced motion",
+                    is_reduced,
+                    t,
+                    cx.listener(|this, _, _, cx| {
                         let cur = this.state.effective_reduced_motion(this.os_reduced_motion);
                         let next = !cur;
                         this.state.set_reduced_motion(Some(next));
-                        this.transcript.reduced_motion = next;
-                        cx.set_reduce_motion(next);
+                        this.sync_effective_reduced_motion(cx);
                         cx.notify();
-                    }))
-                    .into_any_element(),
+                    }),
+                )
+                .into_any_element(),
             ),
         ];
 
@@ -231,7 +236,7 @@ impl KeelWindow {
             "Dim",
             None,
             self.render_segmented_control(
-                "dim",
+                SegmentedGroup::labeled("dim", "Background dimming"),
                 &[
                     ("Off", 0.0_f32),
                     ("20%", 0.2),
@@ -256,13 +261,18 @@ impl KeelWindow {
             t,
             "Chat glow",
             Some("A soft glow from the background under the composer."),
-            toggle("settings-chat-glow".into(), glow_on, t)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            labeled_toggle(
+                "settings-chat-glow".into(),
+                "Chat glow",
+                glow_on,
+                t,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.state.ui_settings.chat_glow_off = !this.state.ui_settings.chat_glow_off;
                     this.state.save_settings();
                     cx.notify();
-                }))
-                .into_any_element(),
+                }),
+            )
+            .into_any_element(),
         );
 
         div()

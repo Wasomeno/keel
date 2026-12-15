@@ -601,6 +601,7 @@ mod tests {
             syntax: keel_theme::SyntaxPaintMap::dark(),
             reduced: false,
             diagram_menu: None,
+            diagram_menu_exit: None,
             diagram_menu_ix: 0,
             diagram_menu_keyboard: false,
             toggles: std::rc::Rc::new(toggles),

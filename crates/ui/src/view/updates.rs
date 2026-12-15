@@ -273,7 +273,7 @@ impl KeelWindow {
                     if *shown != fraction {
                         this.updates.progress_from = shown.unwrap_or(0.);
                         *shown = fraction;
-                        if this.settings_open
+                        if this.settings_surface.is_open()
                             || !this.state.ui_settings.sidebar_collapsed
                             || this.sidebar_peek
                         {
@@ -611,8 +611,11 @@ impl KeelWindow {
             .w(zpx(360.))
             .max_w(gpui::relative(0.9))
             .p_4()
-            .floating_surface(t)
+            .bg(c(t.floating))
+            .border_1()
+            .border_color(c(t.border))
             .rounded(crate::style::r_xl())
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .gap_3()
@@ -650,20 +653,14 @@ impl KeelWindow {
                         ),
                     ),
             );
-        let card = if leaving {
-            crate::motion::dismiss(card, ("update-modal-out", modal_gen as usize), reduced)
-        } else {
-            crate::motion::appear(
-                card,
-                ("update-modal-in", modal_gen as usize),
-                crate::motion::BASE,
-                14.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card = crate::motion::modal_card(
+            card,
+            (if leaving { "update-modal-out" } else { "update-modal-in" }, modal_gen as usize),
+            leaving,
+            reduced,
+        );
         Some(
-            gpui::deferred(crate::motion::scrim(
+            gpui::deferred(crate::motion::modal_scrim(
                 div()
                     .id(("update-modal", modal_gen as usize))
                     .absolute()
@@ -685,7 +682,6 @@ impl KeelWindow {
                     },
                     modal_gen as usize,
                 ),
-                0.24,
                 leaving,
                 reduced,
             ))
@@ -758,7 +754,7 @@ impl KeelWindow {
                     .focus_visible(|s| s.border_color(c(t.focus)))
                     .cursor_pointer()
                     .hover_fade(signal.opacity(0.10), None)
-                    .active(|s| s.opacity(0.8))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .child(glyph(Icon::Check.el(zpx(14.)).into_any_element()))
                     .child(
                         div()

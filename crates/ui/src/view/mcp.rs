@@ -5,17 +5,26 @@
 //! `NAME=` line and stays as it was unless retyped. Discover and the
 //! catalog detail live in `mcp_discover.rs`.
 
-use gpui::{AnyElement, ClickEvent, Context, ElementId, IntoElement, div, prelude::*};
+mod installed_detail;
+mod overflow;
+
+use gpui::{
+    AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, SpringAnimation, div,
+    prelude::*,
+};
 use keel_theme::Tokens;
 
-use super::super::KeelWindow;
-use super::CustomFormTarget;
-use super::accounts::{chip_split, one_line};
-use super::controls::{ButtonKind, button, toggle};
+use super::KeelWindow;
+use super::controls::{ButtonKind, SegmentedGroup, button, input_shell, toggle};
 use super::mcp_discover::{CatalogMcp, McpAdd};
-use super::skills::{cmd_badge, icon_tile, section_label, skill_list_card, status_dot};
+use super::settings::CustomFormTarget;
+use super::settings::accounts::{chip_split, one_line};
+use super::skills::{icon_tile, section_label, skill_list_card, status_dot};
+use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
-use crate::style::{INPUT_H, KeelStyled, MONO, c, r_md, zpx};
+use crate::style::{KeelStyled, MONO, SANS, c, r_md, zpx};
+use installed_detail::{InstalledMcpTarget, installed_mcp_row_trigger};
+use overflow::InstalledMcpOverflow;
 
 const MCP_FOOTNOTE: &str = "Tools load in new chats. Env and header values stay on this Mac.";
 const TOOL_CHIPS: usize = 8;
@@ -25,25 +34,28 @@ struct BuiltinMcp {
     title: &'static str,
     summary: &'static str,
     tools: &'static [&'static str],
-    availability: Option<&'static str>,
+    availability: &'static str,
+    availability_note: &'static str,
 }
 
 const BUILTIN_MCPS: &[BuiltinMcp] = &[
     BuiltinMcp {
         id: keel_proto::BROWSER_MCP_NAME,
         icon: Icon::Globe,
-        title: "Keel Browser",
-        summary: "Navigate, inspect, and interact with live pages.",
-        tools: &[],
-        availability: None,
+        title: "Browser",
+        summary: "Navigate, inspect, and interact with live pages in Keel’s browser.",
+        tools: &keel_proto::BROWSER_TOOLS,
+        availability: "Keel browser connection",
+        availability_note: "Requires a Keel browser connection for the chat. The pane need not be open.",
     },
     BuiltinMcp {
         id: keel_proto::DESIGN_BANK_MCP_NAME,
         icon: Icon::LayoutTemplate,
         title: "Design Bank",
-        summary: "Search and reuse design references.",
+        summary: "Find design references and inspect styles from a live page.",
         tools: &keel_proto::DESIGN_BANK_TOOLS,
-        availability: None,
+        availability: "Keel desktop chat",
+        availability_note: "Indexed and saved references work offline. Live inspection and viewport capture use the current Keel browser tab.",
     },
     BuiltinMcp {
         id: keel_proto::design_frames::MCP_NAME,
@@ -51,7 +63,8 @@ const BUILTIN_MCPS: &[BuiltinMcp] = &[
         title: "Design Frames",
         summary: "Create, edit, and preview native frames.",
         tools: &keel_proto::design_frames::TOOLS,
-        availability: Some("For the active desktop chat. Plan mode is read-only."),
+        availability: "Active desktop chat",
+        availability_note: "Uses the current chat’s board. In Plan mode, the agent can list, inspect, and preview frames.",
     },
 ];
 
@@ -189,7 +202,6 @@ pub(in crate::view) enum McpMode {
 /// The MCP page: Discover's catalog and detail, and Installed's servers.
 #[derive(Clone, Debug, Default)]
 pub(in crate::view) struct McpUi {
-    pub open: bool,
     pub mode: McpMode,
     /// Installed ↔ Discover crossfade: generation, direction, start.
     pub tab_nav_gen: u64,
@@ -203,8 +215,14 @@ pub(in crate::view) struct McpUi {
     /// GitHub owner (lowercase) → cached avatar file.
     pub avatars: std::collections::HashMap<String, std::path::PathBuf>,
     pub avatars_fetching: bool,
-    /// The catalog server whose detail is open, and its slide.
+    /// The catalog server whose detail is open, and the shared detail slide.
     pub detail: Option<CatalogMcp>,
+    installed_detail: Option<InstalledMcpTarget>,
+    installed_row_focus: std::collections::HashMap<InstalledMcpTarget, gpui::FocusHandle>,
+    installed_back_focus: Option<gpui::FocusHandle>,
+    overflow: Option<(String, gpui::FocusHandle)>,
+    pub(super) overflow_gen: u64,
+    pub(super) overflow_closing: Option<(String, u64)>,
     pub detail_nav_gen: u64,
     pub detail_nav_forward: bool,
     pub detail_nav_at: Option<std::time::Instant>,
@@ -227,6 +245,9 @@ pub(in crate::view) struct McpUi {
     /// The server that just saved and the generation of its entrance.
     pub landed: Option<(String, u64)>,
     pub transport: McpTransportUi,
+    /// Command ↔ URL field swap animation generation and timestamp.
+    pub transport_gen: u64,
+    pub transport_at: Option<std::time::Instant>,
     pub test: McpTest,
     pub test_seq: u64,
     /// The form input the current `test` answered for.
@@ -235,6 +256,31 @@ pub(in crate::view) struct McpUi {
     pub save_error: Option<String>,
     /// Saved after a failing test this session.
     pub failed: Vec<String>,
+}
+
+pub(super) fn mcp_form_accessibility(label: &'static str) -> gpui_base::input::InputAccessibility {
+    // Name the actual editor without publishing connection values to AX.
+    gpui_base::input::InputAccessibility::new(Some(gpui::Role::TextInput))
+        .with_label(Some(label.into()))
+        .with_value_exposed(false)
+}
+
+impl McpUi {
+    pub(in crate::view) fn has_detail(&self) -> bool {
+        self.detail.is_some()
+    }
+
+    pub(in crate::view) fn clear_detail(&mut self) {
+        self.detail = None;
+        self.installed_detail = None;
+        self.installed_back_focus = None;
+    }
+
+    pub(super) fn start_detail_nav(&mut self, forward: bool, animate: bool) {
+        self.detail_nav_gen = self.detail_nav_gen.wrapping_add(1);
+        self.detail_nav_forward = forward;
+        self.detail_nav_at = animate.then(std::time::Instant::now);
+    }
 }
 
 /// Shell-style words: spaces split, quotes group, `\` escapes.
@@ -397,7 +443,7 @@ impl McpFormInput {
             }
             McpTransportUi::Url => {
                 let url = self.url.trim();
-                if !super::accounts::is_http_url(url) {
+                if !super::settings::accounts::is_http_url(url) {
                     return Err(if url.is_empty() {
                         String::new()
                     } else {
@@ -414,7 +460,70 @@ impl McpFormInput {
     }
 }
 
+const MCP_INLINE_FORM_CONTEXT: &str = "KeelMcpInlineForm";
+
+fn mcp_inline_form_in_focus_path(contexts: &[gpui::KeyContext]) -> bool {
+    contexts.iter().any(|context| context.contains(MCP_INLINE_FORM_CONTEXT))
+}
+
 impl KeelWindow {
+    pub(super) fn step_mcp_inline_form_focus(
+        &self,
+        reverse: bool,
+        contexts: &[gpui::KeyContext],
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.has_blocking_overlay()
+            || self.main_page() != super::main_route::MainPage::Mcp
+            || self.mcp.mode != McpMode::Installed
+            || self.mcp.form.is_none()
+            || !mcp_inline_form_in_focus_path(contexts)
+        {
+            return false;
+        }
+        // The dispatch ancestry supplies scope without a new focus target or
+        // a tab group. The next native tab stop may be outside the form.
+        if reverse {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        true
+    }
+
+    /// Read-only QA probe: inspect focus identity, never editor values.
+    #[cfg(debug_assertions)]
+    pub(super) fn dev_mcp_form_status(
+        &self,
+        window: &gpui::Window,
+        cx: &Context<Self>,
+    ) -> serde_json::Value {
+        use gpui::Focusable as _;
+
+        let form_open = self.main_page() == super::main_route::MainPage::Mcp
+            && self.mcp.mode == McpMode::Installed
+            && self.mcp.form.is_some();
+        let command = form_open && self.mcp.transport == McpTransportUi::Command;
+        let url = form_open && self.mcp.transport == McpTransportUi::Url;
+        let focused = [
+            ("name", form_open && self.mcp_name_input.focus_handle(cx).is_focused(window)),
+            ("command", command && self.mcp_command_input.focus_handle(cx).is_focused(window)),
+            ("arguments", command && self.mcp_args_input.focus_handle(cx).is_focused(window)),
+            ("environment", command && self.mcp_env_input.focus_handle(cx).is_focused(window)),
+            ("url", url && self.mcp_url_input.focus_handle(cx).is_focused(window)),
+            ("headers", url && self.mcp_headers_input.focus_handle(cx).is_focused(window)),
+        ];
+        serde_json::json!({
+            "form_open": form_open,
+            "window_active": self.window_active,
+            "mode": if command { Some("command") } else if url { Some("url") } else { None },
+            "focus_present": window.focused(cx).is_some(),
+            "focus_code": focused.iter().find_map(|(code, active)| active.then_some(*code)),
+            "focused": focused.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+        })
+    }
+
     pub(in crate::view) fn load_mcp_servers(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -429,6 +538,22 @@ impl KeelWindow {
                         && !saved.iter().any(|s| s.id == leaving)
                     {
                         saved.push(row.clone());
+                    }
+                    this.mcp
+                        .installed_row_focus
+                        .retain(|target, _| match target {
+                            InstalledMcpTarget::Builtin(_) => true,
+                            InstalledMcpTarget::Saved(id) => {
+                                saved.iter().any(|server| &server.id == id)
+                            }
+                        });
+                    if this
+                        .mcp
+                        .overflow
+                        .as_ref()
+                        .is_some_and(|(id, _)| !saved.iter().any(|server| &server.id == id))
+                    {
+                        this.clear_installed_mcp_overflow();
                     }
                     this.mcp.saved = saved;
                     cx.notify();
@@ -478,6 +603,7 @@ impl KeelWindow {
         mcp.saving = false;
         mcp.save_error = None;
         mcp.transport = saved.as_ref().map(|s| s.transport).unwrap_or_default();
+        mcp.transport_at = None;
         mcp.test = McpTest::Idle;
         mcp.tested_input = None;
         let s = saved.clone();
@@ -509,7 +635,7 @@ impl KeelWindow {
         cx.notify();
     }
 
-    pub(super) fn close_mcp_form(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::view) fn close_mcp_form(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.mcp.form.take() else {
             return;
         };
@@ -557,6 +683,8 @@ impl KeelWindow {
             return;
         }
         self.mcp.transport = next;
+        self.mcp.transport_gen = self.mcp.transport_gen.wrapping_add(1);
+        self.mcp.transport_at = Some(std::time::Instant::now());
         self.mcp_inputs_changed(cx);
     }
 
@@ -751,6 +879,17 @@ impl KeelWindow {
 
     /// The removed row leaves on FAST (fade, drop 4px); reduced cuts.
     fn drop_mcp_row(&mut self, id: String, cx: &mut Context<Self>) {
+        if self
+            .mcp
+            .overflow
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == &id)
+        {
+            self.clear_installed_mcp_overflow();
+        }
+        self.mcp
+            .installed_row_focus
+            .remove(&InstalledMcpTarget::Saved(id.clone()));
         if self.mcp.landed.as_ref().is_some_and(|(l, _)| *l == id) {
             self.mcp.landed = None;
         }
@@ -775,114 +914,534 @@ impl KeelWindow {
         .detach();
     }
 
-    /// Installed: built-ins are informational, separate from the user's
-    /// editable servers and the add-server form.
+    /// Installed: Claude-style split master-detail with a spring-gliding active
+    /// bar (`PILL_SPRING`) and direction-aware enter/exit transitions on the
+    /// detail pane (Emil motion craft).
     pub(super) fn render_mcp_installed(
         &mut self,
         body: gpui::Div,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mcp = &self.mcp;
-        let adding = mcp.form == Some(CustomFormTarget::New);
-        let add_closing =
-            mcp.form.is_none() && matches!(&mcp.closing, Some((CustomFormTarget::New, _)));
-        let mut rows: Vec<gpui::Stateful<gpui::Div>> = Vec::new();
-        if adding || add_closing {
-            let (seq, closing) = match &mcp.closing {
-                Some((CustomFormTarget::New, seq)) if !adding => (*seq, true),
-                _ => (mcp.seq, false),
-            };
-            let block = div()
-                .id("mcp-new-row")
-                .w_full()
-                .px(zpx(16.))
-                .py(zpx(12.))
-                .flex()
-                .flex_col()
-                .child(mcp_row_header(
-                    icon_tile(None, 28., t),
-                    "New server".to_string(),
-                    false,
-                    "A command Keel runs, or a URL".to_string(),
-                    div().into_any_element(),
-                    t,
-                ))
-                .child(self.render_mcp_form(&CustomFormTarget::New, seq, false, t, cx));
-            rows.push(if closing && !self.reduced() {
-                use gpui::AnimationExt as _;
-                div().id("mcp-new-row-out").child(block.with_animation(
-                    ElementId::Name(format!("mcp-new-out-{seq}").into()),
-                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
-                    |el, delta| el.opacity(1. - delta),
-                ))
-            } else {
-                block
-            });
-        }
+        const RAIL_HEADER_H: f32 = 20.;
+        const RAIL_HEADER_GAP: f32 = 6.;
+        const RAIL_ROW_H: f32 = 32.;
+        const RAIL_ROW_GAP: f32 = 2.;
+        const RAIL_SECTION_GAP: f32 = 14.;
+        const RAIL_DIVIDER_PT: f32 = 11.;
+
+        let reduced = self.reduced();
+        let adding = self.mcp.form == Some(CustomFormTarget::New);
+        let add_closing = self.mcp.form.is_none()
+            && matches!(&self.mcp.closing, Some((CustomFormTarget::New, _)));
         let saved = self.mcp.saved.clone();
-        for server in &saved {
-            let row = self.render_mcp_row(server, t, cx);
-            rows.push(
+        let failed_ids = self.mcp.failed.clone();
+        let leaving = self.mcp.leaving.clone();
+
+        // Resolve the currently selected target (defaulting to the first built-in).
+        let selected: InstalledMcpTarget = self
+            .mcp
+            .installed_detail
+            .clone()
+            .filter(|target| match target {
+                InstalledMcpTarget::Builtin(id) => BUILTIN_MCPS.iter().any(|b| b.id == *id),
+                InstalledMcpTarget::Saved(id) => {
+                    leaving.as_deref() != Some(id.as_str()) && saved.iter().any(|s| &s.id == id)
+                }
+            })
+            .unwrap_or_else(|| InstalledMcpTarget::Builtin(BUILTIN_MCPS[0].id));
+
+        // Track exact vertical Y positions so the single sliding active bar glides
+        // smoothly between Built-in, New server, and Added by you rows.
+        let mut cursor_y: f32 = RAIL_HEADER_H + RAIL_HEADER_GAP;
+        let mut active_y: Option<f32> = None;
+
+        // Left rail: Built-in + Added by you compact selectable rows.
+        let mut builtin_rows = div().w_full().flex().flex_col().gap(zpx(RAIL_ROW_GAP));
+        for (ix, server) in BUILTIN_MCPS.iter().enumerate() {
+            if ix > 0 {
+                cursor_y += RAIL_ROW_GAP;
+            }
+            let target = InstalledMcpTarget::Builtin(server.id);
+            let is_selected = !adding && selected == target;
+            if is_selected {
+                active_y = Some(cursor_y);
+            }
+            cursor_y += RAIL_ROW_H;
+
+            let focus = self.installed_mcp_row_focus(&target, cx);
+            let click_target = target.clone();
+            builtin_rows = builtin_rows.child(
                 div()
-                    .id(ElementId::Name(format!("mcp-row-{}", server.id).into()))
+                    .id(ElementId::Name(
+                        format!("mcp-rail-builtin-{}", server.id).into(),
+                    ))
+                    .track_focus(&focus)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("View details for {}", server.title))
+                    .focus_visible(|d| d.bg(c(t.selected)))
                     .w_full()
-                    .child(row),
+                    .h(zpx(RAIL_ROW_H))
+                    .px(zpx(10.))
+                    .rounded(r_md())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(9.))
+                    .cursor_pointer()
+                    .hover_fade_when(!is_selected, c(t.hover), None)
+                    .child(
+                        div()
+                            .size(zpx(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(server.icon.el(zpx(14.)).text_color(c(if is_selected {
+                                t.text
+                            } else {
+                                t.text_muted
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .t_small()
+                            .font_weight(if is_selected {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(c(if is_selected { t.text } else { t.text_muted }))
+                            .child(server.title),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.select_installed_mcp(click_target.clone(), window, cx);
+                    })),
             );
         }
 
-        let custom = if rows.is_empty() {
+        // Advance cursor past section gap + divider top padding + "Added by you" header.
+        cursor_y += RAIL_SECTION_GAP + RAIL_DIVIDER_PT + RAIL_HEADER_H + RAIL_HEADER_GAP;
+
+        let mut saved_rows = div().w_full().flex().flex_col().gap(zpx(RAIL_ROW_GAP));
+        // Always show "+ New server" at the top of "Added by you" so the list never
+        // jumps and the spring active bar glides smoothly into and out of Add mode.
+        if adding {
+            active_y = Some(cursor_y);
+        }
+        cursor_y += RAIL_ROW_H;
+        saved_rows = saved_rows.child(
             div()
-                .t_small()
-                .text_color(c(t.text_muted))
-                .child("No servers added. Browse Discover or connect your own.")
-        } else {
-            skill_list_card(rows, t)
+                .id("mcp-rail-new")
+                .role(gpui::Role::Button)
+                .aria_label("New server")
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|d| d.shadow(super::controls::settings_focus_outline(t)))
+                .w_full()
+                .h(zpx(RAIL_ROW_H))
+                .px(zpx(10.))
+                .rounded(r_md())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(9.))
+                .cursor_pointer()
+                .hover_fade_when(!adding, c(t.hover), None)
+                .child(
+                    div()
+                        .size(zpx(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::Plus.el(zpx(13.)).text_color(c(if adding {
+                            t.text
+                        } else {
+                            t.text_muted
+                        }))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .t_small()
+                        .font_weight(if adding {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(c(if adding { t.text } else { t.text_muted }))
+                        .child("New server"),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_manual_mcp_form(window, cx);
+                })),
+        );
+        for server in &saved {
+            cursor_y += RAIL_ROW_GAP;
+            let target = InstalledMcpTarget::Saved(server.id.clone());
+            let is_selected = !adding && selected == target;
+            if is_selected {
+                active_y = Some(cursor_y);
+            }
+            cursor_y += RAIL_ROW_H;
+
+            let is_leaving = leaving.as_deref() == Some(server.id.as_str());
+            let failed = failed_ids.contains(&server.id);
+            let focus = self.installed_mcp_row_focus(&target, cx);
+            let click_target = target.clone();
+            let avatar = self.saved_mcp_avatar(server, 18., t);
+
+            saved_rows = saved_rows.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("mcp-rail-saved-{}", server.id).into(),
+                    ))
+                    .track_focus(&focus)
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("View details for {}", server.name))
+                    .focus_visible(|d| d.bg(c(t.selected)))
+                    .w_full()
+                    .h(zpx(RAIL_ROW_H))
+                    .px(zpx(10.))
+                    .rounded(r_md())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(9.))
+                    .cursor_pointer()
+                    .hover_fade_when(!is_selected, c(t.hover), None)
+                    .when((!server.enabled || is_leaving) && !is_selected, |d| {
+                        d.opacity(0.58)
+                    })
+                    .child(
+                        div()
+                            .size(zpx(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(avatar.unwrap_or_else(|| {
+                                Icon::Terminal
+                                    .el(zpx(13.))
+                                    .text_color(c(t.text_muted))
+                                    .into_any_element()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .t_small()
+                            .font_weight(if is_selected {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(c(if is_selected { t.text } else { t.text_muted }))
+                            .child(server.name.clone()),
+                    )
+                    .when(failed, |d| {
+                        d.child(
+                            div()
+                                .size(zpx(6.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(c(t.danger)),
+                        )
+                    })
+                    .when(!failed && server.enabled, |d| d.child(status_dot(t)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.select_installed_mcp(click_target.clone(), window, cx);
+                    })),
+            );
+        }
+
+        let rail_header = |label: &'static str, count: usize| {
+            div()
+                .h(zpx(RAIL_HEADER_H))
+                .px(zpx(10.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .t_caption()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(t.text_faint))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .t_caption()
+                        .text_color(c(t.text_faint))
+                        .child(count.to_string()),
+                )
         };
 
-        body.child(
+        let sliding_pill = active_y.map(|y| {
+            let base = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(zpx(RAIL_ROW_H))
+                .rounded(r_md())
+                .bg(c(t.selected));
+            if reduced {
+                base.top(zpx(y)).into_any_element()
+            } else {
+                base.with_spring(
+                    "mcp-installed-rail-pill",
+                    SpringAnimation::new(crate::motion::PILL_SPRING).to(zpx(y)),
+                    |el, y| el.top(y),
+                )
+                .into_any_element()
+            }
+        });
+
+        let list_sections = div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(zpx(RAIL_SECTION_GAP))
+            .pb(zpx(20.))
+            .children(sliding_pill)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(RAIL_HEADER_GAP))
+                    .child(rail_header("Built-in", BUILTIN_MCPS.len()))
+                    .child(builtin_rows),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(zpx(RAIL_DIVIDER_PT - 1.))
+                    .border_t_1()
+                    .border_color(c(t.border))
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(RAIL_HEADER_GAP))
+                    .child(rail_header("Installed", saved.len()))
+                    .child(saved_rows),
+            );
+
+        let scroll = self.mcp.installed_scroll.clone();
+        let left_rail = div()
+            .w(zpx(276.))
+            .flex_none()
+            .min_h_0()
+            .h_full()
+            .pr(zpx(14.))
+            .border_r_1()
+            .border_color(c(t.border))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("mcp-installed-scroll")
+                            .track_scroll(&scroll)
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .pr(zpx(6.))
+                            .child(list_sections),
+                    )
+                    .child(
+                        gpui_base::Scrollbar::vertical(&scroll)
+                            .id("mcp-installed-scrollbar")
+                            .mode(gpui_base::ScrollbarMode::Scrolling),
+                    ),
+            );
+
+        // Right detail pane: New server form, Edit server form, or read-only detail.
+        let detail_pane = if adding || add_closing {
+            let (seq, closing) = match &self.mcp.closing {
+                Some((CustomFormTarget::New, seq)) if !adding => (*seq, true),
+                _ => (self.mcp.seq, false),
+            };
             div()
-                .id("mcp-installed-scroll")
-                .track_scroll(&self.mcp.installed_scroll)
-                .flex_1()
-                .min_h_0()
-                .w_full()
+                .id("mcp-new-row")
+                .size_full()
+                .overflow_y_scroll()
+                .pb(zpx(24.))
+                .pr(zpx(10.))
                 .flex()
                 .flex_col()
-                .overflow_y_scroll()
-                .pr(zpx(4.))
+                .gap(zpx(20.))
                 .child(
                     div()
                         .w_full()
-                        .flex_none()
+                        .pb(zpx(16.))
+                        .border_b_1()
+                        .border_color(c(t.border))
                         .flex()
-                        .flex_col()
-                        .gap(zpx(20.))
-                        .pb(zpx(24.))
-                        .child(builtin_mcp_section(t))
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(12.))
+                        .child(icon_tile(
+                            Some(
+                                Icon::Plus
+                                    .el(zpx(16.))
+                                    .text_color(c(t.text))
+                                    .into_any_element(),
+                            ),
+                            36.,
+                            t,
+                        ))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .child(section_label("Added by you", t))
-                                .child(custom)
-                                .when(!saved.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .pt(zpx(8.))
-                                            .t_caption()
-                                            .text_color(c(t.text_faint))
-                                            .child(MCP_FOOTNOTE),
-                                    )
-                                }),
+                                .gap(zpx(2.))
+                                .child(
+                                    div()
+                                        .t_title()
+                                        .text_color(c(t.text))
+                                        .child("Add a custom server"),
+                                )
+                                .child(
+                                    div().t_small().text_color(c(t.text_muted)).child(
+                                        "Connect a local command (stdio) or a remote MCP URL.",
+                                    ),
+                                ),
                         ),
-                ),
+                )
+                .child(self.render_mcp_form(&CustomFormTarget::New, seq, closing, t, cx))
+                .child(
+                    div()
+                        .t_caption()
+                        .text_color(c(t.text_faint))
+                        .child(MCP_FOOTNOTE),
+                )
+                .into_any_element()
+        } else if let Some((edit_id, seq, closing)) = match (&self.mcp.form, &self.mcp.closing) {
+            (Some(CustomFormTarget::Edit(id)), _) => Some((id.clone(), self.mcp.seq, false)),
+            (None, Some((CustomFormTarget::Edit(id), seq))) => Some((id.clone(), *seq, true)),
+            _ => None,
+        } {
+            let server_opt = saved.iter().find(|s| s.id == edit_id);
+            let server_name = server_opt
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Edit server".to_string());
+            let avatar = server_opt.and_then(|s| self.saved_mcp_avatar(s, 28., t));
+            div()
+                .id(ElementId::Name(format!("mcp-edit-pane-{edit_id}").into()))
+                .size_full()
+                .overflow_y_scroll()
+                .pb(zpx(24.))
+                .pr(zpx(10.))
+                .flex()
+                .flex_col()
+                .gap(zpx(20.))
+                .child(
+                    div()
+                        .w_full()
+                        .pb(zpx(16.))
+                        .border_b_1()
+                        .border_color(c(t.border))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(12.))
+                        .child(icon_tile(
+                            Some(avatar.unwrap_or_else(|| {
+                                Icon::Terminal
+                                    .el(zpx(16.))
+                                    .text_color(c(t.text))
+                                    .into_any_element()
+                            })),
+                            36.,
+                            t,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(zpx(2.))
+                                .child(
+                                    div()
+                                        .t_title()
+                                        .text_color(c(t.text))
+                                        .child(format!("Edit {server_name}")),
+                                )
+                                .child(
+                                    div().t_small().text_color(c(t.text_muted)).child(
+                                        "Update connection settings or re-test exposed tools.",
+                                    ),
+                                ),
+                        ),
+                )
+                .child(self.render_mcp_form(&CustomFormTarget::Edit(edit_id), seq, closing, t, cx))
+                .child(
+                    div()
+                        .t_caption()
+                        .text_color(c(t.text_faint))
+                        .child(MCP_FOOTNOTE),
+                )
+                .into_any_element()
+        } else {
+            self.render_installed_mcp_pane(&selected, false, t, cx)
+                .into_any_element()
+        };
+
+        let right_pane = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .pl(zpx(24.))
+            .flex()
+            .flex_col()
+            .child(detail_pane);
+
+        body.child(
+            div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(left_rail)
+                .child(right_pane),
         )
     }
 
-    /// Icon tile, name, `target · status`, then the toggle, Edit and
-    /// Remove (two-click). Edit opens the form under the row.
-    fn render_mcp_row(&self, server: &SavedMcp, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(dead_code)]
+    fn render_mcp_row(
+        &self,
+        server: &SavedMcp,
+        detail_target: &InstalledMcpTarget,
+        focus: &gpui::FocusHandle,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         use gpui::AnimationExt as _;
 
         let reduced = self.reduced();
@@ -901,112 +1460,71 @@ impl KeelWindow {
             .as_ref()
             .is_some_and(|(confirm, _)| *confirm == key);
 
-        let rhs: AnyElement = if editing {
+        let rhs = if editing || mcp.leaving.as_deref() == Some(id.as_str()) {
             div().into_any_element()
-        } else if busy {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .t_small()
-                .text_color(c(t.text_muted))
-                .child(crate::motion::spin(
-                    Icon::Spinner.el(zpx(12.)).text_color(c(t.text_faint)),
-                    ElementId::Name(format!("mcp-busy-{id}").into()),
-                    reduced,
-                ))
-                .child("Removing…")
-                .into_any_element()
-        } else if confirming {
-            let confirm_id = id.clone();
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .child(
-                    div()
-                        .mr(zpx(4.))
-                        .t_small()
-                        .text_color(c(t.text_muted))
-                        .child("Remove server?"),
-                )
-                .child(
-                    button(
-                        format!("mcp-cancel-rm-{id}"),
-                        "Cancel",
-                        ButtonKind::Secondary,
-                        true,
-                        t,
-                    )
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_account_confirm(cx)),
-                    ),
-                )
-                .child(
-                    button(
-                        format!("mcp-confirm-rm-{id}"),
-                        "Remove",
-                        ButtonKind::Danger,
-                        true,
-                        t,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.confirm_mcp_remove(confirm_id.clone(), cx)
-                        },
-                    )),
-                )
-                .into_any_element()
         } else {
             let toggle_id = id.clone();
-            let edit_id = id.clone();
-            let remove_key = key.clone();
             div()
                 .flex()
-                .flex_row()
                 .items_center()
                 .gap(zpx(8.))
                 .child(
-                    toggle(format!("mcp-toggle-{id}"), server.enabled, t).on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.toggle_mcp_server(toggle_id.clone(), cx)
-                        },
-                    )),
+                    toggle(format!("mcp-toggle-{id}"), server.enabled, t)
+                        .when(!busy, |d| {
+                            d.role(gpui::Role::Switch)
+                                .aria_toggled(if server.enabled {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                                .aria_label(format!("Enable {}", server.name))
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|d| d.opacity(0.8))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.toggle_mcp_server(toggle_id.clone(), cx)
+                                }))
+                        })
+                        .when(busy, |d| d.opacity(0.55)),
                 )
-                .child(
-                    button(
-                        format!("mcp-edit-{id}"),
-                        "Edit",
-                        ButtonKind::Secondary,
-                        true,
+                .child(if busy {
+                    div()
+                        .id(format!("mcp-busy-{id}"))
+                        .size(zpx(26.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .role(gpui::Role::Status)
+                        .aria_label("Removing server")
+                        .child(crate::motion::spin(
+                            Icon::Spinner.el(zpx(12.)).text_color(c(t.text_faint)),
+                            ElementId::Name(format!("mcp-busy-spin-{id}").into()),
+                            reduced,
+                        ))
+                        .into_any_element()
+                } else {
+                    InstalledMcpOverflow {
+                        server_id: id.clone(),
+                        server_name: server.name.clone(),
+                        open: mcp.overflow.as_ref().is_some_and(|(owner, _)| owner == &id),
+                        closing: mcp
+                            .overflow_closing
+                            .as_ref()
+                            .is_some_and(|(owner, _)| owner == &id),
+                        anim_gen: mcp.overflow_gen,
+                        reduced,
+                        confirming,
                         t,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.open_mcp_form(CustomFormTarget::Edit(edit_id.clone()), window, cx)
-                        },
-                    )),
-                )
-                .child(
-                    button(
-                        format!("mcp-remove-{id}"),
-                        "Remove",
-                        ButtonKind::Ghost,
-                        true,
-                        t,
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.arm_account_confirm(remove_key.clone(), cx)
-                        },
-                    )),
-                )
+                        view: cx.weak_entity(),
+                    }
+                    .into_any_element()
+                })
                 .into_any_element()
         };
 
         let open = editing || closing_seq.is_some();
+        let leaving = mcp.leaving.as_deref() == Some(id.as_str());
+        let details_available = !open && !busy && !leaving;
         let failed = mcp.failed.contains(&id);
         let avatar = self.saved_mcp_avatar(server, 28., t);
         let row = div()
@@ -1021,6 +1539,7 @@ impl KeelWindow {
                 server.enabled && !failed,
                 server.subline(failed),
                 rhs,
+                details_available.then_some((detail_target, focus, &*cx)),
                 t,
             ))
             .when(open, |d| {
@@ -1031,29 +1550,34 @@ impl KeelWindow {
                 d.child(self.render_mcp_form(&target, seq, closing, t, cx))
             });
 
-        if reduced {
-            return row.into_any_element();
-        }
-        if mcp.leaving.as_deref() == Some(id.as_str()) {
-            return row
-                .with_animation(
-                    ElementId::Name(format!("mcp-row-out-{id}").into()),
-                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
-                    |el, delta| el.opacity(1. - delta),
-                )
-                .into_any_element();
-        }
-        match &mcp.landed {
-            Some((landed, n)) if *landed == id => row
-                .with_animation(
-                    ElementId::Name(format!("mcp-row-in-{id}-{n}").into()),
-                    gpui::Animation::new(crate::motion::BASE)
-                        .with_easing(crate::motion::ease_out_strong),
-                    |el, delta| el.opacity(delta).relative().top(zpx(4. * (1. - delta))),
-                )
-                .into_any_element(),
-            _ => row.into_any_element(),
-        }
+        let content = if reduced {
+            row.into_any_element()
+        } else if leaving {
+            row.with_animation(
+                ElementId::Name(format!("mcp-row-out-{id}").into()),
+                gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
+                |el, delta| el.opacity(1. - delta),
+            )
+            .into_any_element()
+        } else {
+            match &mcp.landed {
+                Some((landed, n)) if *landed == id => row
+                    .with_animation(
+                        ElementId::Name(format!("mcp-row-in-{id}-{n}").into()),
+                        gpui::Animation::new(crate::motion::BASE)
+                            .with_easing(crate::motion::ease_out_strong),
+                        |el, delta| el.opacity(delta).relative().top(zpx(4. * (1. - delta))),
+                    )
+                    .into_any_element(),
+                _ => row.into_any_element(),
+            }
+        };
+        installed_mcp_row_shell(
+            ElementId::Name(format!("mcp-row-{id}").into()),
+            details_available,
+            t,
+        )
+        .child(content)
     }
 
     /// Name, Command / URL, its fields, Test, the tool list or error, Save.
@@ -1070,35 +1594,47 @@ impl KeelWindow {
 
         let reduced = self.reduced();
         let mcp = &self.mcp;
-        let field = |label: &'static str, input: AnyElement| {
+        let field = |label: &'static str, hint: Option<&'static str>, input: AnyElement| {
             div()
                 .flex()
                 .flex_col()
-                .gap(zpx(4.))
-                .child(div().t_caption().text_color(c(t.text_faint)).child(label))
+                .gap(zpx(7.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(zpx(8.))
+                        .child(
+                            div()
+                                .t_small()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text))
+                                .child(label),
+                        )
+                        .when_some(hint, |d, h| {
+                            d.child(div().t_caption().text_color(c(t.text_faint)).child(h))
+                        }),
+                )
                 .child(input)
         };
-        let input_box = |error: bool| {
-            div()
+        let input_box = |focus, error: bool| {
+            input_shell(t, focus, error)
+                .flex_initial()
                 .w_full()
-                .min_w_0()
-                .h(zpx(INPUT_H))
-                .pl(zpx(8.))
-                .pr(zpx(4.))
-                .rounded(r_md())
-                .border_1()
-                .border_color(c(if error { t.danger } else { t.border }))
-                .flex()
-                .flex_row()
-                .items_center()
+                .pl(zpx(10.))
+                .pr(zpx(6.))
+                .bg(c(t.input))
         };
         let text_box = |error: bool| {
             div()
                 .w_full()
                 .min_w_0()
-                .px(zpx(8.))
-                .py(zpx(6.))
+                .px(zpx(10.))
+                .py(zpx(8.))
                 .rounded(r_md())
+                .bg(c(t.input))
                 .border_1()
                 .border_color(c(if error { t.danger } else { t.border }))
                 .font_family(MONO)
@@ -1127,7 +1663,7 @@ impl KeelWindow {
             editing_saved.is_some_and(|s| !s.env.is_empty() || !s.headers.is_empty());
 
         let transport = div().flex().flex_row().child(self.render_segmented_control(
-            "mcp-transport",
+            SegmentedGroup::labeled("mcp-transport", "Connect with"),
             &[
                 ("Command", McpTransportUi::Command),
                 ("URL", McpTransportUi::Url),
@@ -1141,51 +1677,124 @@ impl KeelWindow {
         let mut fields = div()
             .flex()
             .flex_col()
-            .gap(zpx(10.))
-            .child(field(
-                "Name",
-                input_box(name_issue.is_some_and(|why| !why.is_empty()))
-                    .child(one(self.mcp_name_input.clone().into_any_element(), false))
-                    .into_any_element(),
-            ))
+            .gap(zpx(18.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(zpx(14.))
+                    .child(
+                        div().flex_1().min_w_0().child(field(
+                            "Name",
+                            None,
+                            input_box(
+                                gpui::Focusable::focus_handle(self.mcp_name_input.read(cx), cx),
+                                name_issue.is_some_and(|why| !why.is_empty()),
+                            )
+                                .child(one(self.mcp_name_input.clone().into_any_element(), false))
+                                .into_any_element(),
+                        )),
+                    )
+                    .child(div().flex_none().child(field(
+                        "Connect with",
+                        None,
+                        transport.into_any_element(),
+                    ))),
+            )
             .when_some(name_issue.filter(|why| !why.is_empty()), |d, why| {
                 d.child(div().t_small().text_color(c(t.danger)).child(why))
-            })
-            .child(field("Connect with", transport.into_any_element()));
-        fields = match mcp.transport {
-            McpTransportUi::Command => fields
-                .child(field(
-                    "Command",
-                    input_box(false)
-                        .child(one(self.mcp_command_input.clone().into_any_element(), true))
-                        .into_any_element(),
-                ))
-                .child(field(
-                    "Arguments",
-                    input_box(false)
-                        .child(one(self.mcp_args_input.clone().into_any_element(), true))
-                        .into_any_element(),
-                ))
+            });
+        let transport_fields = match mcp.transport {
+            McpTransportUi::Command => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(zpx(18.))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(zpx(12.))
+                        .child(
+                            div().w(zpx(148.)).flex_none().child(field(
+                                "Command",
+                                None,
+                                input_box(gpui::Focusable::focus_handle(self.mcp_command_input.read(cx), cx), false)
+                                    .child(one(
+                                        self.mcp_command_input.clone().into_any_element(),
+                                        true,
+                                    ))
+                                    .into_any_element(),
+                            )),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(field(
+                                "Arguments",
+                                None,
+                                input_box(gpui::Focusable::focus_handle(self.mcp_args_input.read(cx), cx), false)
+                                    .child(one(
+                                        self.mcp_args_input.clone().into_any_element(),
+                                        true,
+                                    ))
+                                    .into_any_element(),
+                            )),
+                        ),
+                )
                 .child(field(
                     "Environment",
+                    Some("Optional · NAME=value, one per line"),
                     text_box(false)
                         .child(self.mcp_env_input.clone())
                         .into_any_element(),
                 )),
-            McpTransportUi::Url => fields
+            McpTransportUi::Url => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(zpx(18.))
                 .child(field(
-                    "URL",
-                    input_box(false)
+                    "Server URL",
+                    None,
+                    input_box(gpui::Focusable::focus_handle(self.mcp_url_input.read(cx), cx), false)
                         .child(one(self.mcp_url_input.clone().into_any_element(), true))
                         .into_any_element(),
                 ))
                 .child(field(
                     "Headers",
+                    Some("Optional · Name: value, one per line"),
                     text_box(false)
                         .child(self.mcp_headers_input.clone())
                         .into_any_element(),
                 )),
         };
+
+        let transport_gen = mcp.transport_gen;
+        let transport_sign = match mcp.transport {
+            McpTransportUi::Url => 1.0,
+            McpTransportUi::Command => -1.0,
+        };
+        let transport_anim = !reduced
+            && mcp.transport_at.is_some_and(|at| {
+                at.elapsed() < crate::motion::BASE + std::time::Duration::from_millis(40)
+            });
+        let animated_transport_fields = transport_fields.with_animation(
+            ElementId::Name(format!("mcp-transport-fields-{transport_gen}").into()),
+            gpui::Animation::new(crate::motion::BASE).with_easing(crate::motion::ease_out_strong),
+            move |el, delta| {
+                if transport_anim {
+                    el.relative()
+                        .left(zpx(transport_sign * 8.0 * (1.0 - delta)))
+                        .opacity(0.25 + 0.75 * delta)
+                } else {
+                    el
+                }
+            },
+        );
+        fields = fields.child(animated_transport_fields);
         let fields = fields.when(hidden_values, |d| {
             d.child(
                 div()
@@ -1266,7 +1875,7 @@ impl KeelWindow {
                         .py(zpx(2.))
                         .rounded(r_md())
                         .bg(c(t.hover))
-                        .font_family(MONO)
+                        .font_family(SANS)
                         .t_caption()
                         .text_color(c(t.text_muted))
                         .child(text)
@@ -1316,14 +1925,20 @@ impl KeelWindow {
         };
 
         let panel = div()
-            .pl(zpx(40.))
-            .pt(zpx(10.))
+            .when(!closing, |d| d.key_context(MCP_INLINE_FORM_CONTEXT))
+            .w_full()
             .flex()
             .flex_col()
-            .gap(zpx(10.))
+            .gap(zpx(16.))
             .child(fields)
+            .children(result)
+            .when_some(mcp.save_error.clone(), |d, err| d.child(error_line(err)))
             .child(
                 div()
+                    .w_full()
+                    .pt(zpx(16.))
+                    .border_t_1()
+                    .border_color(c(t.border))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1332,9 +1947,7 @@ impl KeelWindow {
                     .child(div().flex_1())
                     .child(cancel_btn)
                     .child(save_btn),
-            )
-            .children(result)
-            .when_some(mcp.save_error.clone(), |d, err| d.child(error_line(err)));
+            );
         if reduced {
             panel.into_any_element()
         } else if closing {
@@ -1358,72 +1971,85 @@ impl KeelWindow {
     }
 }
 
-/// Keel-owned servers are listed separately from editable user connections.
-fn builtin_mcp_section(t: Tokens) -> gpui::Div {
-    let rows = BUILTIN_MCPS
-        .iter()
-        .map(|server| {
-            div()
-                .id(server.id)
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(zpx(10.))
-                .px(zpx(16.))
-                .py(zpx(12.))
-                .child(mcp_row_header(
-                    icon_tile(
-                        Some(server.icon.el(zpx(16.)).text_color(c(t.text)).into_any_element()),
-                        28.,
-                        t,
-                    ),
-                    server.title.to_string(),
-                    false,
-                    server.summary.to_string(),
-                    div().into_any_element(),
-                    t,
-                ))
-                .when_some(server.availability, |d, description| {
-                    d.child(
-                        div()
-                            .t_caption()
-                            .text_color(c(t.text_muted))
-                            .child(description),
-                    )
-                })
-                .when(!server.tools.is_empty(), |d| {
-                    d.child(
-                        div().flex().flex_wrap().gap(zpx(6.)).children(
-                            server
-                                .tools
-                                .iter()
-                                .map(|tool| cmd_badge((*tool).to_string(), t)),
+impl KeelWindow {
+    #[allow(dead_code)]
+    fn render_builtin_mcp_section(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
+        let rows = BUILTIN_MCPS
+            .iter()
+            .map(|server| {
+                let target = InstalledMcpTarget::Builtin(server.id);
+                let focus = self.installed_mcp_row_focus(&target, cx);
+                installed_mcp_row_shell(server.id.into(), true, t)
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(10.))
+                    .px(zpx(16.))
+                    .py(zpx(12.))
+                    .child(mcp_row_header(
+                        icon_tile(
+                            Some(
+                                server
+                                    .icon
+                                    .el(zpx(16.))
+                                    .text_color(c(t.text))
+                                    .into_any_element(),
+                            ),
+                            28.,
+                            t,
                         ),
-                    )
-                })
-        })
-        .collect();
+                        server.title.to_string(),
+                        false,
+                        server.summary.to_string(),
+                        div().into_any_element(),
+                        Some((&target, &focus, &*cx)),
+                        t,
+                    ))
+            })
+            .collect();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(section_label("Built-in", t))
+            .child(skill_list_card(rows, t))
+    }
+}
+
+/// Hover belongs to the card row (including its padding and accessories);
+/// the detail and accessory controls inside keep independent hit targets.
+#[allow(dead_code)]
+fn installed_mcp_row_shell(
+    id: ElementId,
+    interactive: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = c(t.hover);
     div()
+        .id(id)
         .w_full()
-        .flex()
-        .flex_col()
-        .child(section_label("Built-in", t))
-        .child(skill_list_card(rows, t))
+        .when(interactive, |row| row.hover(move |style| style.bg(hover)))
 }
 
 /// An Installed row's icon, name, optional status dot, and summary.
+#[allow(dead_code)]
 fn mcp_row_header(
     tile: gpui::Div,
     name: String,
     on: bool,
     subline: String,
     rhs: AnyElement,
+    detail: Option<(
+        &InstalledMcpTarget,
+        &gpui::FocusHandle,
+        &Context<KeelWindow>,
+    )>,
     t: Tokens,
 ) -> gpui::Div {
-    div()
-        .w_full()
+    let label = detail.map(|_| name.clone());
+    let identity = div()
+        .flex_1()
+        .min_w_0()
         .flex()
-        .flex_row()
         .items_center()
         .gap(zpx(12.))
         .child(tile)
@@ -1456,12 +2082,25 @@ fn mcp_row_header(
                     div()
                         .min_w_0()
                         .truncate()
-                        .font_family(MONO)
+                        .font_family(SANS)
                         .t_caption()
                         .text_color(c(t.text_muted))
                         .child(subline),
                 ),
-        )
+        );
+    let identity = match (label, detail) {
+        (Some(label), Some((target, focus, cx))) => {
+            installed_mcp_row_trigger(identity, &label, target, focus, t, cx)
+        }
+        _ => identity.into_any_element(),
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(zpx(12.))
+        .child(identity)
         .child(div().flex_none().child(rhs))
 }
 
@@ -1476,6 +2115,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_form_tab_scope_is_the_focused_dispatch_ancestry() {
+        let context = |name| gpui::KeyContext::parse(name).unwrap();
+        assert!(mcp_inline_form_in_focus_path(&[
+            context("Keel"),
+            context(MCP_INLINE_FORM_CONTEXT),
+            context("Input"),
+        ]));
+        assert!(mcp_inline_form_in_focus_path(&[context(MCP_INLINE_FORM_CONTEXT)]));
+        assert!(!mcp_inline_form_in_focus_path(&[context("Keel"), context("Input")]));
+        assert!(!mcp_inline_form_in_focus_path(&[context("KeelMcpInlineFormExit")]));
+        assert!(!mcp_inline_form_in_focus_path(&[]));
+    }
+
+    #[test]
     fn builtin_catalog_lists_design_frames_once_with_the_native_tools() {
         use keel_proto::design_frames::{MCP_NAME, TOOLS};
 
@@ -1485,7 +2138,20 @@ mod tests {
         assert!(matches.next().is_none());
         assert_eq!(frames.title, "Design Frames");
         assert_eq!(frames.tools, TOOLS);
-        assert!(frames.availability.unwrap().contains("active desktop chat"));
+        assert_eq!(frames.availability, "Active desktop chat");
+        assert!(
+            frames
+                .availability_note
+                .contains("list, inspect, and preview")
+        );
+        assert!(BUILTIN_MCPS.iter().all(|server| {
+            !server.tools.is_empty() && keel_proto::mcp::BUILTIN_MCP_IDS.contains(&server.id)
+        }));
+        assert!(
+            !BUILTIN_MCPS
+                .iter()
+                .any(|server| server.id == keel_proto::UI_MCP_NAME)
+        );
     }
 
     fn listed() -> Vec<SavedMcp> {

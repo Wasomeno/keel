@@ -74,7 +74,7 @@ pub(crate) fn list_skills_at(
     // folders: a project copy with the same name still wins, and the rows are
     // listed in Settings and the `/` menu before any chat has run.
     if let Some(root) = agent.parent() {
-        for group in ["documents", keel_harness::builtin_skills::DESIGN_SKILLS_DIR] {
+        for group in keel_harness::builtin_skills::visible_skill_directories() {
             let builtin = root.join("builtin-skills").join(group);
             push_tree(&mut found, &builtin, "builtin", false, &[], &builtin)?;
         }
@@ -877,8 +877,29 @@ fn parse_matter(text: &str) -> Matter {
     let mut manual = false;
     let lines: Vec<&str> = front.split('\n').collect();
     let mut ix = 0;
+    let mut metadata_indent = None;
+    let mut in_metadata = false;
     while ix < lines.len() {
         let line = lines[ix].trim_end_matches('\r');
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            ix += 1;
+            continue;
+        }
+        if indent > 0 {
+            if in_metadata && indent == *metadata_indent.get_or_insert(indent) {
+                if let Some(value) = yaml_value(trimmed, "author") {
+                    author = Some(unquote(&value)).filter(|v| !v.is_empty());
+                } else if let Some(value) = yaml_value(trimmed, "source") {
+                    source = Some(unquote(&value)).filter(|v| !v.is_empty());
+                }
+            }
+            ix += 1;
+            continue;
+        }
+        in_metadata = yaml_value(line, "metadata").is_some_and(|value| value.is_empty());
+        metadata_indent = None;
         if let Some(value) = yaml_value(line, "name") {
             name = Some(unquote(&value)).filter(|v| !v.is_empty());
         } else if let Some(value) = yaml_value(line, "description") {
@@ -1370,6 +1391,18 @@ mod tests {
             &dir.join("SKILL.md"),
             &format!("---\nname: {name}\ndescription: {description}\n{extra}---\n"),
         );
+    }
+
+    #[test]
+    fn skill_metadata_cannot_override_top_level_identity_or_invocation() {
+        let matter = parse_matter(
+            "---\nname: stock-skill\ndescription: >\n  Original description\nmetadata:\n  author: Keel\n  source: official\n  name: shadow\n  description: shadow\n  disable-model-invocation: true\n  tags:\n    author: nested\n---\n",
+        );
+        assert_eq!(matter.name.as_deref(), Some("stock-skill"));
+        assert_eq!(matter.description.as_deref(), Some("Original description"));
+        assert_eq!(matter.author.as_deref(), Some("Keel"));
+        assert_eq!(matter.source.as_deref(), Some("official"));
+        assert!(!matter.manual);
     }
 
     #[test]

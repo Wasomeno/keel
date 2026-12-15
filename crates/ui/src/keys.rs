@@ -832,7 +832,7 @@ fn reserved_system_label(norm: &NormKey, os: OperatingSystem) -> Option<&'static
 pub enum CandidateOutcome {
     /// Bare modifier pressed; keep waiting and update held modifier preview.
     IgnoreModifierOnly,
-    /// Unmodified Escape cancels recording.
+    /// Unmodified Escape cancels recording except when editing Dismiss itself.
     Cancel,
     /// Unmodified Backspace / Delete clears the shortcut.
     Clear,
@@ -856,7 +856,7 @@ pub fn validate_candidate(
     }
 
     if !ks.modifiers.modified() {
-        if key_lower == "escape" {
+        if key_lower == "escape" && target_id != "dismiss" {
             return CandidateOutcome::Cancel;
         }
         if matches!(key_lower.as_str(), "backspace" | "delete") {
@@ -908,11 +908,24 @@ pub fn matches_shortcut(
     ks: &Keystroke,
     os: OperatingSystem,
 ) -> bool {
-    let raw = effective_binding(overrides, id, os);
-    let Some(bound) = parse_norm(&raw, os) else {
-        return false;
-    };
-    bound == NormKey::from_keystroke(ks)
+    matches_binding(&effective_binding(overrides, id, os), ks, os)
+}
+
+fn matches_binding(raw: &str, ks: &Keystroke, os: OperatingSystem) -> bool {
+    parse_norm(raw, os).is_some_and(|bound| bound == NormKey::from_keystroke(ks))
+}
+
+pub(crate) fn matches_dismiss_shortcut(
+    overrides: &BTreeMap<String, String>,
+    ks: &Keystroke,
+    cx: &App,
+) -> bool {
+    let os = cx.platform_info().os;
+    #[cfg(debug_assertions)]
+    if debug_dismiss_lease_active(cx) {
+        return matches_binding(DEBUG_DISMISS_KEY, ks, os);
+    }
+    matches_shortcut(overrides, "dismiss", ks, os)
 }
 
 fn format_key_name(key: &str, os: OperatingSystem) -> String {
@@ -1278,6 +1291,12 @@ pub fn init(cx: &mut App, overrides: &BTreeMap<String, String>) {
 
 /// Re-apply all Keel shortcuts from `overrides` and refresh the macOS menu bar.
 pub fn apply(cx: &mut App, overrides: &BTreeMap<String, String>) {
+    #[cfg(debug_assertions)]
+    if cx.has_global::<DebugDismissLease>() {
+        // A real keymap refresh supersedes the lease (including any pending
+        // expiry). A debug start arms a fresh generation after this apply.
+        cx.global_mut::<DebugDismissLease>().active = false;
+    }
     if cx.has_global::<BaseKeyBindings>() {
         let base = cx.global::<BaseKeyBindings>().0.clone();
         cx.clear_key_bindings();
@@ -1286,6 +1305,120 @@ pub fn apply(cx: &mut App, overrides: &BTreeMap<String, String>) {
     let next = dynamic_bindings(cx, overrides);
     cx.bind_keys(next);
     cx.set_menus(menus());
+}
+
+#[cfg(debug_assertions)]
+const DEBUG_DISMISS_KEY: &str = "f6";
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct DebugDismissLease {
+    active: bool,
+    generation: u64,
+}
+
+#[cfg(debug_assertions)]
+impl gpui::Global for DebugDismissLease {}
+
+#[cfg(debug_assertions)]
+impl DebugDismissLease {
+    fn arm(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.active = true;
+        self.generation
+    }
+
+    fn matches(&self, generation: Option<u64>) -> bool {
+        self.active && generation.is_none_or(|current| current == self.generation)
+    }
+}
+
+#[cfg(debug_assertions)]
+fn debug_dismiss_overrides(
+    saved: &BTreeMap<String, String>,
+    os: OperatingSystem,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    if effective_binding(saved, "dismiss", os) != "escape" {
+        return Err("requires saved Dismiss to be Escape");
+    }
+    let key = Keystroke::parse_with_os(DEBUG_DISMISS_KEY, os).expect("fixed F6 shortcut");
+    if validate_candidate(saved, "dismiss", &key, os)
+        != CandidateOutcome::Accept(DEBUG_DISMISS_KEY.into())
+    {
+        return Err("F6 is not available for the diagnostic");
+    }
+    let mut effective = saved.clone();
+    effective.insert("dismiss".into(), DEBUG_DISMISS_KEY.into());
+    Ok(effective)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn debug_dismiss_lease_active(cx: &App) -> bool {
+    cx.try_global::<DebugDismissLease>()
+        .is_some_and(|lease| lease.matches(None))
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn begin_debug_dismiss_lease(
+    cx: &mut App,
+    saved: &BTreeMap<String, String>,
+) -> Result<u64, &'static str> {
+    if !cx.has_global::<BaseKeyBindings>() {
+        return Err("Keel shortcuts are not initialized");
+    }
+    let effective = debug_dismiss_overrides(saved, cx.platform_info().os)?;
+    apply(cx, &effective);
+    let (_, _, installed_f6, installed_escape) = debug_dismiss_key_status(cx, saved);
+    if !installed_f6 || installed_escape {
+        apply(cx, saved);
+        return Err("could not install the exact test keymap");
+    }
+    Ok(cx.default_global::<DebugDismissLease>().arm())
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn clear_debug_dismiss_lease(
+    cx: &mut App,
+    saved: &BTreeMap<String, String>,
+    generation: Option<u64>,
+) -> bool {
+    if !cx
+        .try_global::<DebugDismissLease>()
+        .is_some_and(|lease| lease.matches(generation))
+    {
+        return false;
+    }
+    // Use the latest real map, not a snapshot of the profile at lease start.
+    apply(cx, saved);
+    true
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn debug_dismiss_key_status(
+    cx: &App,
+    saved: &BTreeMap<String, String>,
+) -> (bool, bool, bool, bool) {
+    let os = cx.platform_info().os;
+    let f6 = Keystroke::parse_with_os(DEBUG_DISMISS_KEY, os).expect("fixed F6 shortcut");
+    let esc = Keystroke::parse_with_os("escape", os).expect("fixed Escape shortcut");
+    let stack = [
+        gpui::KeyContext::parse(CONTEXT).expect("Keel key context"),
+        gpui::KeyContext::parse("Input").expect("editor key context"),
+    ];
+    let map = cx.key_bindings();
+    let installed = |key: &Keystroke| {
+        map.borrow()
+            .bindings_for_input(std::slice::from_ref(key), &stack)
+            .0
+            .iter()
+            .any(|b| b.action().as_any().is::<Dismiss>())
+    };
+    (
+        matches_dismiss_shortcut(saved, &f6, cx),
+        matches_dismiss_shortcut(saved, &esc, cx),
+        installed(&f6),
+        installed(&esc),
+    )
 }
 
 /// Relaunch the UI. The engine is its own daemon, so chats keep running and
@@ -1344,11 +1477,7 @@ mod tests {
                 continue;
             }
             let ks = Keystroke::parse_with_os(raw, os).expect("valid default keystroke");
-            let expected = if spec.id == "dismiss" && raw == "escape" {
-                CandidateOutcome::Cancel
-            } else {
-                CandidateOutcome::Accept(canonicalize_keystroke(&ks, os))
-            };
+            let expected = CandidateOutcome::Accept(canonicalize_keystroke(&ks, os));
             assert_eq!(
                 validate_candidate(&empty, spec.id, &ks, os),
                 expected,
@@ -1356,6 +1485,56 @@ mod tests {
                 spec.id
             );
         }
+    }
+
+    #[test]
+    fn dismiss_can_be_rebound_and_then_restored_to_escape() {
+        let os = OperatingSystem::Mac;
+        let overrides = BTreeMap::from([("dismiss".to_owned(), "f6".to_owned())]);
+        let escape = Keystroke::parse_with_os("escape", os).unwrap();
+        let custom = Keystroke::parse_with_os("f6", os).unwrap();
+        assert!(matches_shortcut(&overrides, "dismiss", &custom, os));
+        assert!(!matches_shortcut(&overrides, "dismiss", &escape, os));
+        assert_eq!(
+            validate_candidate(&overrides, "dismiss", &escape, os),
+            CandidateOutcome::Accept("escape".into())
+        );
+        assert_eq!(
+            validate_candidate(&overrides, "new_chat", &escape, os),
+            CandidateOutcome::Cancel
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_dismiss_only_projects_fixed_f6_over_default_and_rejects_conflicts() {
+        let os = OperatingSystem::Mac;
+        let saved = BTreeMap::new();
+        let temporary = debug_dismiss_overrides(&saved, os).unwrap();
+        assert!(saved.is_empty());
+        assert_eq!(temporary, BTreeMap::from([("dismiss".into(), "f6".into())]));
+        for unavailable in [
+            BTreeMap::from([("dismiss".into(), "f7".into())]),
+            BTreeMap::from([("focus_composer".into(), "f6".into())]),
+        ] {
+            assert!(debug_dismiss_overrides(&unavailable, os).is_err());
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_dismiss_lease_never_matches_a_stale_generation_after_rearm_or_clear() {
+        let mut lease = DebugDismissLease::default();
+        assert!(!lease.matches(None));
+        let first = lease.arm();
+        assert!(lease.matches(Some(first)));
+        lease.active = false;
+        assert!(!lease.matches(Some(first)));
+        let renewed = lease.arm();
+        assert!(!lease.matches(Some(first)));
+        assert!(lease.matches(Some(renewed)));
+        lease.active = false;
+        assert!(!lease.matches(Some(renewed)));
     }
 
     #[test]

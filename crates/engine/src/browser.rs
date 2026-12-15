@@ -1,8 +1,8 @@
 //! Keel-owned browser host: one pane API the agent reaches through MCP.
 //!
-//! The headed UI subscribes and executes ops against the WKWebView pane.
-//! The native agent registers `keel mcp-browser`, pointed at
-//! `{data_dir}/browser.sock`, through a per-run `--extension`.
+//! The desktop UI subscribes and executes operations against its native browser pane.
+//! The native harness registers `keel-browser__browser_*` through the stdio
+//! `keel mcp-browser` shim, which calls the local `{data_dir}/browser.sock`.
 
 pub(crate) mod frames;
 
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use keel_proto::{RpcStreamItem, SubscribeEvent};
+use keel_proto::{RpcStreamItem, SubscribeEvent, mcp::BROWSER_SNAPSHOT_MODES};
 use keel_rpc::Outbound;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -136,12 +136,13 @@ impl BrowserOp {
                     .filter(|s| !s.is_empty())
                 {
                     None | Some("interactive") => {}
-                    Some(mode @ ("text" | "design")) => {
+                    Some(mode) if BROWSER_SNAPSHOT_MODES.contains(&mode) => {
                         args.insert("mode".into(), mode.into());
                     }
                     Some(other) => {
                         return Err(format!(
-                            "mode must be interactive, text or design (got {other:?})"
+                            "mode must be one of {} (got {other:?})",
+                            BROWSER_SNAPSHOT_MODES.join(", ")
                         ));
                     }
                 }
@@ -1226,6 +1227,16 @@ mod tests {
                 .params()
                 .is_null()
         );
+    }
+
+    #[test]
+    fn snapshot_accepts_exactly_the_published_modes() {
+        for mode in BROWSER_SNAPSHOT_MODES {
+            let op = BrowserOp::parse("browser_snapshot", &serde_json::json!({"mode": mode})).unwrap();
+            let expected = if mode == "interactive" { None } else { Some(mode) };
+            assert_eq!(op.params()["mode"].as_str(), expected, "{mode}");
+        }
+        assert!(BrowserOp::parse("browser_snapshot", &serde_json::json!({"mode": "other"})).is_err());
     }
 
     #[test]

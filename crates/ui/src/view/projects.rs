@@ -5,12 +5,13 @@
 //! that unfold, a home page, and a composer scope chip.
 
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
+use crate::view::tooltip::TooltipExt;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    AnimationExt, AnyElement, ClickEvent, Context, ElementId, Entity, IntoElement, Window,
+    AnyElement, ClickEvent, Context, ElementId, Entity, IntoElement, Window,
     anchored, deferred, div, point, prelude::*, px,
 };
 use gpui_base::input::InputState;
@@ -19,7 +20,9 @@ use keel_theme::Tokens;
 
 use super::composer_view::Picker;
 use super::files_panel::fold;
-use super::session_summary::SUMMARY_HOVER_DELAY;
+use super::session_summary::{
+    SUMMARY_ENTER_MS, SUMMARY_EXIT_MS, SUMMARY_HOVER_DELAY, SUMMARY_WARM_WINDOW,
+};
 use super::sidebar::{SECTION_HEADER_HEIGHT, filled_button, text_button};
 use super::{
     KeelWindow, floating_menu_at, menu_action, menu_item, menu_label, menu_separator, status_dot,
@@ -27,13 +30,13 @@ use super::{
 use crate::icons::Icon;
 use crate::motion::{ease_out, ease_out_strong};
 use crate::state::AppState;
-use crate::style::{HEADER_HEIGHT, KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, c, zpx};
+use crate::style::{KeelStyled, MONO, c, zpx};
 
 const HOME_ROW_H: f32 = 54.;
 /// Chats listed under an unfolded project. The rest stay on the project home.
 const SIDE_CHAT_CAP: usize = 3;
 const FOLDER_CARD_W: f32 = 300.;
-const FOLDER_CARD_LEAVE: Duration = Duration::from_millis(160);
+const FOLDER_CARD_LEAVE: Duration = Duration::from_millis(SUMMARY_EXIT_MS as u64);
 
 pub(super) struct Projects {
     data_dir: std::path::PathBuf,
@@ -59,6 +62,7 @@ pub(super) struct Projects {
     /// Hover card for a project's folders. `left` starts when the pointer
     /// leaves both the header and the card, so it can cross the gap.
     pub(super) folder_card: Option<FolderCard>,
+    folder_card_warm_at: Option<std::time::Instant>,
     /// Suppress hover card after click until pointer leaves.
     pub(super) folder_card_suppressed: Option<String>,
 }
@@ -70,6 +74,7 @@ pub(super) struct FolderCard {
     over_header: bool,
     over_card: bool,
     left: Option<std::time::Instant>,
+    warm: bool,
 }
 
 pub(super) struct Sheet {
@@ -116,6 +121,7 @@ impl Projects {
             draft_scope: HashMap::new(),
             instant: false,
             folder_card: None,
+            folder_card_warm_at: None,
             folder_card_suppressed: None,
         }
     }
@@ -129,10 +135,6 @@ impl Projects {
         {
             let _ = std::fs::remove_file(&tmp);
         }
-    }
-
-    pub(super) fn home_open(&self) -> bool {
-        self.home.is_some()
     }
 
     pub(super) fn sheet_open(&self) -> bool {
@@ -698,11 +700,7 @@ pub(super) fn render_projects_label(t: Tokens) -> gpui::Stateful<gpui::Div> {
 /// A project collapsible chevron's turn: pointing down (0 rad) when open,
 /// right (-π/2 rad) when folded.
 pub(super) fn chevron_turn_radians(folded: bool) -> f32 {
-    if folded {
-        -std::f32::consts::FRAC_PI_2
-    } else {
-        0.
-    }
+    crate::motion::chevron_radians(if folded { 0. } else { 1. })
 }
 
 impl KeelWindow {
@@ -1035,7 +1033,7 @@ impl KeelWindow {
             }
             "project_files" => {
                 self.projects.close_scope();
-                self.projects.close_home();
+                self.leave_project_home();
                 self.set_picker(None, cx);
                 // An empty chat sits on the hero, which hides the files
                 // panel. Nudge the local row so the tree can be shown.
@@ -1122,7 +1120,7 @@ impl KeelWindow {
         self.projects.picked = Some(id.clone());
         self.projects.unfolded.insert(id.clone());
         if let Some(chat) = self.project_chats(&id).into_iter().next() {
-            self.projects.home = None;
+            self.leave_project_home();
             self.close_pages();
             self.state.open_or_focus_tab(&chat.0);
             return "ok".into();
@@ -1190,7 +1188,7 @@ impl KeelWindow {
                     chat.reasoning = effort;
                     chat.reasoning_known = true;
                     chat.permission = permission;
-                    this.projects.home = None;
+                    this.leave_project_home();
                     this.state.open_or_focus_tab(&chat_id);
                 }
                 cx.notify();
@@ -1202,7 +1200,7 @@ impl KeelWindow {
 
     fn dev_project_home(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
         if arg == "off" {
-            self.projects.home = None;
+            self.leave_project_home();
             return "ok".into();
         }
         let Some(project) = (if arg.is_empty() {
@@ -1213,7 +1211,7 @@ impl KeelWindow {
         .cloned() else {
             return "error: no such project".into();
         };
-        self.close_pages();
+        self.enter_main_page(crate::view::main_route::MainPage::ProjectHome);
         self.projects.home = Some(project.id);
         self.projects.scope_open = false;
         self.refresh_folder_status(cx);
@@ -1462,13 +1460,12 @@ impl KeelWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .text_color(c(t.text_faint))
                     .cursor_pointer()
                     .hover(|s| s.text_color(c(t.text)))
                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                    .active(|s| s.opacity(0.7))
-                    .child(Icon::Close.el(zpx(12.)))
+                    .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dismiss_project_modal(cx);
                     })),
@@ -1491,7 +1488,7 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_center()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .border_1()
             .border_color(c(if name_focused { t.accent } else { t.border }))
             .bg(c(t.surface))
@@ -1511,9 +1508,9 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .gap_1p5()
-            .tooltip(move |_, cx| {
+            .keel_tooltip(move |_, cx| {
                 cx.new(|_| {
-                    super::dotify_ui::Tip::new(
+                    super::tooltip::Tip::new(
                         "Chats start in the primary folder. Mention others in your prompt using @alias/path."
                             .to_string(),
                         t,
@@ -1521,7 +1518,6 @@ impl KeelWindow {
                 })
                 .into()
             })
-            .tooltip_show_delay(super::tooltip::delay())
             .child(section_label("Folders"))
             .when(folder_count > 0, |d| {
                 d.child(
@@ -1543,7 +1539,7 @@ impl KeelWindow {
             .h(zpx(32.))
             .pl_2p5()
             .pr_1p5()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .border_1()
             .border_dashed()
             .border_color(c(t.border))
@@ -1556,7 +1552,7 @@ impl KeelWindow {
             .text_color(c(t.text_muted))
             .hover(|s| s.text_color(c(t.text)))
             .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(0.75))
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
             .child(
                 div()
                     .w(zpx(14.))
@@ -1600,7 +1596,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .bg(c(t.surface))
                     .border_1()
                     .border_color(c(t.border))
@@ -1618,16 +1614,15 @@ impl KeelWindow {
                     .child(
                         div()
                             .id(ElementId::Name(format!("project-modal-alias-{ix}").into()))
-                            .tooltip(move |_, cx| {
+                            .keel_tooltip(move |_, cx| {
                                 cx.new(|_| {
-                                    super::dotify_ui::Tip::new(
+                                    super::tooltip::Tip::new(
                                         "Mention this folder in chats with @alias/path".to_string(),
                                         t,
                                     )
                                 })
                                 .into()
                             })
-                            .tooltip_show_delay(super::tooltip::delay())
                             .flex_none()
                             .h(zpx(24.))
                             .w(zpx(84.))
@@ -1635,7 +1630,7 @@ impl KeelWindow {
                             .flex()
                             .items_center()
                             .gap_0p5()
-                            .rounded(RADIUS_SM)
+                            .rounded(crate::style::r_sm())
                             .border_1()
                             .border_color(c(t.border))
                             .bg(c(t.input))
@@ -1663,7 +1658,7 @@ impl KeelWindow {
                                 .px_1p5()
                                 .flex()
                                 .items_center()
-                                .rounded(RADIUS_SM)
+                                .rounded(crate::style::r_sm())
                                 .bg(c(t.hover))
                                 .t_caption()
                                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -1682,13 +1677,13 @@ impl KeelWindow {
                                 .px_1p5()
                                 .flex()
                                 .items_center()
-                                .rounded(RADIUS_SM)
+                                .rounded(crate::style::r_sm())
                                 .cursor_pointer()
                                 .t_caption()
                                 .text_color(c(t.text_faint))
                                 .hover(|s| s.text_color(c(t.text)))
                                 .hover_fade(c(t.hover), None)
-                                .active(|s| s.opacity(0.75))
+                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                 .child("Make primary")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.make_sheet_folder_primary(ix, cx);
@@ -1703,13 +1698,13 @@ impl KeelWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(RADIUS_SM)
+                            .rounded(crate::style::r_sm())
                             .text_color(c(t.text_faint))
                             .cursor_pointer()
                             .hover(|s| s.text_color(c(t.danger)))
                             .hover_fade(c(t.hover), None)
-                            .active(|s| s.opacity(0.75))
-                            .child(Icon::Close.el(zpx(12.)))
+                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                            .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.remove_sheet_folder(ix, cx);
                             })),
@@ -1742,7 +1737,7 @@ impl KeelWindow {
             .px_3()
             .flex()
             .items_center()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .t_small()
             .font_weight(gpui::FontWeight::MEDIUM)
             .child("Create project");
@@ -1753,7 +1748,7 @@ impl KeelWindow {
                 .text_color(c(t.text_on_accent))
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.9))
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     if let Some(path) = this.commit_sheet(cx) {
                         this.dismiss_project_modal(cx);
@@ -1770,12 +1765,12 @@ impl KeelWindow {
             .w(zpx(416.))
             .max_w(gpui::relative(0.92))
             .p_4()
-            .rounded(RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .bg(c(t.floating))
             .border_1()
             .border_color(c(t.border))
             .floating_surface(t)
-            .shadow_2xl()
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .gap_3()
@@ -1803,7 +1798,7 @@ impl KeelWindow {
                     div()
                         .px_2p5()
                         .py_1p5()
-                        .rounded(RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .bg(c(t.hover))
                         .flex()
                         .flex_row()
@@ -1839,69 +1834,48 @@ impl KeelWindow {
                     ),
             );
 
-        let card_motion = if leaving {
-            crate::motion::dismiss(
-                card,
-                ("project-modal-card-out", modal_gen as usize),
-                reduced,
-            )
-        } else {
-            crate::motion::appear(
-                card,
-                ("project-modal-card-in", modal_gen as usize),
-                crate::motion::BASE,
-                16.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card_motion = crate::motion::modal_card(
+            card,
+            (
+                if leaving {
+                    "project-modal-card-out"
+                } else {
+                    "project-modal-card-in"
+                },
+                modal_gen as usize,
+            ),
+            leaving,
+            reduced,
+        );
 
         let scrim = div()
             .id(("project-modal-scrim", modal_gen as usize))
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::rgba(0x00000088))
             .flex()
             .items_center()
-            .justify_center();
-
-        let scrim = if leaving {
-            if reduced {
-                scrim.child(card_motion).into_any_element()
-            } else {
-                scrim
-                    .child(card_motion)
-                    .with_animation(
-                        ("project-modal-scrim-out", modal_gen as usize),
-                        gpui::Animation::new(crate::motion::FAST)
-                            .with_easing(crate::motion::ease_out),
-                        |el, delta| el.opacity(1.0 - delta),
-                    )
-                    .into_any_element()
-            }
-        } else if reduced {
-            scrim
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.dismiss_project_modal(cx);
-                }))
-                .child(card_motion)
-                .into_any_element()
-        } else {
-            scrim
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.dismiss_project_modal(cx);
-                }))
-                .child(card_motion)
-                .with_animation(
-                    ("project-modal-scrim-in", modal_gen as usize),
-                    gpui::Animation::new(crate::motion::BASE).with_easing(crate::motion::ease_out),
-                    |el, delta| el.opacity(delta),
-                )
-                .into_any_element()
-        };
+            .justify_center()
+            .when(!leaving, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.dismiss_project_modal(cx);
+                    }))
+            })
+            .child(card_motion);
+        let scrim = crate::motion::modal_scrim(
+            scrim,
+            (
+                if leaving {
+                    "project-modal-scrim-out"
+                } else {
+                    "project-modal-scrim-in"
+                },
+                modal_gen as usize,
+            ),
+            leaving,
+            reduced,
+        );
 
         Some(gpui::deferred(scrim).with_priority(3))
     }
@@ -1940,11 +1914,11 @@ impl KeelWindow {
             .w(zpx(380.))
             .max_w(gpui::relative(0.9))
             .p_4()
-            .rounded(RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .bg(c(t.floating))
             .border_1()
             .border_color(c(t.border))
-            .floating_surface(t)
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .gap_3()
@@ -1982,24 +1956,21 @@ impl KeelWindow {
                             })),
                     ),
             );
-        let card = if leaving {
-            crate::motion::dismiss(
-                card,
-                ("delete-projects-modal-out", modal_gen as usize),
-                reduced,
-            )
-        } else {
-            crate::motion::appear(
-                card,
-                ("delete-projects-modal-in", modal_gen as usize),
-                crate::motion::BASE,
-                14.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card = crate::motion::modal_card(
+            card,
+            (
+                if leaving {
+                    "delete-projects-modal-out"
+                } else {
+                    "delete-projects-modal-in"
+                },
+                modal_gen as usize,
+            ),
+            leaving,
+            reduced,
+        );
         Some(
-            gpui::deferred(crate::motion::scrim(
+            gpui::deferred(crate::motion::modal_scrim(
                 div()
                     .id(("delete-projects-modal-scrim", modal_gen as usize))
                     .absolute()
@@ -2021,7 +1992,6 @@ impl KeelWindow {
                     },
                     modal_gen as usize,
                 ),
-                0x88 as f32 / 255.,
                 leaving,
                 reduced,
             ))
@@ -2099,8 +2069,8 @@ impl KeelWindow {
                 chevron
                     .with_animation(
                         ElementId::Name(format!("project-side-chevron-{id}-{generation}").into()),
-                        gpui::Animation::new(crate::motion::FAST)
-                            .with_easing(crate::motion::ease_out),
+                        gpui::Animation::new(crate::motion::fold_duration(open, true))
+                            .with_easing(move |t| crate::motion::fold_easing(open, t)),
                         move |icon, delta| {
                             icon.with_transformation(gpui::Transformation::rotate(gpui::radians(
                                 from + (to - from) * delta,
@@ -2130,12 +2100,11 @@ impl KeelWindow {
                     .rounded(zpx(8.))
                     .cursor_pointer()
                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                    .active(|s| s.opacity(0.85))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if in_select {
                             this.toggle_project_selection(&toggle_id, cx);
                         } else {
-                            this.toggle_project_fold(&toggle_id, cx);
+                            this.toggle_project_fold(&toggle_id, !event.is_keyboard(), cx);
                         }
                     }))
                     .child(if in_select {
@@ -2200,11 +2169,10 @@ impl KeelWindow {
                                     Icon::AppWindow,
                                     t,
                                 )
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| super::dotify_ui::Tip::new("Project home", t))
+                                .keel_tooltip(move |_, cx| {
+                                    cx.new(|_| super::tooltip::Tip::new("Project home", t))
                                         .into()
                                 })
-                                .tooltip_show_delay(super::tooltip::delay())
                                 .on_click(cx.listener({
                                     let id = id.clone();
                                     move |this, _: &ClickEvent, _, cx| {
@@ -2212,7 +2180,9 @@ impl KeelWindow {
                                         this.projects.instant = false;
                                         this.projects.folder_card = None;
                                         this.projects.folder_card_suppressed = Some(id.clone());
-                                        this.close_pages();
+                                        this.enter_main_page(
+                                            crate::view::main_route::MainPage::ProjectHome,
+                                        );
                                         this.projects.home = Some(id.clone());
                                         this.refresh_folder_status(cx);
                                         cx.notify();
@@ -2243,9 +2213,16 @@ impl KeelWindow {
             self.projects.folder_card = None;
             return None;
         }
-        let (id, anchor_y, since, left) = {
+        let (id, anchor_y, since, left, delay, warm) = {
             let card = self.projects.folder_card.as_ref()?;
-            (card.id.clone(), card.y, card.since, card.left)
+            (
+                card.id.clone(),
+                card.y,
+                card.since,
+                card.left,
+                card.delay(),
+                card.warm,
+            )
         };
         // Don't show redundant floating card if the project's own Home page is already active.
         if self.projects.home.as_deref() == Some(id.as_str()) {
@@ -2255,33 +2232,40 @@ impl KeelWindow {
         let elapsed = since.elapsed();
         if let Some(left) = left {
             // If the user already hovered out before the card ever became ripe, dismiss immediately.
-            if elapsed < SUMMARY_HOVER_DELAY || left.elapsed() >= FOLDER_CARD_LEAVE {
+            if elapsed < delay || left.elapsed() >= FOLDER_CARD_LEAVE {
                 self.projects.folder_card = None;
                 return None;
             }
             window.request_animation_frame();
         }
         let reduced = self.reduced();
-        if !reduced && elapsed < SUMMARY_HOVER_DELAY {
+        if elapsed < delay {
             window.request_animation_frame();
             return None;
         }
         let project = self.projects.store.project(&id)?.clone();
-        let appear = if reduced {
-            1.
+        let (appear, dx, dy) = if reduced {
+            (1., 0., 0.)
         } else {
-            let enter_x =
-                (elapsed.saturating_sub(SUMMARY_HOVER_DELAY).as_secs_f32() / 0.18).min(1.);
-            let mut a = ease_out(enter_x);
+            let enter_x = if warm {
+                1.
+            } else {
+                (elapsed.saturating_sub(delay).as_secs_f32() * 1000. / SUMMARY_ENTER_MS).min(1.)
+            };
+            let mut a = ease_out_strong(enter_x);
+            let mut dx = -8. * (1. - a);
+            let dy = -3. * (1. - a);
             if enter_x < 1. {
                 window.request_animation_frame();
             }
             if let Some(left) = left {
                 let exit_x =
                     (left.elapsed().as_secs_f32() / FOLDER_CARD_LEAVE.as_secs_f32()).clamp(0., 1.);
-                a *= 1. - ease_out(exit_x);
+                let exit = ease_out(exit_x);
+                a *= 1. - exit;
+                dx -= 6. * exit;
             }
-            a
+            (a, dx, dy)
         };
         if appear <= 0.005 {
             if left.is_some() {
@@ -2366,23 +2350,15 @@ impl KeelWindow {
         Some(
             deferred(
                 anchored()
-                    .position(point(px(sidebar_width + 8.), px((anchor_y - 16.).max(8.))))
+                    .position(point(
+                        px(sidebar_width + 8.) + zpx(dx),
+                        px((anchor_y - 16.).max(8.)) + zpx(dy),
+                    ))
                     .snap_to_window_with_margin(zpx(8.))
                     .child(
-                        div()
+                        super::session_summary::hover_card_surface(t)
                             .id(ElementId::Name(format!("project-folder-card-{id}").into()))
                             .w(zpx(FOLDER_CARD_W))
-                            .bg(c(t.floating))
-                            .border_1()
-                            .border_color(c(t.border))
-                            .rounded(RADIUS_LG)
-                            .shadow(vec![gpui::BoxShadow {
-                                color: c(t.shadow),
-                                offset: point(px(0.), zpx(8.)),
-                                blur_radius: zpx(24.),
-                                spread_radius: zpx(-4.),
-                                inset: false,
-                            }])
                             .p(zpx(12.))
                             .flex()
                             .flex_col()
@@ -2433,7 +2409,9 @@ impl KeelWindow {
     /// Sidebar order: project sessions, then folder sessions, then chats with neither.
     pub(super) fn sidebar_row_ids(&self) -> Vec<String> {
         let skip = self.linked_chat_ids();
-        let sections = self.state.sidebar_sections_skipping(AppState::now_ms(), &skip);
+        let sections = self
+            .state
+            .sidebar_sections_skipping(AppState::now_ms(), &skip);
         self.sidebar_order(&sections)
     }
 
@@ -2532,14 +2510,19 @@ impl Projects {
         // cancel the pending card immediately. No leave timer or ghost card.
         if over_header == Some(false) {
             if let Some(card) = &self.folder_card {
-                if !card.over_card
-                    && now.saturating_duration_since(card.since) < SUMMARY_HOVER_DELAY
-                {
+                if !card.over_card && now.saturating_duration_since(card.since) < card.delay() {
                     self.folder_card = None;
                     return;
                 }
             }
         }
+        let warm = self
+            .folder_card_warm_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SUMMARY_WARM_WINDOW)
+            || self
+                .folder_card
+                .as_ref()
+                .is_some_and(|card| now.saturating_duration_since(card.since) >= card.delay());
         let card = self.folder_card.get_or_insert_with(|| FolderCard {
             id: id.to_string(),
             y,
@@ -2547,6 +2530,7 @@ impl Projects {
             over_header: false,
             over_card: false,
             left: None,
+            warm,
         });
         if card.id != id {
             *card = FolderCard {
@@ -2556,9 +2540,12 @@ impl Projects {
                 over_header: false,
                 over_card: false,
                 left: None,
+                warm,
             };
         }
-        card.y = y;
+        if over_header == Some(true) {
+            card.y = y;
+        }
         if let Some(on) = over_header {
             card.over_header = on;
         }
@@ -2569,6 +2556,19 @@ impl Projects {
             card.left = None;
         } else if card.left.is_none() {
             card.left = Some(now);
+            if now.saturating_duration_since(card.since) >= card.delay() {
+                self.folder_card_warm_at = Some(now);
+            }
+        }
+    }
+}
+
+impl FolderCard {
+    fn delay(&self) -> Duration {
+        if self.warm {
+            Duration::ZERO
+        } else {
+            SUMMARY_HOVER_DELAY
         }
     }
 }
@@ -2585,7 +2585,7 @@ impl KeelWindow {
             .set_folder_card(id, y, over_header, over_card, std::time::Instant::now());
     }
 
-    pub(super) fn toggle_project_fold(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn toggle_project_fold(&mut self, id: &str, from_pointer: bool, cx: &mut Context<Self>) {
         self.projects.instant = false;
         self.projects.folder_card = None;
         self.projects.folder_card_suppressed = Some(id.to_string());
@@ -2595,9 +2595,13 @@ impl KeelWindow {
         } else {
             self.projects.unfolded.insert(id.to_string());
         }
-        self.glide_gen += 1;
-        self.space_fold_gen
-            .insert(format!("p:{id}"), self.glide_gen);
+        let fold_key = format!("p:{id}");
+        if from_pointer && !self.reduced() {
+            self.glide_gen += 1;
+            self.space_fold_gen.insert(fold_key, self.glide_gen);
+        } else {
+            self.space_fold_gen.remove(&fold_key);
+        }
         cx.notify();
     }
 
@@ -2665,7 +2669,7 @@ impl KeelWindow {
             .gap_1()
             .ml(zpx(-20.))
             .relative()
-            .rounded(RADIUS_SM)
+            .rounded(crate::style::r_sm())
             .cursor_pointer()
             // The header has no padding of its own, so the tint reaches past it.
             .hover_fade_outset(c(t.hover), Some(c(t.selected)), zpx(6.), zpx(3.))
@@ -2724,7 +2728,7 @@ impl KeelWindow {
                 .flex_col()
                 .justify_center()
                 .gap_0p5()
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .hover_fade(c(t.hover), None)
                 .child(
                     div()
@@ -2823,7 +2827,7 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .gap_2()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .t_small()
             .text_color(c(t.text_faint))
             .cursor_pointer()
@@ -2880,10 +2884,9 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .cursor_pointer()
                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                    .active(|s| s.opacity(0.85))
                     .child(
                         div()
                             .flex_1()
@@ -2916,7 +2919,7 @@ impl KeelWindow {
                             .child(ago(when)),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.projects.home = None;
+                        this.leave_project_home();
                         this.state.open_or_focus_tab(&chat_id);
                         cx.notify();
                     }))
@@ -2932,8 +2935,8 @@ impl KeelWindow {
                     .mx_auto()
                     .w_full()
                     .max_w(zpx(680.))
-                    .px(zpx(32.))
-                    .pt(HEADER_HEIGHT + zpx(28.))
+                    .px(crate::view::main_route::workspace_gutter())
+                    .pt(crate::view::main_route::workspace_header_top())
                     .pb(zpx(32.))
                     .flex()
                     .flex_col()
@@ -3106,7 +3109,7 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .gap_1()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .t_small()
             .text_color(c(if open { t.text } else { t.text_muted }))
             .cursor_pointer()
@@ -3132,11 +3135,10 @@ impl KeelWindow {
                     .text_color(c(t.text_faint))
                     .child(Icon::ChevronDown.el(zpx(10.))),
             )
-            .tooltip(move |_, cx| {
-                cx.new(|_| super::dotify_ui::Tip::new("Folders the agent works in", t))
+            .keel_tooltip(move |_, cx| {
+                cx.new(|_| super::tooltip::Tip::new("Folders the agent works in", t))
                     .into()
             })
-            .tooltip_show_delay(super::tooltip::delay())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if this.menu_just_dismissed("project-scope-menu") {
                     return;
@@ -3480,5 +3482,11 @@ mod tests {
         projects.set_folder_card("resona", 120.0, None, Some(true), t_on_card);
         assert_eq!(projects.folder_card.as_ref().unwrap().left, None);
         assert!(projects.folder_card.as_ref().unwrap().over_card);
+
+        projects.set_folder_card("other", 150.0, Some(true), None, t_on_card);
+        let card = projects.folder_card.as_ref().unwrap();
+        assert_eq!(card.id, "other");
+        assert_eq!(card.delay(), Duration::ZERO);
+        assert!(card.warm);
     }
 }

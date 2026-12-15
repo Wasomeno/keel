@@ -45,7 +45,7 @@ impl KeelWindow {
             }
         } else if self.suggestion_key.is_none()
             && self.composer.read(cx).value().is_empty()
-            && !self.settings_open
+            && !self.settings_surface.is_open()
             && let (Some(client), Some(chat)) = (self.client.clone(), self.current_chat.clone())
         {
             let (generation, revision) = (self.chat_gen, self.suggestion_revision);
@@ -104,7 +104,7 @@ impl KeelWindow {
                 Some(ChatStatus::Idle | ChatStatus::Aborted)
             )
             && !self.awaiting_first_output
-            && !self.settings_open
+            && !self.settings_surface.is_open()
             && self.composer.read(cx).value().is_empty()
             && self.pending_images.is_empty()
             && self.pending_refs.is_empty()

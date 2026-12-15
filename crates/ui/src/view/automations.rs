@@ -1,8 +1,11 @@
 //! Keel Automations UI: Codex-style Review Queue + Schedules management + New/Edit modal.
 
+use std::time::Instant;
+
+use crate::view::tooltip::TooltipExt;
 use gpui::{
-    AnimationExt, AnyElement, ClickEvent, Context, ElementId, Entity, IntoElement, ScrollHandle,
-    Window, div, prelude::*,
+    AnimationExt, AnyElement, ClickEvent, Context, ElementId, Entity, FocusHandle, IntoElement,
+    ScrollHandle, Window, div, prelude::*,
 };
 use gpui_base::input::InputState;
 use keel_proto::automations::{
@@ -12,6 +15,8 @@ use keel_proto::automations::{
 };
 use keel_theme::Tokens;
 
+use super::attached_menu::{PickerAnchor, measured_menu};
+use super::controls::close_icon_button;
 use super::settings::{ButtonKind, button, icon_button, toggle};
 use super::{KeelWindow, menu_action, menu_separator};
 use crate::hover_fade::HoverFadeExt;
@@ -32,6 +37,170 @@ pub(super) enum AutomationSelect {
     Schedule,
     Weekday,
     ExecutionMode,
+}
+
+const EXECUTION_CHOICES: [AutomationExecutionMode; 2] = [
+    AutomationExecutionMode::Workspace,
+    AutomationExecutionMode::Worktree,
+];
+
+impl AutomationSelect {
+    const ALL: [Self; 4] = [
+        Self::Workspace,
+        Self::Schedule,
+        Self::Weekday,
+        Self::ExecutionMode,
+    ];
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Workspace => 0,
+            Self::Schedule => 1,
+            Self::Weekday => 2,
+            Self::ExecutionMode => 3,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn dev_key(self) -> &'static str {
+        match self {
+            Self::Workspace => "space",
+            Self::Schedule => "schedule",
+            Self::Weekday => "weekday",
+            Self::ExecutionMode => "execution",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "Space",
+            Self::Schedule => "Schedule",
+            Self::Weekday => "Weekday",
+            Self::ExecutionMode => "Where it runs",
+        }
+    }
+
+    fn option_count(self, spaces: usize) -> usize {
+        match self {
+            Self::Workspace => spaces + 1, // “No space” is always first.
+            Self::Schedule => AutomationScheduleKind::ALL.len(),
+            Self::Weekday => 7,
+            Self::ExecutionMode => EXECUTION_CHOICES.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PickerStep {
+    Next,
+    Previous,
+    First,
+    Last,
+}
+
+fn picker_index(focused: Option<usize>, count: usize, step: PickerStep) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let focused = focused.filter(|index| *index <= last);
+    Some(match step {
+        PickerStep::First => 0,
+        PickerStep::Last => last,
+        PickerStep::Next => focused.map_or(0, |index| if index == last { 0 } else { index + 1 }),
+        PickerStep::Previous => focused.map_or(last, |index| index.checked_sub(1).unwrap_or(last)),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PickerOpening {
+    target: AutomationSelect,
+    modal_generation: u64,
+    select_generation: u64,
+}
+
+enum PickerTrigger<'a> {
+    ArrowKey,
+    Click(&'a ClickEvent),
+}
+
+impl PickerTrigger<'_> {
+    fn is_keyboard(&self) -> bool {
+        match self {
+            Self::ArrowKey => true,
+            Self::Click(event) => event.is_keyboard(),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn dev_key(&self) -> &'static str {
+        match self {
+            Self::ArrowKey => "arrow_key",
+            Self::Click(ClickEvent::Keyboard(event)) => match event.button {
+                gpui::KeyboardButton::Enter => "enter_click",
+                gpui::KeyboardButton::Space => "space_click",
+            },
+            Self::Click(ClickEvent::Mouse(_)) => "mouse_click",
+            Self::Click(ClickEvent::Touch(_)) => "touch_click",
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+struct PickerFocusTrace {
+    opening: PickerOpening,
+    trigger: &'static str,
+    phase: &'static str,
+    active_at_open: bool,
+    active_at_handoff: Option<bool>,
+    trigger_still_focused: Option<bool>,
+    option_mounted: Option<bool>,
+}
+
+struct PickerAutofocus<H> {
+    opening: PickerOpening,
+    trigger: H,
+    selected: H,
+}
+
+impl PickerOpening {
+    fn needs_frame_wake<H>(
+        self,
+        automation_is_topmost: bool,
+        pending: Option<&PickerAutofocus<H>>,
+    ) -> bool {
+        automation_is_topmost && pending.is_some_and(|request| request.opening == self)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn needs_native_frame_wake<H: Eq>(
+        self,
+        active_automation_is_topmost: bool,
+        mounted_focus: Option<&H>,
+        pending: Option<&PickerAutofocus<H>>,
+    ) -> bool {
+        self.needs_frame_wake(active_automation_is_topmost, pending)
+            && pending.is_some_and(|request| mounted_focus == Some(&request.trigger))
+    }
+}
+
+impl<H: Eq> PickerAutofocus<H> {
+    fn rendered_option(
+        &self,
+        topmost_opening: Option<PickerOpening>,
+        focused_trigger: Option<&H>,
+        options: &[H],
+        is_mounted: impl FnOnce(&H) -> bool,
+    ) -> Option<usize> {
+        if topmost_opening != Some(self.opening) || focused_trigger != Some(&self.trigger) {
+            return None;
+        }
+        // A dynamic Space list may have moved the selected row. Keep its
+        // identity, or use "No space" if that row disappeared.
+        let index = options
+            .iter()
+            .position(|option| option == &self.selected)
+            .unwrap_or(0);
+        options.get(index).filter(|option| is_mounted(option))?;
+        Some(index)
+    }
 }
 
 pub(super) struct AutomationDraft {
@@ -56,7 +225,54 @@ pub(super) struct AutomationDraft {
     pub(super) open_select: Option<AutomationSelect>,
     pub(super) closing_select: Option<(AutomationSelect, u64)>,
     pub(super) select_gen: u64,
-    pub(super) select_scroll: ScrollHandle,
+    select_scroll: [ScrollHandle; 4],
+    select_motion_at: Option<Instant>,
+    select_triggers: [FocusHandle; 4],
+    pending_select_focus: Option<PickerAutofocus<FocusHandle>>,
+    select_options: Vec<FocusHandle>,
+    select_space_keys: Vec<String>,
+}
+
+impl AutomationDraft {
+    fn sync_select_focus_handles(
+        &mut self,
+        target: AutomationSelect,
+        spaces: &[(String, String, String)],
+        cx: &mut Context<KeelWindow>,
+    ) {
+        if target != AutomationSelect::Workspace {
+            self.select_options
+                .resize_with(target.option_count(spaces.len()), || {
+                    cx.focus_handle().tab_stop(true)
+                });
+            return;
+        }
+
+        // Spaces can arrive or disappear while this menu is open. Keep focus
+        // attached to the same Space ID, not to the occupant of its old row.
+        let keys = std::iter::once("").chain(spaces.iter().map(|(id, _, _)| id.as_str()));
+        if self
+            .select_space_keys
+            .iter()
+            .map(String::as_str)
+            .eq(keys.clone())
+        {
+            return;
+        }
+        let mut previous: std::collections::HashMap<_, _> =
+            std::mem::take(&mut self.select_space_keys)
+                .into_iter()
+                .zip(std::mem::take(&mut self.select_options))
+                .collect();
+        for key in keys {
+            self.select_space_keys.push(key.to_owned());
+            self.select_options.push(
+                previous
+                    .remove(key)
+                    .unwrap_or_else(|| cx.focus_handle().tab_stop(true)),
+            );
+        }
+    }
 }
 
 pub(super) struct MemoryDraft {
@@ -83,7 +299,6 @@ pub(super) struct RunDetailCache {
 
 #[derive(Default)]
 pub(super) struct AutomationsUi {
-    pub(super) open: bool,
     pub(super) tab: AutomationsTab,
     pub(super) entries: Vec<AutomationEntry>,
     pub(super) loading: bool,
@@ -99,8 +314,13 @@ pub(super) struct AutomationsUi {
     pub(super) modal_gen: u64,
     pub(super) memory_gen: u64,
     pub(super) tab_gen: u64,
+    tab_at: Option<std::time::Instant>,
     pub(super) draft: Option<AutomationDraft>,
+    #[cfg(debug_assertions)]
+    picker_focus_trace: Option<PickerFocusTrace>,
     pub(super) memory_draft: Option<MemoryDraft>,
+    pub(super) draft_leaving: Option<(u64, AutomationDraft)>,
+    pub(super) memory_leaving: Option<(u64, MemoryDraft)>,
     pub(super) run_detail: RunDetailCache,
     pub(super) list_scroll: ScrollHandle,
     pub(super) queue_scroll: ScrollHandle,
@@ -113,34 +333,141 @@ pub(super) struct AutomationsUi {
     pub(super) run_menu: bool,
 }
 
-fn dropdown_motion<E: IntoElement + Styled + 'static>(
-    el: E,
-    id: impl Into<ElementId>,
+fn automation_picker_trigger(
+    el: gpui::Stateful<gpui::Div>,
+    focus: &FocusHandle,
+    target: AutomationSelect,
+    value: impl Into<gpui::SharedString>,
+    open: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    el.role(gpui::Role::Button)
+        .aria_label(target.label())
+        .aria_value(value)
+        .aria_expanded(open)
+        .track_focus(focus)
+        .tab_stop(true)
+        .focus_visible(move |style| style.border_color(c(t.accent)))
+}
+
+#[cfg(target_os = "macos")]
+fn request_automation_appkit_frame(window: &Window) {
+    use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Some(_main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    let Ok(borrowed_handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = borrowed_handle.as_raw() else {
+        return;
+    };
+    // SAFETY: GPUI's borrowed AppKit handle is its live NSView. Both the view
+    // and its owned layer are used on the main thread and never escape this
+    // borrow. setNeedsDisplay only requests a future AppKit display pass.
+    unsafe {
+        let view = handle.ns_view.cast::<NSView>().as_ref();
+        view.setNeedsDisplay(true);
+        let layer: *mut AnyObject = msg_send![view, layer];
+        if let Some(layer) = layer.as_ref() {
+            let _: () = msg_send![layer, setNeedsDisplay];
+        }
+    }
+}
+
+fn automation_picker_option(
+    el: gpui::Stateful<gpui::Div>,
+    focus: Option<&FocusHandle>,
+    label: impl Into<gpui::SharedString>,
+    selected: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    el.when_some(focus, |el, focus| {
+        el.role(gpui::Role::ListBoxOption)
+            .aria_label(label)
+            .aria_selected(selected)
+            .track_focus(focus)
+            .tab_stop(true)
+            .focus_visible(move |style| {
+                style.shadow(vec![gpui::BoxShadow {
+                    color: c(t.accent),
+                    offset: gpui::point(zpx(0.), zpx(0.)),
+                    blur_radius: zpx(0.),
+                    spread_radius: zpx(1.),
+                    inset: true,
+                }])
+            })
+    })
+}
+
+const AUTOMATION_PICKER_OUTSIDE: &str = "automation-picker";
+
+fn automation_picker_popup(
+    anchor: PickerAnchor,
+    menu: gpui::Stateful<gpui::Div>,
+    opening: PickerOpening,
     leaving: bool,
     reduced: bool,
+    since: Option<Instant>,
+    scroll: ScrollHandle,
+    cx: &mut Context<KeelWindow>,
 ) -> AnyElement {
-    if reduced {
-        return el.into_any_element();
-    }
-    let duration = if leaving {
-        std::time::Duration::from_millis(100)
-    } else {
-        std::time::Duration::from_millis(150)
-    };
-    el.with_animation(
-        id,
-        gpui::Animation::new(duration).with_easing(crate::motion::ease_out_strong),
-        move |el, delta| {
-            if leaving {
-                el.opacity(1.0 - delta).relative().top(zpx(-4.0 * delta))
-            } else {
-                el.opacity((delta * 1.4).min(1.0))
-                    .relative()
-                    .top(zpx(-6.0 * (1.0 - delta)))
-            }
-        },
+    let outside_anchor = anchor.clone();
+    let dismiss = cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+        if !outside_anchor.outside_trigger(event.position)
+            || this.topmost_blocking_overlay()
+                != Some(super::overlay_routing::BlockingOverlay::Automation)
+            || this.automations.modal_gen != opening.modal_generation
+        {
+            return;
+        }
+        let Some(draft) = this.automations.draft.as_ref().filter(|draft| {
+            draft.open_select == Some(opening.target)
+                && draft.select_gen == opening.select_generation
+        }) else {
+            return;
+        };
+        // Don't leave keyboard focus on a row that just unmounted. A different
+        // input/trigger under the click can still take focus normally.
+        if draft
+            .select_options
+            .iter()
+            .any(|option| option.is_focused(window))
+        {
+            draft.select_triggers[opening.target.slot()].focus(window, cx);
+        }
+        this.note_menu_dismissed(AUTOMATION_PICKER_OUTSIDE);
+        this.close_automation_select(cx);
+    });
+    let panel = menu
+        .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .when(!leaving, |d| {
+            d.occlude()
+                .on_mouse_down_out(dismiss)
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        });
+    measured_menu(
+        anchor,
+        panel,
+        None,
+        zpx(220.),
+        since.filter(|_| !reduced),
+        leaving,
+        super::overlay_routing::MODAL_LAYER,
     )
-    .into_any_element()
+}
+
+fn picker_trigger(anchor: &PickerAnchor, trigger: gpui::Stateful<gpui::Div>) -> gpui::Div {
+    div()
+        .relative()
+        .w_full()
+        .child(trigger.w_full())
+        .child(anchor.measure())
 }
 
 fn animated_chevron(
@@ -250,7 +577,6 @@ fn run_state_dot(
         .bg(color)
         .into_any_element()
 }
-
 
 /// A dropdown that hangs from the bottom-right corner of its trigger, so its
 /// right edge lines up with the trigger's right edge. `gpui::anchored` keeps it
@@ -387,8 +713,7 @@ fn relative_time(now_ms: i64, ts_ms: i64) -> String {
 
 impl KeelWindow {
     pub(in crate::view) fn open_automations_page(&mut self, cx: &mut Context<Self>) {
-        self.close_pages();
-        self.automations.open = true;
+        self.enter_main_page(crate::view::main_route::MainPage::Automations);
         self.automations.error = None;
         let unread = self.state.automation_unread_count();
         self.automations.tab = if unread > 0 {
@@ -515,6 +840,11 @@ impl KeelWindow {
             input
         });
 
+        self.automations.draft_leaving = None;
+        #[cfg(debug_assertions)]
+        {
+            self.automations.picker_focus_trace = None;
+        }
         self.automations.modal_gen = self.automations.modal_gen.wrapping_add(1);
         self.automations.draft = Some(AutomationDraft {
             editing_id: None,
@@ -538,7 +868,12 @@ impl KeelWindow {
             open_select: None,
             closing_select: None,
             select_gen: 0,
-            select_scroll: ScrollHandle::new(),
+            select_scroll: std::array::from_fn(|_| ScrollHandle::new()),
+            select_motion_at: None,
+            select_triggers: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            pending_select_focus: None,
+            select_options: Vec::new(),
+            select_space_keys: Vec::new(),
         });
         cx.notify();
     }
@@ -580,6 +915,11 @@ impl KeelWindow {
             input
         });
 
+        self.automations.draft_leaving = None;
+        #[cfg(debug_assertions)]
+        {
+            self.automations.picker_focus_trace = None;
+        }
         self.automations.modal_gen = self.automations.modal_gen.wrapping_add(1);
         self.automations.draft = Some(AutomationDraft {
             editing_id: Some(cfg.id.clone()),
@@ -603,7 +943,12 @@ impl KeelWindow {
             open_select: None,
             closing_select: None,
             select_gen: 0,
-            select_scroll: ScrollHandle::new(),
+            select_scroll: std::array::from_fn(|_| ScrollHandle::new()),
+            select_motion_at: None,
+            select_triggers: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            pending_select_focus: None,
+            select_options: Vec::new(),
+            select_space_keys: Vec::new(),
         });
         cx.notify();
     }
@@ -623,6 +968,7 @@ impl KeelWindow {
                 .placeholder("No saved memory yet. Add notes or state to persist across runs...")
         });
         let input_for_task = input.clone();
+        self.automations.memory_leaving = None;
         self.automations.memory_gen = self.automations.memory_gen.wrapping_add(1);
         self.automations.memory_draft = Some(MemoryDraft {
             automation_id: automation_id.clone(),
@@ -872,14 +1218,15 @@ impl KeelWindow {
     }
 
     pub(super) fn close_automation_select(&mut self, cx: &mut Context<Self>) {
-        let reduced = self.reduced();
+        let cut = self.reduced() || self.menus_cut;
         let Some(d) = self.automations.draft.as_mut() else {
             return;
         };
         let Some(prev) = d.open_select.take() else {
             return;
         };
-        if reduced {
+        d.pending_select_focus = None;
+        if cut {
             d.closing_select = None;
             cx.notify();
             return;
@@ -887,10 +1234,11 @@ impl KeelWindow {
         d.select_gen = d.select_gen.wrapping_add(1);
         let seq = d.select_gen;
         d.closing_select = Some((prev, seq));
+        d.select_motion_at = Some(Instant::now());
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(105))
+                .timer(crate::motion::POPOVER_OUT + std::time::Duration::from_millis(20))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(d) = this.automations.draft.as_mut()
@@ -904,18 +1252,514 @@ impl KeelWindow {
         .detach();
     }
 
-    fn toggle_automation_select(&mut self, target: AutomationSelect, cx: &mut Context<Self>) {
-        let currently_open = self.automations.draft.as_ref().and_then(|d| d.open_select);
-        if currently_open == Some(target) {
-            self.close_automation_select(cx);
+    fn automation_picker_spaces(&self) -> Vec<(String, String, String)> {
+        self.state
+            .spaces
+            .values()
+            .filter(|s| {
+                !s.tombstoned
+                    && !s.path.is_empty()
+                    && !s.name.eq_ignore_ascii_case("no project")
+                    && !s.path.ends_with("/scratch")
+            })
+            .map(|s| (s.id.clone(), s.name.clone(), s.path.clone()))
+            .collect()
+    }
+
+    fn toggle_automation_select(
+        &mut self,
+        target: AutomationSelect,
+        trigger: PickerTrigger<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keyboard = trigger.is_keyboard();
+        if self.automations.draft.as_ref().and_then(|d| d.open_select) == Some(target) {
+            if keyboard {
+                self.dismiss_automation_select_from_key(window, cx);
+            } else {
+                self.close_automation_select(cx);
+            }
             return;
         }
-        if let Some(d) = self.automations.draft.as_mut() {
-            d.closing_select = None;
-            d.select_gen = d.select_gen.wrapping_add(1);
-            d.open_select = Some(target);
+        let spaces = if target == AutomationSelect::Workspace {
+            self.automation_picker_spaces()
+        } else {
+            Vec::new()
+        };
+        let Some(draft) = self.automations.draft.as_mut() else {
+            return;
+        };
+        let current = match target {
+            AutomationSelect::Workspace => spaces
+                .iter()
+                .position(|(id, _, _)| id == &draft.space_id)
+                .map_or(0, |index| index + 1),
+            AutomationSelect::Schedule => AutomationScheduleKind::ALL
+                .iter()
+                .position(|kind| *kind == draft.schedule_kind)
+                .unwrap_or(0),
+            AutomationSelect::Weekday => usize::from(draft.weekday).min(6),
+            AutomationSelect::ExecutionMode => EXECUTION_CHOICES
+                .iter()
+                .position(|mode| *mode == draft.execution_mode)
+                .unwrap_or(0),
+        };
+        draft.closing_select = None;
+        draft.select_gen = draft.select_gen.wrapping_add(1);
+        draft.open_select = Some(target);
+        draft.select_motion_at = (!keyboard).then(Instant::now);
+        draft.select_options.clear();
+        draft.select_space_keys.clear();
+        draft.sync_select_focus_handles(target, &spaces, cx);
+        let opening = PickerOpening {
+            target,
+            modal_generation: self.automations.modal_gen,
+            select_generation: draft.select_gen,
+        };
+        draft.pending_select_focus =
+            draft
+                .select_options
+                .get(current)
+                .filter(|_| keyboard)
+                .map(|selected| PickerAutofocus {
+                    opening,
+                    trigger: draft.select_triggers[target.slot()].clone(),
+                    selected: selected.clone(),
+                });
+        #[cfg(debug_assertions)]
+        {
+            self.automations.picker_focus_trace = Some(PickerFocusTrace {
+                opening,
+                trigger: trigger.dev_key(),
+                phase: if draft.pending_select_focus.is_some() {
+                    "queued"
+                } else if keyboard {
+                    "no_option"
+                } else {
+                    "pointer_no_handoff"
+                },
+                active_at_open: window.is_window_active(),
+                active_at_handoff: None,
+                trigger_still_focused: None,
+                option_mounted: None,
+            });
+        }
+        if draft.pending_select_focus.is_some() {
+            Self::wake_automation_picker_frame(opening, window, cx);
+            #[cfg(target_os = "macos")]
+            if matches!(trigger, PickerTrigger::Click(event) if event.is_keyboard()) {
+                Self::defer_automation_appkit_frame(opening, window, cx);
+            }
         }
         cx.notify();
+    }
+
+    fn wake_automation_picker_frame(
+        opening: PickerOpening,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) {
+        // An idle key-up can update the draft without running its render.
+        // Mark the window dirty and wake one display tick. GPUI invokes this
+        // callback before deciding whether to draw; only refresh again if
+        // rendering hasn't already taken the exact request.
+        window.refresh();
+        let entity = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |this, _| {
+                let topmost = this.topmost_blocking_overlay()
+                    == Some(super::overlay_routing::BlockingOverlay::Automation);
+                let pending = this
+                    .automations
+                    .draft
+                    .as_ref()
+                    .and_then(|draft| draft.pending_select_focus.as_ref());
+                if opening.needs_frame_wake(topmost, pending) {
+                    window.refresh();
+                }
+            });
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn defer_automation_appkit_frame(
+        opening: PickerOpening,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.weak_entity();
+        // An AppKit keyboard click arrives on release. Its ordinary frame
+        // wake can leave this window's display source parked. After the
+        // event, invalidate only this view if the opening still needs paint.
+        window.defer(cx, move |window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                let active_topmost = window.is_window_active()
+                    && this.topmost_blocking_overlay()
+                        == Some(super::overlay_routing::BlockingOverlay::Automation);
+                let pending = this
+                    .automations
+                    .draft
+                    .as_ref()
+                    .filter(|draft| draft.open_select == Some(opening.target))
+                    .and_then(|draft| draft.pending_select_focus.as_ref());
+                let mounted_focus = window
+                    .focused(cx)
+                    .filter(|focus| this.focus_handle.contains(focus, window));
+                if opening.needs_native_frame_wake(active_topmost, mounted_focus.as_ref(), pending)
+                {
+                    request_automation_appkit_frame(window);
+                }
+            });
+        });
+    }
+
+    /// Report actual GPUI focus rather than inferring it from a screenshot
+    /// or accessibility's window-level focus fallback. No user strings,
+    /// paths, IDs, editor values, or FocusHandle identifiers leave the app.
+    #[cfg(debug_assertions)]
+    pub(super) fn dev_automation_status(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> serde_json::Value {
+        use super::overlay_routing::BlockingOverlay;
+        use gpui::Focusable;
+        use serde_json::json;
+
+        let within_modal = self.dev_focus_within_blocking_scope(window, cx);
+        let focus_present = window.focused(cx).is_some();
+        let is_input_focused =
+            |input: &Entity<InputState>| input.focus_handle(cx).is_focused(window);
+        let top = match self.topmost_blocking_overlay() {
+            Some(BlockingOverlay::Automation) => "automation",
+            Some(BlockingOverlay::AutomationMemory) => "automation_memory",
+            Some(_) => "other",
+            None => "none",
+        };
+        let draft = self.automations.draft.as_ref();
+        let mut focus = if !focus_present {
+            "none"
+        } else if within_modal {
+            "other_modal_control"
+        } else if self.composer.focus_handle(cx).is_focused(window) {
+            "composer"
+        } else {
+            "outside_modal"
+        };
+        let mut focused_trigger = None;
+        let mut focused_option = None;
+        if let Some(draft) = draft {
+            focused_trigger = AutomationSelect::ALL
+                .into_iter()
+                .find(|target| draft.select_triggers[target.slot()].is_focused(window));
+            focused_option = draft
+                .select_options
+                .iter()
+                .position(|handle| handle.is_focused(window));
+            focus = if is_input_focused(&draft.name_input) {
+                "name"
+            } else if is_input_focused(&draft.prompt_input) {
+                "instructions"
+            } else if is_input_focused(&draft.time_input) {
+                "time"
+            } else if is_input_focused(&draft.cron_input) {
+                "cron"
+            } else if focused_trigger.is_some() {
+                "picker_trigger"
+            } else if focused_option.is_some() {
+                "picker_option"
+            } else {
+                focus
+            };
+        } else if self
+            .automations
+            .memory_draft
+            .as_ref()
+            .is_some_and(|d| is_input_focused(&d.input))
+        {
+            focus = "memory_input";
+        }
+
+        let draft_status = draft.map(|draft| {
+            let selected_option = draft.open_select.and_then(|target| match target {
+                AutomationSelect::Workspace => draft
+                    .select_space_keys
+                    .iter()
+                    .position(|key| key == &draft.space_id),
+                AutomationSelect::Schedule => AutomationScheduleKind::ALL
+                    .iter()
+                    .position(|kind| *kind == draft.schedule_kind),
+                AutomationSelect::Weekday => {
+                    (draft.weekday < 7).then_some(usize::from(draft.weekday))
+                }
+                AutomationSelect::ExecutionMode => EXECUTION_CHOICES
+                    .iter()
+                    .position(|mode| *mode == draft.execution_mode),
+            });
+            json!({
+                "kind": if draft.editing_id.is_some() { "edit" } else { "new" },
+                "picker": draft.open_select.map(AutomationSelect::dev_key),
+                "leaving_picker": draft.closing_select.map(|(target, _)| target.dev_key()),
+                "option_count": draft.open_select.map(|_| draft.select_options.len()),
+                "selected_option": selected_option,
+                "has_space": !draft.space_id.is_empty(),
+                "schedule": draft.schedule_kind.label(),
+                "weekday": draft.weekday,
+                "execution": draft.execution_mode.label(),
+                "saving": draft.saving,
+                "has_validation_error": draft.error.is_some(),
+            })
+        });
+
+        let picker_focus_trace = self.automations.picker_focus_trace.as_ref().map(|trace| {
+            json!({
+                "target": trace.opening.target.dev_key(),
+                "trigger": trace.trigger,
+                "phase": trace.phase,
+                "active_at_open": trace.active_at_open,
+                "active_at_handoff": trace.active_at_handoff,
+                "trigger_still_focused": trace.trigger_still_focused,
+                "option_mounted": trace.option_mounted,
+            })
+        });
+
+        json!({
+            "picker_focus_trace": picker_focus_trace,
+            "on_automations_page": self.main_page() == super::main_route::MainPage::Automations,
+            "window_active": window.is_window_active(),
+            "top_blocker": top,
+            "draft": draft_status,
+            "form_leaving": self.automations.draft_leaving.is_some(),
+            "memory_open": self.automations.memory_draft.is_some(),
+            "memory_leaving": self.automations.memory_leaving.is_some(),
+            "focus": focus,
+            "focus_within_modal": within_modal,
+            "focused_trigger": focused_trigger.map(AutomationSelect::dev_key),
+            "focused_option": focused_option,
+        })
+    }
+
+    fn focus_rendered_automation_picker(
+        request: PickerAutofocus<FocusHandle>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.weak_entity();
+        // Queued by the render that builds the list. GPUI swaps in that draw's
+        // dispatch tree before flushing this window-deferred effect. This
+        // doesn't depend on a second platform frame or on OS activation:
+        // FocusHandle::focus only updates logical focus within this window.
+        window.defer(cx, move |window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                #[cfg(debug_assertions)]
+                if let Some(trace) = &mut this.automations.picker_focus_trace
+                    && trace.opening == request.opening
+                {
+                    trace.phase = "no_open_picker";
+                    trace.active_at_handoff = Some(window.is_window_active());
+                }
+                let is_topmost = this.topmost_blocking_overlay()
+                    == Some(super::overlay_routing::BlockingOverlay::Automation);
+                let Some(draft) = &this.automations.draft else {
+                    return;
+                };
+                let Some(target) = draft.open_select else {
+                    return;
+                };
+                let trigger = &draft.select_triggers[target.slot()];
+                let opening = is_topmost.then_some(PickerOpening {
+                    target,
+                    modal_generation: this.automations.modal_gen,
+                    select_generation: draft.select_gen,
+                });
+                let focused_trigger = trigger.is_focused(window).then_some(trigger);
+                #[cfg(debug_assertions)]
+                let mut option_mounted = None;
+                let index = request.rendered_option(
+                    opening,
+                    focused_trigger,
+                    &draft.select_options,
+                    // Distinct root and option handles make contains() a
+                    // check against GPUI's most recently rendered tree.
+                    |option| {
+                        let mounted = this.focus_handle.contains(option, window);
+                        #[cfg(debug_assertions)]
+                        {
+                            option_mounted = Some(mounted);
+                        }
+                        mounted
+                    },
+                );
+                #[cfg(debug_assertions)]
+                let trigger_still_focused = focused_trigger == Some(&request.trigger);
+                if let Some(index) = index {
+                    Self::focus_automation_choice(draft, target, index, window, cx);
+                }
+                #[cfg(debug_assertions)]
+                let focused_after =
+                    index.is_some_and(|index| draft.select_options[index].is_focused(window));
+                #[cfg(debug_assertions)]
+                if let Some(trace) = &mut this.automations.picker_focus_trace
+                    && trace.opening == request.opening
+                {
+                    trace.phase = if focused_after {
+                        "focused"
+                    } else if index.is_some() {
+                        "focus_ignored"
+                    } else if opening.is_none() {
+                        "not_topmost"
+                    } else if opening != Some(request.opening) {
+                        "opening_changed"
+                    } else if !trigger_still_focused {
+                        "trigger_moved"
+                    } else if option_mounted == Some(false) {
+                        "option_unmounted"
+                    } else {
+                        "no_option"
+                    };
+                    trace.trigger_still_focused = Some(trigger_still_focused);
+                    trace.option_mounted = option_mounted;
+                }
+            });
+        });
+    }
+
+    fn focus_automation_choice(
+        draft: &AutomationDraft,
+        target: AutomationSelect,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = draft.select_options.get(index) {
+            draft.select_scroll[target.slot()].scroll_to_item(index);
+            handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn move_automation_choice(
+        &self,
+        step: PickerStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(draft) = &self.automations.draft else {
+            return false;
+        };
+        let Some(target) = draft.open_select else {
+            return false;
+        };
+        let focused = draft
+            .select_options
+            .iter()
+            .position(|handle| handle.is_focused(window));
+        if let Some(index) = picker_index(focused, draft.select_options.len(), step) {
+            Self::focus_automation_choice(draft, target, index, window, cx);
+        }
+        true
+    }
+
+    pub(super) fn step_automation_select_tab(
+        &self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let step = if reverse {
+            PickerStep::Previous
+        } else {
+            PickerStep::Next
+        };
+        self.move_automation_choice(step, window, cx)
+    }
+
+    fn automation_select_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let step = match event.keystroke.key.as_str() {
+            "down" => PickerStep::Next,
+            "up" => PickerStep::Previous,
+            "home" => PickerStep::First,
+            "end" => PickerStep::Last,
+            _ => return,
+        };
+        let Some(draft) = self.automations.draft.as_ref() else {
+            return;
+        };
+        if let Some(target) = draft.open_select {
+            if !draft.select_triggers[target.slot()].is_focused(window)
+                && !draft
+                    .select_options
+                    .iter()
+                    .any(|handle| handle.is_focused(window))
+            {
+                return;
+            }
+            self.move_automation_choice(step, window, cx);
+        } else if matches!(step, PickerStep::Next | PickerStep::Previous)
+            && let Some(target) = AutomationSelect::ALL
+                .into_iter()
+                .find(|target| draft.select_triggers[target.slot()].is_focused(window))
+        {
+            self.toggle_automation_select(target, PickerTrigger::ArrowKey, window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn dismiss_automation_select_from_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(draft) = self.automations.draft.as_mut() else {
+            return false;
+        };
+        let Some(target) = draft.open_select.take() else {
+            return false;
+        };
+        draft.closing_select = None;
+        draft.pending_select_focus = None;
+        draft.select_options.clear();
+        draft.select_space_keys.clear();
+        draft.select_triggers[target.slot()].focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn choose_automation_option(
+        &mut self,
+        target: AutomationSelect,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut AutomationDraft),
+    ) {
+        let Some(draft) = self
+            .automations
+            .draft
+            .as_mut()
+            .filter(|d| d.open_select == Some(target))
+        else {
+            // A pointer exit only retains pixels, not actionable choices.
+            return;
+        };
+        apply(draft);
+        if event.is_keyboard() {
+            self.dismiss_automation_select_from_key(window, cx);
+        } else {
+            draft.select_triggers[target.slot()].focus(window, cx);
+            self.close_automation_select(cx);
+        }
     }
 
     fn save_automation_draft(&mut self, cx: &mut Context<Self>) {
@@ -1140,7 +1984,7 @@ impl KeelWindow {
                 .flex_row()
                 .items_center()
                 .gap(zpx(6.))
-                .text_size(zpx(13.))
+                .text_size(zpx(crate::style::BODY.size))
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
                 } else {
@@ -1153,7 +1997,7 @@ impl KeelWindow {
                         .border_color(c(t.border).opacity(0.6))
                 })
                 .when(!active, |d| d.hover_fade(c(t.hover), None))
-                .active(|s| s.opacity(0.75))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .child(label)
                 .when_some(badge.filter(|&n| n > 0), |d, n| {
                     d.child(
@@ -1162,16 +2006,18 @@ impl KeelWindow {
                             .py(zpx(1.))
                             .rounded_full()
                             .bg(c(t.accent).opacity(0.16))
-                            .text_size(zpx(11.))
+                            .text_size(zpx(crate::style::CAPTION.size))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(t.accent))
                             .child(n.to_string()),
                     )
                 })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     if this.automations.tab != target {
                         this.automations.tab = target;
                         this.automations.tab_gen = this.automations.tab_gen.wrapping_add(1);
+                        this.automations.tab_at =
+                            (!event.is_keyboard()).then(std::time::Instant::now);
                         cx.notify();
                     }
                 }))
@@ -1179,8 +2025,8 @@ impl KeelWindow {
 
         let header = div()
             .flex_none()
-            .pt(zpx(48.))
-            .px(zpx(28.))
+            .pt(crate::view::main_route::workspace_header_top())
+            .px(crate::view::main_route::workspace_gutter())
             .pb(zpx(16.))
             .border_b_1()
             .border_color(c(t.border).opacity(0.5))
@@ -1394,11 +2240,11 @@ impl KeelWindow {
             AutomationsTab::ReviewQueue => self.render_review_queue_tab(t, window, cx),
             AutomationsTab::Schedules => self.render_schedules_tab(t, cx),
         };
-        let animated_body = crate::motion::appear(
+        let animated_body = crate::motion::tab_transition(
             div().size_full().child(body),
             ("auto-tab-body", tab_gen as usize),
-            crate::motion::FAST,
-            6.,
+            tab == AutomationsTab::Schedules,
+            self.automations.tab_at,
             reduced,
         );
 
@@ -1452,6 +2298,7 @@ impl KeelWindow {
             syntax,
             reduced: self.reduced(),
             diagram_menu: None,
+            diagram_menu_exit: None,
             diagram_menu_ix: 0,
             diagram_menu_keyboard: false,
             toggles: Rc::new(self.fold_toggles.clone()),
@@ -1553,7 +2400,7 @@ impl KeelWindow {
             .justify_between()
             .child(
                 div()
-                    .text_size(zpx(12.))
+                    .text_size(zpx(crate::style::SMALL.size))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(t.text_muted))
                     .child(if show_archived {
@@ -1627,12 +2474,12 @@ impl KeelWindow {
                     let cid = run.id.clone();
                     // Same source as the detail: once the selected run's detail
                     // has loaded, its assistant messages win over the preview.
-                    let detail_msgs: &[String] =
-                        if selected_id.as_deref() == Some(run.id.as_str()) {
-                            &self.automations.run_detail.assistant_messages
-                        } else {
-                            &[]
-                        };
+                    let detail_msgs: &[String] = if selected_id.as_deref() == Some(run.id.as_str())
+                    {
+                        &self.automations.run_detail.assistant_messages
+                    } else {
+                        &[]
+                    };
                     let latest = markdown_plain_line(&run_output_text(
                         detail_msgs,
                         &run.last_message_preview,
@@ -1662,7 +2509,7 @@ impl KeelWindow {
                         })
                         .when(is_sel, |d| d.bg(c(t.selected)))
                         .when(!is_sel, |d| d.hover_fade(c(t.hover), None))
-                        .active(|s| s.opacity(0.82))
+                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                         .when(archived, |d| d.opacity(0.65))
                         .flex()
                         .flex_col()
@@ -1687,7 +2534,7 @@ impl KeelWindow {
                                             div()
                                                 .flex_1()
                                                 .truncate()
-                                                .text_size(zpx(13.))
+                                                .text_size(zpx(crate::style::BODY.size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(c(t.text))
                                                 .child(name),
@@ -1696,7 +2543,7 @@ impl KeelWindow {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .text_size(zpx(11.))
+                                        .text_size(zpx(crate::style::CAPTION.size))
                                         .text_color(c(t.text_faint))
                                         .child(relative_time(now, run.last_message_at)),
                                 ),
@@ -1704,7 +2551,7 @@ impl KeelWindow {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(zpx(12.))
+                                .text_size(zpx(crate::style::SMALL.size))
                                 .text_color(c(t.text_muted))
                                 .child(if archived {
                                     format!("Archived · {preview}")
@@ -1736,7 +2583,7 @@ impl KeelWindow {
                 )
                 .child(
                     div()
-                        .text_size(zpx(14.))
+                        .text_size(zpx(crate::style::READING.size))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(c(t.text))
                         .child("Nothing to review"),
@@ -1755,11 +2602,15 @@ impl KeelWindow {
                         true,
                         t,
                     )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.automations.tab = AutomationsTab::Schedules;
-                        this.automations.tab_gen = this.automations.tab_gen.wrapping_add(1);
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(
+                        |this, event: &ClickEvent, _, cx| {
+                            this.automations.tab = AutomationsTab::Schedules;
+                            this.automations.tab_gen = this.automations.tab_gen.wrapping_add(1);
+                            this.automations.tab_at =
+                                (!event.is_keyboard()).then(std::time::Instant::now);
+                            cx.notify();
+                        },
+                    )),
                 )
                 .into_any_element(),
             Some(run) => {
@@ -1991,23 +2842,18 @@ impl KeelWindow {
                     .gap(zpx(6.))
                     .child(
                         icon_button("auto-run-promote", Icon::Comment, t)
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| {
-                                    crate::view::dotify_ui::Tip::new("Continue in Chat", t)
-                                })
-                                .into()
+                            .keel_tooltip(move |_, cx| {
+                                cx.new(|_| crate::view::tooltip::Tip::new("Continue in Chat", t))
+                                    .into()
                             })
-                            .tooltip_show_delay(crate::view::tooltip::delay())
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| {
-                                    this.set_automation_run_review_state(
-                                        promote_id.clone(),
-                                        AutomationReviewState::Promoted,
-                                        true,
-                                        cx,
-                                    );
-                                },
-                            )),
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.set_automation_run_review_state(
+                                    promote_id.clone(),
+                                    AutomationReviewState::Promoted,
+                                    true,
+                                    cx,
+                                );
+                            })),
                     )
                     .child(
                         div()
@@ -2040,7 +2886,7 @@ impl KeelWindow {
                         .bg(c(t.surface))
                         .border_1()
                         .border_color(c(t.border).opacity(0.55))
-                        .text_size(zpx(13.))
+                        .text_size(zpx(crate::style::BODY.size))
                         .text_color(c(t.text_muted))
                         .child(text)
                         .into_any_element()
@@ -2058,7 +2904,7 @@ impl KeelWindow {
                         .gap(zpx(10.))
                         .child(
                             div()
-                                .text_size(zpx(12.))
+                                .text_size(zpx(crate::style::SMALL.size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(c(t.text_muted))
                                 .child(label),
@@ -2182,14 +3028,14 @@ impl KeelWindow {
                         .gap(zpx(6.))
                         .child(
                             div()
-                                .text_size(zpx(15.))
+                                .text_size(zpx(crate::style::TITLE.size))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(c(t.text))
                                 .child("Start with a template"),
                         )
                         .child(
                             div()
-                                .text_size(zpx(13.))
+                                .text_size(zpx(crate::style::BODY.size))
                                 .text_color(c(t.text_muted))
                                 .child("Pick a starter automation below or create your own from scratch. Runs happen locally via Keel's engine and land in your Review Queue."),
                         ),
@@ -2218,7 +3064,7 @@ impl KeelWindow {
                                 .cursor_pointer()
                                 .hover(|s| s.border_color(c(t.accent).opacity(0.45)))
                                 .hover_fade(c(t.hover), None)
-                                .active(|s| s.opacity(0.78))
+                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                 .flex()
                                 .flex_col()
                                 .gap(zpx(8.))
@@ -2248,7 +3094,7 @@ impl KeelWindow {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(zpx(14.))
+                                                        .text_size(zpx(crate::style::READING.size))
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(c(t.text))
                                                         .child(tpl.name),
@@ -2260,7 +3106,7 @@ impl KeelWindow {
                                                 .py(zpx(2.))
                                                 .rounded(r_sm())
                                                 .bg(c(t.hover))
-                                                .text_size(zpx(11.))
+                                                .text_size(zpx(crate::style::CAPTION.size))
                                                 .text_color(c(t.text_muted))
                                                 .child(tpl.mode.label()),
                                         ),
@@ -2314,7 +3160,7 @@ impl KeelWindow {
                         .spaces
                         .get(&cfg.space_id)
                         .map(|s| s.name.clone())
-                        .unwrap_or_else(|| "Workspace".to_string())
+                        .unwrap_or_else(|| "Unavailable space".to_string())
                 } else if !cfg.cwd.is_empty() {
                     std::path::Path::new(&cfg.cwd)
                         .file_name()
@@ -2322,7 +3168,7 @@ impl KeelWindow {
                         .unwrap_or(&cfg.cwd)
                         .to_string()
                 } else {
-                    "No project".to_string()
+                    "No space".to_string()
                 };
                 // A manual-only automation has no next run; its schedule line already says so.
                 let next_label = entry
@@ -2354,19 +3200,17 @@ impl KeelWindow {
                             1.,
                             reduced,
                         ))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| crate::view::dotify_ui::Tip::new("Running…", t))
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| crate::view::tooltip::Tip::new("Running…", t))
                                 .into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .into_any_element()
                 } else {
                     icon_button(format!("auto-run-now-{}", cfg.id), Icon::Play, t)
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| crate::view::dotify_ui::Tip::new("Run now", t))
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| crate::view::tooltip::Tip::new("Run now", t))
                                 .into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.run_automation_now(run_id.clone(), cx);
                         }))
@@ -2481,7 +3325,7 @@ impl KeelWindow {
                                             .py(zpx(2.))
                                             .rounded(r_sm())
                                             .bg(c(t.floating))
-                                            .text_size(zpx(11.))
+                                            .text_size(zpx(crate::style::CAPTION.size))
                                             .text_color(c(t.text_muted))
                                             .child(space_label),
                                     )
@@ -2492,7 +3336,7 @@ impl KeelWindow {
                                                 .py(zpx(2.))
                                                 .rounded_full()
                                                 .bg(c(t.accent).opacity(0.15))
-                                                .text_size(zpx(11.))
+                                                .text_size(zpx(crate::style::CAPTION.size))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(c(t.accent))
                                                 .child(format!("{} to review", entry.unread_count)),
@@ -2563,10 +3407,70 @@ impl KeelWindow {
                                         ),
                                     )
                                     .children(row_menu),
-                            )
+                            ),
                     )
             }))
             .into_any_element()
+    }
+
+    // Retain moved form data for paint only, not as an editable draft.
+    fn close_automation_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(mut draft) = self.automations.draft.take() else {
+            return;
+        };
+        if !self.reduced() && !self.menus_cut {
+            draft.open_select = None;
+            draft.closing_select = None;
+            draft.pending_select_focus = None;
+            let generation = self.automations.modal_gen;
+            self.automations.draft_leaving = Some((generation, draft));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::motion::MODAL_OUT)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .automations
+                        .draft_leaving
+                        .as_ref()
+                        .is_some_and(|(n, _)| *n == generation)
+                    {
+                        this.automations.draft_leaving = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn close_automation_memory_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.automations.memory_draft.take() else {
+            return;
+        };
+        if !self.reduced() && !self.menus_cut {
+            let generation = self.automations.memory_gen;
+            self.automations.memory_leaving = Some((generation, draft));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::motion::MODAL_OUT)
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .automations
+                        .memory_leaving
+                        .as_ref()
+                        .is_some_and(|(n, _)| *n == generation)
+                    {
+                        this.automations.memory_leaving = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     pub(super) fn render_automation_modal_overlay(
@@ -2575,11 +3479,36 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        self.automations.draft.as_ref()?;
-        self.refresh_schedule_preview_if_needed(cx);
         let reduced = self.reduced();
-        let modal_gen = self.automations.modal_gen;
-        let draft = self.automations.draft.as_ref()?;
+        let leaving = self.automations.draft.is_none();
+        if leaving && reduced {
+            return None;
+        }
+        if !leaving {
+            self.refresh_schedule_preview_if_needed(cx);
+        }
+        let spaces = self.automation_picker_spaces();
+        if let Some(draft) = self.automations.draft.as_mut()
+            && let Some(target) = draft.open_select
+        {
+            draft.sync_select_focus_handles(target, &spaces, cx);
+            if let Some(request) = draft.pending_select_focus.take() {
+                #[cfg(debug_assertions)]
+                if let Some(trace) = &mut self.automations.picker_focus_trace
+                    && trace.opening == request.opening
+                {
+                    trace.phase = "render_deferred";
+                }
+                Self::focus_rendered_automation_picker(request, window, cx);
+            }
+        }
+
+        let (modal_gen, draft) = if let Some(draft) = self.automations.draft.as_ref() {
+            (self.automations.modal_gen, draft)
+        } else {
+            let (generation, draft) = self.automations.draft_leaving.as_ref()?;
+            (*generation, draft)
+        };
 
         let is_edit = draft.editing_id.is_some();
         let name_input = draft.name_input.clone();
@@ -2600,6 +3529,7 @@ impl KeelWindow {
         let closing_select = draft.closing_select;
         let select_gen = draft.select_gen;
         let select_scroll = draft.select_scroll.clone();
+        let select_motion_at = draft.select_motion_at;
 
         let editor = super::editor_style(t);
         name_input.update(cx, |s, _| s.set_editor_style(editor.clone()));
@@ -2607,18 +3537,8 @@ impl KeelWindow {
         time_input.update(cx, |s, _| s.set_editor_style(editor.clone()));
         cron_input.update(cx, |s, _| s.set_editor_style(editor));
 
-        let spaces: Vec<(String, String, String)> = self
-            .state
-            .spaces
-            .values()
-            .filter(|s| {
-                !s.tombstoned
-                    && !s.path.is_empty()
-                    && !s.name.eq_ignore_ascii_case("no project")
-                    && !s.path.ends_with("/scratch")
-            })
-            .map(|s| (s.id.clone(), s.name.clone(), s.path.clone()))
-            .collect();
+        let select_triggers = draft.select_triggers.clone();
+        let select_options = draft.select_options.clone();
 
         let name_focused =
             gpui::Focusable::focus_handle(name_input.read(cx), cx).is_focused(window);
@@ -2637,19 +3557,19 @@ impl KeelWindow {
             .id(("auto-modal-card", modal_gen as usize))
             .w(zpx(520.))
             .max_w(gpui::relative(0.92))
-            .rounded(r_lg())
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(c(t.border))
             .floating_surface(t)
-            .shadow_2xl()
+            .rounded(r_lg())
+            .shadow(crate::style::elevation_modal(t))
             .p(zpx(22.))
             .flex()
             .flex_col()
             .gap(zpx(14.))
             .cursor_default()
+            .on_key_down(cx.listener(Self::automation_select_key))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
+                // Just a fallback if there was no laid-out picker to capture
+                // this press (for example, after its field scrolled offscreen).
                 this.close_automation_select(cx);
             }))
             .child(
@@ -2687,10 +3607,9 @@ impl KeelWindow {
                                     }),
                             ),
                     )
-                    .child(icon_button("auto-modal-close", Icon::Close, t).on_click(
+                    .child(close_icon_button("auto-modal-close", t).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.automations.draft = None;
-                            cx.notify();
+                            this.close_automation_modal(cx);
                         }),
                     )),
             )
@@ -2701,7 +3620,7 @@ impl KeelWindow {
                             .gap(zpx(5.))
                             .child(
                                 div()
-                                    .text_size(zpx(12.))
+                                    .text_size(zpx(crate::style::SMALL.size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(c(t.text_muted))
                                     .child("Name"),
@@ -2726,7 +3645,7 @@ impl KeelWindow {
                             .gap(zpx(5.))
                             .child(
                                 div()
-                                    .text_size(zpx(12.))
+                                    .text_size(zpx(crate::style::SMALL.size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(c(t.text_muted))
                                     .child("Instructions"),
@@ -2753,18 +3672,19 @@ impl KeelWindow {
                         let is_open = open_select == Some(AutomationSelect::Workspace);
                         let is_closing = matches!(closing_select, Some((AutomationSelect::Workspace, _)));
                         let show_menu = is_open || is_closing;
+                        let workspace_anchor = PickerAnchor::default();
                         let menu_gen = match closing_select {
                             Some((AutomationSelect::Workspace, g)) if !is_open => g,
                             _ => select_gen,
                         };
                         let selected_label = if selected_space_id.is_empty() {
-                            "No project".to_string()
+                            "No space".to_string()
                         } else {
                             spaces
                                 .iter()
                                 .find(|(id, _, _)| id == &selected_space_id)
                                 .map(|(_, name, _)| name.clone())
-                                .unwrap_or_else(|| "Workspace".to_string())
+                                .unwrap_or_else(|| "Unavailable space".to_string())
                         };
                         div()
                             .relative()
@@ -2773,14 +3693,22 @@ impl KeelWindow {
                             .gap(zpx(5.))
                             .child(
                                 div()
-                                    .text_size(zpx(12.))
+                                    .text_size(zpx(crate::style::SMALL.size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(c(t.text_muted))
-                                    .child("Workspace"),
+                                    .child("Space"),
                             )
                             .child(
                                 div()
                                     .id("auto-select-workspace")
+                                    .map(|el| automation_picker_trigger(
+                                        el,
+                                        &select_triggers[AutomationSelect::Workspace.slot()],
+                                        AutomationSelect::Workspace,
+                                        selected_label.clone(),
+                                        is_open,
+                                        t,
+                                    ))
                                     .h(zpx(34.))
                                     .px(zpx(10.))
                                     .rounded(r_md())
@@ -2793,7 +3721,7 @@ impl KeelWindow {
                                     })
                                     .bg(c(t.window))
                                     .hover_fade(c(t.hover), None)
-                                    .active(|s| s.opacity(0.8))
+                                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                     .flex()
                                     .flex_row()
                                     .items_center()
@@ -2816,7 +3744,7 @@ impl KeelWindow {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(zpx(13.))
+                                                    .text_size(zpx(crate::style::BODY.size))
                                                     .text_color(c(t.text))
                                                     .child(selected_label),
                                             ),
@@ -2829,43 +3757,48 @@ impl KeelWindow {
                                         t,
                                         reduced,
                                     ))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
                                         this.toggle_automation_select(
                                             AutomationSelect::Workspace,
+                                            PickerTrigger::Click(event),
+                                            window,
                                             cx,
                                         );
-                                    })),
+                                    }))
+                                .map(|el| picker_trigger(&workspace_anchor, el)),
                             )
                             .when(show_menu, |d| {
                                 let menu = div()
                                     .id(("auto-ws-menu", select_gen as usize))
-                                    .track_scroll(&select_scroll)
-                                    .w_full()
-                                    .max_h(zpx(220.))
-                                    .overflow_y_scroll()
+                                    .when(is_open, |d| d.role(gpui::Role::ListBox).aria_label("Space choices"))
                                     .p(zpx(4.))
                                     .rounded(r_md())
                                     .bg(c(t.floating))
                                     .border_1()
                                     .border_color(c(t.border))
                                     .floating_surface(t)
-                                    .shadow_xl()
                                     .flex()
                                     .flex_col()
                                     .gap(zpx(2.))
-                                    .on_click(|_, _, cx| cx.stop_propagation())
                                     .child({
                                         let active = selected_space_id.is_empty();
                                         div()
                                             .id("auto-ws-opt-none")
+                                            .map(|el| automation_picker_option(
+                                                el,
+                                                select_options.get(0).filter(|_| is_open),
+                                                "No space",
+                                                active,
+                                                t,
+                                            ))
                                             .px(zpx(8.))
                                             .py(zpx(6.))
                                             .rounded(r_sm())
                                             .cursor_pointer()
                                             .when(active, |d| d.bg(c(t.selected)))
                                             .when(!active, |d| d.hover_fade(c(t.hover), None))
-                                            .active(|s| s.opacity(0.75))
+                                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                             .flex()
                                             .flex_row()
                                             .items_center()
@@ -2874,7 +3807,7 @@ impl KeelWindow {
                                                 div()
                                                     .text_size(zpx(12.5))
                                                     .text_color(c(t.text))
-                                                    .child("No project"),
+                                                    .child("No space"),
                                             )
                                             .when(active, |d| {
                                                 d.child(
@@ -2883,26 +3816,29 @@ impl KeelWindow {
                                                         .child(Icon::Check.el(zpx(13.))),
                                                 )
                                             })
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                if let Some(d) = this.automations.draft.as_mut() {
-                                                    d.space_id.clear();
-                                                    d.cwd.clear();
-                                                }
-                                                this.close_automation_select(cx);
-                                            }))
+                                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+        this.choose_automation_option(AutomationSelect::Workspace, event, window, cx, |d| { d.space_id.clear(); d.cwd.clear(); });
+    }))
                                     })
-                                    .children(spaces.into_iter().map(|(sid, sname, spath)| {
+                                    .children(spaces.into_iter().enumerate().map(|(index, (sid, sname, spath))| {
                                         let active = selected_space_id == sid;
                                         let sid_c = sid.clone();
                                         div()
                                             .id(ElementId::Name(format!("auto-ws-opt-{sid}").into()))
+                                            .map(|el| automation_picker_option(
+                                                el,
+                                                select_options.get(index + 1).filter(|_| is_open),
+                                                sname.clone(),
+                                                active,
+                                                t,
+                                            ))
                                             .px(zpx(8.))
                                             .py(zpx(6.))
                                             .rounded(r_sm())
                                             .cursor_pointer()
                                             .when(active, |d| d.bg(c(t.selected)))
                                             .when(!active, |d| d.hover_fade(c(t.hover), None))
-                                            .active(|s| s.opacity(0.75))
+                                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                             .flex()
                                             .flex_row()
                                             .items_center()
@@ -2939,32 +3875,25 @@ impl KeelWindow {
                                                 )
                                             })
                                             .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    if let Some(d) = this.automations.draft.as_mut()
-                                                    {
-                                                        d.space_id = sid_c.clone();
-                                                        d.cwd = spath.clone();
-                                                    }
-                                                    this.close_automation_select(cx);
-                                                },
+                                                move |this, event: &ClickEvent, window, cx| {
+        this.choose_automation_option(AutomationSelect::Workspace, event, window, cx, |d| { d.space_id = sid_c.clone(); d.cwd = spath.clone(); });
+    },
                                             ))
                                     }));
-                                d.child(
-                                    gpui::deferred(
-                                        div()
-                                            .absolute()
-                                            .top(zpx(60.))
-                                            .left_0()
-                                            .right_0()
-                                            .child(dropdown_motion(
-                                                menu,
-                                                ("auto-ws-pop", menu_gen as usize),
-                                                is_closing && !is_open,
-                                                reduced,
-                                            )),
-                                    )
-                                    .with_priority(2),
-                                )
+                                d.child(automation_picker_popup(
+                                    workspace_anchor,
+                                    menu,
+                                    PickerOpening {
+                                        target: AutomationSelect::Workspace,
+                                        modal_generation: modal_gen,
+                                        select_generation: select_gen,
+                                    },
+                                    is_closing && !is_open,
+                                    reduced,
+                                    select_motion_at,
+                                    select_scroll[AutomationSelect::Workspace.slot()].clone(),
+                                    cx,
+                                ))
                             })
                     })
                     .child({
@@ -2972,6 +3901,7 @@ impl KeelWindow {
                         let is_sched_closing =
                             matches!(closing_select, Some((AutomationSelect::Schedule, _)));
                         let show_sched = is_sched_open || is_sched_closing;
+                        let schedule_anchor = PickerAnchor::default();
                         let sched_gen = match closing_select {
                             Some((AutomationSelect::Schedule, g)) if !is_sched_open => g,
                             _ => select_gen,
@@ -2980,6 +3910,7 @@ impl KeelWindow {
                         let is_day_closing =
                             matches!(closing_select, Some((AutomationSelect::Weekday, _)));
                         let show_day = is_day_open || is_day_closing;
+                        let weekday_anchor = PickerAnchor::default();
                         let day_gen = match closing_select {
                             Some((AutomationSelect::Weekday, g)) if !is_day_open => g,
                             _ => select_gen,
@@ -2991,7 +3922,7 @@ impl KeelWindow {
                             .gap(zpx(6.))
                             .child(
                                 div()
-                                    .text_size(zpx(12.))
+                                    .text_size(zpx(crate::style::SMALL.size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(c(t.text_muted))
                                     .child("Schedule"),
@@ -3009,6 +3940,14 @@ impl KeelWindow {
                                             .child(
                                                 div()
                                                     .id("auto-select-schedule")
+                                    .map(|el| automation_picker_trigger(
+                                        el,
+                                        &select_triggers[AutomationSelect::Schedule.slot()],
+                                        AutomationSelect::Schedule,
+                                        schedule_kind.label(),
+                                        is_sched_open,
+                                        t,
+                                    ))
                                                     .h(zpx(34.))
                                                     .px(zpx(10.))
                                                     .rounded(r_md())
@@ -3021,14 +3960,14 @@ impl KeelWindow {
                                                     })
                                                     .bg(c(t.window))
                                                     .hover_fade(c(t.hover), None)
-                                                    .active(|s| s.opacity(0.8))
+                                                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                                     .flex()
                                                     .flex_row()
                                                     .items_center()
                                                     .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_size(zpx(13.))
+                                                            .text_size(zpx(crate::style::BODY.size))
                                                             .text_color(c(t.text))
                                                             .child(schedule_kind.label()),
                                                     )
@@ -3041,38 +3980,46 @@ impl KeelWindow {
                                                         reduced,
                                                     ))
                                                     .on_click(cx.listener(
-                                                        |this, _: &ClickEvent, _, cx| {
+                                                        |this, event: &ClickEvent, window, cx| {
                                                             cx.stop_propagation();
                                                             this.toggle_automation_select(
                                                                 AutomationSelect::Schedule,
+                                                                PickerTrigger::Click(event),
+                                                                window,
                                                                 cx,
                                                             );
                                                         },
-                                                    )),
+                                                    ))
+                                                .map(|el| picker_trigger(&schedule_anchor, el)),
                                             )
                                             .when(show_sched, |d| {
                                                 let menu = div()
                                                     .id(("auto-sk-menu", select_gen as usize))
-                                                    .w_full()
+                                    .when(is_sched_open, |d| d.role(gpui::Role::ListBox).aria_label("Schedule choices"))
                                                     .p(zpx(4.))
                                                     .rounded(r_md())
                                                     .bg(c(t.floating))
                                                     .border_1()
                                                     .border_color(c(t.border))
                                                     .floating_surface(t)
-                                                    .shadow_xl()
                                                     .flex()
                                                     .flex_col()
                                                     .gap(zpx(2.))
-                                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                                    .children(AutomationScheduleKind::ALL.into_iter().map(
-                                                        |k| {
+                                                    .children(AutomationScheduleKind::ALL.into_iter().enumerate().map(
+                                                        |(index, k)| {
                                                             let active = schedule_kind == k;
                                                             div()
                                                                 .id(ElementId::Name(
                                                                     format!("auto-sk-opt-{:?}", k)
                                                                         .into(),
                                                                 ))
+                                            .map(|el| automation_picker_option(
+                                                el,
+                                                select_options.get(index).filter(|_| is_sched_open),
+                                                k.label(),
+                                                active,
+                                                t,
+                                            ))
                                                                 .px(zpx(8.))
                                                                 .py(zpx(6.))
                                                                 .rounded(r_sm())
@@ -3083,7 +4030,7 @@ impl KeelWindow {
                                                                 .when(!active, |d| {
                                                                     d.hover_fade(c(t.hover), None)
                                                                 })
-                                                                .active(|s| s.opacity(0.75))
+                                                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                                                 .flex()
                                                                 .flex_row()
                                                                 .items_center()
@@ -3105,41 +4052,26 @@ impl KeelWindow {
                                                                     )
                                                                 })
                                                                 .on_click(cx.listener(
-                                                                    move |this,
-                                                                          _: &ClickEvent,
-                                                                          _,
-                                                                          cx| {
-                                                                        if let Some(d) = this
-                                                                            .automations
-                                                                            .draft
-                                                                            .as_mut()
-                                                                        {
-                                                                            d.schedule_kind = k;
-                                                                        }
-                                                                        this.close_automation_select(cx);
-                                                                    },
+                                                                    move |this, event: &ClickEvent, window, cx| {
+        this.choose_automation_option(AutomationSelect::Schedule, event, window, cx, |d| d.schedule_kind = k);
+    },
                                                                 ))
                                                         },
                                                     ));
-                                                d.child(
-                                                    gpui::deferred(
-                                                        div()
-                                                            .absolute()
-                                                            .top(zpx(38.))
-                                                            .left_0()
-                                                            .right_0()
-                                                            .child(dropdown_motion(
-                                                                menu,
-                                                                (
-                                                                    "auto-sk-pop",
-                                                                    sched_gen as usize,
-                                                                ),
-                                                                is_sched_closing && !is_sched_open,
-                                                                reduced,
-                                                            )),
-                                                    )
-                                                    .with_priority(2),
-                                                )
+                                                d.child(automation_picker_popup(
+                                                    schedule_anchor,
+                                                    menu,
+                                                    PickerOpening {
+                                                        target: AutomationSelect::Schedule,
+                                                        modal_generation: modal_gen,
+                                                        select_generation: select_gen,
+                                                    },
+                                                    is_sched_closing && !is_sched_open,
+                                                    reduced,
+                                                    select_motion_at,
+                                                    select_scroll[AutomationSelect::Schedule.slot()].clone(),
+                                                    cx,
+                                                ))
                                             }),
                                     )
                                     .when(schedule_kind == AutomationScheduleKind::Weekly, |d| {
@@ -3151,6 +4083,14 @@ impl KeelWindow {
                                                 .child(
                                                     div()
                                                         .id("auto-select-weekday")
+                                    .map(|el| automation_picker_trigger(
+                                        el,
+                                        &select_triggers[AutomationSelect::Weekday.slot()],
+                                        AutomationSelect::Weekday,
+                                        day_label,
+                                        is_day_open,
+                                        t,
+                                    ))
                                                         .h(zpx(34.))
                                                         .px(zpx(10.))
                                                         .rounded(r_md())
@@ -3163,14 +4103,14 @@ impl KeelWindow {
                                                         })
                                                         .bg(c(t.window))
                                                         .hover_fade(c(t.hover), None)
-                                                        .active(|s| s.opacity(0.8))
+                                                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                                         .flex()
                                                         .flex_row()
                                                         .items_center()
                                                         .justify_between()
                                                         .child(
                                                             div()
-                                                                .text_size(zpx(13.))
+                                                                .text_size(zpx(crate::style::BODY.size))
                                                                 .text_color(c(t.text))
                                                                 .child(day_label),
                                                         )
@@ -3183,30 +4123,31 @@ impl KeelWindow {
                                                             reduced,
                                                         ))
                                                         .on_click(cx.listener(
-                                                            |this, _: &ClickEvent, _, cx| {
+                                                            |this, event: &ClickEvent, window, cx| {
                                                                 cx.stop_propagation();
                                                                 this.toggle_automation_select(
                                                                     AutomationSelect::Weekday,
+                                                                    PickerTrigger::Click(event),
+                                                                    window,
                                                                     cx,
                                                                 );
                                                             },
-                                                        )),
+                                                        ))
+                                                    .map(|el| picker_trigger(&weekday_anchor, el)),
                                                 )
                                                 .when(show_day, |d| {
                                                     let menu = div()
                                                         .id(("auto-wd-menu", select_gen as usize))
-                                                        .w_full()
+                                    .when(is_day_open, |d| d.role(gpui::Role::ListBox).aria_label("Weekday choices"))
                                                         .p(zpx(4.))
                                                         .rounded(r_md())
                                                         .bg(c(t.floating))
                                                         .border_1()
                                                         .border_color(c(t.border))
                                                         .floating_surface(t)
-                                                        .shadow_xl()
                                                         .flex()
                                                         .flex_col()
                                                         .gap(zpx(2.))
-                                                        .on_click(|_, _, cx| cx.stop_propagation())
                                                         .children((0u8..7u8).map(|idx| {
                                                             let active = weekday == idx;
                                                             div()
@@ -3214,6 +4155,13 @@ impl KeelWindow {
                                                                     format!("auto-wd-opt-{idx}")
                                                                         .into(),
                                                                 ))
+                                            .map(|el| automation_picker_option(
+                                                el,
+                                                select_options.get(usize::from(idx)).filter(|_| is_day_open),
+                                                keel_proto::automations::weekday_name(idx),
+                                                active,
+                                                t,
+                                            ))
                                                                 .px(zpx(8.))
                                                                 .py(zpx(5.))
                                                                 .rounded(r_sm())
@@ -3247,40 +4195,25 @@ impl KeelWindow {
                                                                     )
                                                                 })
                                                                 .on_click(cx.listener(
-                                                                    move |this,
-                                                                          _: &ClickEvent,
-                                                                          _,
-                                                                          cx| {
-                                                                        if let Some(d) = this
-                                                                            .automations
-                                                                            .draft
-                                                                            .as_mut()
-                                                                        {
-                                                                            d.weekday = idx;
-                                                                        }
-                                                                        this.close_automation_select(cx);
-                                                                    },
+                                                                    move |this, event: &ClickEvent, window, cx| {
+        this.choose_automation_option(AutomationSelect::Weekday, event, window, cx, |d| d.weekday = idx);
+    },
                                                                 ))
                                                         }));
-                                                    d.child(
-                                                        gpui::deferred(
-                                                            div()
-                                                                .absolute()
-                                                                .top(zpx(38.))
-                                                                .left_0()
-                                                                .right_0()
-                                                                .child(dropdown_motion(
-                                                                    menu,
-                                                                    (
-                                                                        "auto-wd-pop",
-                                                                        day_gen as usize,
-                                                                    ),
-                                                                    is_day_closing && !is_day_open,
-                                                                    reduced,
-                                                                )),
-                                                        )
-                                                        .with_priority(2),
-                                                    )
+                                                    d.child(automation_picker_popup(
+                                                        weekday_anchor,
+                                                        menu,
+                                                        PickerOpening {
+                                                            target: AutomationSelect::Weekday,
+                                                            modal_generation: modal_gen,
+                                                            select_generation: select_gen,
+                                                        },
+                                                        is_day_closing && !is_day_open,
+                                                        reduced,
+                                                        select_motion_at,
+                                                        select_scroll[AutomationSelect::Weekday.slot()].clone(),
+                                                        cx,
+                                                    ))
                                                 }),
                                         )
                                     })
@@ -3355,10 +4288,10 @@ impl KeelWindow {
                                                 .bg(c(t.surface))
                                                 .border_1()
                                                 .border_color(c(t.border).opacity(0.6))
-                                                .text_size(zpx(11.))
+                                                .text_size(zpx(crate::style::CAPTION.size))
                                                 .text_color(c(t.text_muted))
                                                 .hover_fade(c(t.hover), None)
-                                                .active(|s| s.opacity(0.75))
+                                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                                 .child(missed_policy.label())
                                                 .on_click(cx.listener(
                                                     |this, _: &ClickEvent, _, cx| {
@@ -3387,6 +4320,7 @@ impl KeelWindow {
                         let is_exec_closing =
                             matches!(closing_select, Some((AutomationSelect::ExecutionMode, _)));
                         let show_exec = is_exec_open || is_exec_closing;
+                        let execution_anchor = PickerAnchor::default();
                         let exec_gen = match closing_select {
                             Some((AutomationSelect::ExecutionMode, g)) if !is_exec_open => g,
                             _ => select_gen,
@@ -3398,7 +4332,7 @@ impl KeelWindow {
                             .gap(zpx(5.))
                             .child(
                                 div()
-                                    .text_size(zpx(12.))
+                                    .text_size(zpx(crate::style::SMALL.size))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(c(t.text_muted))
                                     .child("Where it runs"),
@@ -3406,6 +4340,14 @@ impl KeelWindow {
                             .child(
                                 div()
                                     .id("auto-select-exec")
+                                    .map(|el| automation_picker_trigger(
+                                        el,
+                                        &select_triggers[AutomationSelect::ExecutionMode.slot()],
+                                        AutomationSelect::ExecutionMode,
+                                        execution_mode.label(),
+                                        is_exec_open,
+                                        t,
+                                    ))
                                     .h(zpx(34.))
                                     .px(zpx(10.))
                                     .rounded(r_md())
@@ -3418,14 +4360,14 @@ impl KeelWindow {
                                     })
                                     .bg(c(t.window))
                                     .hover_fade(c(t.hover), None)
-                                    .active(|s| s.opacity(0.8))
+                                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(zpx(13.))
+                                            .text_size(zpx(crate::style::BODY.size))
                                             .text_color(c(t.text))
                                             .child(execution_mode.label()),
                                     )
@@ -3437,34 +4379,42 @@ impl KeelWindow {
                                         t,
                                         reduced,
                                     ))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                         cx.stop_propagation();
                                         this.toggle_automation_select(
                                             AutomationSelect::ExecutionMode,
+                                            PickerTrigger::Click(event),
+                                            window,
                                             cx,
                                         );
-                                    })),
+                                    }))
+                                .map(|el| picker_trigger(&execution_anchor, el)),
                             )
                             .when(show_exec, |d| {
                                 let menu = div()
                                     .id(("auto-em-menu", select_gen as usize))
-                                    .w_full()
+                                    .when(is_exec_open, |d| d.role(gpui::Role::ListBox).aria_label("Execution choices"))
                                     .p(zpx(4.))
                                     .rounded(r_md())
                                     .bg(c(t.floating))
                                     .border_1()
                                     .border_color(c(t.border))
                                     .floating_surface(t)
-                                    .shadow_xl()
                                     .flex()
                                     .flex_col()
                                     .gap(zpx(2.))
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .children([AutomationExecutionMode::Workspace, AutomationExecutionMode::Worktree].into_iter().map(|m| {
+                                    .children(EXECUTION_CHOICES.into_iter().enumerate().map(|(index, m)| {
                                         let active = execution_mode == m;
                                         div()
                                             .id(ElementId::Name(
                                                 format!("auto-em-opt-{:?}", m).into(),
+                                            ))
+                                            .map(|el| automation_picker_option(
+                                                el,
+                                                select_options.get(index).filter(|_| is_exec_open),
+                                                m.label(),
+                                                active,
+                                                t,
                                             ))
                                             .px(zpx(8.))
                                             .py(zpx(7.))
@@ -3472,7 +4422,7 @@ impl KeelWindow {
                                             .cursor_pointer()
                                             .when(active, |d| d.bg(c(t.selected)))
                                             .when(!active, |d| d.hover_fade(c(t.hover), None))
-                                            .active(|s| s.opacity(0.75))
+                                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                             .flex()
                                             .flex_row()
                                             .items_center()
@@ -3494,7 +4444,7 @@ impl KeelWindow {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(zpx(11.))
+                                                            .text_size(zpx(crate::style::CAPTION.size))
                                                             .text_color(c(t.text_faint))
                                                             .child(m.description()),
                                                     ),
@@ -3508,31 +4458,25 @@ impl KeelWindow {
                                                 )
                                             })
                                             .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    if let Some(d) = this.automations.draft.as_mut()
-                                                    {
-                                                        d.execution_mode = m;
-                                                    }
-                                                    this.close_automation_select(cx);
-                                                },
+                                                move |this, event: &ClickEvent, window, cx| {
+        this.choose_automation_option(AutomationSelect::ExecutionMode, event, window, cx, |d| d.execution_mode = m);
+    },
                                             ))
                                     }));
-                                d.child(
-                                    gpui::deferred(
-                                        div()
-                                            .absolute()
-                                            .top(zpx(60.))
-                                            .left_0()
-                                            .right_0()
-                                            .child(dropdown_motion(
-                                                menu,
-                                                ("auto-em-pop", exec_gen as usize),
-                                                is_exec_closing && !is_exec_open,
-                                                reduced,
-                                            )),
-                                    )
-                                    .with_priority(2),
-                                )
+                                d.child(automation_picker_popup(
+                                    execution_anchor,
+                                    menu,
+                                    PickerOpening {
+                                        target: AutomationSelect::ExecutionMode,
+                                        modal_generation: modal_gen,
+                                        select_generation: select_gen,
+                                    },
+                                    is_exec_closing && !is_exec_open,
+                                    reduced,
+                                    select_motion_at,
+                                    select_scroll[AutomationSelect::ExecutionMode.slot()].clone(),
+                                    cx,
+                                ))
                             })
                             .child(
                                 div()
@@ -3552,7 +4496,7 @@ impl KeelWindow {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(zpx(12.))
+                                            .text_size(zpx(crate::style::SMALL.size))
                                             .text_color(c(t.text_muted))
                                             .child("Keep rolling MEMORY.md across runs"),
                                     )
@@ -3569,7 +4513,7 @@ impl KeelWindow {
                     .when_some(error, |d, msg| {
                         d.child(
                             div()
-                                .text_size(zpx(12.))
+                                .text_size(zpx(crate::style::SMALL.size))
                                 .text_color(c(t.danger))
                                 .child(msg),
                         )
@@ -3604,8 +4548,7 @@ impl KeelWindow {
                                             t,
                                         )
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.automations.draft = None;
-                                            cx.notify();
+                                            this.close_automation_modal(cx);
                                         })),
                                     )
                                     .child(
@@ -3627,11 +4570,17 @@ impl KeelWindow {
                             ),
                     );
 
-        let card_motion = crate::motion::appear(
+        let card_motion = crate::motion::modal_card(
             card,
-            ("auto-modal-card-in", modal_gen as usize),
-            crate::motion::BASE,
-            12.,
+            (
+                if leaving {
+                    "auto-modal-card-out"
+                } else {
+                    "auto-modal-card-in"
+                },
+                modal_gen as usize,
+            ),
+            leaving,
             reduced,
         );
         let scrim = div()
@@ -3639,21 +4588,42 @@ impl KeelWindow {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::rgba(0x00000088))
             .flex()
             .items_center()
             .justify_center()
             .p(zpx(24.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.automations.draft = None;
-                cx.notify();
+                // The popup's capture-phase dismissal owns that gesture;
+                // a separate backdrop click can then cancel the form.
+                if this.menu_just_dismissed(AUTOMATION_PICKER_OUTSIDE) {
+                    return;
+                }
+                if this
+                    .automations
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.open_select.is_some())
+                {
+                    this.close_automation_select(cx);
+                } else {
+                    this.close_automation_modal(cx);
+                }
             }))
             .child(card_motion);
 
-        Some(
-            crate::motion::fade_in(scrim, ("auto-modal-scrim-in", modal_gen as usize), reduced)
-                .into_any_element(),
-        )
+        Some(crate::motion::modal_scrim(
+            scrim,
+            (
+                if leaving {
+                    "auto-modal-scrim-out"
+                } else {
+                    "auto-modal-scrim-in"
+                },
+                modal_gen as usize,
+            ),
+            leaving,
+            reduced,
+        ))
     }
 
     pub(super) fn render_automation_memory_modal_overlay(
@@ -3663,8 +4633,16 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let reduced = self.reduced();
-        let mem_gen = self.automations.memory_gen;
-        let m = self.automations.memory_draft.as_ref()?;
+        let leaving = self.automations.memory_draft.is_none();
+        if leaving && reduced {
+            return None;
+        }
+        let (mem_gen, m) = if let Some(draft) = self.automations.memory_draft.as_ref() {
+            (self.automations.memory_gen, draft)
+        } else {
+            let (generation, draft) = self.automations.memory_leaving.as_ref()?;
+            (*generation, draft)
+        };
         let title = format!("{} · MEMORY.md", m.automation_name);
         let path = m.path.clone();
         let input = m.input.clone();
@@ -3678,12 +4656,9 @@ impl KeelWindow {
             .id(("auto-mem-card", mem_gen as usize))
             .w(zpx(560.))
             .max_w(gpui::relative(0.92))
-            .rounded(r_lg())
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(c(t.border))
             .floating_surface(t)
-            .shadow_2xl()
+            .rounded(r_lg())
+            .shadow(crate::style::elevation_modal(t))
             .p(zpx(22.))
             .flex()
             .flex_col()
@@ -3709,22 +4684,21 @@ impl KeelWindow {
                                     )
                                     .child(
                                         div()
-                                            .text_size(zpx(15.))
+                                            .text_size(zpx(crate::style::TITLE.size))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(c(t.text))
                                             .child(title),
                                     ),
                             )
-                            .child(icon_button("auto-mem-close", Icon::Close, t).on_click(
+                            .child(close_icon_button("auto-mem-close", t).on_click(
                                 cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.automations.memory_draft = None;
-                                    cx.notify();
+                                    this.close_automation_memory_modal(cx);
                                 }),
                             )),
                     )
                     .child(
                         div()
-                            .text_size(zpx(12.))
+                            .text_size(zpx(crate::style::SMALL.size))
                             .text_color(c(t.text_muted))
                             .child("Injected into each run so recurring automations remember past findings and avoid duplicate work."),
                     )
@@ -3733,7 +4707,7 @@ impl KeelWindow {
                             div()
                                 .truncate()
                                 .font_family(MONO)
-                                .text_size(zpx(11.))
+                                .text_size(zpx(crate::style::CAPTION.size))
                                 .text_color(c(t.text_faint))
                                 .child(path),
                         )
@@ -3762,7 +4736,7 @@ impl KeelWindow {
                     .when_some(error, |d, msg| {
                         d.child(
                             div()
-                                .text_size(zpx(12.))
+                                .text_size(zpx(crate::style::SMALL.size))
                                 .text_color(c(t.danger))
                                 .child(msg),
                         )
@@ -3803,8 +4777,7 @@ impl KeelWindow {
                                             t,
                                         )
                                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.automations.memory_draft = None;
-                                            cx.notify();
+                                            this.close_automation_memory_modal(cx);
                                         })),
                                     )
                                     .child(
@@ -3826,11 +4799,17 @@ impl KeelWindow {
                             ),
                     );
 
-        let card_motion = crate::motion::appear(
+        let card_motion = crate::motion::modal_card(
             card,
-            ("auto-mem-card-in", mem_gen as usize),
-            crate::motion::BASE,
-            12.,
+            (
+                if leaving {
+                    "auto-mem-card-out"
+                } else {
+                    "auto-mem-card-in"
+                },
+                mem_gen as usize,
+            ),
+            leaving,
             reduced,
         );
         let scrim = div()
@@ -3838,21 +4817,28 @@ impl KeelWindow {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::rgba(0x00000088))
             .flex()
             .items_center()
             .justify_center()
             .p(zpx(24.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.automations.memory_draft = None;
-                cx.notify();
+                this.close_automation_memory_modal(cx);
             }))
             .child(card_motion);
 
-        Some(
-            crate::motion::fade_in(scrim, ("auto-mem-scrim-in", mem_gen as usize), reduced)
-                .into_any_element(),
-        )
+        Some(crate::motion::modal_scrim(
+            scrim,
+            (
+                if leaving {
+                    "auto-mem-scrim-out"
+                } else {
+                    "auto-mem-scrim-in"
+                },
+                mem_gen as usize,
+            ),
+            leaving,
+            reduced,
+        ))
     }
 }
 
@@ -3910,7 +4896,12 @@ mod tests {
 /// Debug builds only: `dev_control` hooks for the Schedules row and Runs
 /// detail, each calling the method its click would call.
 impl KeelWindow {
-    pub(in crate::view) fn dev_automation(&mut self, cmd: &str, arg: &str, cx: &mut Context<Self>) -> String {
+    pub(in crate::view) fn dev_automation(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        cx: &mut Context<Self>,
+    ) -> String {
         let find = |this: &Self, id: &str| {
             this.automations
                 .entries
@@ -3946,7 +4937,9 @@ impl KeelWindow {
             }
             "auto_delete" => self.delete_automation_by_id(arg.to_string(), cx),
             "auto_toggle" => {
-                let Some(cfg) = find(self, arg) else { return "error: no automation".into() };
+                let Some(cfg) = find(self, arg) else {
+                    return "error: no automation".into();
+                };
                 self.toggle_automation_enabled(cfg, cx);
             }
             "auto_run" => self.run_automation_now(arg.to_string(), cx),
@@ -3984,5 +4977,209 @@ impl KeelWindow {
             _ => return format!("error: unknown {cmd}"),
         }
         "ok".into()
+    }
+}
+
+#[cfg(test)]
+mod automation_picker_tests {
+    use super::{AutomationSelect, PickerAutofocus, PickerOpening, PickerStep::*, picker_index};
+
+    #[test]
+    fn frame_wake_only_refreshes_the_exact_still_pending_topmost_opening() {
+        let opening = PickerOpening {
+            target: AutomationSelect::Schedule,
+            modal_generation: 4,
+            select_generation: 2,
+        };
+        let request = PickerAutofocus {
+            opening,
+            trigger: 40,
+            selected: 22,
+        };
+        assert!(opening.needs_frame_wake(true, Some(&request)));
+        // Closing or normal render already consumed the pending request.
+        assert!(!opening.needs_frame_wake::<usize>(true, None));
+        assert!(!opening.needs_frame_wake(false, Some(&request)));
+        for different_opening in [
+            PickerOpening {
+                select_generation: 3,
+                ..opening
+            },
+            PickerOpening {
+                modal_generation: 5,
+                ..opening
+            },
+            PickerOpening {
+                target: AutomationSelect::Workspace,
+                ..opening
+            },
+        ] {
+            assert!(!different_opening.needs_frame_wake(true, Some(&request)));
+        }
+    }
+
+    #[test]
+    fn native_frame_wake_requires_the_same_mounted_trigger_in_active_modal() {
+        let opening = PickerOpening {
+            target: AutomationSelect::Schedule,
+            modal_generation: 4,
+            select_generation: 2,
+        };
+        let request = PickerAutofocus {
+            opening,
+            trigger: 40,
+            selected: 22,
+        };
+        assert!(opening.needs_native_frame_wake(true, Some(&40), Some(&request)));
+        assert!(!opening.needs_native_frame_wake(false, Some(&40), Some(&request)));
+        // An unmounted trigger, an option already focused, or a different
+        // focused control must not cause the AppKit view to be invalidated.
+        for focus in [None, Some(&22), Some(&41)] {
+            assert!(!opening.needs_native_frame_wake(true, focus, Some(&request)));
+        }
+        assert!(!opening.needs_native_frame_wake(true, Some(&40), None));
+        let reopened = PickerOpening {
+            select_generation: opening.select_generation + 1,
+            ..opening
+        };
+        assert!(!reopened.needs_native_frame_wake(true, Some(&40), Some(&request)));
+    }
+
+    #[test]
+    fn initial_focus_waits_for_the_selected_row_to_mount() {
+        let opening = PickerOpening {
+            target: AutomationSelect::Schedule,
+            modal_generation: 4,
+            select_generation: 2,
+        };
+        let request = PickerAutofocus {
+            opening,
+            trigger: 40,
+            selected: 22,
+        };
+        let options = [20, 21, 22, 23, 24, 25];
+        assert_eq!(
+            request.rendered_option(Some(opening), Some(&40), &options, |row| *row != 22),
+            None
+        );
+        assert_eq!(
+            request.rendered_option(Some(opening), Some(&40), &options, |row| *row == 22),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn initial_focus_does_not_steal_from_a_new_target_or_draft() {
+        let opening = PickerOpening {
+            target: AutomationSelect::Schedule,
+            modal_generation: 4,
+            select_generation: 2,
+        };
+        let request = PickerAutofocus {
+            opening,
+            trigger: 40,
+            selected: 22,
+        };
+        for stale in [
+            PickerOpening {
+                target: AutomationSelect::Workspace,
+                ..opening
+            },
+            PickerOpening {
+                modal_generation: 5,
+                ..opening
+            },
+            PickerOpening {
+                select_generation: 3,
+                ..opening
+            },
+        ] {
+            assert_eq!(
+                request.rendered_option(Some(stale), Some(&40), &[22], |_| true),
+                None
+            );
+        }
+        for focus in [None, Some(&22), Some(&41)] {
+            assert_eq!(
+                request.rendered_option(Some(opening), focus, &[22], |_| true),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_focus_depends_on_the_live_logical_modal_not_window_activation() {
+        let opening = PickerOpening {
+            target: AutomationSelect::Schedule,
+            modal_generation: 4,
+            select_generation: 2,
+        };
+        let request = PickerAutofocus {
+            opening,
+            trigger: 40,
+            selected: 22,
+        };
+
+        // A window's logical request and focused route survive native blur.
+        // No external activation sample is needed to resolve them.
+        assert_eq!(
+            request.rendered_option(Some(opening), Some(&40), &[22], |_| true),
+            Some(0)
+        );
+        // In contrast, covering the sheet always invalidates the handoff.
+        assert_eq!(
+            request.rendered_option(None, Some(&40), &[22], |_| {
+                panic!("a covered picker must not probe or focus its rows")
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn initial_focus_uses_stable_space_identity_and_safe_removal_fallback() {
+        let opening = PickerOpening {
+            target: AutomationSelect::Workspace,
+            modal_generation: 4,
+            select_generation: 2,
+        };
+        let request = PickerAutofocus {
+            opening,
+            trigger: 40,
+            selected: 22,
+        };
+        assert_eq!(
+            request.rendered_option(Some(opening), Some(&40), &[20, 22, 21], |_| true),
+            Some(1)
+        );
+        assert_eq!(
+            request.rendered_option(Some(opening), Some(&40), &[20, 21], |_| true),
+            Some(0)
+        );
+        assert_eq!(
+            request.rendered_option(Some(opening), Some(&40), &[], |_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn popup_navigation_wraps_without_reaching_form_actions() {
+        assert_eq!(picker_index(None, 6, Next), Some(0));
+        assert_eq!(picker_index(None, 6, Previous), Some(5));
+        assert_eq!(picker_index(Some(2), 6, Next), Some(3));
+        assert_eq!(picker_index(Some(2), 6, Previous), Some(1));
+        assert_eq!(picker_index(Some(5), 6, Next), Some(0));
+        assert_eq!(picker_index(Some(0), 6, Previous), Some(5));
+        assert_eq!(picker_index(Some(0), 1, Next), Some(0));
+        assert_eq!(picker_index(Some(0), 1, Previous), Some(0));
+    }
+
+    #[test]
+    fn endpoints_and_disappearing_rows_have_safe_fallbacks() {
+        assert_eq!(picker_index(Some(2), 6, First), Some(0));
+        assert_eq!(picker_index(Some(2), 6, Last), Some(5));
+        assert_eq!(picker_index(Some(7), 3, Next), Some(0));
+        assert_eq!(picker_index(Some(7), 3, Previous), Some(2));
+        assert_eq!(picker_index(None, 0, Next), None);
+        assert_eq!(picker_index(Some(0), 0, Last), None);
     }
 }

@@ -220,7 +220,7 @@ pub fn render_bot_stage(
             .bg(c(t.window))
             .border_1()
             .border_color(accent.opacity(0.32))
-            .shadow_md()
+            .shadow(crate::style::elevation_raised(t))
             .child(
                 gpui::img(path.to_path_buf())
                     .size_full()

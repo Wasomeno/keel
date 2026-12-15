@@ -2,6 +2,7 @@
 //! header and empty thread, the built-in Dr. Keelee creator, and the split-studio Bot
 //! Customizer modal (name, color, attire, eyes, hair, mustache, size).
 
+use crate::view::tooltip::TooltipExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,7 +27,7 @@ use crate::creature::{
 };
 use crate::hover_fade::{Fade, HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
-use crate::style::{KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XL, c, r_md, zpx};
+use crate::style::{KeelStyled, MONO, c, r_md, r_xl, zpx};
 
 /// Filter tabs on the Bots directory page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -233,7 +234,6 @@ pub(super) const BOTS_LIST_WIDTH: f32 = 304.;
 pub(super) struct BotsUi {
     data_dir: PathBuf,
     pub(super) store: BotsStore,
-    pub(super) page_open: bool,
     pub(super) selected_bot: Option<String>,
     pub(super) right_pane_gen: u64,
     pub(super) page_scroll: ScrollHandle,
@@ -269,7 +269,6 @@ impl BotsUi {
         Self {
             data_dir: data_dir.to_path_buf(),
             store,
-            page_open: false,
             selected_bot: None,
             right_pane_gen: 0,
             page_scroll: ScrollHandle::new(),
@@ -343,7 +342,7 @@ fn trait_grid_section<T: Copy + std::fmt::Debug + PartialEq + 'static>(
             let tile = div()
                 .id(ElementId::Name(format!("{prefix}-{item:?}").into()))
                 .p(zpx(5.))
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .border_1()
                 .border_color(if selected {
                     accent
@@ -369,7 +368,7 @@ fn trait_grid_section<T: Copy + std::fmt::Debug + PartialEq + 'static>(
                     div()
                         .w_full()
                         .h(zpx(preview_h))
-                        .rounded(RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .bg(if selected {
                             accent.opacity(0.10)
                         } else {
@@ -723,7 +722,7 @@ impl KeelWindow {
     /// Available width for the active conversation pane (accounting for the left Bots split list).
     pub(super) fn chat_pane_width(&self, window: &Window) -> Option<f32> {
         let pane = self.pane_width(window)?;
-        let list_w = if self.bots.page_open {
+        let list_w = if self.main_page() == crate::view::main_route::MainPage::Bots {
             BOTS_LIST_WIDTH
         } else {
             0.
@@ -734,9 +733,7 @@ impl KeelWindow {
     /// Open the WhatsApp-style split Bots workspace (list on left, calm empty state until picked).
     pub(super) fn open_bots_page(&mut self, cx: &mut Context<Self>) {
         self.close_menus(cx);
-        self.close_pages();
-        self.finish_settings_exit(cx);
-        self.bots.page_open = true;
+        self.enter_main_page(crate::view::main_route::MainPage::Bots);
         self.bots.selected_bot = None;
         self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;
@@ -768,9 +765,7 @@ impl KeelWindow {
     pub(super) fn open_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         let prev_selected = self.bots.selected_bot.clone();
         self.close_menus(cx);
-        self.close_pages();
-        self.finish_settings_exit(cx);
-        self.bots.page_open = true;
+        self.enter_main_page(crate::view::main_route::MainPage::Bots);
         if prev_selected.as_deref() != Some(bot_id) {
             self.bots.right_pane_gen = self.bots.right_pane_gen.wrapping_add(1);
         }
@@ -816,7 +811,7 @@ impl KeelWindow {
                             *slot = bot;
                         }
                     }
-                    if this.bots.page_open
+                    if this.main_page() == crate::view::main_route::MainPage::Bots
                         && this.bots.selected_bot.as_deref() == Some(id.as_str())
                         && let Some(cid) = val["chat_id"].as_str()
                     {
@@ -858,7 +853,7 @@ impl KeelWindow {
                             *slot = bot;
                         }
                     }
-                    if (!this.bots.page_open
+                    if (this.main_page() != crate::view::main_route::MainPage::Bots
                         || this.bots.selected_bot.as_deref() == Some(id.as_str()))
                         && let Some(cid) = val["chat_id"].as_str()
                     {
@@ -1167,7 +1162,7 @@ impl KeelWindow {
 
     /// Send a starter message directly into the currently active bot DM.
     pub(super) fn send_bot_starter(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.bots.page_open
+        if self.main_page() == crate::view::main_route::MainPage::Bots
             && let Some(selected) = self.bots.selected_bot.as_deref()
             && self.active_bot().map(|b| b.id.as_str()) != Some(selected)
         {
@@ -1187,20 +1182,11 @@ impl KeelWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let in_split = self.bots.page_open;
-        let open = if self.sidebar_toggling() {
-            self.sidebar_open_now()
-        } else if self.state.ui_settings.sidebar_collapsed {
-            0.0
-        } else {
-            1.0
-        };
-        let collapsed_pl = f32::from(self.traffic_lights_inset() + zpx(38.));
-        let expanded_pl = f32::from(zpx(14.));
+        let in_split = self.main_page() == crate::view::main_route::MainPage::Bots;
         let left_pad = if in_split {
             f32::from(zpx(16.))
         } else {
-            (1.0 - open) * collapsed_pl + open * expanded_pl
+            self.workspace_titlebar_left(14.)
         };
 
         // Right sidebar and its toggle trigger are hidden on Bot DMs.
@@ -1326,11 +1312,10 @@ impl KeelWindow {
             .when(!in_split, |d| {
                 d.child(
                     icon_button("bot-header-back-btn", Icon::Back, t)
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| crate::view::dotify_ui::Tip::new("Back to Bots", t))
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| crate::view::tooltip::Tip::new("Back to Bots", t))
                                 .into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.open_bots_page(cx);
                         })),
@@ -1534,7 +1519,7 @@ impl KeelWindow {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(accent)
                                 .hover(|s| s.bg(accent.opacity(0.2)))
-                                .active(|s| s.opacity(0.8))
+                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                 .child(Icon::SparkleFilled.el(zpx(12.)))
                                 .child("Freshly hatched · Dress up this creature")
                                 .on_click(cx.listener({
@@ -1569,7 +1554,6 @@ impl KeelWindow {
                                     .t_small()
                                     .text_color(c(t.text))
                                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                                    .active(|s| s.opacity(0.8))
                                     .child(label)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.send_bot_starter(prompt.clone(), cx);
@@ -1736,7 +1720,7 @@ impl KeelWindow {
                                     .bg(c(t.floating).opacity(0.92))
                                     .border_1()
                                     .border_color(c(t.border).opacity(0.8))
-                                    .shadow_sm()
+                                    .shadow(crate::style::elevation_control(t))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1744,7 +1728,6 @@ impl KeelWindow {
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(c(t.text)))
                                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                                    .active(|s| s.opacity(0.76))
                                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -1757,7 +1740,7 @@ impl KeelWindow {
                                             cx.notify();
                                         }
                                     }))
-                                    .child(Icon::Close.el(zpx(11.))),
+                                    .child(Icon::Close.sized(crate::icons::IconSize::Xs)),
                             )
                             .child(
                                 div()
@@ -1769,7 +1752,7 @@ impl KeelWindow {
                                     .bg(c(t.floating).opacity(0.92))
                                     .border_1()
                                     .border_color(c(t.border).opacity(0.75))
-                                    .shadow_sm()
+                                    .shadow(crate::style::elevation_control(t))
                                     .t_caption()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(c(t.text))
@@ -1923,7 +1906,7 @@ impl KeelWindow {
                 .id("bot-cust-randomize")
                 .flex_1()
                 .h(zpx(28.))
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .bg(c(t.floating))
                 .border_1()
                 .border_color(c(t.border))
@@ -1938,7 +1921,6 @@ impl KeelWindow {
                 .when(footer_interactive, |d| {
                     d.cursor_pointer()
                         .hover_fade(c(t.hover), Some(c(t.selected)))
-                        .active(|s| s.opacity(0.78))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(d) = &mut this.bots.customize {
                                 d.rand_seed = d.rand_seed.wrapping_add(1);
@@ -1955,7 +1937,7 @@ impl KeelWindow {
                 .id("bot-cust-reset")
                 .flex_1()
                 .h(zpx(28.))
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .bg(c(t.floating))
                 .border_1()
                 .border_color(c(t.border))
@@ -1969,7 +1951,6 @@ impl KeelWindow {
                     d.cursor_pointer()
                         .hover(|s| s.text_color(c(t.text)))
                         .hover_fade(c(t.hover), Some(c(t.selected)))
-                        .active(|s| s.opacity(0.78))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(d) = &mut this.bots.customize {
                                 d.appearance = if d.builtin {
@@ -2066,7 +2047,7 @@ impl KeelWindow {
             .h_full()
             .flex_none()
             .p_4()
-            .rounded(RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .bg(accent.opacity(0.08))
             .border_1()
             .border_color(accent.opacity(0.24))
@@ -2166,7 +2147,7 @@ impl KeelWindow {
                 div()
                     .h(zpx(32.))
                     .px_2p5()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .border_1()
                     .border_color(c(if name_focused { t.accent } else { t.border }))
                     .bg(c(t.surface))
@@ -2282,7 +2263,8 @@ impl KeelWindow {
                                 .items_center()
                                 .justify_center()
                                 .when(selected, |d| {
-                                    d.text_color(gpui::white()).child(Icon::Check.el(zpx(12.)))
+                                    d.text_color(crate::style::on_custom_accent(col.accent_rgba()))
+                                        .child(Icon::Check.el(zpx(12.)))
                                 }),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2307,7 +2289,7 @@ impl KeelWindow {
                                 .w_full()
                                 .px_2p5()
                                 .py_1p5()
-                                .rounded(RADIUS_SM)
+                                .rounded(crate::style::r_sm())
                                 .bg(c(t.danger).opacity(0.12))
                                 .border_1()
                                 .border_color(c(t.danger).opacity(0.32))
@@ -2603,13 +2585,12 @@ impl KeelWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .text_color(c(t.text_faint))
                     .cursor_pointer()
                     .hover(|s| s.text_color(c(t.text)))
                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                    .active(|s| s.opacity(0.7))
-                    .child(Icon::Close.el(zpx(12.)))
+                    .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dismiss_bot_customizer(cx);
                     })),
@@ -2629,7 +2610,7 @@ impl KeelWindow {
             .id("bot-cust-save")
             .h(zpx(30.))
             .px_3p5()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .flex()
             .items_center()
             .justify_center()
@@ -2640,10 +2621,10 @@ impl KeelWindow {
         let save_btn = if can_save {
             save_base
                 .bg(accent)
-                .text_color(gpui::white())
+                .text_color(crate::style::on_custom_accent(appearance.color.accent_rgba()))
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.92))
-                .active(|s| s.opacity(0.78))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.save_bot_customizer(cx);
                 }))
@@ -2662,12 +2643,9 @@ impl KeelWindow {
             .w(zpx(760.))
             .max_w(relative(0.94))
             .p_5()
-            .rounded(RADIUS_XL)
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(c(t.border))
             .floating_surface(t)
-            .shadow_2xl()
+            .rounded(r_xl())
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .gap_4()
@@ -2701,25 +2679,18 @@ impl KeelWindow {
                     ),
             );
 
-        let card_motion = if leaving {
-            crate::motion::dismiss(card, ("bot-cust-card-out", modal_gen as usize), reduced)
-        } else {
-            crate::motion::appear(
-                card,
-                ("bot-cust-card-in", modal_gen as usize),
-                crate::motion::BASE,
-                14.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card_motion = crate::motion::modal_card(
+            card,
+            (if leaving { "bot-cust-card-out" } else { "bot-cust-card-in" }, modal_gen as usize),
+            leaving,
+            reduced,
+        );
 
         let scrim = div()
             .id(("bot-cust-scrim", modal_gen as usize))
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::rgba(0x00000088))
             .flex()
             .items_center()
             .justify_center()
@@ -2727,34 +2698,17 @@ impl KeelWindow {
                 this.dismiss_bot_customizer(cx);
             }));
 
-        let scrim = if leaving {
-            if reduced {
-                scrim.child(card_motion).into_any_element()
-            } else {
-                scrim
-                    .child(card_motion)
-                    .with_animation(
-                        ("bot-cust-scrim-out", modal_gen as usize),
-                        gpui::Animation::new(crate::motion::FAST)
-                            .with_easing(crate::motion::ease_out),
-                        |el, delta| el.opacity(1.0 - delta),
-                    )
-                    .into_any_element()
-            }
-        } else if reduced {
-            scrim.child(card_motion).into_any_element()
+        let scrim_id = if leaving {
+            "bot-cust-scrim-out"
         } else {
-            scrim
-                .child(card_motion)
-                .with_animation(
-                    ("bot-cust-scrim-in", modal_gen as usize),
-                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
-                    |el, delta| el.opacity(delta),
-                )
-                .into_any_element()
+            "bot-cust-scrim-in"
         };
-
-        Some(scrim)
+        Some(crate::motion::modal_scrim(
+            scrim.child(card_motion),
+            (scrim_id, modal_gen as usize),
+            leaving,
+            reduced,
+        ))
     }
 
     /// Delete confirmation modal for retiring a non-builtin bot.
@@ -2782,12 +2736,9 @@ impl KeelWindow {
             .w(zpx(380.))
             .max_w(relative(0.9))
             .p_4()
-            .rounded(RADIUS_LG)
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(c(t.border))
             .floating_surface(t)
-            .shadow_2xl()
+            .rounded(crate::style::r_lg())
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .gap_3()
@@ -2828,35 +2779,31 @@ impl KeelWindow {
                     ),
             );
 
-        let card_motion = if leaving {
-            crate::motion::dismiss(card, ("bot-del-out", del_gen as usize), reduced)
-        } else {
-            crate::motion::appear(
-                card,
-                ("bot-del-in", del_gen as usize),
-                crate::motion::BASE,
-                12.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card_motion = crate::motion::modal_card(
+            card,
+            (if leaving { "bot-del-out" } else { "bot-del-in" }, del_gen as usize),
+            leaving,
+            reduced,
+        );
 
-        Some(
-            div()
-                .id(("bot-del-scrim", del_gen as usize))
-                .absolute()
-                .inset_0()
-                .occlude()
-                .bg(gpui::rgba(0x00000088))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.dismiss_delete_bot(cx);
-                }))
-                .child(card_motion)
-                .into_any_element(),
-        )
+        let scrim = div()
+            .id(("bot-del-scrim", del_gen as usize))
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.dismiss_delete_bot(cx);
+            }))
+            .child(card_motion);
+        Some(crate::motion::modal_scrim(
+            scrim,
+            (if leaving { "bot-del-scrim-out" } else { "bot-del-scrim-in" }, del_gen as usize),
+            leaving,
+            reduced,
+        ))
     }
 
     /// Active harness id fallback used when opening a bot's DM chat.
@@ -2976,16 +2923,7 @@ impl KeelWindow {
         let active_total = running + awaiting;
         let ready_count = coworkers.saturating_sub(active_total);
 
-        let open = if self.sidebar_toggling() {
-            self.sidebar_open_now()
-        } else if self.state.ui_settings.sidebar_collapsed {
-            0.0
-        } else {
-            1.0
-        };
-        let collapsed_pl = f32::from(self.traffic_lights_inset() + zpx(38.));
-        let expanded_pl = f32::from(zpx(14.));
-        let left_pad = (1.0 - open) * collapsed_pl + open * expanded_pl;
+        let left_pad = self.workspace_titlebar_left(14.);
 
         let query = self.bots_filter.read(cx).value().to_string();
         let has_query = !query.trim().is_empty();
@@ -3024,8 +2962,8 @@ impl KeelWindow {
                         .text_color(c(t.text_faint))
                         .hover(|s| s.text_color(c(t.text)))
                         .hover_fade(c(t.hover), None)
-                        .active(|s| s.opacity(0.72))
-                        .child(Icon::Close.el(zpx(10.)))
+                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                        .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.bots_filter
                                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -3126,11 +3064,10 @@ impl KeelWindow {
             .child(drag_region("bots-list-drag"))
             .child(
                 icon_button("bots-new-btn", Icon::Plus, t)
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| crate::view::dotify_ui::Tip::new("New bot with Dr. Keelee", t))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| crate::view::tooltip::Tip::new("New bot with Dr. Keelee", t))
                             .into()
                     })
-                    .tooltip_show_delay(crate::view::tooltip::delay())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.open_bot(DR_KEELEE_ID, cx);
                         this.composer.update(cx, |s, cx| s.focus(window, cx));
@@ -3297,7 +3234,6 @@ impl KeelWindow {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(c(t.text))
                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                    .active(|s| s.opacity(0.78))
                     .child(Icon::Creature.el(zpx(14.)).text_color(c(t.text_muted)))
                     .child(format!("Open {}", creator.name))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3465,7 +3401,7 @@ impl KeelWindow {
         let aborted = status == DisplayStatus::Aborted;
         let accent = c(bot.appearance.color.accent_rgba());
         let has_thread = bot.chat_id.is_some();
-        let active = if self.bots.page_open {
+        let active = if self.main_page() == crate::view::main_route::MainPage::Bots {
             self.bots.selected_bot.as_deref() == Some(bot.id.as_str())
         } else {
             has_thread && bot.chat_id.as_deref() == self.current_chat.as_deref()
@@ -3822,7 +3758,7 @@ impl KeelWindow {
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(c(t.text))
                         .hover_fade(c(t.hover), None)
-                        .active(|s| s.opacity(0.72))
+                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                         .child("Clear search")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.bots.filter = BotStatusFilter::All;
@@ -4129,7 +4065,7 @@ impl KeelWindow {
                     ),
             )
             .child(
-                super::settings::icon_button("bot-info-close-x", Icon::Close, t).on_click(
+                super::controls::close_icon_button("bot-info-close-x", t).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.dismiss_bot_info(cx);
                     }),
@@ -4185,7 +4121,7 @@ impl KeelWindow {
                                         .id("bot-info-copy-prompt")
                                         .h(zpx(22.))
                                         .px(zpx(7.))
-                                        .rounded(RADIUS_SM)
+                                        .rounded(crate::style::r_sm())
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -4199,7 +4135,7 @@ impl KeelWindow {
                                         }))
                                         .hover(|s| s.text_color(c(t.text)))
                                         .hover_fade(c(t.hover), None)
-                                        .active(|s| s.opacity(0.75))
+                                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                         .child(
                                             if copied_recently {
                                                 Icon::Check
@@ -4348,7 +4284,7 @@ impl KeelWindow {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(c(t.text))
                                 .hover_fade(c(t.hover), None)
-                                .active(|s| s.opacity(0.78))
+                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                 .child(Icon::PenLine.el(zpx(12.)))
                                 .child("Customize")
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -4371,12 +4307,9 @@ impl KeelWindow {
             .w(zpx(600.))
             .max_w(relative(0.92))
             .p_5()
-            .rounded(RADIUS_XL)
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(c(t.border))
             .floating_surface(t)
-            .shadow_2xl()
+            .rounded(r_xl())
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .gap_4()
@@ -4386,25 +4319,18 @@ impl KeelWindow {
             .child(body_scroll)
             .child(footer);
 
-        let card_motion = if leaving {
-            crate::motion::dismiss(card, ("bot-info-card-out", info_gen as usize), reduced)
-        } else {
-            crate::motion::appear(
-                card,
-                ("bot-info-card-in", info_gen as usize),
-                crate::motion::BASE,
-                14.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card_motion = crate::motion::modal_card(
+            card,
+            (if leaving { "bot-info-card-out" } else { "bot-info-card-in" }, info_gen as usize),
+            leaving,
+            reduced,
+        );
 
         let scrim = div()
             .id(("bot-info-scrim", info_gen as usize))
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::rgba(0x00000088))
             .flex()
             .items_center()
             .justify_center()
@@ -4412,32 +4338,17 @@ impl KeelWindow {
                 this.dismiss_bot_info(cx);
             }));
 
-        Some(if leaving {
-            if reduced {
-                scrim.child(card_motion).into_any_element()
-            } else {
-                scrim
-                    .child(card_motion)
-                    .with_animation(
-                        ("bot-info-scrim-out", info_gen as usize),
-                        gpui::Animation::new(crate::motion::FAST)
-                            .with_easing(crate::motion::ease_out),
-                        |el, delta| el.opacity(1.0 - delta),
-                    )
-                    .into_any_element()
-            }
-        } else if reduced {
-            scrim.child(card_motion).into_any_element()
+        let scrim_id = if leaving {
+            "bot-info-scrim-out"
         } else {
-            scrim
-                .child(card_motion)
-                .with_animation(
-                    ("bot-info-scrim-in", info_gen as usize),
-                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
-                    |el, delta| el.opacity(delta),
-                )
-                .into_any_element()
-        })
+            "bot-info-scrim-in"
+        };
+        Some(crate::motion::modal_scrim(
+            scrim.child(card_motion),
+            (scrim_id, info_gen as usize),
+            leaving,
+            reduced,
+        ))
     }
 }
 

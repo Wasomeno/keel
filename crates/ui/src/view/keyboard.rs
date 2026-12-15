@@ -10,22 +10,14 @@ impl KeelWindow {
     /// Attach every window action to the root element.
     pub(super) fn bind_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
         root.key_context(keys::CONTEXT)
-            .capture_action(
-                cx.listener(|this, _: &gpui_base::input::Escape, window, cx| {
-                    if let Some(menu) = this.bubble_menu.take() {
-                        if let Some(focus) = menu.focus_return {
-                            focus.focus(window, cx);
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }),
-            )
+            .child(self.menu_click_lifecycle(cx))
             // Before a focused input's own Cmd-C, which swallows it even when
             // empty: selected transcript text wins (unless the browser page has focus).
             .capture_action(cx.listener(|this, _: &gpui_base::input::Copy, window, cx| {
-                if this.browser_viewport_focused(window)
+                if this.has_blocking_overlay()
+                    || this.browser_viewport_focused(window)
                     || this.design_inline_text_focused(window, cx)
+                    || this.design_chat_focused(window, cx)
                 {
                     return;
                 }
@@ -53,7 +45,7 @@ impl KeelWindow {
                 this.composer.update(cx, |s, cx| s.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &AcceptPromptSuggestion, window, cx| {
-                this.accept_suggestion(window, cx)
+                this.accept_suggestion(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ExpandSteps, _, cx| this.toggle_expand_steps(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
@@ -76,7 +68,9 @@ impl KeelWindow {
             .on_action(cx.listener(|this, _: &BrowserReload, _, cx| this.browser_reload(cx)))
             .on_action(cx.listener(|this, _: &BrowserBack, _, _| this.browser_history(false)))
             .on_action(cx.listener(|this, _: &BrowserForward, _, _| this.browser_history(true)))
-            .on_action(cx.listener(|this, _: &BrowserExpand, _, cx| this.toggle_browser_expand(cx)))
+            .on_action(cx.listener(|this, _: &BrowserExpand, _, cx| {
+                this.toggle_right_panel_expand_from_key(cx)
+            }))
             .on_action(cx.listener(|this, _: &BrowserEndSession, window, cx| {
                 this.end_browser_session(window, cx)
             }))
@@ -112,7 +106,9 @@ impl KeelWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &ApprovePlan, window, cx| {
-                this.approve_pending_plan(window, cx);
+                if !this.design_chat_full_view() {
+                    this.approve_pending_plan(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &StopRun, _, cx| {
                 let busy = matches!(
@@ -123,26 +119,22 @@ impl KeelWindow {
                     this.handle_interrupt(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
-                // Closes menus first; with none open, Escape goes on to the
-                // question panel and text fields.
-                this.menus_cut = true;
-                if !this.close_menus(cx) {
-                    if this.right_panel_expanded() {
-                        this.toggle_right_panel_expand_from_key(cx);
-                    } else if this.settings_open {
-                        this.close_settings(cx);
-                    } else if this.right_panel.open
-                        && matches!(
-                            this.right_panel_active_kind(),
-                            Some(super::right_panel::RightTabKind::Subagents)
-                        )
-                        && this.subagent_open.is_some()
-                    {
-                        this.close_subagent_session(cx);
-                    } else {
-                        cx.propagate();
-                    }
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.dismiss_overlay_from_key(window, cx) {
+                    return;
+                }
+                if this.right_panel_expanded() {
+                    this.toggle_right_panel_expand_from_key(cx);
+                } else if this.right_panel.open
+                    && matches!(
+                        this.right_panel_active_kind(),
+                        Some(super::right_panel::RightTabKind::Subagents)
+                    )
+                    && this.subagent_open.is_some()
+                {
+                    this.close_subagent_session(cx);
+                } else {
+                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &JumpTab1, _, cx| this.jump_tab(1, cx)))
@@ -161,74 +153,14 @@ impl KeelWindow {
                     }
                 },
             ))
-            // Text fields bind Escape themselves; an open menu gets it first.
+            // Feature-specific keys; the configured Dismiss is handled before input actions.
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.is_recording_shortcut() {
                     return;
                 }
                 let key = event.keystroke.key.as_str();
                 let m = event.keystroke.modifiers;
-                if !this.lightbox_fx.shown() && this.dotify_key(event, window, cx) {
-                    cx.stop_propagation();
-                } else if this.settings_open && key == "escape" && !m.modified() {
-                    if this.memory.modal.is_some() {
-                        this.dismiss_memory_modal(cx);
-                        cx.stop_propagation();
-                    } else if this.api_key_edit.is_some() {
-                        this.cancel_api_key_edit(Some(window), cx);
-                        window.focus(&this.focus_handle, cx);
-                        cx.stop_propagation();
-                    } else if this.account_confirm.is_some() {
-                        this.cancel_account_confirm(cx);
-                        cx.stop_propagation();
-                    }
-                } else if this.mcp.open && key == "escape" && !m.modified() {
-                    if this.mcp.detail.is_some() {
-                        this.dismiss_mcp_detail(cx);
-                    } else {
-                        this.close_pages();
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                } else if this.skills.open && key == "escape" && !m.modified() {
-                    if this.skills.modal_skill.is_some() {
-                        this.dismiss_skill_modal(cx);
-                        cx.stop_propagation();
-                    } else if this.skills.modal_catalog.is_some() {
-                        this.dismiss_catalog_modal(cx);
-                        cx.stop_propagation();
-                    } else {
-                        this.close_pages();
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                } else if this.bots.page_open
-                    && !this.lightbox_fx.shown()
-                    && !this.bots.customize_open
-                    && this.bots.info_bot.is_none()
-                    && this.bots.confirming_delete.is_none()
-                    && this.bots.card_menu_bot.is_none()
-                    && !this.bots.show_header_menu
-                    && !this.show_model_picker
-                    && key == "escape"
-                    && !m.modified()
-                {
-                    let busy = matches!(
-                        this.active_status(),
-                        Some(ChatStatus::Running | ChatStatus::AwaitingInput)
-                    );
-                    if !busy {
-                        if this.bots.selected_bot.is_some() {
-                            this.bots.selected_bot = None;
-                            this.bots.right_pane_gen = this.bots.right_pane_gen.wrapping_add(1);
-                        } else {
-                            this.close_pages();
-                        }
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                } else if this.renaming_chat.is_some() && key == "escape" && !m.modified() {
-                    this.cancel_chat_title_rename(window, cx);
+                if !this.has_blocking_overlay() && this.dotify_key(event, window, cx) {
                     cx.stop_propagation();
                 } else if let Some(super::Lightbox::Images { .. }) =
                     this.lightbox.as_ref().filter(|_| this.lightbox_fx.shown())
@@ -236,7 +168,7 @@ impl KeelWindow {
                     && matches!(key, "left" | "right")
                 {
                     let delta = if key == "left" { -1 } else { 1 };
-                    this.lightbox_step(delta, cx);
+                    this.lightbox_step_from_key(delta, cx);
                     cx.stop_propagation();
                 } else if let Some(super::Lightbox::Diagram { source, view, .. }) =
                     this.lightbox.as_ref().filter(|_| this.lightbox_fx.shown())
@@ -301,22 +233,13 @@ impl KeelWindow {
                     }
                     cx.stop_propagation();
                     cx.notify();
-                } else if key == "escape" && this.diagram_menu.is_some() {
-                    this.diagram_menu = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                } else if key == "escape" && this.close_lightbox_instant(cx) {
-                    cx.stop_propagation();
-                } else if key == "escape" && {
-                    this.menus_cut = true;
-                    this.close_menus(cx)
-                } {
-                    cx.stop_propagation();
                 } else if key == "v"
                     && m.secondary(cx)
                     && !m.shift
                     && !m.alt
+                    && !this.has_blocking_overlay()
                     && !this.browser_viewport_focused(window)
+                    && (!this.design_chat_full_view() || this.design_chat_focused(window, cx))
                     && this.paste_images(cx)
                 {
                     // An image paste attaches; text pastes reach the field as usual.
@@ -343,7 +266,7 @@ impl KeelWindow {
         };
         if let Some(id) = rows.get(next as usize).cloned() {
             self.close_menus(cx);
-            self.projects.close_home();
+            self.leave_project_home();
             self.state.open_or_focus_tab(&id);
             cx.notify();
         }
@@ -352,7 +275,7 @@ impl KeelWindow {
     fn jump_tab(&mut self, n: usize, cx: &mut Context<Self>) {
         if let Some(id) = self.state.tab_at(n) {
             self.close_menus(cx);
-            self.projects.close_home();
+            self.leave_project_home();
             self.state.active_tab = Some(id);
             cx.notify();
         }
@@ -397,13 +320,10 @@ impl KeelWindow {
             || project_sheet
             || self.state.space_menu.is_some()
             || self.state.show_overflow_menu
-            || self.show_harness_picker
-            || self.show_model_picker
-            || self.show_effort_picker
+            || self.open_picker().is_some()
             || self.show_permission_menu
             || self.show_chat_menu
             || self.show_sound_menu
-            || self.state.show_branch_picker
             || self.confirming_delete_chats.is_some()
             || self.delete_confirm_leaving.is_some()
             || self.select_mode
@@ -465,13 +385,10 @@ impl KeelWindow {
         self.select_mode = false;
         self.state.space_menu = None;
         self.state.show_overflow_menu = false;
-        self.show_harness_picker = false;
-        self.show_model_picker = false;
-        self.show_effort_picker = false;
+        self.composer_picker = None;
         self.show_permission_menu = false;
         self.show_chat_menu = false;
         self.show_sound_menu = false;
-        self.state.show_branch_picker = false;
         if self.menus_cut {
             // Escape: modals go at once, without their leave fade.
             self.delete_confirm_leaving = None;

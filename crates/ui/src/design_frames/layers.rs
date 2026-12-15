@@ -1,4 +1,7 @@
+use crate::view::tooltip::TooltipExt;
+use crate::hover_fade::HoverFadeExt;
 use super::*;
+use crate::style::zpx;
 use gpui::{App, Role, Stateful, WeakEntity, uniform_list};
 
 struct LayerRow {
@@ -135,7 +138,7 @@ impl DesignEditor {
         .w_full()
         .track_scroll(&self.layers_scroll);
         div()
-            .when(self.wide, |d| d.w(px(204.)))
+            .when(self.wide, |d| d.w(zpx(204.)))
             .when(!self.wide, |d| d.w_full())
             .flex_none()
             .h_full()
@@ -146,18 +149,18 @@ impl DesignEditor {
             .child(section_title("Layers", t))
             .child(
                 div()
-                    .mx_2()
-                    .mb_2()
-                    .px_2()
-                    .h(px(28.))
+                    .mx(crate::style::Space::Md.px())
+                    .mb(crate::style::Space::Md.px())
+                    .px(crate::style::Space::Md.px())
+                    .h(zpx(28.))
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .rounded(px(5.))
+                    .gap(crate::style::Space::Xs.px())
+                    .rounded(zpx(5.))
                     .border_1()
                     .border_color(c(t.border))
                     .bg(c(t.input))
-                    .child(Icon::Search.el(px(12.)).text_color(c(t.text_muted)))
+                    .child(Icon::Search.sized(crate::icons::IconSize::Xs).text_color(c(t.text_muted)))
                     .child(
                         div()
                             .flex_1()
@@ -189,10 +192,10 @@ impl DesignEditor {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .px_2()
-                    .pb_2()
+                    .px(crate::style::Space::Md.px())
+                    .pb(crate::style::Space::Md.px())
                     .when(empty, |d| {
-                        d.child(div().p_2().text_color(c(t.text_muted)).child(if search {
+                        d.child(div().p(crate::style::Space::Md.px()).text_color(c(t.text_muted)).child(if search {
                             "No matching layers."
                         } else {
                             "Add a frame to begin."
@@ -229,18 +232,18 @@ fn row_action(
         .id(id)
         .role(Role::Button)
         .aria_label(label)
-        .size(px(20.))
+        .size(zpx(20.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(zpx(4.))
         .when(enabled, |b| {
-            b.focusable().cursor_pointer().hover(|b| b.bg(c(t.surface)))
+            b.focusable().cursor_pointer().hover_fade(c(t.surface), None)
         })
-        .tooltip(move |_, cx| cx.new(|_| EditorHint(label, t)).into())
+        .keel_tooltip(move |_, cx| cx.new(|_| EditorHint::new(label, t)).into())
         .child(
-            icon.el(px(12.))
+            icon.sized(crate::icons::IconSize::Xs)
                 .text_color(c(if active { t.text_muted } else { t.text_faint })),
         )
 }
@@ -265,10 +268,10 @@ fn layer_row(
 ) -> Stateful<gpui::Div> {
     let id = row.id;
     let glyph = match row.kind {
-        Kind::Frame => "▣",
-        Kind::Rect => "□",
-        Kind::Text => "T",
-        Kind::Image => "◈",
+        Kind::Frame => Icon::LayoutTemplate,
+        Kind::Rect => Icon::Rectangle,
+        Kind::Text => Icon::FileText,
+        Kind::Image => Icon::Image,
     };
     let inherited_lock = row.inherited_lock;
     let parent = row.has_children;
@@ -287,15 +290,15 @@ fn layer_row(
         .aria_label(row.name.clone())
         .flex()
         .items_center()
-        .gap_1()
-        .h(px(28.))
-        .pl(px(2. + 8. * row.depth.min(7) as f32))
-        .pr(px(2.))
-        .rounded(px(5.))
+        .gap(crate::style::Space::Xs.px())
+        .h(zpx(28.))
+        .pl(zpx(2. + 8. * row.depth.min(7) as f32))
+        .pr(zpx(2.))
+        .rounded(zpx(5.))
         .cursor_pointer()
         .when(selected, |d| d.bg(c(t.selected)))
-        .hover(|d| d.bg(c(t.hover)))
-        .child(div().flex_none().w(px(15.)).when(parent, |d| {
+        .hover_fade(c(t.hover), None)
+        .child(div().flex_none().w(zpx(15.)).when(parent, |d| {
             d.child(
                 div()
                     .id(("layer-disclosure", id as usize))
@@ -306,17 +309,23 @@ fn layer_row(
                     } else {
                         "Expand children"
                     })
-                    .size(px(15.))
+                    .size(zpx(15.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(3.))
+                    .rounded(zpx(3.))
                     .text_color(c(t.text_muted))
-                    .text_size(px(11.))
+                    .text_size(zpx(crate::style::CAPTION.size))
                     .when(!search, |b| {
-                        b.focusable().cursor_pointer().hover(|b| b.bg(c(t.surface)))
+                        b.focusable().cursor_pointer().hover_fade(c(t.surface), None)
                     })
-                    .child(if open { "▾" } else { "›" })
+                    .child(if open {
+                        Icon::ChevronDown.sized(crate::icons::IconSize::Xs)
+                    } else {
+                        Icon::ChevronDown.sized(crate::icons::IconSize::Xs).with_transformation(
+                            gpui::Transformation::rotate(gpui::radians(-std::f32::consts::FRAC_PI_2)),
+                        )
+                    })
                     .when(!search, |b| {
                         b.on_click(row_listener(owner, move |this, _, _, cx| {
                             if !this.collapsed_layers.insert(id) {
@@ -328,13 +337,7 @@ fn layer_row(
                     }),
             )
         }))
-        .child(
-            div()
-                .flex_none()
-                .w(px(10.))
-                .text_color(c(color))
-                .child(glyph),
-        )
+        .child(glyph.sized(crate::icons::IconSize::Xs).text_color(c(color)))
         .child(
             div()
                 .flex_1()

@@ -8,15 +8,65 @@ use serde_json::json;
 use super::KeelWindow;
 use super::composer_view::Picker;
 
-/// `wheel_frame <px>` times one wheel event and CPU draw without the
-/// screenshot command's redraw loop. Excludes presentation and vsync.
+fn wheel_frame_args(
+    arg: &str,
+    width: f32,
+    height: f32,
+) -> Result<(f32, Option<(f32, f32)>), &'static str> {
+    let mut words = arg.split_ascii_whitespace();
+    let finite = |word: Option<&str>| {
+        word.and_then(|w| w.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let delta = finite(words.next()).ok_or("expected finite pixels")?;
+    let Some(x) = words.next() else {
+        return Ok((delta, None));
+    };
+    let x = finite(Some(x)).ok_or("expected finite x and y")?;
+    let y = finite(words.next()).ok_or("expected finite x and y")?;
+    if words.next().is_some() {
+        return Err("expected wheel_frame <px> [x y]");
+    }
+    if !(0. ..width).contains(&x) || !(0. ..height).contains(&y) {
+        return Err("wheel position is outside the viewport");
+    }
+    Ok((delta, Some((x, y))))
+}
+
+#[cfg(test)]
+mod wheel_frame_tests {
+    use super::wheel_frame_args;
+
+    #[test]
+    fn debug_wheel_supports_center_or_valid_window_points() {
+        let parse = |s| wheel_frame_args(s, 1200., 800.);
+        assert_eq!(parse("-64"), Ok((-64., None)));
+        assert_eq!(parse("64 818.5 5"), Ok((64., Some((818.5, 5.)))));
+        for invalid in [
+            "NaN", "1 inf 4", "1 2 NaN", "1 2", "1 2 3 4", "1 -1 0", "1 1200 1", "1 0 800",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+}
+
+/// `wheel_frame <px> [x y]` times one GPUI wheel event and CPU draw.
+/// Coordinates are logical window points; omit them for the transcript center.
+/// Excludes presentation and vsync. Never synthesizes system input.
 pub(super) fn wheel_frame(
     list: &gpui::ListState,
-    dy: f32,
+    arg: &str,
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> String {
-    let position = list.viewport_bounds().center();
+    let viewport = window.viewport_size();
+    let (dy, at) = match wheel_frame_args(arg, viewport.width.into(), viewport.height.into()) {
+        Ok(args) => args,
+        Err(error) => return format!("error: {error}"),
+    };
+    let position = at
+        .map(|(x, y)| gpui::point(gpui::px(x), gpui::px(y)))
+        .unwrap_or_else(|| list.viewport_bounds().center());
     let start = std::time::Instant::now();
     window.dispatch_event(
         gpui::PlatformInput::Scroll(gpui::ScrollEvent {
@@ -130,6 +180,21 @@ impl KeelWindow {
         let mut files_out = None;
         let answer = match cmd {
             "state" => return self.dev_state(cx),
+            #[cfg(debug_assertions)]
+            "motion" => return self.dev_motion(arg, cx),
+            #[cfg(debug_assertions)]
+            "dismiss_lease" => return self.dev_dismiss_lease(arg, window, cx),
+            #[cfg(debug_assertions)]
+            "automation_status" => return self.dev_automation_status(window, cx).to_string(),
+            #[cfg(debug_assertions)]
+            "audit_error_notice" => {
+                if self.status_message.is_some() {
+                    return "busy: a notice is already active".into();
+                }
+                self.stage_notice("QA notice: overlay layering check".into());
+                cx.notify();
+                return "ok".into();
+            }
             c if c.starts_with("files_") => {
                 // Through the redraw below, so a screenshot shows the change.
                 files_out = self.files_dev(c, arg, window, cx);
@@ -237,7 +302,7 @@ impl KeelWindow {
                 if arg.is_empty() {
                     self.toggle_settings(cx);
                 } else if let Some(tab) = super::settings::SettingsTab::from_name(arg) {
-                    if !self.settings_open {
+                    if !self.settings_surface.is_open() {
                         self.open_settings(cx);
                     }
                     self.select_settings_tab(tab, cx);
@@ -248,8 +313,7 @@ impl KeelWindow {
             }
             "scroll_settings" => {
                 let y: f32 = arg.parse().unwrap_or(-320.);
-                self.dotify
-                    .settings_scroll
+                self.settings_detail_scroll
                     .set_offset(gpui::point(gpui::px(0.), gpui::px(y)));
                 "ok"
             }
@@ -458,7 +522,9 @@ impl KeelWindow {
                 "ok"
             }
             "skills" => {
-                if !self.skills.open || self.settings_open {
+                if self.main_page() != crate::view::main_route::MainPage::Skills
+                    || self.settings_surface.is_open()
+                {
                     self.open_skills(cx);
                 }
                 if !arg.is_empty() {
@@ -475,7 +541,7 @@ impl KeelWindow {
                 "ok"
             }
             "automations" => {
-                if !self.automations.open {
+                if self.main_page() != crate::view::main_route::MainPage::Automations {
                     self.open_automations_page(cx);
                 }
                 match arg {
@@ -496,6 +562,8 @@ impl KeelWindow {
                 }
                 "ok"
             }
+            #[cfg(debug_assertions)]
+            "mcp_form_status" => return self.dev_mcp_form_status(window, cx).to_string(),
             "mcp_page" => return self.dev_mcp_page(arg, window, cx),
             // The Enter key on the open `@` menu: take its highlighted item.
             "mention_accept" => {
@@ -506,12 +574,14 @@ impl KeelWindow {
             "append" => {
                 // The socket trims each line, so `~` stands for a space.
                 let text = arg.replace("\\n", "\n").replace('~', " ");
-                self.composer.update(cx, |s, cx| s.insert(text.clone(), window, cx));
+                self.composer
+                    .update(cx, |s, cx| s.insert(text.clone(), window, cx));
                 self.update_mention(cx);
                 "ok"
             }
-            "auto_list" | "auto_upsert" | "auto_delete" | "auto_toggle" | "auto_run" | "auto_banner" | "auto_menu"
-            | "auto_select" | "auto_detail_scroll" | "auto_continue" => {
+            "auto_list" | "auto_upsert" | "auto_delete" | "auto_toggle" | "auto_run"
+            | "auto_banner" | "auto_menu" | "auto_select" | "auto_detail_scroll"
+            | "auto_continue" => {
                 return self.dev_automation(cmd, arg, cx);
             }
             "bot_info" => {
@@ -529,9 +599,11 @@ impl KeelWindow {
                 match arg {
                     "" => self.toggle_right_panel(window, cx),
                     "launcher" => self.right_new_tab(window, cx),
-                    "design_frames" => {
-                        self.right_launch(super::right_panel::LauncherAction::DesignFrames, window, cx)
-                    }
+                    "design_frames" => self.right_launch(
+                        super::right_panel::LauncherAction::DesignFrames,
+                        window,
+                        cx,
+                    ),
                     "changes" => {
                         self.right_launch(super::right_panel::LauncherAction::Changes, window, cx)
                     }
@@ -768,7 +840,11 @@ impl KeelWindow {
             "right_resize_input" => {
                 let mut words = arg.split_whitespace();
                 let action = words.next().unwrap_or_default();
-                let Some(x) = words.next().and_then(|s| s.parse::<f32>().ok()).filter(|x| x.is_finite()) else {
+                let Some(x) = words
+                    .next()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|x| x.is_finite())
+                else {
                     return "error: expected action and x coordinate".into();
                 };
                 let y = f32::from(window.viewport_size().height) / 2.;
@@ -776,28 +852,37 @@ impl KeelWindow {
                 let button = gpui::MouseButton::Left;
                 let event = match action {
                     "press" | "double" => gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
-                        button, position, click_count: if action == "double" { 2 } else { 1 },
-                        first_mouse: false, modifiers: Default::default(),
+                        button,
+                        position,
+                        click_count: if action == "double" { 2 } else { 1 },
+                        first_mouse: false,
+                        modifiers: Default::default(),
                     }),
                     "drag" | "move" => gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
-                        position, pressed_button: (action == "drag").then_some(button),
+                        position,
+                        pressed_button: (action == "drag").then_some(button),
                         modifiers: Default::default(),
                     }),
                     "release" => gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
-                        button, position, click_count: 1, modifiers: Default::default(),
+                        button,
+                        position,
+                        click_count: 1,
+                        modifiers: Default::default(),
                     }),
                     _ => return "error: unknown right_resize_input action".into(),
                 };
-                window.defer(cx, move |window, cx| { window.dispatch_event(event, cx); });
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_event(event, cx);
+                });
                 return "ok".into();
             }
             #[cfg(debug_assertions)]
             "right_resize_state" => {
-                let width = self.browser_width(window);
+                let width = self.right_panel_width(window);
                 return json!({
                     "width": width,
                     "handle_x": f32::from(window.viewport_size().width) - width + 2.,
-                    "state": self.browser_resize_state(),
+                    "state": self.right_panel_resize_state(),
                     "native_resizing": self.browser.active_native_page().is_some_and(|page| page.is_drag_resizing()),
                     "open": self.right_panel_open(),
                     "expanded": self.right_panel_expanded(),
@@ -891,7 +976,7 @@ impl KeelWindow {
                         && matches!(self.right_panel_active_kind(), Some(super::right_panel::RightTabKind::Changes | super::right_panel::RightTabKind::File)),
                     "terminal_open": self.right_panel_open()
                         && matches!(self.right_panel_active_kind(), Some(super::right_panel::RightTabKind::Terminal(_))),
-                    "browser_allowed": self.browser_allowed(),
+                    "browser_allowed": self.right_panel_allowed(),
                     "column_max": f32::from(col),
                 })
                 .to_string();
@@ -1295,6 +1380,70 @@ impl KeelWindow {
         "ok"
     }
 
+    /// Fixed, in-memory keymap lease for the inert Notifications sound-menu fixture.
+    #[cfg(debug_assertions)]
+    fn dev_dismiss_lease(&self, arg: &str, window: &Window, cx: &mut Context<Self>) -> String {
+        use gpui::Focusable as _;
+        const LEASE: std::time::Duration = std::time::Duration::from_secs(90);
+        let saved = &self.state.ui_settings.shortcuts;
+        match arg {
+            "" | "status" => {}
+            "on" => {
+                if !self.window_active
+                    || cx.windows().len() != 1
+                    || self.is_recording_shortcut()
+                    || !self.settings_surface.is_open()
+                    || self.topmost_blocking_overlay()
+                        != Some(super::overlay_routing::BlockingOverlay::Settings)
+                    || self.settings_tab != super::settings::SettingsTab::Notifications
+                    || !self.show_sound_menu
+                {
+                    return "error: requires the active Keel Notifications sound chooser".into();
+                }
+                let generation = match crate::keys::begin_debug_dismiss_lease(cx, saved) {
+                    Ok(generation) => generation,
+                    Err(why) => return format!("error: {why}"),
+                };
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(LEASE).await;
+                    let _ = view.update(cx, |view, cx| {
+                        if crate::keys::clear_debug_dismiss_lease(
+                            cx,
+                            &view.state.ui_settings.shortcuts,
+                            Some(generation),
+                        ) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                cx.notify();
+            }
+            "clear" => {
+                if crate::keys::clear_debug_dismiss_lease(cx, saved, None) {
+                    cx.notify();
+                }
+            }
+            _ => return "error: expected dismiss_lease status|on|clear".into(),
+        }
+        let active = crate::keys::debug_dismiss_lease_active(cx);
+        let (raw_f6, raw_escape, map_f6, map_escape) =
+            crate::keys::debug_dismiss_key_status(cx, saved);
+        json!({
+            "lease_active": active,
+            "lease_seconds": active.then_some(LEASE.as_secs()),
+            "raw_dismiss_f6": raw_f6,
+            "raw_dismiss_escape": raw_escape,
+            "map_dismiss_f6": map_f6,
+            "map_dismiss_escape": map_escape,
+            "window_active": self.window_active,
+            "settings_open": self.settings_surface.is_open(),
+            "sound_menu_open": self.settings_surface.is_open() && self.show_sound_menu,
+            "composer_focused": self.composer.read(cx).focus_handle(cx).is_focused(window),
+        })
+        .to_string()
+    }
+
     fn dev_state(&self, cx: &Context<Self>) -> String {
         let chat = self
             .current_chat
@@ -1328,9 +1477,9 @@ impl KeelWindow {
             "composer": self.composer.read(cx).value().to_string(),
             "picker": picker,
             "project": self.projects.state_json(),
-            "settings_open": self.settings_open,
-            "skills_open": self.skills.open,
-            "bots_open": self.bots.page_open,
+            "settings_open": self.settings_surface.is_open(),
+            "skills_open": self.main_page() == crate::view::main_route::MainPage::Skills,
+            "bots_open": self.main_page() == crate::view::main_route::MainPage::Bots,
             "skill_rows": self.skills.rows.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r.len()),
             "skill_open": self.skills.expanded_skill.iter().cloned().collect::<Vec<_>>(),
             "window_active": self.window_active,

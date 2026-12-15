@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClickEvent, Context, ElementId, FocusHandle, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, PromptLevel, SharedString, Window, div, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PromptLevel, SharedString, Window, div,
+    prelude::*, px,
 };
 use keel_theme::Tokens;
 
@@ -16,7 +17,24 @@ use super::{KeelWindow, drag_region, icon_button};
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
 use crate::motion::{panel_slide_geometry, stagger_in};
-use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_MD, c, zpx};
+use crate::style::{HEADER_HEIGHT, KeelStyled, c, zpx};
+
+/// Default share of the window, and the bounds a drag keeps it in.
+const DEFAULT_SHARE: f32 = 0.34;
+const MIN_WIDTH: f32 = 320.;
+/// The chat keeps at least this much beside the pane.
+const MIN_CHAT: f32 = 460.;
+/// Match GPUI's logical-pixel drag slop, but only on the resize axis.
+const RESIZE_DRAG_SLOP: f32 = 2.;
+
+struct PanelResize {
+    press_x: f32,
+    grab: f32,
+    original_override: Option<f32>,
+    original_width: f32,
+    width: Option<f32>,
+    page: Option<std::rc::Weak<crate::browser::NativePage>>,
+}
 
 /// Tab geometry bounds in the unified top strip.
 const TAB_MIN_W: f32 = 56.;
@@ -78,20 +96,27 @@ struct TabFrame {
 impl TabTransition {
     fn frame(&self, now: Instant) -> Option<TabFrame> {
         let k = now.saturating_duration_since(self.started).as_secs_f32()
-            / crate::motion::BASE.as_secs_f32();
+            / crate::motion::TAB_SWITCH.as_secs_f32();
         if k >= 1. {
             return None;
         }
-        let enter = crate::motion::ease_out(k);
+        let enter = crate::motion::ease_out_strong(k);
         let exit = crate::motion::ease_out((k * 1.45).min(1.));
         Some(TabFrame {
             enter: 0.25 + 0.75 * enter,
-            enter_x: self.direction * 6. * (1. - enter),
+            enter_x: self.direction * crate::motion::TAB_TRAVEL * (1. - enter),
             exit: self.from_opacity * (1. - exit),
-            exit_x: self.from_offset - self.direction * 6. * exit,
+            exit_x: self.from_offset - self.direction * crate::motion::TAB_TRAVEL * exit,
             selection: 0.55 + 0.45 * enter,
         })
     }
+}
+
+fn clamp_right_panel_width(width: f32, viewport: f32) -> f32 {
+    // Use whole logical pixels so the edge doesn't shiver as it moves.
+    width
+        .clamp(MIN_WIDTH, (viewport - MIN_CHAT).max(MIN_WIDTH))
+        .round()
 }
 
 type DesignEditorHandle = gpui::Entity<crate::design_frames::DesignEditor>;
@@ -118,6 +143,9 @@ fn settle_design_editor<E>(
 pub(super) struct RightPanel {
     pub(super) open: bool,
     pub(super) expanded: bool,
+    /// A dragged width, or the default share of the window.
+    width: Option<f32>,
+    resize: Option<PanelResize>,
     pub(super) expand_from: f32,
     pub(super) expand_anim: Option<(Instant, u64)>,
     browser_expand_motion: bool,
@@ -127,6 +155,7 @@ pub(super) struct RightPanel {
     pub(super) focus: FocusHandle,
     design_editor: Option<(String, DesignEditorHandle)>,
     unsaved_design_editors: HashMap<String, DesignEditorHandle>,
+    pub(super) design_chat: super::design_chat::DesignChat,
     pub(super) tabs: Vec<RightTab>,
     pub(super) active: usize,
     next_id: u64,
@@ -148,6 +177,8 @@ impl RightPanel {
         Self {
             open: false,
             expanded: false,
+            width: None,
+            resize: None,
             expand_from: 0.,
             expand_anim: None,
             browser_expand_motion: false,
@@ -157,6 +188,7 @@ impl RightPanel {
             focus,
             design_editor: None,
             unsaved_design_editors: HashMap::new(),
+            design_chat: Default::default(),
             tabs: vec![RightTab {
                 id: 1,
                 kind: RightTabKind::Launcher,
@@ -367,8 +399,208 @@ impl KeelWindow {
             })
     }
 
+    /// Only a mounted ordinary conversation owns the right panel.
+    pub(super) fn right_panel_allowed(&self) -> bool {
+        self.current_chat.is_some()
+            && self.main_route().allows_right_panel()
+            && !self.settings_surface.is_open()
+            && self.confirming_delete_chats.is_none()
+            && self.state.confirming_delete_space.is_none()
+    }
+
+    /// The pane's full width for this window: the dragged width or a share of
+    /// the window, independent of the left sidebar so toggling the sidebar
+    /// never shifts the right panel.
     pub(super) fn right_panel_width(&self, window: &Window) -> f32 {
-        self.browser_width(window)
+        let viewport = f32::from(window.viewport_size().width);
+        clamp_right_panel_width(
+            self.right_panel.width.unwrap_or(viewport * DEFAULT_SHARE),
+            viewport,
+        )
+    }
+
+    /// Dev: set the pane width (None: the default share); returns the old one.
+    pub(super) fn dev_set_right_panel_width(&mut self, width: Option<f32>) -> Option<f32> {
+        std::mem::replace(&mut self.right_panel.width, width)
+    }
+
+    pub(super) fn right_panel_resize_active(&self) -> bool {
+        self.right_panel
+            .resize
+            .as_ref()
+            .is_some_and(|r| r.width.is_some())
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn right_panel_resize_state(&self) -> &'static str {
+        if self.right_panel_resize_active() {
+            "dragging"
+        } else if self.right_panel.resize.is_some() {
+            "pressed"
+        } else {
+            "idle"
+        }
+    }
+
+    /// Pressing the handle doesn't change the width or freeze Chromium.
+    fn begin_right_panel_resize(&mut self, x: f32, window: &Window) {
+        self.end_right_panel_resize();
+        if !self.right_panel_open()
+            || self.right_panel_toggling()
+            || self.right_panel_expanding()
+            || self.right_panel_expanded()
+        {
+            return;
+        }
+        let viewport = f32::from(window.viewport_size().width);
+        let width = self.right_panel_width(window);
+        self.right_panel.resize = Some(PanelResize {
+            press_x: x,
+            grab: x - (viewport - width),
+            original_override: self.right_panel.width,
+            original_width: width,
+            width: None,
+            page: None,
+        });
+    }
+
+    pub(super) fn end_right_panel_resize(&mut self) -> bool {
+        let Some(resize) = self.right_panel.resize.take() else {
+            return false;
+        };
+        if let Some(page) = resize.page.and_then(|page| page.upgrade()) {
+            page.set_resizing(false);
+            if resize
+                .width
+                .is_some_and(|width| width != resize.original_width)
+            {
+                page.arm_layout();
+            }
+        }
+        true
+    }
+
+    fn drag_right_panel_edge(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
+        if event.pressed_button != Some(MouseButton::Left) || !self.right_panel_open() {
+            return self.end_right_panel_resize();
+        }
+        let viewport = f32::from(window.viewport_size().width);
+        let x = f32::from(event.position.x);
+        let current = self.right_panel_width(window);
+        let Some(resize) = &mut self.right_panel.resize else {
+            return false;
+        };
+        let width = clamp_right_panel_width(viewport - (x - resize.grab), viewport);
+        let starting = resize.width.is_none();
+        if width == current || (starting && (x - resize.press_x).abs() <= RESIZE_DRAG_SLOP) {
+            return false;
+        }
+        if starting
+            && matches!(
+                self.right_panel_active_kind(),
+                Some(super::right_panel::RightTabKind::Browser(_))
+            )
+            && let Some(page) = self.browser.active_native_page()
+        {
+            page.set_resizing(true);
+            if let Some(resize) = &mut self.right_panel.resize {
+                resize.page = Some(std::rc::Rc::downgrade(&page));
+            }
+        }
+        let Some(resize) = &mut self.right_panel.resize else {
+            return false;
+        };
+        resize.width = Some(width);
+        self.right_panel.width = if width == resize.original_width {
+            resize.original_override
+        } else {
+            Some(width)
+        };
+        true
+    }
+
+    /// Capture the gesture independently of the divider's hitbox. A release
+    /// over Chromium or outside the window still clears it when delivered.
+    pub(super) fn right_panel_resize_listeners(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let move_target = weak.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && let Some(view) = move_target.upgrade()
+                        && view.read(cx).right_panel.resize.is_some()
+                    {
+                        view.update(cx, |this, cx| {
+                            if this.drag_right_panel_edge(event, window) {
+                                cx.notify();
+                            }
+                            if this.right_panel_resize_active() {
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(view) = weak.upgrade()
+                        && view.read(cx).right_panel.resize.is_some()
+                    {
+                        view.update(cx, |this, cx| {
+                            if this.end_right_panel_resize() {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// The drag handle on the pane's left edge.
+    pub(super) fn render_right_panel_edge(
+        &mut self,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.right_panel_resize_active();
+        div()
+            .id("browser-resize-handle")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(zpx(6.))
+            .cursor_col_resize()
+            .child(
+                div()
+                    .w(zpx(2.))
+                    .h_full()
+                    .when(active, |d| d.bg(c(t.accent)))
+                    .when(!active, |d| d.hover(|s| s.bg(c(t.border)))),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        this.end_right_panel_resize();
+                        let changed = this.right_panel.width.is_some();
+                        this.right_panel.width = None;
+                        if changed && let Some(page) = this.browser.active_native_page() {
+                            page.arm_layout();
+                        }
+                    } else {
+                        this.begin_right_panel_resize(f32::from(event.position.x), window);
+                    }
+                    cx.notify();
+                }),
+            )
     }
 
     pub(super) fn right_panel_expanded(&self) -> bool {
@@ -425,17 +657,22 @@ impl KeelWindow {
         }
         let current = self.right_panel_expanded_fraction();
         let reversing = self.right_panel_expanding();
-        self.end_browser_resize();
+        self.end_right_panel_resize();
         let reduced = self.reduced();
         let browser = matches!(
             self.right_panel_active_kind(),
             Some(RightTabKind::Browser(_))
         );
+        let design_frames = self.right_panel_active_kind() == Some(&RightTabKind::DesignFrames);
         let reduced = reduced || (browser && from_key);
         let rp = &mut self.right_panel;
         rp.browser_expand_motion = browser;
         rp.browser_expand_reversed = browser && reversing;
         rp.expanded = !rp.expanded;
+        rp.design_chat.mark_pointer_enter(
+            rp.expanded && design_frames && !from_key && !reduced,
+            self.chat_gen,
+        );
         rp.expand_from = current;
         let n = rp.expand_anim.map_or(1, |(_, n)| n + 1);
         let motion = (Instant::now(), n);
@@ -510,7 +747,7 @@ impl KeelWindow {
     }
 
     pub(super) fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         if self.right_panel.open {
@@ -521,7 +758,7 @@ impl KeelWindow {
     }
 
     pub(super) fn open_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browser_allowed() || self.right_panel.open {
+        if !self.right_panel_allowed() || self.right_panel.open {
             return;
         }
         self.normalize_right_tabs();
@@ -577,7 +814,7 @@ impl KeelWindow {
         if !self.right_panel.open {
             return;
         }
-        self.end_browser_resize();
+        self.end_right_panel_resize();
         if let Some((_, editor)) = &self.right_panel.design_editor {
             editor.update(cx, |editor, cx| editor.end_interaction(Some(window), cx));
         }
@@ -622,7 +859,7 @@ impl KeelWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.end_browser_resize();
+        self.end_right_panel_resize();
         self.normalize_right_tabs();
         let kind = self.right_panel_active_kind().cloned();
         let mut window = window;
@@ -816,7 +1053,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         if !self.right_panel.open {
@@ -850,7 +1087,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             self.report(
                 "Could not open the design frame",
                 "the right panel is unavailable here.",
@@ -987,7 +1224,7 @@ impl KeelWindow {
 
     /// + button and ⌘T inside the right panel: focus or open a Launcher tab.
     pub(super) fn right_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         let was_open = self.right_panel.open;
@@ -1028,7 +1265,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         let was_open = self.right_panel.open;
@@ -1185,6 +1422,7 @@ impl KeelWindow {
         &mut self,
         t: Tokens,
         dark: bool,
+        design_dock: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1196,23 +1434,30 @@ impl KeelWindow {
             self.normalize_right_tabs();
         }
 
-        let allowed = self.browser_allowed();
+        use super::main_route::MainRoute;
+        let route = self.main_route();
+        let allowed = self.right_panel_allowed();
         let open = self.right_panel.open && allowed;
-        let toggling = self.right_panel_toggling();
+        // The regular chat-to-hero handoff may animate the outgoing drawer;
+        // standalone workspaces must never paint that conversation's shell.
+        let toggling =
+            matches!(route, MainRoute::Chat | MainRoute::NewChat) && self.right_panel_toggling();
         if !open {
-            self.end_browser_resize();
+            self.end_right_panel_resize();
         }
 
         let expanding = self.right_panel_expanding();
         let motion = self.right_panel.expand_anim.filter(|_| expanding);
         let animate_browser = open && !self.reduced();
+        let native_allowed = allowed && !self.has_blocking_overlay();
         let active_browser_id = match self.right_panel_active_kind() {
             Some(RightTabKind::Browser(id)) => Some(*id),
             _ => None,
         };
         for tab in &self.browser.tabs {
             if let Some(native) = &tab.native {
-                let shown = active_browser_id == Some(tab.id)
+                let shown = native_allowed
+                    && active_browser_id == Some(tab.id)
                     && (open || toggling)
                     && tab.page.url.is_some()
                     && tab.error.is_none();
@@ -1221,6 +1466,11 @@ impl KeelWindow {
                     motion.map(|(at, _)| at),
                     expanding && self.right_panel.browser_expand_reversed,
                 );
+                // Background agents can keep a page alive while the panel is
+                // hidden. They do not retain native input ownership.
+                if !native_allowed {
+                    native.focus_parent();
+                }
                 native.set_shown(shown);
             }
         }
@@ -1268,6 +1518,8 @@ impl KeelWindow {
                 .pl(px(pad_left))
         });
 
+        // Only the active Design Frames body can host the composer. The
+        // outgoing tab kept for animation never gets its own input or overlay.
         let outgoing = transition
             .filter(|frame| frame.exit > 0.)
             .and_then(|frame| {
@@ -1291,7 +1543,9 @@ impl KeelWindow {
                         .flex()
                         .flex_col()
                         .opacity(frame.exit)
-                        .child(self.render_right_tab_body(from, content_w, t, dark, window, cx)),
+                        .child(
+                            self.render_right_tab_body(from, content_w, t, dark, None, window, cx),
+                        ),
                 )
             });
         let body_content = div()
@@ -1313,7 +1567,15 @@ impl KeelWindow {
                             d.relative().left(zpx(frame.enter_x)).opacity(frame.enter)
                         })
                         .children((!closing_empty).then(|| {
-                            self.render_right_tab_body(kind, content_w, t, dark, window, cx)
+                            self.render_right_tab_body(
+                                kind,
+                                content_w,
+                                t,
+                                dark,
+                                design_dock,
+                                window,
+                                cx,
+                            )
                         })),
                 ),
             );
@@ -1354,7 +1616,7 @@ impl KeelWindow {
             .w(px(current_w))
             .child(body)
             .when(!expanded && !expanding, |d| {
-                d.child(self.render_browser_edge(t, cx))
+                d.child(self.render_right_panel_edge(t, cx))
             })
             .into_any_element();
 
@@ -1373,6 +1635,16 @@ impl KeelWindow {
             && !self.right_panel_toggling()
             && self.right_panel.tab_transition.is_none()
             && matches!(self.right_panel_active_kind(), Some(RightTabKind::File))
+    }
+
+    /// Read the instance for the exact chat without opening a new board or
+    /// falling back to whichever Design Frames editor rendered last.
+    pub(super) fn existing_design_editor(&self, owner: &str) -> Option<DesignEditorHandle> {
+        self.right_panel
+            .design_editor
+            .as_ref()
+            .and_then(|(chat, editor)| (chat == owner).then(|| editor.clone()))
+            .or_else(|| self.right_panel.unsaved_design_editors.get(owner).cloned())
     }
 
     pub(super) fn design_editor(
@@ -1406,6 +1678,7 @@ impl KeelWindow {
         content_w: f32,
         t: Tokens,
         dark: bool,
+        design_dock: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1423,18 +1696,31 @@ impl KeelWindow {
                         .child("Open a chat to use its Design Frames board.")
                         .into_any_element();
                 };
-                if !editor.read(cx).matches_panel(content_w, t, dark) {
+                let state = editor.read(cx);
+                let configure = !state.matches_panel(content_w, t, dark);
+                let reduced = self.reduced();
+                if configure || state.reduced_motion() != reduced {
                     editor.update(cx, |editor, cx| {
-                        editor.configure_panel(content_w, t, dark, cx)
+                        editor.set_reduced_motion(reduced, cx);
+                        if configure {
+                            editor.configure_panel(content_w, t, dark, cx);
+                        }
                     });
                 }
+                let chat = design_dock.map(|show_question| {
+                    let anchor = editor.read(cx).canvas_anchor();
+                    let dock = self.render_design_chat(show_question, t, window, cx);
+                    super::design_chat::float_over_canvas(dock, anchor)
+                });
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
                     .child(editor)
+                    .children(chat)
                     .into_any_element()
             }
             RightTabKind::Changes => div()
@@ -1678,7 +1964,7 @@ impl KeelWindow {
                             .cursor_pointer()
                             .hover(|s| s.text_color(c(t.text)))
                             .hover_fade(c(t.hover), None)
-                            .child(Icon::Close.el(zpx(10.)))
+                            .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.right_close_tab_id(id, window, cx);
@@ -1725,7 +2011,7 @@ impl KeelWindow {
                             .flex_row()
                             .items_center()
                             .gap(zpx(5.))
-                            .rounded(RADIUS_MD)
+                            .rounded(crate::style::r_md())
                             .border_1()
                             .t_small()
                             .map(|d| {
@@ -1743,7 +2029,7 @@ impl KeelWindow {
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(c(t.text)))
                                         .hover_fade(c(t.hover), None)
-                                        .active(|s| s.bg(c(t.selected)).opacity(0.9))
+                                        .active(|s| s.bg(c(t.selected)))
                                 }
                             })
                             .children(dot.map(|col| {
@@ -1841,9 +2127,13 @@ impl KeelWindow {
                 },
                 t,
             )
-            .on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_right_panel_expand(cx)),
-            ),
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.is_keyboard() {
+                    this.toggle_right_panel_expand_from_key(cx);
+                } else {
+                    this.toggle_right_panel_expand(cx);
+                }
+            })),
             "right-panel-expand",
             cx,
         );
@@ -1920,7 +2210,7 @@ impl KeelWindow {
                                     .w_full()
                                     .h(zpx(38.))
                                     .px_2()
-                                    .rounded(RADIUS_MD)
+                                    .rounded(crate::style::r_md())
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -1928,8 +2218,7 @@ impl KeelWindow {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c(t.text))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(c(t.hover)))
-                                    .active(|s| s.bg(c(t.selected)))
+                                    .hover_fade(c(t.hover), Some(c(t.selected)))
                                     .child(icon.el(zpx(16.)).text_color(c(t.text_muted)))
                                     .child(div().flex_1().min_w_0().truncate().child(label))
                                     .child(Icon::Forward.el(zpx(13.)).text_color(c(t.text_faint)))
@@ -1956,20 +2245,12 @@ impl KeelWindow {
     ) -> AnyElement {
         let reduced = self.reduced();
         let drill = self.subagent_drill.as_ref().and_then(|(at, leaving, id)| {
-            let dur = if *leaving {
-                Duration::from_millis(170)
-            } else {
-                Duration::from_millis(220)
-            };
-            let raw = (at.elapsed().as_secs_f32() / dur.as_secs_f32()).clamp(0., 1.);
+            let raw = (at.elapsed().as_secs_f32() / crate::motion::DETAIL_NAV.as_secs_f32())
+                .clamp(0., 1.);
             if reduced || raw >= 1. {
                 None
             } else {
-                let eased = if *leaving {
-                    crate::motion::ease_out(raw)
-                } else {
-                    crate::motion::ease_out_strong(raw)
-                };
+                let eased = crate::motion::ease_out_strong(raw);
                 Some((
                     crate::motion::drill_frame(eased, *leaving, reduced),
                     id.clone(),
@@ -2157,7 +2438,7 @@ impl KeelWindow {
                     .w_full()
                     .px_2p5()
                     .py_2()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .border_1()
                     .border_color(if is_selected {
                         c(t.border)
@@ -2382,6 +2663,7 @@ impl KeelWindow {
             syntax,
             reduced,
             diagram_menu: None,
+            diagram_menu_exit: None,
             diagram_menu_ix: 0,
             diagram_menu_keyboard: false,
             toggles: std::rc::Rc::new(self.fold_toggles.clone()),
@@ -2594,7 +2876,7 @@ impl KeelWindow {
                             .h(zpx(24.))
                             .px(zpx(6.))
                             .ml(zpx(-6.))
-                            .rounded(crate::style::RADIUS_SM)
+                            .rounded(crate::style::r_sm())
                             .flex()
                             .flex_row()
                             .items_center()
@@ -2604,7 +2886,7 @@ impl KeelWindow {
                             .cursor_pointer()
                             .hover_fade(c(t.hover), Some(c(t.selected)))
                             .hover(|s| s.text_color(c(t.text)))
-                            .active(|s| s.opacity(0.8))
+                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                             .child(Icon::Back.el(zpx(13.)))
                             .child("Subagents")
                             .child(
@@ -2661,7 +2943,7 @@ impl KeelWindow {
                         d.child(
                             div().w_full().px_4().pt_2().child(
                                 div()
-                                    .rounded(RADIUS_MD)
+                                    .rounded(crate::style::r_md())
                                     .bg(c(t.surface))
                                     .border_1()
                                     .border_color(c(t.warning))
@@ -2856,13 +3138,13 @@ mod tests {
         let midway = motion.frame(started + Duration::from_millis(80)).unwrap();
         assert_eq!(
             (first.enter, first.enter_x, first.exit, first.exit_x),
-            (0.25, 6., 1., 0.)
+            (0.25, crate::motion::TAB_TRAVEL, 1., 0.)
         );
         assert!(midway.enter > first.enter && midway.enter < 1.);
         assert!(midway.enter_x > 0. && midway.enter_x < first.enter_x);
         assert!(midway.exit < first.exit && midway.exit_x < 0.);
         assert!(midway.selection > first.selection);
-        assert!(motion.frame(started + crate::motion::BASE).is_none());
+        assert!(motion.frame(started + crate::motion::TAB_SWITCH).is_none());
 
         // A reversal starts the outgoing layer at the interrupted entry pose.
         motion.started = started + Duration::from_millis(80);

@@ -7,15 +7,25 @@ pub use crate::hover_fade::{
     HOVER_IN, HOVER_OUT, HoverFadeExt, reveal_on_hover, reveal_on_hover_curved,
 };
 use crate::style::zpx;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, ElementId, IntoElement, ParentElement, Styled, Transformation,
-    percentage,
+    Animation, AnimationExt, ElementId, InteractiveElement, IntoElement, ParentElement, SpringConfig,
+    Styled, Transformation, percentage,
 };
 
-/// Menus, chips, small state changes.
+/// Chips and small state changes. Anchored menus use `POPOVER_IN` / `POPOVER_OUT`.
 pub const FAST: Duration = Duration::from_millis(120);
+/// Ordinary anchored menus: enter quickly and leave even sooner.
+pub const POPOVER_IN: Duration = Duration::from_millis(150);
+pub const POPOVER_OUT: Duration = Duration::from_millis(100);
+/// Settings catalog list/detail navigation. Section/tab switches use `BASE`.
+pub const DETAIL_NAV: Duration = Duration::from_millis(200);
+/// Blocking cards and their independent backdrop wash.
+pub const MODAL_IN: Duration = Duration::from_millis(180);
+pub const MODAL_OUT: Duration = Duration::from_millis(120);
+pub const MODAL_SCRIM_ALPHA: f32 = 0.36;
+pub const LIGHTBOX_SCRIM_ALPHA: f32 = 0.85;
 /// Rows appearing.
 pub const BASE: Duration = Duration::from_millis(160);
 /// Sidebar re-sort glide. The ceiling for one-shot motion.
@@ -32,14 +42,13 @@ pub const SHEET_CLOSE: Duration = Duration::from_millis(180);
 /// creeping tail; the close is quicker so exits get out of the way.
 pub const PANEL_OPEN: Duration = Duration::from_millis(260);
 pub const PANEL_CLOSE: Duration = Duration::from_millis(200);
-/// A spring settling: long enough for its overshoot to read.
-pub const SPRING: Duration = Duration::from_millis(380);
+/// Retargetable rail/segment position. Critically damped, with no overshoot.
+pub(crate) const PILL_SPRING: SpringConfig = SpringConfig::new(1400., 74.8, 1.);
+/// Retargetable toggle/audio phase. GPUI springs settle in one frame under Reduce Motion.
+pub(crate) const KNOB_SPRING: SpringConfig = SpringConfig::new(2100., 91.6, 1.);
 /// Loops.
 pub const SPIN: Duration = Duration::from_millis(900);
 pub const PULSE: Duration = Duration::from_millis(1600);
-/// The session timer's running dot: slower and shallower than [`PULSE`],
-/// since it may breathe for hours.
-pub const BREATHE: Duration = Duration::from_millis(2000);
 /// One skeleton sweep.
 pub const SHIMMER: Duration = Duration::from_millis(1400);
 
@@ -48,7 +57,8 @@ pub fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+/// Evaluate cubic-bezier control points on a normalized timeline.
+pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     if t <= 0. {
         return 0.;
     }
@@ -108,22 +118,135 @@ pub fn ease_in_out(t: f32) -> f32 {
     if t >= 1. {
         return 1.;
     }
-    crate::approval::bezier(0.65, 0., 0.35, 1., t)
+    cubic_bezier(0.65, 0., 0.35, 1., t)
 }
 
-/// Slow start, fast finish: the curve for anything leaving.
-pub fn ease_in(t: f32) -> f32 {
-    t * t * t
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopoverPhase {
+    Enter,
+    Exit(u64),
+    Visible,
+    Gone,
 }
 
-/// A one-shot that becomes an instant cut under reduced motion.
-fn once(duration: Duration, reduced: bool) -> Animation {
-    let duration = if reduced {
-        Duration::from_millis(1)
+fn popover_phase(leaving: Option<u64>, reduced: bool) -> PopoverPhase {
+    match (leaving, reduced) {
+        (None, false) => PopoverPhase::Enter,
+        (Some(id), false) => PopoverPhase::Exit(id),
+        (None, true) => PopoverPhase::Visible,
+        (Some(_), true) => PopoverPhase::Gone,
+    }
+}
+
+fn popover_frame(opens_up: bool, exiting: bool, eased: f32) -> (f32, f32) {
+    let opacity = if exiting { 1. - eased } else { eased };
+    let from_trigger = if opens_up { 4. } else { -4. };
+    (opacity, from_trigger * (1. - opacity))
+}
+
+fn popover_curve(exiting: bool) -> (Duration, fn(f32) -> f32) {
+    if exiting {
+        (POPOVER_OUT, ease_out)
     } else {
-        duration
+        (POPOVER_IN, ease_out_strong)
+    }
+}
+
+/// The same menu motion for a renderer that already owns a running clock.
+pub fn popover_at_ms(elapsed_ms: f32, opens_up: bool, exiting: bool) -> (f32, f32) {
+    let (duration, ease) = popover_curve(exiting);
+    let elapsed = unit(elapsed_ms / duration.as_millis() as f32);
+    popover_frame(opens_up, exiting, ease(elapsed))
+}
+
+/// Animate a menu that is already anchored to its trigger. Layout, anchor,
+/// focus and dismissal remain with the caller. Open over [`POPOVER_IN`] using
+/// strong ease-out and leave over [`POPOVER_OUT`] using regular ease-out; the
+/// 4 px offset starts and ends toward the trigger. Under Reduce Motion the
+/// element is immediately visible or absent, with no animation wrapper.
+/// A keyboard dismissal should skip the exit and remove its menu directly.
+pub fn popover<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: &str,
+    opens_up: bool,
+    leaving: Option<u64>,
+    reduced: bool,
+) -> gpui::AnyElement {
+    let (id, exiting) = match popover_phase(leaving, reduced) {
+        PopoverPhase::Visible => return el.into_any_element(),
+        PopoverPhase::Gone => return gpui::Empty.into_any_element(),
+        PopoverPhase::Enter => (format!("{id}-popover-in"), false),
+        PopoverPhase::Exit(generation) => (format!("{id}-popover-out-{generation}"), true),
     };
-    Animation::new(duration).with_easing(ease_out)
+    let (duration, ease) = popover_curve(exiting);
+    el.with_animation(
+        ElementId::Name(id.into()),
+        Animation::new(duration).with_easing(ease),
+        move |el, eased| {
+            let (opacity, dy) = popover_frame(opens_up, exiting, eased);
+            el.opacity(opacity).relative().top(zpx(dy))
+        },
+    )
+    .into_any_element()
+}
+
+/// Sibling tabs share the ordinary directional transition.
+pub const TAB_SWITCH: Duration = Duration::from_millis(160);
+pub const TAB_TRAVEL: f32 = 8.;
+
+pub fn tab_transition<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    forward: bool,
+    started: Option<Instant>,
+    reduced: bool,
+) -> gpui::AnyElement {
+    if reduced
+        || started.is_none_or(|at| at.elapsed() >= TAB_SWITCH + Duration::from_millis(40))
+    {
+        return el.into_any_element();
+    }
+    let from = if forward { TAB_TRAVEL } else { -TAB_TRAVEL };
+    el.with_animation(
+        id,
+        Animation::new(TAB_SWITCH).with_easing(ease_out_strong),
+        move |el, p| el.opacity(p).relative().left(zpx(from * (1. - p))),
+    )
+    .into_any_element()
+}
+
+fn detail_nav_is_current(
+    started: Option<std::time::Instant>,
+    now: std::time::Instant,
+    reduced: bool,
+) -> bool {
+    !reduced
+        && started.is_some_and(|at| {
+            now.saturating_duration_since(at) < DETAIL_NAV + Duration::from_millis(20)
+        })
+}
+
+/// Settings catalog detail navigation uses the established 14 px direction,
+/// strong ease-out, and a 200 ms settling curve. Each caller retains its own
+/// navigation generation and event timestamp; revisiting an old surface
+/// cannot replay stale motion. Reduced motion skips the wrapper entirely.
+pub fn detail_navigation<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    forward: bool,
+    started: Option<std::time::Instant>,
+    reduced: bool,
+) -> gpui::AnyElement {
+    if !detail_nav_is_current(started, std::time::Instant::now(), reduced) {
+        return el.into_any_element();
+    }
+    let from = if forward { 14. } else { -14. };
+    el.with_animation(
+        id,
+        Animation::new(DETAIL_NAV).with_easing(ease_out_strong),
+        move |el, p| el.opacity(p).relative().left(zpx(from * (1. - p))),
+    )
+    .into_any_element()
 }
 
 /// Fade in while rising `rise` px into place. `id` must be new to replay.
@@ -133,10 +256,16 @@ pub fn appear<E: IntoElement + Styled + 'static>(
     duration: Duration,
     rise: f32,
     reduced: bool,
-) -> impl IntoElement {
-    el.with_animation(id, once(duration, reduced), move |el, delta| {
-        el.opacity(delta).relative().top(zpx(rise * (1.0 - delta)))
-    })
+) -> gpui::AnyElement {
+    if reduced {
+        return el.into_any_element();
+    }
+    el.with_animation(
+        id,
+        Animation::new(duration).with_easing(ease_out),
+        move |el, delta| el.opacity(delta).relative().top(zpx(rise * (1.0 - delta))),
+    )
+    .into_any_element()
 }
 
 /// How a floating control is drawn mid-presence: opacity, a downward
@@ -180,7 +309,7 @@ const PILL_EXIT_TO: Look = Look {
 
 /// `cubic-bezier(0.2, 0.8, 0.2, 1)`: the pill's entrance.
 pub fn ease_pill_in(t: f32) -> f32 {
-    crate::approval::bezier(0.2, 0.8, 0.2, 1., t)
+    cubic_bezier(0.2, 0.8, 0.2, 1., t)
 }
 
 /// Timestamp-driven enter/exit for a floating control. It stays mounted
@@ -269,6 +398,14 @@ impl Presence {
 
     /// Show or hide. Reduced motion cuts.
     pub fn set(&mut self, shown: bool, now: std::time::Instant, reduced: bool) {
+        // Reduction may change while a caller is still asking for the same
+        // target. Clear the live entry/exit before the same-target early return.
+        if reduced {
+            self.shown = shown;
+            self.from = self.target();
+            self.at = None;
+            return;
+        }
         if shown == self.shown {
             return;
         }
@@ -278,10 +415,6 @@ impl Presence {
             PILL_ENTER_FROM
         };
         self.shown = shown;
-        if reduced {
-            self.at = None;
-            return;
-        }
         let full = if shown {
             self.in_duration
         } else {
@@ -314,6 +447,120 @@ pub struct RowLook {
     pub height: f32,
 }
 
+/// Accordion body and disclosure motion; trees and trace share this budget.
+pub const FOLD_OPEN: Duration = Duration::from_millis(220);
+pub const FOLD_CLOSE: Duration = Duration::from_millis(160);
+pub const CHEVRON_OPEN: Duration = Duration::from_millis(160);
+pub const CHEVRON_CLOSE: Duration = Duration::from_millis(120);
+
+pub fn fold_duration(opening: bool, chevron: bool) -> Duration {
+    match (opening, chevron) {
+        (true, false) => FOLD_OPEN,
+        (false, false) => FOLD_CLOSE,
+        (true, true) => CHEVRON_OPEN,
+        (false, true) => CHEVRON_CLOSE,
+    }
+}
+
+pub fn fold_easing(opening: bool, progress: f32) -> f32 {
+    if opening {
+        ease_out_strong(progress)
+    } else {
+        ease_out(progress)
+    }
+}
+
+/// Stateless version for folds rendered from transcript history stamps.
+pub fn fold_fraction(opening: bool, elapsed_ms: f32, chevron: bool) -> f32 {
+    let t = unit(elapsed_ms / fold_duration(opening, chevron).as_millis() as f32);
+    let moved = fold_easing(opening, t);
+    if opening { moved } else { 1. - moved }
+}
+
+/// The down-chevron's quarter turn from right (closed) to down (open).
+pub fn chevron_radians(openness: f32) -> f32 {
+    -std::f32::consts::FRAC_PI_2 * (1. - unit(openness))
+}
+
+/// A reversible fold for trees and other live disclosure controls.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldMotion {
+    at: Option<Instant>,
+    from: f32,
+    from_chevron: f32,
+    to: f32,
+}
+
+impl FoldMotion {
+    pub fn new(opening: bool) -> Self {
+        let to = if opening { 1. } else { 0. };
+        Self {
+            at: None,
+            from: 1. - to,
+            from_chevron: 1. - to,
+            to,
+        }
+    }
+
+    pub fn opening(&self) -> bool {
+        self.to > 0.5
+    }
+
+    /// The clock starts on the first frame that draws the motion.
+    pub fn start(&mut self, now: Instant) {
+        self.at.get_or_insert(now);
+    }
+
+    /// Back the other way, from wherever it is now.
+    pub fn reverse(&mut self, now: Instant) {
+        let (p, ch) = (self.content(now), self.chevron(now));
+        *self = Self {
+            at: self.at.map(|_| now),
+            from: p,
+            from_chevron: ch,
+            to: 1. - self.to,
+        };
+    }
+
+    fn run(&self, now: Instant, from: f32, full: Duration) -> f32 {
+        let Some(at) = self.at else { return 0. };
+        // A part-way reversal covers less ground in less time.
+        let span = full.as_secs_f32() * (self.to - from).abs().max(0.35);
+        (now.saturating_duration_since(at).as_secs_f32() / span).clamp(0., 1.)
+    }
+
+    fn eased(&self, k: f32, from: f32) -> f32 {
+        let e = fold_easing(self.opening(), k);
+        from + (self.to - from) * e
+    }
+
+    /// How far open the content is.
+    pub fn content(&self, now: Instant) -> f32 {
+        let k = self.run(now, self.from, fold_duration(self.opening(), false));
+        self.eased(k, self.from)
+    }
+
+    /// How far open the chevron is (it settles a little sooner).
+    pub fn chevron(&self, now: Instant) -> f32 {
+        let k = self.run(
+            now,
+            self.from_chevron,
+            fold_duration(self.opening(), true),
+        );
+        self.eased(k, self.from_chevron)
+    }
+
+    pub fn done(&self, now: Instant) -> bool {
+        self.at.is_some()
+            && self.run(now, self.from, fold_duration(self.opening(), false)) >= 1.
+            && self.run(
+                now,
+                self.from_chevron,
+                fold_duration(self.opening(), true),
+            ) >= 1.
+    }
+}
+
 /// The entrance of a row whose motion starts `at` (may be ahead, for the
 /// stagger), at `now`. `None` once it rests, or under reduced motion.
 pub fn row_enter(
@@ -343,10 +590,10 @@ pub fn row_enter(
     })
 }
 
-/// The exit of a row that started leaving `elapsed` ago. Reduced motion
-/// keeps a plain fade, with no collapse.
+/// The exit of a row that started leaving `elapsed` ago. Reduce Motion
+/// removes both its paint and space at once.
 pub fn row_exit(elapsed: Duration, reduced: bool) -> Option<RowLook> {
-    if elapsed >= ROW_EXIT {
+    if reduced || elapsed >= ROW_EXIT {
         return Some(RowLook {
             opacity: 0.,
             dy: 0.,
@@ -358,7 +605,7 @@ pub fn row_exit(elapsed: Duration, reduced: bool) -> Option<RowLook> {
     Some(RowLook {
         opacity: 1. - fade,
         dy: 0.,
-        height: if reduced { 1. } else { 1. - ease_in_out(t) },
+        height: 1. - ease_in_out(t),
     })
 }
 
@@ -394,17 +641,16 @@ pub fn travel<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>,
     lift: f32,
     reduced: bool,
-) -> impl IntoElement {
-    let duration = if reduced {
-        Duration::from_millis(1)
-    } else {
-        SPATIAL
-    };
+) -> gpui::AnyElement {
+    if reduced {
+        return el.into_any_element();
+    }
     el.with_animation(
         id,
-        Animation::new(duration).with_easing(ease_out),
+        Animation::new(SPATIAL).with_easing(ease_out),
         move |el, delta| el.relative().top(zpx(lift * (1.0 - delta))),
     )
+    .into_any_element()
 }
 
 /// Fade in over [`SPATIAL`], without moving.
@@ -413,14 +659,12 @@ pub fn fade_in<E: IntoElement + Styled + 'static>(
     id: impl Into<ElementId>,
     reduced: bool,
 ) -> gpui::AnyElement {
-    let duration = if reduced {
-        Duration::from_millis(1)
-    } else {
-        SPATIAL
-    };
+    if reduced {
+        return el.into_any_element();
+    }
     el.with_animation(
         id,
-        Animation::new(duration).with_easing(ease_out),
+        Animation::new(SPATIAL).with_easing(ease_out),
         |el, delta| el.opacity(delta),
     )
     .into_any_element()
@@ -462,25 +706,6 @@ pub fn drill_frame(t: f32, leaving: bool, reduced: bool) -> DrillFrame {
     }
 }
 
-/// Settings arriving or leaving, at eased progress `t` (the animation
-/// applies [`ease_out`] both ways). 0 is the start of the move, 1 is rest
-/// or gone. Opacity and an 8 px rise share that progress; leaving drops
-/// the same 8 px, shorter. Reduced motion keeps the fade and drops the rise.
-pub fn sheet_look(t: f32, leaving: bool, reduced: bool) -> (f32, f32) {
-    let t = t.clamp(0., 1.);
-    let opacity = if leaving { 1. - t } else { t };
-    let rise = if reduced { 0. } else { 8. };
-    let dy = if leaving { rise * t } else { rise * (1. - t) };
-    (opacity, dy)
-}
-
-/// How far a right-side pane sits past the window's right edge at open
-/// fraction `k` (0 hidden, 1 flush). The pane stays opaque; the slide is
-/// the whole motion.
-pub fn panel_shift(width: f32, k: f32) -> f32 {
-    -width * (1. - k.clamp(0., 1.))
-}
-
 /// Pixel-locked `(spacer_w, right_offset)` for a right-side pane of settled
 /// `width` at open fraction `k` (`0.0` hidden, `1.0` flush). Both the main
 /// chat session spacer and the sliding drawer derive from the same rounded
@@ -513,17 +738,16 @@ pub fn vanish<E: IntoElement + Styled + 'static>(
     el: E,
     id: impl Into<ElementId>,
     reduced: bool,
-) -> impl IntoElement {
-    let duration = if reduced {
-        Duration::from_millis(1)
-    } else {
-        SPATIAL
-    };
+) -> gpui::AnyElement {
+    if reduced {
+        return gpui::Empty.into_any_element();
+    }
     el.with_animation(
         id,
-        Animation::new(duration).with_easing(ease_out),
+        Animation::new(SPATIAL).with_easing(ease_out),
         |el, delta| el.opacity(1.0 - delta),
     )
+    .into_any_element()
 }
 
 /// Quick exit: fade and drop a few px over [`FAST`]. For dismissals that should
@@ -534,7 +758,7 @@ pub fn dismiss<E: IntoElement + Styled + 'static>(
     reduced: bool,
 ) -> gpui::AnyElement {
     if reduced {
-        return el.into_any_element();
+        return gpui::Empty.into_any_element();
     }
     el.with_animation(
         id,
@@ -544,13 +768,90 @@ pub fn dismiss<E: IntoElement + Styled + 'static>(
     .into_any_element()
 }
 
-/// A modal's backdrop: a black wash of `alpha` that fades in over [`BASE`]
-/// and out over [`FAST`], ease-out both ways. Only the wash animates, so the
-/// card on it keeps its own motion. `id` must be new per open to replay.
-pub fn scrim(
+fn modal_card_frame(leaving: bool, eased: f32) -> (f32, f32) {
+    if leaving {
+        (1. - eased, 6. * eased)
+    } else {
+        (eased, 10. * (1. - eased))
+    }
+}
+
+/// Top notices share a short drop from, and lift toward, their anchored edge.
+pub const NOTICE_IN: Duration = Duration::from_millis(160);
+pub const NOTICE_OUT: Duration = Duration::from_millis(120);
+
+fn notice_frame(leaving: bool, eased: f32) -> (f32, f32) {
+    let opacity = if leaving { 1. - eased } else { eased };
+    (opacity, -6. * (1. - opacity))
+}
+
+pub fn notice<E: IntoElement + Styled + 'static>(
+    content: E,
+    id: impl Into<ElementId>,
+    leaving: bool,
+    reduced: bool,
+) -> gpui::AnyElement {
+    if reduced {
+        return if leaving {
+            gpui::Empty.into_any_element()
+        } else {
+            content.into_any_element()
+        };
+    }
+    let (span, curve): (_, fn(f32) -> f32) = if leaving {
+        (NOTICE_OUT, ease_out)
+    } else {
+        (NOTICE_IN, ease_out_strong)
+    };
+    content.with_animation(id, Animation::new(span).with_easing(curve), move |el, t| {
+        let (opacity, dy) = notice_frame(leaving, t);
+        el.opacity(opacity).relative().top(zpx(dy))
+    })
+    .into_any_element()
+}
+
+/// Reading time stays with the caller (e.g. a zoom notice resets its timer
+/// on repeat). Only the leading and trailing visual windows are shared.
+pub fn notice_at(total: Duration, progress: f32, continuing: bool) -> (f32, f32) {
+    let elapsed = total.mul_f32(unit(progress));
+    let remaining = total.saturating_sub(elapsed);
+    if !continuing && elapsed < NOTICE_IN {
+        notice_frame(false, ease_out_strong(elapsed.as_secs_f32() / NOTICE_IN.as_secs_f32()))
+    } else if remaining < NOTICE_OUT {
+        notice_frame(true, ease_out(1. - remaining.as_secs_f32() / NOTICE_OUT.as_secs_f32()))
+    } else {
+        (1., 0.)
+    }
+}
+
+/// Blocking card motion, independent of the scrim. The caller owns focus and
+/// lifetime, and omits the exit altogether for a keyboard dismissal.
+pub fn modal_card<E: IntoElement + Styled + 'static>(
+    card: E,
+    id: impl Into<ElementId>,
+    leaving: bool,
+    reduced: bool,
+) -> gpui::AnyElement {
+    if reduced {
+        return if leaving { gpui::Empty.into_any_element() } else { card.into_any_element() };
+    }
+    let (duration, ease): (_, fn(f32) -> f32) = if leaving {
+        (MODAL_OUT, ease_out)
+    } else {
+        (MODAL_IN, ease_out_strong)
+    };
+    card.with_animation(id, Animation::new(duration).with_easing(ease), move |card, t| {
+        let (opacity, dy) = modal_card_frame(leaving, t);
+        card.opacity(opacity).relative().top(zpx(dy))
+    })
+    .into_any_element()
+}
+
+/// Only the backdrop wash animates. The child card does not inherit a
+/// second fade. A retained modal blocks scroll until the caller unmounts it.
+pub fn modal_scrim(
     el: gpui::Stateful<gpui::Div>,
     id: impl Into<ElementId>,
-    alpha: f32,
     leaving: bool,
     reduced: bool,
 ) -> gpui::AnyElement {
@@ -558,15 +859,20 @@ pub fn scrim(
         h: 0.,
         s: 0.,
         l: 0.,
-        a: alpha * k,
+        a: MODAL_SCRIM_ALPHA * k,
     };
+    let el = el.on_scroll(|_, _, cx| cx.stop_propagation());
     if reduced {
-        return el.bg(wash(1.)).into_any_element();
+        return if leaving {
+            gpui::Empty.into_any_element()
+        } else {
+            el.bg(wash(1.)).into_any_element()
+        };
     }
     let (duration, from, to) = if leaving {
-        (FAST, 1., 0.)
+        (MODAL_OUT, 1., 0.)
     } else {
-        (BASE, 0., 1.)
+        (MODAL_IN, 0., 1.)
     };
     el.with_animation(
         id,
@@ -633,9 +939,11 @@ pub fn slide_x<E: IntoElement + Styled + 'static>(
     if reduced {
         return el.into_any_element();
     }
-    el.with_animation(id, once(duration, reduced), move |el, delta| {
-        el.opacity(delta).relative().left(zpx(dx * (1.0 - delta)))
-    })
+    el.with_animation(
+        id,
+        Animation::new(duration).with_easing(ease_out),
+        move |el, delta| el.opacity(delta).relative().left(zpx(dx * (1.0 - delta))),
+    )
     .into_any_element()
 }
 
@@ -725,26 +1033,6 @@ pub fn pulse<E: IntoElement + Styled + 'static>(
     .into_any_element()
 }
 
-/// The session timer's dot: opacity 0.5 ↔ 1 over [`BREATHE`]. Solid under
-/// reduced motion.
-pub fn breathe<E: IntoElement + Styled + 'static>(
-    el: E,
-    id: impl Into<ElementId>,
-    reduced: bool,
-) -> gpui::AnyElement {
-    if reduced {
-        return el.into_any_element();
-    }
-    el.with_animation(
-        id,
-        Animation::new(BREATHE)
-            .repeat()
-            .with_easing(gpui::pulsating_between(0.5, 1.0)),
-        |el, delta| el.opacity(delta),
-    )
-    .into_any_element()
-}
-
 /// A spinning icon. Static under reduced motion.
 pub fn spin(
     icon: crate::icons::IconSvg,
@@ -812,16 +1100,6 @@ pub fn dot_grid_at(
             .into_any_element()
     })
     .into_any_element()
-}
-
-/// "1s", "59s", "1m 5s".
-pub fn elapsed_label(elapsed: Duration) -> String {
-    let secs = elapsed.as_secs();
-    if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
 }
 
 /// A width that eases to a new target over [`SLOW`] (ease-out). Retargeting
@@ -1149,6 +1427,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn anchored_popovers_follow_their_trigger_and_cut_without_motion() {
+        assert_eq!(POPOVER_IN, Duration::from_millis(150));
+        assert_eq!(POPOVER_OUT, Duration::from_millis(100));
+        assert_eq!(popover_phase(None, false), PopoverPhase::Enter);
+        assert_eq!(popover_phase(Some(7), false), PopoverPhase::Exit(7));
+        assert_eq!(popover_phase(None, true), PopoverPhase::Visible);
+        assert_eq!(popover_phase(Some(7), true), PopoverPhase::Gone);
+        for (up, offset) in [(true, 4.), (false, -4.)] {
+            assert_eq!(popover_frame(up, false, 0.), (0., offset));
+            assert_eq!(popover_frame(up, false, 1.), (1., 0.));
+            assert_eq!(popover_frame(up, true, 0.), (1., 0.));
+            assert_eq!(popover_frame(up, true, 1.), (0., offset));
+        }
+        let (entry_opacity, entry_y) = popover_frame(true, false, ease_out_strong(0.5));
+        let (exit_opacity, exit_y) = popover_frame(false, true, ease_out(0.5));
+        assert!(entry_opacity > 0.8 && entry_y > 0. && entry_y < 1.);
+        assert!(exit_opacity < 0.2 && exit_y < -3. && exit_y > -4.);
+        assert_eq!(popover_at_ms(75., true, false), (entry_opacity, entry_y));
+        assert_eq!(popover_at_ms(50., false, true), (exit_opacity, exit_y));
+        assert_eq!(popover_at_ms(150., true, false), (1., 0.));
+        assert_eq!(popover_at_ms(100., false, true), (0., -4.));
+    }
+
+    #[test]
+    fn top_notices_share_their_edge_and_keep_the_reading_hold() {
+        let hold = Duration::from_millis(1300);
+        assert_eq!(notice_at(hold, 0., false), (0., -6.));
+        assert_eq!(notice_at(hold, 0., true), (1., 0.));
+        assert_eq!(notice_at(hold, 0.55, false), (1., 0.));
+        assert_eq!(notice_at(hold, 1., false), (0., -6.));
+    }
+
+    #[test]
+    fn blocking_cards_share_direction_and_motion_budget() {
+        assert_eq!(MODAL_IN, Duration::from_millis(180));
+        assert_eq!(MODAL_OUT, Duration::from_millis(120));
+        assert_eq!(modal_card_frame(false, 0.), (0., 10.));
+        assert_eq!(modal_card_frame(false, 1.), (1., 0.));
+        assert_eq!(modal_card_frame(true, 0.), (1., 0.));
+        assert_eq!(modal_card_frame(true, 1.), (0., 6.));
+        assert_eq!(MODAL_SCRIM_ALPHA, 0.36);
+        assert_eq!(LIGHTBOX_SCRIM_ALPHA, 0.85);
+    }
+
+    #[test]
+    fn settings_detail_uses_current_navigation_only() {
+        let now = std::time::Instant::now();
+        assert_eq!(DETAIL_NAV, Duration::from_millis(200));
+        assert!(detail_nav_is_current(Some(now), now, false));
+        assert!(!detail_nav_is_current(Some(now), now, true));
+        assert!(!detail_nav_is_current(None, now, false));
+        assert!(!detail_nav_is_current(
+            Some(now),
+            now + Duration::from_millis(220),
+            false
+        ));
+    }
+
+    #[test]
     fn rows_enter_with_a_glide_and_leave_collapsing() {
         let t0 = std::time::Instant::now();
         let ms = |n| Duration::from_millis(n);
@@ -1169,7 +1506,8 @@ mod tests {
         assert!(out.opacity < 0.3 && out.height > 0.5, "{out:?}");
         assert_eq!(row_exit(ms(110), false).unwrap().opacity, 0.);
         assert_eq!(row_exit(ROW_EXIT, false).unwrap().height, 0.);
-        assert_eq!(row_exit(ms(75), true).unwrap().height, 1.);
+        let cut = row_exit(ms(0), true).unwrap();
+        assert_eq!((cut.opacity, cut.dy, cut.height), (0., 0., 0.));
     }
 
     #[test]
@@ -1221,6 +1559,32 @@ mod tests {
     }
 
     #[test]
+    fn same_target_presence_settles_when_reduction_changes_mid_flight() {
+        let t0 = Instant::now();
+        let mid_entry = t0 + Duration::from_millis(35);
+        let mut presence = Presence::hidden();
+        presence.set(true, t0, false);
+        assert!(presence.animating(mid_entry));
+        assert_ne!(presence.look_at(mid_entry), Look::REST);
+
+        presence.set(true, mid_entry, true);
+        assert!(presence.mounted(mid_entry));
+        assert!(!presence.animating(mid_entry));
+        assert_eq!(presence.look_at(mid_entry), Look::REST);
+        presence.set(true, mid_entry, false);
+        assert!(!presence.animating(mid_entry), "entry cannot replay");
+
+        presence.set(false, mid_entry, false);
+        let mid_exit = mid_entry + Duration::from_millis(30);
+        assert!(presence.leaving(mid_exit));
+        presence.set(false, mid_exit, true);
+        assert!(!presence.mounted(mid_exit));
+        assert!(!presence.animating(mid_exit));
+        presence.set(false, mid_exit, false);
+        assert!(!presence.mounted(mid_exit), "exit cannot remount");
+    }
+
+    #[test]
     fn scroll_glide_eases_out_and_tracks_a_moving_end() {
         let ms = |n| Duration::from_millis(n);
         assert_eq!(scroll_glide(100., 900., ms(0)), (100., false));
@@ -1261,12 +1625,6 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_label_rolls_into_minutes() {
-        assert_eq!(elapsed_label(Duration::from_millis(1900)), "1s");
-        assert_eq!(elapsed_label(Duration::from_secs(65)), "1m 5s");
-    }
-
-    #[test]
     fn spring_overshoots_a_little_then_settles() {
         assert_eq!(spring(0.0), 0.0);
         assert_eq!(spring(1.0), 1.0);
@@ -1296,13 +1654,10 @@ mod tests {
         assert_eq!(drawer_curve(0.), 0.);
         assert_eq!(drawer_curve(1.), 1.);
         assert!(drawer_curve(0.5) > 0.8);
-        assert_eq!(panel_shift(400., 0.), -400.);
-        assert_eq!(panel_shift(400., 0.5), -200.);
-        assert_eq!(panel_shift(400., 1.), 0.);
-        assert_eq!(panel_shift(400., 1.5), 0.);
-
         assert_eq!(panel_slide_geometry(400., 0.), (0., -400.));
+        assert_eq!(panel_slide_geometry(400., 0.5), (200., -200.));
         assert_eq!(panel_slide_geometry(400., 1.), (400., 0.));
+        assert_eq!(panel_slide_geometry(400., 1.5), (400., 0.));
         for k in [0.0, 0.13, 0.333, 0.5, 0.77, 1.0] {
             let (spacer_w, right_offset) = panel_slide_geometry(481., k);
             assert_eq!(spacer_w, 481. + right_offset);
@@ -1338,19 +1693,6 @@ mod tests {
         assert_eq!(gone.parent_x, 0.);
         assert_eq!(drill_frame(0.4, false, true).child_shift, 0.);
         assert_eq!(drill_frame(0.4, true, true).parent_x, 0.);
-    }
-
-    #[test]
-    fn sheet_enters_from_below_and_leaves_the_same_way() {
-        assert_eq!(sheet_look(0., false, false), (0., 8.));
-        assert_eq!(sheet_look(1., false, false), (1., 0.));
-        assert_eq!(sheet_look(0., true, false), (1., 0.));
-        assert_eq!(sheet_look(1., true, false), (0., 8.));
-        // Reduced motion fades without moving. Midway is halfway: the curve
-        // lives in the animation, not here, so it isn't applied twice.
-        assert_eq!(sheet_look(0., false, true).1, 0.);
-        assert_eq!(sheet_look(1., true, true), (0., 0.));
-        assert_eq!(sheet_look(0.5, false, false), (0.5, 4.));
     }
 
     #[test]

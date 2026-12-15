@@ -3,9 +3,12 @@
 
 mod dropdown;
 
+use crate::hover_fade::HoverFadeExt;
+use crate::view::tooltip::TooltipExt;
+use crate::style::zpx;
 use dropdown::Dropdown;
 
-use gpui::{Context, Div, FontWeight, IntoElement, Role, Stateful, Toggled, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, IntoElement, Role, Stateful, Toggled, div, prelude::*};
 use keel_theme::Tokens;
 
 use crate::{icons::Icon, style::c};
@@ -28,7 +31,7 @@ impl DesignEditor {
             .accessibility_id("design-inspector")
             .role(Role::Pane)
             .aria_label("Properties")
-            .when(self.wide, |d| d.w(px(205.)))
+            .when(self.wide, |d| d.w(zpx(205.)))
             .when(!self.wide, |d| d.w_full())
             .min_h_0()
             .h_full()
@@ -64,11 +67,11 @@ impl DesignEditor {
                         .flex_col()
                         .child(
                             div()
-                                .px_3()
-                                .py_3()
+                                .px(crate::style::Space::Lg.px())
+                                .py(crate::style::Space::Lg.px())
                                 .flex()
                                 .flex_col()
-                                .gap_1()
+                                .gap(crate::style::Space::Xs.px())
                                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                                 .when(single, |d| d.child(hint(guidance, t))),
                         )
@@ -89,11 +92,11 @@ impl DesignEditor {
                         .flex_col()
                         .child(
                             div()
-                                .px_3()
-                                .py_3()
+                                .px(crate::style::Space::Lg.px())
+                                .py(crate::style::Space::Lg.px())
                                 .flex()
                                 .flex_col()
-                                .gap_1()
+                                .gap(crate::style::Space::Xs.px())
                                 .child(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
@@ -128,7 +131,7 @@ impl DesignEditor {
                         section("inspector-geometry", "Geometry", true, t).child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap(crate::style::Space::Md.px())
                                 .child(field("Width", &self.inputs[1], t))
                                 .child(field("Height", &self.inputs[2], t)),
                         ),
@@ -153,8 +156,8 @@ impl DesignEditor {
                 panel.child(
                     div()
                         .flex_none()
-                        .px_3()
-                        .py_2()
+                        .px(crate::style::Space::Lg.px())
+                        .py(crate::style::Space::Md.px())
                         .border_t_1()
                         .border_color(c(t.border))
                         .child(
@@ -166,19 +169,19 @@ impl DesignEditor {
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .rounded(px(5.))
+                                .rounded(zpx(5.))
                                 .aria_label("Apply properties")
-                                .child("Apply properties")
                                 .aria_description(
                                     "Apply the entered values. Press Enter in a field to apply.",
                                 )
                                 .w_full()
-                                .h(px(28.))
+                                .h(zpx(28.))
                                 .justify_center()
                                 .font_weight(FontWeight::MEDIUM)
                                 .bg(c(t.accent))
                                 .text_color(c(t.text_on_accent))
-                                .hover(|b| b.bg(c(t.accent_hover)))
+                                .hover_fade(c(t.accent_hover), None)
+                                .child("Apply properties")
                                 .focus(|b| b.border_1().border_color(c(t.focus)))
                                 .on_click(cx.listener(Self::apply_clicked)),
                         ),
@@ -193,12 +196,12 @@ impl DesignEditor {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(crate::style::Space::Md.px())
             .child(self.appearance_field(node, t, cx))
             .child(
                 div()
                     .flex()
-                    .gap_2()
+                    .gap(crate::style::Space::Md.px())
                     .child(field(
                         if is_text {
                             "Font size"
@@ -242,7 +245,7 @@ impl DesignEditor {
                 d.child(
                     div()
                         .flex()
-                        .gap_2()
+                        .gap(crate::style::Space::Md.px())
                         .child(field("Stroke width", &self.inputs[STROKE_WIDTH_INPUT], t))
                         .child(field("Stroke color", &self.inputs[STROKE_COLOR_INPUT], t)),
                 )
@@ -283,7 +286,7 @@ impl DesignEditor {
                         d.child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap(crate::style::Space::Md.px())
                                 .child(field("Crop X %", &self.inputs[FOCAL_X_INPUT], t))
                                 .child(field("Crop Y %", &self.inputs[FOCAL_Y_INPUT], t)),
                         )
@@ -321,12 +324,12 @@ impl DesignEditor {
         div()
             .flex()
             .items_end()
-            .gap_2()
+            .gap(crate::style::Space::Md.px())
             .child(
                 div()
-                    .size(px(26.))
+                    .size(zpx(26.))
                     .flex_none()
-                    .rounded(px(5.))
+                    .rounded(zpx(5.))
                     .border_1()
                     .border_color(c(t.border))
                     .bg(c(((color & 0xffffff) << 8) | 0xff)),
@@ -394,14 +397,14 @@ impl DesignEditor {
                     .aria_toggled(on(n.clip))
                     .justify_between()
                     .w_full()
-                    .px_2()
+                    .px(crate::style::Space::Md.px())
                     .bg(c(t.input))
                     .focus(|b| b.border_1().border_color(c(t.focus)))
                     .child(
                         div()
-                            .px_1()
-                            .rounded(px(4.))
-                            .text_size(px(10.))
+                            .px(crate::style::Space::Xs.px())
+                            .rounded(zpx(4.))
+                            .text_size(zpx(10.))
                             .text_color(c(if n.clip { t.text } else { t.text_muted }))
                             .when(n.clip, |d| d.bg(c(t.selected)))
                             .child(if n.clip { "On" } else { "Off" }),
@@ -451,12 +454,12 @@ impl DesignEditor {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(crate::style::Space::Md.px())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(crate::style::Space::Xs.px())
                     .child(hint("Padding", t))
                     .child(segments(t).children(modes.into_iter().map(
                         |(id, title, description, sides)| {
@@ -485,14 +488,14 @@ impl DesignEditor {
                         d.child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap(crate::style::Space::Md.px())
                                 .child(field("Top", &self.inputs[SIDE_INPUTS[0]], t))
                                 .child(field("Bottom", &self.inputs[SIDE_INPUTS[2]], t)),
                         )
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap(crate::style::Space::Md.px())
                                 .child(field("Left", &self.inputs[SIDE_INPUTS[3]], t))
                                 .child(field("Right", &self.inputs[SIDE_INPUTS[1]], t)),
                         )
@@ -502,7 +505,7 @@ impl DesignEditor {
                         d.child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap(crate::style::Space::Md.px())
                                 .child(field("All sides", &self.inputs[PADDING_INPUT], t))
                                 .child(field("Gap", &self.inputs[GAP_INPUT], t)),
                         )
@@ -512,7 +515,7 @@ impl DesignEditor {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(crate::style::Space::Xs.px())
                     .child(hint(
                         if n.layout == Layout::Horizontal {
                             "Vertical alignment"
@@ -602,7 +605,7 @@ impl DesignEditor {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(crate::style::Space::Xs.px())
                         .child(hint(heading, t))
                         .child(hint("Not used on a Hug-sized axis.", t))
                         .into_any_element()
@@ -619,11 +622,11 @@ impl DesignEditor {
             .id("inspector-size-limits")
             .border_t_1()
             .border_color(c(t.border))
-            .px_3()
-            .py_2()
+            .px(crate::style::Space::Lg.px())
+            .py(crate::style::Space::Md.px())
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(crate::style::Space::Xs.px())
             .child(
                 button("size-limits-toggle", "Size limits", true, t)
                     .aria_description("Show minimum and maximum width and height.")
@@ -649,14 +652,14 @@ impl DesignEditor {
                 d.child(
                     div()
                         .flex()
-                        .gap_2()
+                        .gap(crate::style::Space::Md.px())
                         .child(field("Min width", &self.inputs[SIZE_LIMIT_INPUTS[0]], t))
                         .child(field("Max width", &self.inputs[SIZE_LIMIT_INPUTS[1]], t)),
                 )
                 .child(
                     div()
                         .flex()
-                        .gap_2()
+                        .gap(crate::style::Space::Md.px())
                         .child(field("Min height", &self.inputs[SIZE_LIMIT_INPUTS[2]], t))
                         .child(field("Max height", &self.inputs[SIZE_LIMIT_INPUTS[3]], t)),
                 )
@@ -690,12 +693,12 @@ impl DesignEditor {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(crate::style::Space::Md.px())
                     .child(
                         div()
-                            .w(px(36.))
+                            .w(zpx(36.))
                             .flex_none()
-                            .text_size(px(11.))
+                            .text_size(zpx(crate::style::CAPTION.size))
                             .text_color(c(t.text_muted))
                             .child(label),
                     )
@@ -829,13 +832,13 @@ impl DesignEditor {
 
 fn header(kind: Option<Kind>, t: Tokens) -> Div {
     div()
-        .h(px(36.))
+        .h(zpx(36.))
         .flex_none()
-        .px_3()
+        .px(crate::style::Space::Lg.px())
         .flex()
         .items_center()
         .justify_between()
-        .gap_2()
+        .gap(crate::style::Space::Md.px())
         .border_b_1()
         .border_color(c(t.border))
         .child(
@@ -854,11 +857,11 @@ fn header(kind: Option<Kind>, t: Tokens) -> Div {
             };
             d.child(
                 div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(4.))
+                    .px(crate::style::Space::Md.px())
+                    .py(crate::style::Space::Xxs.px())
+                    .rounded(zpx(4.))
                     .bg(c(t.surface))
-                    .text_size(px(10.))
+                    .text_size(zpx(10.))
                     .text_color(c(t.text_muted))
                     .child(name),
             )
@@ -875,16 +878,16 @@ pub(super) fn section(
         .id(id)
         .role(Role::Group)
         .aria_label(title)
-        .px_3()
-        .py_2()
+        .px(crate::style::Space::Lg.px())
+        .py(crate::style::Space::Md.px())
         .when(divided, |d| d.border_t_1().border_color(c(t.border)))
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(crate::style::Space::Xs.px())
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
-                .text_size(px(11.))
+                .text_size(zpx(crate::style::CAPTION.size))
                 .text_color(c(t.text))
                 .child(title),
         )
@@ -892,7 +895,7 @@ pub(super) fn section(
 
 pub(super) fn hint(text: &'static str, t: Tokens) -> Div {
     div()
-        .text_size(px(11.))
+        .text_size(zpx(crate::style::CAPTION.size))
         .text_color(c(t.text_muted))
         .child(text)
 }
@@ -900,9 +903,9 @@ pub(super) fn hint(text: &'static str, t: Tokens) -> Div {
 pub(super) fn segments(t: Tokens) -> Div {
     div()
         .flex()
-        .gap_1()
-        .p(px(2.))
-        .rounded(px(5.))
+        .gap(crate::style::Space::Xs.px())
+        .p(zpx(2.))
+        .rounded(zpx(5.))
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.input))
@@ -921,11 +924,11 @@ pub(super) fn segment(
         .aria_description(description)
         .flex_1()
         .min_w_0()
-        .h(px(22.))
-        .px_1()
+        .h(zpx(22.))
+        .px(crate::style::Space::Xs.px())
         .justify_center()
-        .rounded(px(4.))
-        .text_size(px(11.))
+        .rounded(zpx(4.))
+        .text_size(zpx(crate::style::CAPTION.size))
         .when(!selected, |d| d.text_color(c(t.text_muted)))
         .when(selected, |d| {
             d.bg(c(t.selected))
@@ -933,7 +936,7 @@ pub(super) fn segment(
                 .font_weight(FontWeight::MEDIUM)
         })
         .focus(|d| d.border_1().border_color(c(t.focus)))
-        .tooltip(move |_, cx| cx.new(|_| EditorHint(description, t)).into())
+        .keel_tooltip(move |_, cx| cx.new(|_| EditorHint::new(description, t)).into())
 }
 
 fn action_row(
@@ -949,29 +952,29 @@ fn action_row(
         .accessibility_id(id)
         .aria_label(label)
         .w_full()
-        .h(px(25.))
-        .px_2()
+        .h(zpx(25.))
+        .px(crate::style::Space::Md.px())
         .flex_none()
         .flex()
         .items_center()
-        .gap_2()
-        .rounded(px(5.))
+        .gap(crate::style::Space::Md.px())
+        .rounded(zpx(5.))
         .when(enabled, |d| {
             d.role(Role::Button)
                 .focusable()
                 .cursor_pointer()
-                .hover(|b| b.bg(c(t.hover)))
+                .hover_fade(c(t.hover), None)
                 .active(|b| b.bg(c(t.selected)))
                 .focus(|b| b.border_1().border_color(c(t.focus)))
         })
         .when(!enabled, |d| d.text_color(c(t.text_faint)))
-        .child(icon.el(px(12.)))
+        .child(icon.sized(crate::icons::IconSize::Xs))
         .child(div().flex_1().min_w_0().truncate().child(label))
         .when_some(shortcut, |d, shortcut| {
             d.child(
                 div()
                     .flex_none()
-                    .text_size(px(10.))
+                    .text_size(zpx(10.))
                     .text_color(c(if enabled { t.text_muted } else { t.text_faint }))
                     .child(shortcut),
             )

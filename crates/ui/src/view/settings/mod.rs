@@ -1,20 +1,18 @@
 //! Settings (⌘,): split-pane master-detail layout with an animated category
 //! rail on the left and focused, card-grouped controls on the right.
 
-mod accounts;
-mod controls;
+pub(super) mod accounts;
+use super::controls;
+use crate::view::tooltip::TooltipExt;
 mod general;
 mod integrations;
-mod mcp;
-mod mcp_discover;
 mod memory;
 mod notifications;
 mod shortcuts;
-mod skills;
 
 use gpui::{
-    AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, SpringAnimation,
-    UniformListScrollHandle, div, prelude::*,
+    AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, SpringAnimation, div,
+    prelude::*,
 };
 use keel_theme::Tokens;
 
@@ -25,10 +23,8 @@ use crate::style::{HEADER_H, KeelStyled, NAV_ITEM_H, c, r_md, zpx};
 
 pub(super) use controls::{
     ButtonKind, button, icon_button, reveal_in_finder, section_header, setting_row_info,
-    settings_close_motion, settings_list, settings_open_motion, toggle,
+    settings_list, toggle,
 };
-pub(in crate::view) use mcp::McpUi;
-pub(in crate::view) use mcp_discover::MCP_MAX_SECRETS;
 
 const RAIL_WIDTH: f32 = 196.0;
 const ITEM_GAP: f32 = 2.0;
@@ -395,306 +391,6 @@ impl HarnessStatus {
     }
 }
 
-/// One skill as `list_skills` reports it.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct SkillRow {
-    pub name: String,
-    pub description: String,
-    pub insert: String,
-    pub scope: String,
-    pub path: String,
-    pub enabled: bool,
-    pub manual_only: bool,
-    pub removable: bool,
-    pub collection: String,
-    pub author: String,
-    pub source_url: String,
-}
-
-impl SkillRow {
-    pub(crate) fn parse(v: &serde_json::Value) -> Self {
-        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-        Self {
-            name: s("name"),
-            description: s("description"),
-            insert: s("insert"),
-            scope: s("scope"),
-            path: s("path"),
-            enabled: v["enabled"].as_bool().unwrap_or(false),
-            manual_only: v["manual_only"].as_bool().unwrap_or(false),
-            removable: v["removable"].as_bool().unwrap_or(false),
-            collection: s("collection"),
-            author: s("author"),
-            source_url: s("source_url"),
-        }
-    }
-}
-
-/// Status filter for skills list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SkillStatusFilter {
-    All,
-    Enabled,
-    Disabled,
-}
-
-/// Top-level mode inside Settings → Skills.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SkillsViewMode {
-    #[default]
-    Installed,
-    Discover,
-}
-
-/// One entry in the curated remote skills catalog.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct CatalogSkillRow {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub author: String,
-    pub category: String,
-    pub trending: bool,
-    pub repo: String,
-    pub branch: String,
-    pub path: String,
-    pub source_url: String,
-    pub commit: String,
-    pub tldr: String,
-    pub when_to_use: Vec<String>,
-    pub installed: bool,
-    pub installed_path: Option<String>,
-    pub update_available: bool,
-    pub avatar_path: Option<String>,
-}
-
-impl CatalogSkillRow {
-    pub(crate) fn parse(v: &serde_json::Value) -> Self {
-        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-        let when_to_use = v["when_to_use"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::trim))
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self {
-            id: s("id"),
-            name: s("name"),
-            description: s("description"),
-            author: s("author"),
-            category: s("category"),
-            trending: v["trending"].as_bool().unwrap_or(false),
-            repo: s("repo"),
-            branch: s("branch"),
-            path: s("path"),
-            source_url: s("source_url"),
-            commit: s("commit"),
-            tldr: s("tldr"),
-            when_to_use,
-            installed: v["installed"].as_bool().unwrap_or(false),
-            installed_path: v["installed_path"].as_str().map(str::to_string),
-            update_available: v["update_available"].as_bool().unwrap_or(false),
-            avatar_path: v["avatar_path"].as_str().map(str::to_string),
-        }
-    }
-
-    pub(crate) fn git_ref(&self) -> &str {
-        if !self.commit.is_empty() {
-            &self.commit
-        } else if !self.branch.is_empty() {
-            &self.branch
-        } else {
-            "main"
-        }
-    }
-
-    pub(crate) fn to_entry_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "id": self.id,
-            "name": self.name,
-            "description": self.description,
-            "author": self.author,
-            "category": self.category,
-            "trending": self.trending,
-            "repo": self.repo,
-            "branch": self.branch,
-            "path": self.path,
-            "source_url": self.source_url,
-            "commit": self.commit,
-        })
-    }
-}
-
-/// Open/close edge tracking for a Filter trigger: each flip bumps `flips`, which
-/// keys the trigger's one-shot chevron turn and highlight fade.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TriggerTurn {
-    seen_open: bool,
-    pub flips: u64,
-}
-
-impl TriggerTurn {
-    /// Record this frame's `open`; returns the current flip generation.
-    pub fn sync(&mut self, open: bool) -> u64 {
-        if self.seen_open != open {
-            self.seen_open = open;
-            self.flips += 1;
-        }
-        self.flips
-    }
-}
-
-/// Where an added skill is about to be copied, or a delete/replace still to confirm.
-#[derive(Clone)]
-pub(super) enum SkillConfirm {
-    Replace {
-        source: String,
-        dest: String,
-        name: String,
-    },
-    Remove {
-        path: String,
-        name: String,
-    },
-}
-
-/// Settings → Skills state.
-pub(super) struct SkillsPage {
-    pub open: bool,
-    pub view_mode: SkillsViewMode,
-    pub transition: Option<(u64, bool)>,
-    pub load_gen: u64,
-    pub rows: Option<Result<Vec<SkillRow>, String>>,
-    pub added: Option<(String, String)>,
-    pub notice: Option<String>,
-    pub confirm: Option<SkillConfirm>,
-    pub confirm_gen: u64,
-    pub confirm_leaving: Option<(u64, SkillConfirm)>,
-    pub row_errors: std::collections::HashMap<String, String>,
-    pub list_scroll: UniformListScrollHandle,
-    pub author_filter: Option<String>,
-    pub status_filter: SkillStatusFilter,
-    pub filter_epoch: u64,
-    pub expanded_skill: Option<String>,
-    pub expanded_content: std::collections::HashMap<String, String>,
-    pub modal_skill: Option<SkillRow>,
-    pub modal_leaving: Option<(u64, SkillRow)>,
-    pub modal_scroll: gpui::ScrollHandle,
-    /// The creator filter menu next to the search.
-    pub creator_menu_open: bool,
-    pub creator_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
-    // Discover catalog state (stale-while-revalidate client refresh).
-    pub catalog_gen: u64,
-    pub catalog_rows: Option<Result<Vec<CatalogSkillRow>, String>>,
-    pub catalog_source: String,
-    pub catalog_refreshing: bool,
-    pub catalog_warning: Option<String>,
-    pub catalog_list_scroll: UniformListScrollHandle,
-    pub catalog_scroll: gpui::ScrollHandle,
-    pub installed_scroll: gpui::ScrollHandle,
-    pub installed_usage_filter: Option<String>,
-    pub category_filter: Option<String>,
-    pub category_menu_open: bool,
-    pub catalog_author_filter: Option<String>,
-    pub catalog_filter_menu_open: bool,
-    pub catalog_filter_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
-    pub catalog_filter_turn: TriggerTurn,
-    pub creator_filter_turn: TriggerTurn,
-    pub installing: std::collections::HashSet<String>,
-    pub install_errors: std::collections::HashMap<String, String>,
-    pub modal_catalog: Option<CatalogSkillRow>,
-    pub modal_catalog_leaving: Option<(u64, CatalogSkillRow)>,
-    pub catalog_readmes: std::collections::HashMap<String, Result<String, String>>,
-    pub catalog_readme_loading: std::collections::HashSet<String>,
-    /// Cached GitHub creator avatar PNGs keyed by lowercase repo owner.
-    pub catalog_avatars: std::collections::HashMap<String, std::path::PathBuf>,
-    pub catalog_avatars_fetching: bool,
-    /// Inline detail page navigation transition (forward = into detail, back = to list).
-    pub detail_nav_gen: u64,
-    pub detail_nav_forward: bool,
-    pub detail_nav_at: Option<std::time::Instant>,
-    /// Override for whether the raw `SKILL.md` block is expanded on the open detail page.
-    /// `None` auto-collapses when curated `tldr` / `when_to_use` is present and auto-expands otherwise.
-    pub detail_instructions_open: Option<bool>,
-    pub detail_instructions_gen: u64,
-    pub detail_instructions_at: Option<std::time::Instant>,
-    /// Tab switch & filter settle transitions (Emil directional crossfade + subtle rise).
-    pub tab_nav_gen: u64,
-    pub tab_nav_forward: bool,
-    pub tab_nav_at: Option<std::time::Instant>,
-    pub filter_at: Option<std::time::Instant>,
-    pub filter_forward: bool,
-}
-
-impl Default for SkillsPage {
-    fn default() -> Self {
-        Self {
-            open: false,
-            view_mode: SkillsViewMode::Installed,
-            transition: None,
-            load_gen: 0,
-            rows: None,
-            added: None,
-            notice: None,
-            confirm: None,
-            confirm_gen: 0,
-            confirm_leaving: None,
-            row_errors: std::collections::HashMap::new(),
-            list_scroll: UniformListScrollHandle::new(),
-            author_filter: None,
-            status_filter: SkillStatusFilter::All,
-            filter_epoch: 0,
-            expanded_skill: None,
-            expanded_content: std::collections::HashMap::new(),
-            modal_skill: None,
-            modal_leaving: None,
-            modal_scroll: gpui::ScrollHandle::default(),
-            creator_menu_open: false,
-            creator_btn_bounds: Default::default(),
-            catalog_gen: 0,
-            catalog_rows: None,
-            catalog_source: String::new(),
-            catalog_refreshing: false,
-            catalog_warning: None,
-            catalog_list_scroll: UniformListScrollHandle::new(),
-            catalog_scroll: gpui::ScrollHandle::default(),
-            installed_scroll: gpui::ScrollHandle::default(),
-            installed_usage_filter: None,
-            category_filter: None,
-            category_menu_open: false,
-            catalog_author_filter: None,
-            catalog_filter_menu_open: false,
-            catalog_filter_btn_bounds: Default::default(),
-            catalog_filter_turn: TriggerTurn::default(),
-            creator_filter_turn: TriggerTurn::default(),
-            installing: std::collections::HashSet::new(),
-            install_errors: std::collections::HashMap::new(),
-            modal_catalog: None,
-            modal_catalog_leaving: None,
-            catalog_readmes: std::collections::HashMap::new(),
-            catalog_readme_loading: std::collections::HashSet::new(),
-            catalog_avatars: std::collections::HashMap::new(),
-            catalog_avatars_fetching: false,
-            detail_nav_gen: 0,
-            detail_nav_forward: true,
-            detail_nav_at: None,
-            detail_instructions_open: None,
-            detail_instructions_gen: 0,
-            detail_instructions_at: None,
-            tab_nav_gen: 0,
-            tab_nav_forward: true,
-            tab_nav_at: None,
-            filter_at: None,
-            filter_forward: true,
-        }
-    }
-}
-
 /// One note as `memory_list` reports it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MemoryNote {
@@ -796,13 +492,11 @@ pub(super) struct MemoryPage {
 impl KeelWindow {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.state.show_overflow_menu = false;
-        self.settings_leaving = None;
         self.settings_gen += 1;
-        self.settings_open = true;
+        self.settings_surface = super::overlay_routing::SettingsSurface::Open;
         self.settings_tab_at = None;
         self.browser_sites_synced = false;
         self.load_agent_status(cx);
-        self.load_skills(cx);
         if self.settings_tab == SettingsTab::Memory {
             self.load_memory(cx);
         }
@@ -810,36 +504,14 @@ impl KeelWindow {
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
-        self.begin_settings_exit();
+        self.begin_settings_exit(true);
         self.finish_settings_exit(cx);
-        self.skills.open = false;
-        self.skills.transition = None;
-        self.skills.confirm = None;
-        self.skills.expanded_skill = None;
-        self.skills.author_filter = None;
-        self.skills.modal_skill = None;
-        self.skills.modal_leaving = None;
-        self.skills.modal_catalog = None;
-        self.skills.modal_catalog_leaving = None;
-        self.skills.category_menu_open = false;
-        self.skills.creator_menu_open = false;
-        self.skills.catalog_filter_menu_open = false;
-        self.skills.catalog_filter_turn = TriggerTurn::default();
-        self.skills.creator_filter_turn = TriggerTurn::default();
-        for key in ["skill-creator-menu", "discover-creator-menu"] {
-            self.menus_open.remove(key);
-            self.menus_leaving.remove(key);
-        }
-        self.memory.open = false;
-        self.memory.transition = None;
-        self.memory.modal = None;
-        self.memory.modal_leaving = None;
-        self.memory.confirm = None;
-        self.show_sound_menu = false;
-        self.shortcut_recording = None;
-        self.shortcut_reset_confirm = None;
-        self.menus_open.remove("sound-list");
-        self.menus_leaving.remove("sound-list");
+        self.mark_current_read(cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_settings_from_key(&mut self, cx: &mut Context<Self>) {
+        self.begin_settings_exit(false);
         self.mark_current_read(cx);
         cx.notify();
     }
@@ -853,7 +525,7 @@ impl KeelWindow {
         }
         self.last_settings_toggle = Some(now);
 
-        if self.settings_open || self.settings_leaving.is_some() {
+        if self.settings_surface.mounted() {
             self.close_settings(cx);
         } else {
             self.open_settings(cx);
@@ -861,17 +533,26 @@ impl KeelWindow {
     }
 
     pub(super) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.select_settings_tab_motion(tab, false, cx);
+    }
+
+    fn select_settings_tab_motion(
+        &mut self,
+        tab: SettingsTab,
+        animate: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings_tab == tab {
             return;
         }
+        self.settings_tab_forward = (tab as usize) > (self.settings_tab as usize);
         self.settings_tab = tab;
         self.settings_tab_gen = self.settings_tab_gen.wrapping_add(1);
-        self.settings_tab_at = Some(std::time::Instant::now());
+        self.settings_tab_at = animate.then(std::time::Instant::now);
         self.show_sound_menu = false;
         self.shortcut_recording = None;
         self.shortcut_reset_confirm = None;
-        self.dotify
-            .settings_scroll
+        self.settings_detail_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
         if tab == SettingsTab::Memory {
             self.memory.open = true;
@@ -880,22 +561,13 @@ impl KeelWindow {
         cx.notify();
     }
 
-    /// True while a tab switch animation is in flight (prevents replaying on
-    /// ordinary toggle clicks inside the tab).
-    fn recent_tab_switch(&self) -> bool {
-        !self.reduced()
-            && self
-                .settings_tab_at
-                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(220))
-    }
-
     pub(super) fn render_settings(
         &mut self,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // Close sound dropdown if user scrolls the detail pane
-        let current_scroll_y = self.dotify.settings_scroll.offset().y;
+        let current_scroll_y = self.settings_detail_scroll.offset().y;
         if self.show_sound_menu {
             if let Some(prev) = self.sound_menu_scroll_y {
                 if (current_scroll_y - prev).abs() > gpui::px(1.0) {
@@ -911,7 +583,9 @@ impl KeelWindow {
 
         let rail = self.render_nav_rail(t, cx);
         let detail = self.render_detail_pane(t, cx);
-        let memory_modal = self.render_memory_modal(t, cx);
+        let memory_modal = self
+            .render_memory_modal(t, cx)
+            .map(|modal| self.mount_settings_memory_scope(modal.into_any_element()));
 
         div()
             .relative()
@@ -941,7 +615,7 @@ impl KeelWindow {
                 .bg(c(t.selected))
                 .with_spring(
                     "settings-rail-pill",
-                    SpringAnimation::new(controls::PILL_SPRING).to(zpx(y)),
+                    SpringAnimation::new(crate::motion::PILL_SPRING).to(zpx(y)),
                     |el, y| el.top(y),
                 )
         });
@@ -953,6 +627,14 @@ impl KeelWindow {
                 .id(ElementId::Name(
                     format!("settings-tab-{}", tab.label()).into(),
                 ))
+                .role(gpui::Role::Button)
+                .aria_label(tab.label())
+                .when(is_active, |d| {
+                    d.aria_description("Current Settings section")
+                })
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.shadow(controls::settings_focus_outline(t)))
                 .h(zpx(NAV_ITEM_H))
                 .px(zpx(10.))
                 .rounded(r_md())
@@ -963,8 +645,8 @@ impl KeelWindow {
                 .gap(zpx(8.))
                 .cursor_pointer()
                 .hover_fade_when(!is_active, c(t.hover), None)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.select_settings_tab(tab, cx);
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.select_settings_tab_motion(tab, !event.is_keyboard(), cx);
                 }))
                 .child(
                     div()
@@ -1044,7 +726,6 @@ impl KeelWindow {
 
     fn render_detail_pane(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
         let tab = self.settings_tab;
-        let animating = self.recent_tab_switch();
         let tab_gen = self.settings_tab_gen;
 
         let dismiss_tip = crate::keys::display_for_id(
@@ -1067,14 +748,22 @@ impl KeelWindow {
             .border_color(c(t.border))
             .child(div().t_title().text_color(c(t.text)).child(tab.label()))
             .child(
-                icon_button("settings-done-btn", Icon::Close, t)
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| crate::view::dotify_ui::Tip::new(dismiss_tip.clone(), t))
+                controls::close_icon_button("settings-done-btn", t)
+                    .role(gpui::Role::Button)
+                    .aria_label("Close Settings")
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.shadow(controls::settings_focus_outline(t)))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| crate::view::tooltip::Tip::new(dismiss_tip.clone(), t))
                             .into()
                     })
-                    .tooltip_show_delay(crate::view::tooltip::delay())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.close_settings(cx);
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.is_keyboard() {
+                            this.close_settings_from_key(cx);
+                        } else {
+                            this.close_settings(cx);
+                        }
                     })),
             );
 
@@ -1087,16 +776,13 @@ impl KeelWindow {
             SettingsTab::Integrations => self.render_integrations_tab(t, cx),
         };
 
-        // Opacity only. The generation id replays on a tab change and stays
-        // put for clicks inside the tab. Reduced motion snaps to opaque.
-        let animated_body: AnyElement = tab_body
-            .with_animation(
-                ElementId::Name(format!("settings-pane-in-{tab_gen}").into()),
-                gpui::Animation::new(std::time::Duration::from_millis(120))
-                    .with_easing(crate::motion::ease_out),
-                move |el, delta| if animating { el.opacity(delta) } else { el },
-            )
-            .into_any_element();
+        let animated_body = crate::motion::tab_transition(
+            tab_body,
+            ElementId::Name(format!("settings-pane-in-{tab_gen}").into()),
+            self.settings_tab_forward,
+            self.settings_tab_at,
+            self.reduced(),
+        );
 
         let padded = div()
             .w_full()
@@ -1109,7 +795,7 @@ impl KeelWindow {
 
         let body_shell: AnyElement = div()
             .id("settings-scroll")
-            .track_scroll(&self.dotify.settings_scroll)
+            .track_scroll(&self.settings_detail_scroll)
             .when(self.show_sound_menu, |d| {
                 d.on_scroll(cx.listener(|this, _, _, cx| {
                     if this.show_sound_menu {
@@ -1215,40 +901,5 @@ mod tests {
         assert_eq!(accounts[2].credential(), "API key");
         assert!(!accounts[2].supports_oauth);
         assert!(!accounts[2].from_env);
-    }
-
-    #[test]
-    fn skill_row_parses_author_and_source_url() {
-        let row = SkillRow::parse(&serde_json::json!({
-            "name": "animate",
-            "description": "Motion craft",
-            "insert": "animate",
-            "scope": "user",
-            "path": "/Users/test/.agents/skills/animate",
-            "enabled": true,
-            "manual_only": false,
-            "removable": true,
-            "collection": "emil",
-            "author": "emilkowalski",
-            "source_url": "https://github.com/emilkowalski/skills",
-        }));
-        assert_eq!(row.name, "animate");
-        assert_eq!(row.author, "emilkowalski");
-        assert_eq!(row.source_url, "https://github.com/emilkowalski/skills");
-        assert_eq!(row.collection, "emil");
-    }
-
-    #[test]
-    fn skill_row_parses_missing_author_gracefully() {
-        let row = SkillRow::parse(&serde_json::json!({
-            "name": "local-only",
-            "description": "Local skill",
-            "scope": "user",
-            "path": "/tmp/local-only",
-            "enabled": false,
-        }));
-        assert_eq!(row.author, "");
-        assert_eq!(row.source_url, "");
-        assert_eq!(row.collection, "");
     }
 }

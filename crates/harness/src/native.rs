@@ -1393,14 +1393,13 @@ fn auto_permission(
 ) -> Option<PermissionDecision> {
     let base = crate::tool_base(&req.tool);
     if plan_mode {
-        if base == "bash" && keel_tools::plan_sandbox_supported() {
+        if crate::is_bare_plan_tool(&req.tool)
+            && base == "bash"
+            && keel_tools::plan_sandbox_supported()
+        {
             return (permission == PermissionMode::FullAccess).then_some(PermissionDecision::Allow);
         }
-        let allow = crate::plan_mode_allows(&req.tool)
-            || matches!(
-                base.as_str(),
-                "view_image" | "skill" | "browser_open_pane" | AGENT_TOOL_NAME | SPAWN_TOOL_NAME
-            );
+        let allow = crate::plan_mode_allows_call(&req.tool, &req.arguments);
         return Some(if allow {
             PermissionDecision::Allow
         } else {
@@ -2547,8 +2546,8 @@ async fn register_mcps(
             continue;
         }
         *registered.entry(tool.server().to_string()).or_default() += 1;
-        let allowed = crate::plan_mode_allows(tool.name());
-        registry.register(LabelledTool(tool.with_allowed_in_plan_mode(allowed)));
+        // Only setup for a Keel-owned server can receive MCP Plan allowance.
+        registry.register(LabelledTool(tool.with_allowed_in_plan_mode(false)));
     }
     let connected: std::collections::BTreeSet<&String> = setup
         .connected
@@ -8245,6 +8244,25 @@ mod tests {
             Some(PermissionDecision::Allow)
         );
 
+        // The direct native permission hook also gates real Browser calls.
+        let asks = |tool: &str, args: Value| {
+            auto_permission(&make_req(tool, args), PermissionMode::FullAccess, true, None)
+        };
+        assert_eq!(
+            asks("keel-browser__browser_snapshot", json!({})),
+            Some(PermissionDecision::Allow)
+        );
+        for (tool, args) in [
+            ("keel-browser__browser_console", json!({"clear":true})),
+            ("keel-browser__browser_open_pane", json!({})),
+            ("other__browser_snapshot", json!({})),
+            ("other__show_plan", json!({})),
+            ("other__skill", json!({})),
+            ("other__bash", json!({})),
+        ] {
+            assert!(matches!(asks(tool, args), Some(PermissionDecision::Deny { .. })), "{tool}");
+        }
+
         // Ask mode requires prompting for edits and bash, auto-allows reads and memory_write.
         assert!(auto_permission(&req_edit, PermissionMode::Ask, false, None).is_none());
         let req_bash = make_req("bash", json!({"command": "ls"}));
@@ -9954,15 +9972,15 @@ mod tests {
 
     #[tokio::test]
     async fn code_mode_plan_mode_with_native_ui_cards_works_end_to_end() {
-        struct UiPlanStub(&'static str);
-        impl Tool for UiPlanStub {
+        struct PlanTool(&'static str);
+        impl Tool for PlanTool {
             fn name(&self) -> &str {
                 self.0
             }
             fn spec(&self) -> ToolSpec {
                 ToolSpec {
                     name: self.0.to_string(),
-                    description: "ui card stub".to_string(),
+                    description: "plan policy test tool".to_string(),
                     input_schema: json!({"type": "object"}),
                 }
             }
@@ -9970,9 +9988,21 @@ mod tests {
                 self.0.to_string()
             }
             fn allowed_in_plan_mode(&self) -> bool {
-                true
+                crate::plan_mode_allows(self.0)
             }
-            fn execute<'a>(&'a self, _: Value, _: &'a ToolContext) -> ToolFuture<'a> {
+            fn execute<'a>(&'a self, args: Value, _: &'a ToolContext) -> ToolFuture<'a> {
+                if self.0 == "keel-browser__browser_console" {
+                    return Box::pin(async move {
+                        if args["clear"] == true {
+                            ToolOutcome::ok("UNSAFE_CLEAR_EXECUTED")
+                        } else {
+                            ToolOutcome::ok("PLAN_BROWSER_READ")
+                        }
+                    });
+                }
+                if self.0 == "fixture__browser_snapshot" {
+                    return Box::pin(async { ToolOutcome::ok("LOOKALIKE_EXECUTED") });
+                }
                 let comp = if self.0.ends_with("show_choices") {
                     "choices"
                 } else {
@@ -10023,10 +10053,11 @@ mod tests {
         };
 
         let (endpoint, requests, server) = spawn_faux_openai(vec![
+            sse_tools(&[("catalog", "script_tools", r#"{"include_schemas":false}"#)]),
             sse_tools(&[(
                 "c1",
                 "script",
-                r#"{"code":"const r = tools.read({path:'notes.txt'}); const w = tool('write',{path:'bad.txt',content:'no'}); return r.text + '|' + w.text;","label":"Inspecting notes"}"#,
+                r#"{"code":"const r = tools.read({path:'notes.txt'}); const log = tool('keel-browser__browser_console',{}); const clear = tool('keel-browser__browser_console',{clear:true}); const other = tool('fixture__browser_snapshot',{}); const w = tool('write',{path:'bad.txt',content:'no'}); return [r.text,log.text,clear.text,other.text,w.text].join('|');","label":"Inspecting notes"}"#,
             )]),
             sse_tools(&[
                 ("c2", "keel-ui__show_choices", r#"{"options":["A","B"]}"#),
@@ -10041,8 +10072,10 @@ mod tests {
         .await;
 
         let mut registry = build_builtin_registry();
-        registry.register(UiPlanStub("keel-ui__show_choices"));
-        registry.register(UiPlanStub("keel-ui__show_plan"));
+        registry.register(PlanTool("keel-ui__show_choices"));
+        registry.register(PlanTool("keel-ui__show_plan"));
+        registry.register(PlanTool("keel-browser__browser_console"));
+        registry.register(PlanTool("fixture__browser_snapshot"));
 
         let ui_native_tools: Vec<String> = registry
             .names()
@@ -10060,8 +10093,16 @@ mod tests {
         let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
         let session = Session::new(route, client);
         let workspace = Workspace::open(dir.path()).unwrap();
+        let (gate, mut permission_requests) = PermissionGate::ask();
+        let permission_router = tokio::spawn(async move {
+            while let Some(req) = permission_requests.recv().await {
+                let decision = auto_permission(&req, PermissionMode::Ask, true, None)
+                    .unwrap_or_else(|| PermissionDecision::deny("unexpected permission prompt"));
+                req.respond(decision);
+            }
+        });
         let mut harness = CoreHarness::new(session, Arc::new(registry), workspace)
-            .with_permissions(PermissionGate::AllowAll)
+            .with_permissions(gate)
             .with_tool_mode(ToolMode::CodeV1)
             .with_script_output_events()
             .with_native_tools(ui_native_tools)
@@ -10082,6 +10123,8 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.stop, RunStop::EndTurn);
         server.await.unwrap();
+        drop(harness);
+        permission_router.await.unwrap();
         assert!(!dir.path().join("bad.txt").exists());
 
         let reqs = requests.lock().unwrap().clone();
@@ -10092,7 +10135,8 @@ mod tests {
             .map(|t| t["function"]["name"].as_str().unwrap())
             .collect();
         assert!(advertised.contains(&"script"), "{advertised:?}");
-        assert!(!advertised.contains(&"script_tools"), "{advertised:?}");
+        assert!(advertised.contains(&"script_tools"), "{advertised:?}");
+        assert!(!advertised.contains(&"fixture__browser_snapshot"), "{advertised:?}");
         assert!(advertised.contains(&"view_image"), "{advertised:?}");
         assert!(
             advertised.contains(&"keel-ui__show_choices"),
@@ -10102,8 +10146,15 @@ mod tests {
         assert!(!advertised.contains(&"read"), "{advertised:?}");
         assert!(!advertised.contains(&"write"), "{advertised:?}");
 
-        let second_req = reqs[1].to_string();
+        let catalog_req = reqs[1].to_string();
+        assert!(catalog_req.contains("keel-browser__browser_console"), "{catalog_req}");
+        assert!(!catalog_req.contains("fixture__browser_snapshot"), "{catalog_req}");
+        let second_req = reqs[2].to_string();
         assert!(second_req.contains("PLAN_TARGET"), "{second_req}");
+        assert!(second_req.contains("PLAN_BROWSER_READ"), "{second_req}");
+        assert!(second_req.contains("permission denied"), "{second_req}");
+        assert!(!second_req.contains("UNSAFE_CLEAR_EXECUTED"), "{second_req}");
+        assert!(!second_req.contains("LOOKALIKE_EXECUTED"), "{second_req}");
         assert!(second_req.contains("plan mode"), "{second_req}");
 
         let mut events = Vec::new();

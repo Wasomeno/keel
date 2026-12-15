@@ -1290,7 +1290,7 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let here = chat.is_empty() || self.current_chat.as_deref() == Some(chat);
-        let allowed = self.browser_allowed() && here;
+        let allowed = self.right_panel_allowed() && here;
         if allowed {
             let bid = self.browser.tabs[ix].id;
             self.right_ensure_kind(RightTabKind::Browser(bid), true, true, Some(window), cx);

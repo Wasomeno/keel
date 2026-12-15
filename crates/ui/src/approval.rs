@@ -551,18 +551,16 @@ impl DockMotion {
     }
 
     pub(super) fn retarget(&mut self, show_card: bool, now: Instant, reduced: bool) {
+        if reduced {
+            self.settle(show_card);
+            return;
+        }
         if show_card == self.show_card {
             return;
         }
         let (from, _) = self.sample(now);
         self.show_card = show_card;
-        let full_ms = if reduced {
-            100
-        } else if show_card {
-            200
-        } else {
-            160
-        };
+        let full_ms = if show_card { 200 } else { 160 };
         let distance = (self.target() - from).abs();
         self.from = from;
         self.duration = Duration::from_millis(full_ms).mul_f32(distance.max(0.25));
@@ -587,37 +585,11 @@ impl DockMotion {
     }
 }
 
-/// `cubic-bezier(x1, y1, x2, y2)` at `t`.
-pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
-    if t <= 0. {
-        return 0.;
-    }
-    if t >= 1. {
-        return 1.;
-    }
-    let b = |a: f32, c: f32, s: f32| {
-        3. * a * s * (1. - s).powi(2) + 3. * c * s * s * (1. - s) + s.powi(3)
-    };
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..20 {
-        let mid = (lo + hi) / 2.;
-        if b(x1, x2, mid) < t {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    b(y1, y2, (lo + hi) / 2.)
-}
+pub use crate::motion::ease_in_out as in_out;
 
 /// Out-quint: `cubic-bezier(0.22, 1, 0.36, 1)`.
 pub fn out_quint(t: f32) -> f32 {
-    bezier(0.22, 1., 0.36, 1., t)
-}
-
-/// In-out: `cubic-bezier(0.65, 0, 0.35, 1)`.
-pub fn in_out(t: f32) -> f32 {
-    bezier(0.65, 0., 0.35, 1., t)
+    crate::motion::cubic_bezier(0.22, 1., 0.36, 1., t)
 }
 
 /// Linear progress of `ms` through `[start, start + len]`.
@@ -939,13 +911,14 @@ mod tests {
     }
 
     #[test]
-    fn dock_handoff_settles_on_chat_change_and_has_a_short_reduced_fade() {
+    fn dock_handoff_cuts_even_if_transition_is_already_heading_to_same_state() {
         let mut dock = DockMotion::default();
         let now = Instant::now();
-        dock.settle(true);
+        dock.retarget(true, now, false);
+        assert_eq!(dock.sample(now), (0., true));
+        dock.retarget(true, now, true);
         assert_eq!(dock.sample(now), (1., false));
         dock.retarget(false, now, true);
-        assert_eq!(dock.sample(now), (1., true));
-        assert_eq!(dock.sample(now + Duration::from_millis(100)), (0., false));
+        assert_eq!(dock.sample(now), (0., false));
     }
 }

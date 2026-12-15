@@ -15,6 +15,8 @@ mod model;
 mod preview;
 mod viewport;
 
+use crate::hover_fade::HoverFadeExt;
+use crate::view::tooltip::TooltipExt;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -31,13 +33,23 @@ use gpui_base::input::{Input, InputEvent, InputState};
 use keel_theme::Tokens;
 
 use crate::icons::Icon;
-use crate::style::c;
+use crate::style::{KeelStyled, c, zpx};
 pub(crate) use agent::{DesignAgentRequest, DesignFrameTag};
 use appearance::{Appearance, ImageFit, Stroke};
 use canvas_tools::{CanvasTool, marquee_rect, past_drag_threshold};
 use model::{Document, History, Id, Kind, Layout, Rect as DocRect, Sizing};
 pub(crate) use preview::PreviewJob;
 use viewport::{Camera, Guide, Handle, MoveSnap, Point, Rect, RenderKind, RenderNode};
+
+// Editor chrome follows application zoom; board/camera/measurement coordinates
+// are separate and remain in their own units.
+const TOOLBAR_H: f32 = 36.;
+const STATUS_BAR_H: f32 = 33.;
+const FRAME_PICKER_MAX_W: f32 = 190.;
+const ZOOM_READOUT_W: f32 = 35.;
+const DRAWER_H: f32 = 224.;
+const MENU_ROW_H: f32 = 27.;
+const COMPACT_CONTROL_RADIUS: f32 = 5.;
 
 const DOC_FILE: &str = "board.json";
 const PADDING_INPUT: usize = 5;
@@ -211,6 +223,11 @@ pub(crate) struct DesignEditor {
     dark: bool,
     drawer: Option<Drawer>,
     menu: Option<ToolMenu>,
+    tool_menu_exit: Option<(ToolMenu, u64)>,
+    tool_menu_gen: u64,
+    tool_menu_keyboard: bool,
+    reduced_motion: bool,
+    tool_menu_bounds: Rc<Cell<[Option<Bounds<Pixels>>; 3]>>,
     tool: CanvasTool,
     space_pan: bool,
     focused_frame: Option<Id>,
@@ -331,6 +348,11 @@ impl DesignEditor {
             dark: false,
             drawer: None,
             menu: None,
+            tool_menu_exit: None,
+            tool_menu_gen: 0,
+            tool_menu_keyboard: false,
+            reduced_motion: false,
+            tool_menu_bounds: Rc::default(),
             tool: CanvasTool::default(),
             space_pan: false,
             focused_frame: None,
@@ -374,6 +396,12 @@ impl DesignEditor {
 
     pub(crate) fn matches_panel(&self, width: f32, tokens: Tokens, dark: bool) -> bool {
         self.wide == (width >= WIDE_PANEL) && self.tokens == tokens && self.dark == dark
+    }
+
+    // Shared live measurement: this is the drawing area only, excluding
+    // the toolbar, footer, layers, properties, and any compact drawer.
+    pub(crate) fn canvas_anchor(&self) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.canvas_bounds.clone()
     }
 
     pub(crate) fn configure_panel(
@@ -447,9 +475,59 @@ impl DesignEditor {
         cx.notify();
     }
 
-    fn toggle_menu(&mut self, menu: ToolMenu, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    pub(crate) fn set_reduced_motion(&mut self, reduced: bool, cx: &mut Context<Self>) {
+        if self.reduced_motion != reduced {
+            self.reduced_motion = reduced;
+            if reduced {
+                self.tool_menu_exit = None;
+                self.tool_menu_keyboard = true;
+                self.export_ui.cut_motion();
+            }
+            cx.notify();
+        }
+    }
+
+    fn dismiss_tool_menu(&mut self, pointer: bool, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else { return; };
+        if pointer && !self.reduced_motion {
+            self.tool_menu_gen = self.tool_menu_gen.wrapping_add(1);
+            let generation = self.tool_menu_gen;
+            self.tool_menu_exit = Some((menu, generation));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(crate::motion::POPOVER_OUT).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.tool_menu_exit == Some((menu, generation)) {
+                        this.tool_menu_exit = None;
+                        cx.notify();
+                    }
+                });
+            }).detach();
+        } else {
+            self.tool_menu_exit = None;
+        }
+        cx.notify();
+    }
+
+    fn toggle_menu(
+        &mut self,
+        menu: ToolMenu,
+        keyboard: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.export_ui.close();
-        self.menu = (self.menu != Some(menu)).then_some(menu);
+        if self.menu == Some(menu) {
+            self.dismiss_tool_menu(!keyboard, cx);
+        } else {
+            self.tool_menu_gen = self.tool_menu_gen.wrapping_add(1);
+            self.tool_menu_keyboard = keyboard;
+            self.tool_menu_exit = None;
+            self.menu = Some(menu);
+        }
         self.focus(w, cx);
         cx.notify();
     }
@@ -2122,12 +2200,12 @@ impl DesignEditor {
             "Save board"
         };
         div()
-            .h(px(36.))
+            .h(zpx(TOOLBAR_H))
             .flex_none()
-            .px_2()
+            .px(crate::style::Space::Md.px())
             .flex()
             .items_center()
-            .gap_1()
+            .gap(crate::style::Space::Xs.px())
             .border_b_1()
             .border_color(c(t.border))
             .bg(c(t.sidebar))
@@ -2142,11 +2220,19 @@ impl DesignEditor {
                     true,
                     t,
                 )
+                .relative()
+                .child(self.measure_menu_bounds(1))
                 .aria_label("Select a canvas tool or insert a design layer")
                 .when(self.menu == Some(ToolMenu::Insert), |b| b.bg(c(t.selected)))
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_menu(ToolMenu::Insert, w, cx))),
+                .on_click(cx.listener(|this, event: &ClickEvent, w, cx| this.toggle_menu(ToolMenu::Insert, event.is_keyboard(), w, cx))),
             )
-            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(c(t.border)))
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(crate::icons::IconSize::Sm.px())
+                    .mx(crate::style::Space::Xs.px())
+                    .bg(c(t.border)),
+            )
             .child(
                 div().min_w_0().flex_1().child(
                     div()
@@ -2154,23 +2240,25 @@ impl DesignEditor {
                         .flex()
                         .min_w_0()
                         .w_full()
-                        .max_w(px(190.))
-                        .h(px(26.))
-                        .px_2()
+                        .max_w(zpx(FRAME_PICKER_MAX_W))
+                        .h(zpx(crate::style::CONTROL_H))
+                        .px(crate::style::Space::Md.px())
                         .items_center()
-                        .gap_1()
-                        .rounded(px(5.))
+                        .gap(crate::style::Space::Xs.px())
+                        .rounded(zpx(COMPACT_CONTROL_RADIUS))
+                        .relative()
+                        .hover_fade_when(self.menu != Some(ToolMenu::Frames), c(t.hover), None)
+                        .child(self.measure_menu_bounds(2))
                         .aria_label("Switch or fit a frame")
                         .role(gpui::Role::Button)
                         .cursor_pointer()
                         .focusable()
-                        .hover(|b| b.bg(c(t.hover)))
                         .when(self.menu == Some(ToolMenu::Frames), |b| b.bg(c(t.selected)))
-                        .child(Icon::LayoutTemplate.el(px(13.)).text_color(c(t.text_muted)))
+                        .child(Icon::LayoutTemplate.el(crate::style::zpx(13.)).text_color(c(t.text_muted)))
                         .child(div().min_w_0().flex_1().truncate().child(frame))
-                        .child(Icon::ChevronDown.el(px(11.)).text_color(c(t.text_muted)))
+                        .child(Icon::ChevronDown.el(crate::style::zpx(11.)).text_color(c(t.text_muted)))
                         .on_click(
-                            cx.listener(|this, _, w, cx| this.toggle_menu(ToolMenu::Frames, w, cx)),
+                            cx.listener(|this, event: &ClickEvent, w, cx| this.toggle_menu(ToolMenu::Frames, event.is_keyboard(), w, cx)),
                         ),
                 ),
             )
@@ -2197,23 +2285,63 @@ impl DesignEditor {
             )
     }
 
-    fn tool_menu(&self, menu: ToolMenu, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+    fn measure_menu_bounds(&self, slot: usize) -> impl IntoElement {
+        let measure = self.tool_menu_bounds.clone();
+        gpui::canvas(
+            move |bounds, window, _| {
+                let mut all = measure.get();
+                if all[slot] != Some(bounds) {
+                    all[slot] = Some(bounds);
+                    measure.set(all);
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    fn tool_menu(&self, menu: ToolMenu, t: Tokens, leaving: Option<u64>, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let slot = if menu == ToolMenu::Insert { 1 } else { 2 };
+        let bounds = self.tool_menu_bounds.clone();
+        let all = bounds.get();
+        let panel = all[0]?;
+        let trigger = all[slot]?;
+        let gutter = zpx(8.);
+        let menu_width = zpx(220.).min(panel.size.width - 2. * gutter);
+        if menu_width <= gpui::px(0.) {
+            return None;
+        }
+        let min_x = panel.left() + gutter;
+        let max_x = (panel.right() - gutter - menu_width).max(min_x);
+        let menu_x = trigger.left().clamp(min_x, max_x);
+        let menu_y = trigger.bottom() + zpx(4.);
+        let menu_height = zpx(285.).min(panel.bottom() - menu_y - gutter);
+        if menu_height <= gpui::px(0.) {
+            return None;
+        }
         let sheet = div()
             .id("design-tool-menu")
-            .absolute()
-            .top(px(35.))
-            .left(px(8.))
-            .w(px(220.))
-            .max_w(gpui::relative(0.94))
-            .max_h(px(285.))
+            .w(menu_width)
+            .max_h(menu_height)
             .overflow_y_scroll()
-            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .when(leaving.is_none(), |menu| menu.occlude())
             .p_1()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(c(t.border))
-            .bg(c(t.floating));
-        match menu {
+            .floating_surface(t)
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if leaving.is_none()
+                    && this.menu == Some(menu)
+                    && !bounds.get()[slot].is_some_and(|trigger| trigger.contains(&event.position))
+                {
+                    this.dismiss_tool_menu(true, cx);
+                }
+            }))
+            .when(leaving.is_some(), |el| {
+                el.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            });
+        let sheet = match menu {
             ToolMenu::Insert => {
                 sheet
                     .child(menu_heading("Tools", t))
@@ -2221,7 +2349,7 @@ impl DesignEditor {
                         let icon = match tool {
                             CanvasTool::Move => Icon::PointerClick,
                             CanvasTool::Frame => Icon::LayoutTemplate,
-                            CanvasTool::Rectangle => Icon::Stop,
+                            CanvasTool::Rectangle => Icon::Rectangle,
                             CanvasTool::Text => Icon::ScanText,
                             CanvasTool::Hand => Icon::Mouse,
                         };
@@ -2260,7 +2388,7 @@ impl DesignEditor {
                     )
                     .child(menu_heading("Quick insert", t))
                     .child(
-                        menu_option("rectangle", "Rectangle", "", Icon::Stop, t).on_click(
+                        menu_option("rectangle", "Rectangle", "", Icon::Rectangle, t).on_click(
                             cx.listener(|this, _, w, cx| {
                                 this.insert(Kind::Rect, 144., 96., w, cx);
                             }),
@@ -2327,7 +2455,24 @@ impl DesignEditor {
                             this.zoom_center(1. / this.camera.get().zoom, cx)
                         })),
                 ),
-        }
+        };
+        let sheet = crate::motion::popover(
+            sheet,
+            &format!("design-tool-menu-{}", self.tool_menu_gen),
+            false,
+            leaving,
+            self.reduced_motion || (self.tool_menu_keyboard && leaving.is_none()),
+        );
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(gpui::point(menu_x, menu_y))
+                    .snap_to_window_with_margin(gutter)
+                    .child(sheet),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
     }
 
     fn apply_clicked(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2360,7 +2505,7 @@ impl Render for DesignEditor {
             .child(self.canvas(nodes, cx))
             .when(self.wide, |d| d.child(self.inspector(t, cx)));
         let bottom = div()
-            .min_h(px(33.))
+            .min_h(zpx(STATUS_BAR_H))
             .flex_none()
             .px_2()
             .flex()
@@ -2376,20 +2521,21 @@ impl Render for DesignEditor {
             })
             .when(!self.wide, |d| {
                 d.child(
-                    button("show-layers", "Layers", true, t)
-                        .when(drawer == Some(Drawer::Layers), |b| b.bg(c(t.selected)))
+                    drawer_button("show-layers", "Layers", drawer == Some(Drawer::Layers), t)
                         .on_click(
                             cx.listener(|this, _, _, cx| this.toggle_drawer(Drawer::Layers, cx)),
                         ),
                 )
                 .child(
-                    button("show-properties", "Properties", true, t)
-                        .when(drawer == Some(Drawer::Properties), |b| b.bg(c(t.selected)))
-                        .on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_drawer(Drawer::Properties, cx)
-                            }),
-                        ),
+                    drawer_button(
+                        "show-properties",
+                        "Properties",
+                        drawer == Some(Drawer::Properties),
+                        t,
+                    )
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.toggle_drawer(Drawer::Properties, cx)),
+                    ),
                 )
             })
             .child(div().flex_1())
@@ -2397,7 +2543,7 @@ impl Render for DesignEditor {
                 tool_icon("zoom-out", Icon::Minus, "Zoom out", true, t)
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_center(1. / 1.2, cx))),
             )
-            .child(div().w(px(35.)).text_center().child(zoom))
+            .child(div().w(zpx(ZOOM_READOUT_W)).text_center().child(zoom))
             .child(
                 tool_icon("zoom-in", Icon::Plus, "Zoom in", true, t)
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_center(1.2, cx))),
@@ -2431,7 +2577,7 @@ impl Render for DesignEditor {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .text_size(px(12.))
+            .text_size(zpx(crate::style::SMALL.size))
             .text_color(c(t.text))
             .bg(c(t.window))
             .child(self.toolbar(t, cx))
@@ -2451,7 +2597,7 @@ impl Render for DesignEditor {
                     div()
                         .id("design-drawer")
                         .w_full()
-                        .h(px(224.))
+                        .h(zpx(DRAWER_H))
                         .max_h(gpui::relative(0.49))
                         .flex_none()
                         .min_h_0()
@@ -2467,26 +2613,18 @@ impl Render for DesignEditor {
                 )
             })
             .child(bottom)
-            .when_some(self.menu, |d, menu| d.child(self.tool_menu(menu, t, cx)))
+            .child(self.measure_menu_bounds(0))
+            .children(if let Some(menu) = self.menu {
+                self.tool_menu(menu, t, None, cx)
+            } else if let Some((menu, generation)) = self.tool_menu_exit {
+                self.tool_menu(menu, t, Some(generation), cx)
+            } else {
+                None
+            })
     }
 }
 
-struct EditorHint(&'static str, Tokens);
-
-impl Render for EditorHint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(c(self.1.border))
-            .bg(c(self.1.floating))
-            .text_color(c(self.1.text))
-            .text_size(px(11.))
-            .child(self.0)
-    }
-}
+use crate::view::Tip as EditorHint;
 
 fn tool_icon(
     id: &'static str,
@@ -2497,23 +2635,23 @@ fn tool_icon(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .size(px(26.))
+        .size(zpx(crate::style::CONTROL_H))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(5.))
+        .rounded(zpx(COMPACT_CONTROL_RADIUS))
         .aria_label(label)
         .text_color(c(if enabled { t.text_muted } else { t.text_faint }))
         .when(enabled, |d| {
             d.role(gpui::Role::Button)
                 .focusable()
                 .cursor_pointer()
-                .hover(|b| b.bg(c(t.hover)).text_color(c(t.text)))
-                .active(|b| b.bg(c(t.selected)))
+                .hover(|b| b.text_color(c(t.text)))
+                .hover_fade(c(t.hover), Some(c(t.selected)))
         })
-        .tooltip(move |_, cx| cx.new(|_| EditorHint(label, t)).into())
-        .child(icon.el(px(14.)))
+        .keel_tooltip(move |_, cx| cx.new(|_| EditorHint::new(label, t)).into())
+        .child(icon.sized(crate::icons::IconSize::Sm))
 }
 
 fn menu_heading(label: &'static str, t: Tokens) -> gpui::Div {
@@ -2521,7 +2659,7 @@ fn menu_heading(label: &'static str, t: Tokens) -> gpui::Div {
         .px_2()
         .pt_1()
         .pb_1()
-        .text_size(px(10.))
+        .text_size(crate::style::zpx(10.))
         .text_color(c(t.text_muted))
         .child(label)
 }
@@ -2538,24 +2676,23 @@ fn menu_option(
         .id(id)
         .w_full()
         .min_w_0()
-        .h(px(27.))
-        .px_2()
+        .h(zpx(MENU_ROW_H))
+        .px(crate::style::Space::Md.px())
         .flex()
         .items_center()
         .gap_2()
-        .rounded(px(5.))
+        .rounded(zpx(COMPACT_CONTROL_RADIUS))
         .role(gpui::Role::Button)
         .aria_label(label.clone())
         .focusable()
         .cursor_pointer()
-        .hover(|b| b.bg(c(t.hover)))
-        .active(|b| b.bg(c(t.selected)))
-        .child(icon.el(px(13.)).text_color(c(t.text_muted)))
+        .hover_fade(c(t.hover), Some(c(t.selected)))
+        .child(icon.el(crate::style::zpx(13.)).text_color(c(t.text_muted)))
         .child(div().flex_1().min_w_0().truncate().child(label))
         .child(
             div()
                 .flex_none()
-                .text_size(px(10.))
+                .text_size(crate::style::zpx(10.))
                 .text_color(c(t.text_faint))
                 .child(detail.into()),
         )
@@ -2570,27 +2707,52 @@ fn button(
     div()
         .id(id)
         .flex_none()
-        .h(px(25.))
-        .px_2()
+        .h(crate::style::zpx(crate::style::CONTROL_H))
+        .px(crate::style::Space::Md.px())
         .flex()
         .items_center()
-        .rounded(px(5.))
+        .rounded(crate::style::r_md())
         .whitespace_nowrap()
-        .child(label.into())
         .when(enabled, |d| {
             d.focusable()
                 .role(gpui::Role::Button)
                 .cursor_pointer()
-                .hover(|s| s.bg(c(t.hover)))
-                .active(|s| s.bg(c(t.selected)))
+                .hover_fade(c(t.hover), Some(c(t.selected)))
         })
         .when(!enabled, |d| d.text_color(c(t.text_faint)))
+        .child(label.into())
+}
+
+fn drawer_button(
+    id: &'static str,
+    label: &'static str,
+    open: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    button(id, label, true, t)
+        .aria_label(label)
+        .aria_expanded(open)
+        // The current macOS AccessKit bridge exposes value but not expanded.
+        .when(cfg!(target_os = "macos"), |b| {
+            b.aria_value(if open { "Expanded" } else { "Collapsed" })
+        })
+        .tab_stop(true)
+        .focus_visible(move |style| {
+            style.shadow(vec![gpui::BoxShadow {
+                color: c(t.focus),
+                offset: gpui::point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: zpx(1.),
+                inset: true,
+            }])
+        })
+        .when(open, |b| b.bg(c(t.selected)))
 }
 
 fn section_title(title: &'static str, t: Tokens) -> gpui::Div {
     div()
-        .px_3()
-        .h(px(34.))
+        .px(crate::style::Space::Lg.px())
+        .h(crate::style::zpx(34.))
         .flex()
         .items_center()
         .font_weight(FontWeight::MEDIUM)
@@ -2646,15 +2808,15 @@ fn field(label: &'static str, input: &Entity<InputState>, t: Tokens) -> gpui::Di
         .min_w_0()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(crate::style::Space::Xs.px())
         .child(div().text_color(c(t.text_muted)).child(label))
         .child(
             div()
-                .px_2()
-                .min_h(px(26.))
+                .px(crate::style::Space::Md.px())
+                .min_h(zpx(crate::style::CONTROL_H))
                 .flex()
                 .items_center()
-                .rounded(px(5.))
+                .rounded(zpx(COMPACT_CONTROL_RADIUS))
                 .border_1()
                 .border_color(c(t.border))
                 .bg(c(t.input))

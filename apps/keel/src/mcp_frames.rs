@@ -87,7 +87,12 @@ fn style() -> Value {
     let color =
         json!({"type":"string","description":"Hex color #RRGGBB","pattern":"^#[0-9A-Fa-f]{6}$"});
     json!({
-        "name":{"type":"string","minLength":1,"maxLength":120},
+        "name":{
+            "type":"string",
+            "minLength":1,
+            "maxLength":160,
+            "description":"Nonblank layer or frame name, at most 160 UTF-8 bytes and no control characters."
+        },
         "x":coord,"y":coord, "width":side,"height":side,"fill":color,
         "text":{"type":"string","description":"Literal text (text layers only); at most 4096 UTF-8 bytes.","maxLength":4096},
         "font_size":{"type":"number","minimum":1,"maximum":512},
@@ -125,6 +130,17 @@ fn layers(depth: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_schema_describes_the_editor_validated_byte_limit() {
+        let name = &style()["name"];
+        assert_eq!(name["minLength"], 1);
+        assert_eq!(name["maxLength"], 160);
+        let description = name["description"].as_str().unwrap();
+        assert!(description.contains("Nonblank"));
+        assert!(description.contains("160 UTF-8 bytes"));
+        assert!(description.contains("no control characters"));
+    }
 
     #[test]
     fn providers_discover_only_the_scoped_editable_board_tools() {

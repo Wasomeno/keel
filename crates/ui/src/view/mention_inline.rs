@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{Context, IntoElement, Window, prelude::*};
-use gpui_base::input::{InlineToken, Textarea};
+use gpui_base::input::{InlineToken, Textarea, TextareaState};
 use keel_proto::bots::Bot;
 use keel_theme::Tokens;
 
@@ -78,29 +78,8 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) {
         self.composer.update(cx, |input, cx| {
-            let value = input.value().to_string();
-            let range = at..input.cursor().max(at);
-            let Some(plan) = plan_bot_mention(&value, range.clone(), &bot.name) else {
-                return;
-            };
-            let token = InlineToken::new(format!("{TOKEN_PREFIX}{}", bot.id), plan.text.clone());
-            if input
-                .replace_range_with_token(range.clone(), token, window, cx)
-                .is_ok()
-            {
-                let end = input
-                    .tokens()
-                    .iter()
-                    .find(|span| span.range().start == at)
-                    .map_or(at + plan.text.len(), |span| span.range().end);
-                input.set_selected_range(end..end, cx);
-            } else {
-                input.set_selected_range(range, cx);
-                input.replace(plan.text.clone(), window, cx);
-            }
-            if plan.space_after {
-                input.insert(" ", window, cx);
-            }
+            let end = input.cursor().max(at);
+            insert_bot_token(input, at..end, bot, window, cx);
         });
     }
 
@@ -108,8 +87,15 @@ impl KeelWindow {
     /// transcript's mention pill. Only the bots the text actually holds are
     /// looked up, so an ordinary composer pays nothing per frame.
     pub(super) fn composer_textarea(&self, t: Tokens, cx: &gpui::App) -> Textarea {
+        let owner = self.current_chat.clone();
+        let field = &self.composer;
+        let max_width = gpui::px(if self.design_chat_full_view() {
+            150.
+        } else {
+            260.
+        });
         let mut shown: HashMap<String, (Bot, Option<PathBuf>)> = HashMap::new();
-        for span in self.composer.read(cx).tokens() {
+        for span in field.read(cx).tokens() {
             if let Some(id) = span.token().id().strip_prefix(TOKEN_PREFIX)
                 && !shown.contains_key(id)
                 && let Some(bot) = self.bots.store.by_id(id)
@@ -119,8 +105,13 @@ impl KeelWindow {
         }
         let shown = Rc::new(shown);
         let (clock_epoch, reduced) = (self.clock_epoch, self.reduced());
-        Textarea::new(&self.composer).token(move |ctx, _, _| {
+        Textarea::new(field).token(move |ctx, _, _| {
             let token = ctx.token();
+            if let Some(element) = owner.as_deref().and_then(|owner| {
+                super::frame_mentions::render_token(token, owner, max_width, ctx.is_selected(), t)
+            }) {
+                return element;
+            }
             let found = token
                 .id()
                 .strip_prefix(TOKEN_PREFIX)
@@ -132,7 +123,7 @@ impl KeelWindow {
                         &ctx.range().start.to_string(),
                         bot,
                         t,
-                        gpui::px(260.),
+                        max_width,
                         avatar.as_deref(),
                         clock_epoch,
                         reduced,
@@ -147,6 +138,38 @@ impl KeelWindow {
                 None => gpui::div().child(token.label().clone()).into_any_element(),
             }
         })
+    }
+}
+
+pub(super) fn insert_bot_token(
+    input: &mut TextareaState,
+    range: Range<usize>,
+    bot: &Bot,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let value = input.value();
+    let Some(plan) = plan_bot_mention(value.as_str(), range.clone(), &bot.name) else {
+        return;
+    };
+    let at = range.start;
+    let token = InlineToken::new(format!("{TOKEN_PREFIX}{}", bot.id), plan.text.clone());
+    if input
+        .replace_range_with_token(range.clone(), token, window, cx)
+        .is_ok()
+    {
+        let end = input
+            .tokens()
+            .iter()
+            .find(|span| span.range().start == at)
+            .map_or(at + plan.text.len(), |span| span.range().end);
+        input.set_selected_range(end..end, cx);
+    } else {
+        input.set_selected_range(range, cx);
+        input.replace(plan.text, window, cx);
+    }
+    if plan.space_after {
+        input.insert(" ", window, cx);
     }
 }
 
@@ -246,7 +269,10 @@ mod tests {
 
         assert_eq!(with_refs("@Sift yooo", &[]), "@Sift yooo");
         assert_eq!(with_refs("yooo @Sift", &[]), "yooo @Sift");
-        assert_eq!(send_target("@Sift yooo", &store, None).as_deref(), Some("sift"));
+        assert_eq!(
+            send_target("@Sift yooo", &store, None).as_deref(),
+            Some("sift")
+        );
         assert_eq!(send_target("yooo @Sift", &store, None), None);
 
         // Only the leading tag addresses a recipient.

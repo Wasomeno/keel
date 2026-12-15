@@ -1,21 +1,321 @@
-//! Settings → Skills: inline first-class tab for browsing, filtering,
+//! Skills workspace: browse, filter,
 //! toggling, adding, and inspecting agent skills.
 
+use crate::view::tooltip::TooltipExt;
 use gpui::{
-    AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, div, prelude::*,
+    AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, SpringAnimation,
+    UniformListScrollHandle, div, prelude::*,
 };
 use keel_theme::Tokens;
 
-use super::super::KeelWindow;
 use super::controls::{
     ButtonKind, button, icon_button, open_browser_url, reveal_in_finder, toggle,
 };
-use super::{
-    CatalogSkillRow, MemoryTab, SkillConfirm, SkillRow, SkillStatusFilter, SkillsViewMode,
-};
+use super::{KeelWindow, settings::MemoryTab};
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
 use crate::style::{CONTROL_H, KeelStyled, MONO, ROW_MIN_H, c, r_lg, r_md, r_sm, zpx};
+
+/// One skill as `list_skills` reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SkillRow {
+    pub name: String,
+    pub description: String,
+    pub insert: String,
+    pub scope: String,
+    pub path: String,
+    pub enabled: bool,
+    pub manual_only: bool,
+    pub removable: bool,
+    pub collection: String,
+    pub author: String,
+    pub source_url: String,
+}
+
+impl SkillRow {
+    pub(crate) fn parse(v: &serde_json::Value) -> Self {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        Self {
+            name: s("name"),
+            description: s("description"),
+            insert: s("insert"),
+            scope: s("scope"),
+            path: s("path"),
+            enabled: v["enabled"].as_bool().unwrap_or(false),
+            manual_only: v["manual_only"].as_bool().unwrap_or(false),
+            removable: v["removable"].as_bool().unwrap_or(false),
+            collection: s("collection"),
+            author: s("author"),
+            source_url: s("source_url"),
+        }
+    }
+}
+
+/// Status filter for skills list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SkillStatusFilter {
+    All,
+    Enabled,
+    Disabled,
+}
+
+/// Top-level mode inside Settings → Skills.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SkillsViewMode {
+    #[default]
+    Installed,
+    Discover,
+}
+
+/// One entry in the curated remote skills catalog.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CatalogSkillRow {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub author: String,
+    pub category: String,
+    pub trending: bool,
+    pub repo: String,
+    pub branch: String,
+    pub path: String,
+    pub source_url: String,
+    pub commit: String,
+    pub tldr: String,
+    pub when_to_use: Vec<String>,
+    pub installed: bool,
+    pub installed_path: Option<String>,
+    pub update_available: bool,
+    pub avatar_path: Option<String>,
+}
+
+impl CatalogSkillRow {
+    pub(crate) fn parse(v: &serde_json::Value) -> Self {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        let when_to_use = v["when_to_use"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::trim))
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            id: s("id"),
+            name: s("name"),
+            description: s("description"),
+            author: s("author"),
+            category: s("category"),
+            trending: v["trending"].as_bool().unwrap_or(false),
+            repo: s("repo"),
+            branch: s("branch"),
+            path: s("path"),
+            source_url: s("source_url"),
+            commit: s("commit"),
+            tldr: s("tldr"),
+            when_to_use,
+            installed: v["installed"].as_bool().unwrap_or(false),
+            installed_path: v["installed_path"].as_str().map(str::to_string),
+            update_available: v["update_available"].as_bool().unwrap_or(false),
+            avatar_path: v["avatar_path"].as_str().map(str::to_string),
+        }
+    }
+
+    pub(crate) fn git_ref(&self) -> &str {
+        if !self.commit.is_empty() {
+            &self.commit
+        } else if !self.branch.is_empty() {
+            &self.branch
+        } else {
+            "main"
+        }
+    }
+
+    pub(crate) fn to_entry_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "author": self.author,
+            "category": self.category,
+            "trending": self.trending,
+            "repo": self.repo,
+            "branch": self.branch,
+            "path": self.path,
+            "source_url": self.source_url,
+            "commit": self.commit,
+        })
+    }
+}
+
+/// Open/close edge tracking for a Filter trigger: each flip bumps `flips`, which
+/// keys the trigger's one-shot chevron turn and highlight fade.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TriggerTurn {
+    seen_open: bool,
+    pub flips: u64,
+}
+
+impl TriggerTurn {
+    /// Record this frame's `open`; returns the current flip generation.
+    pub fn sync(&mut self, open: bool) -> u64 {
+        if self.seen_open != open {
+            self.seen_open = open;
+            self.flips += 1;
+        }
+        self.flips
+    }
+}
+
+/// Where an added skill is about to be copied, or a delete/replace still to confirm.
+#[derive(Clone)]
+pub(super) enum SkillConfirm {
+    Replace {
+        source: String,
+        dest: String,
+        name: String,
+    },
+    Remove {
+        path: String,
+        name: String,
+    },
+}
+
+/// Skills workspace state.
+pub(super) struct SkillsPage {
+    pub view_mode: SkillsViewMode,
+    pub transition: Option<(u64, bool)>,
+    pub load_gen: u64,
+    pub rows: Option<Result<Vec<SkillRow>, String>>,
+    pub added: Option<(String, String)>,
+    pub notice: Option<String>,
+    pub confirm: Option<SkillConfirm>,
+    pub confirm_gen: u64,
+    pub confirm_leaving: Option<(u64, SkillConfirm)>,
+    pub row_errors: std::collections::HashMap<String, String>,
+    pub list_scroll: UniformListScrollHandle,
+    pub author_filter: Option<String>,
+    pub status_filter: SkillStatusFilter,
+    pub filter_epoch: u64,
+    pub expanded_skill: Option<String>,
+    pub expanded_content: std::collections::HashMap<String, String>,
+    pub modal_skill: Option<SkillRow>,
+    pub modal_leaving: Option<(u64, SkillRow)>,
+    pub modal_scroll: gpui::ScrollHandle,
+    /// The creator filter menu next to the search.
+    pub creator_menu_open: bool,
+    pub creator_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    // Discover catalog state (stale-while-revalidate client refresh).
+    pub catalog_gen: u64,
+    pub catalog_rows: Option<Result<Vec<CatalogSkillRow>, String>>,
+    pub catalog_source: String,
+    pub catalog_refreshing: bool,
+    pub catalog_warning: Option<String>,
+    pub catalog_list_scroll: UniformListScrollHandle,
+    pub catalog_scroll: gpui::ScrollHandle,
+    pub installed_scroll: gpui::ScrollHandle,
+    pub installed_usage_filter: Option<String>,
+    pub category_filter: Option<String>,
+    pub category_menu_open: bool,
+    pub catalog_author_filter: Option<String>,
+    pub catalog_filter_menu_open: bool,
+    pub catalog_filter_btn_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub catalog_filter_turn: TriggerTurn,
+    pub creator_filter_turn: TriggerTurn,
+    pub installing: std::collections::HashSet<String>,
+    pub install_errors: std::collections::HashMap<String, String>,
+    pub modal_catalog: Option<CatalogSkillRow>,
+    pub modal_catalog_leaving: Option<(u64, CatalogSkillRow)>,
+    pub catalog_readmes: std::collections::HashMap<String, Result<String, String>>,
+    pub catalog_readme_loading: std::collections::HashSet<String>,
+    /// Cached GitHub creator avatar PNGs keyed by lowercase repo owner.
+    pub catalog_avatars: std::collections::HashMap<String, std::path::PathBuf>,
+    pub catalog_avatars_fetching: bool,
+    /// Inline detail page navigation transition (forward = into detail, back = to list).
+    pub detail_nav_gen: u64,
+    pub detail_nav_forward: bool,
+    pub detail_nav_at: Option<std::time::Instant>,
+    /// Override for whether the raw `SKILL.md` block is expanded on the open detail page.
+    /// `None` auto-collapses when curated `tldr` / `when_to_use` is present and auto-expands otherwise.
+    pub detail_instructions_open: Option<bool>,
+    pub detail_instructions_gen: u64,
+    pub detail_instructions_at: Option<std::time::Instant>,
+    /// In the Skills master-detail inspector, whether `SKILL.md` shows raw source with line numbers.
+    pub detail_code_view: bool,
+    /// Tab switch & filter settle transitions (Emil directional crossfade + subtle rise).
+    pub tab_nav_gen: u64,
+    pub tab_nav_forward: bool,
+    pub tab_nav_at: Option<std::time::Instant>,
+    pub filter_at: Option<std::time::Instant>,
+    pub filter_forward: bool,
+}
+
+impl Default for SkillsPage {
+    fn default() -> Self {
+        Self {
+            view_mode: SkillsViewMode::Installed,
+            transition: None,
+            load_gen: 0,
+            rows: None,
+            added: None,
+            notice: None,
+            confirm: None,
+            confirm_gen: 0,
+            confirm_leaving: None,
+            row_errors: std::collections::HashMap::new(),
+            list_scroll: UniformListScrollHandle::new(),
+            author_filter: None,
+            status_filter: SkillStatusFilter::All,
+            filter_epoch: 0,
+            expanded_skill: None,
+            expanded_content: std::collections::HashMap::new(),
+            modal_skill: None,
+            modal_leaving: None,
+            modal_scroll: gpui::ScrollHandle::default(),
+            creator_menu_open: false,
+            creator_btn_bounds: Default::default(),
+            catalog_gen: 0,
+            catalog_rows: None,
+            catalog_source: String::new(),
+            catalog_refreshing: false,
+            catalog_warning: None,
+            catalog_list_scroll: UniformListScrollHandle::new(),
+            catalog_scroll: gpui::ScrollHandle::default(),
+            installed_scroll: gpui::ScrollHandle::default(),
+            installed_usage_filter: None,
+            category_filter: None,
+            category_menu_open: false,
+            catalog_author_filter: None,
+            catalog_filter_menu_open: false,
+            catalog_filter_btn_bounds: Default::default(),
+            catalog_filter_turn: TriggerTurn::default(),
+            creator_filter_turn: TriggerTurn::default(),
+            installing: std::collections::HashSet::new(),
+            install_errors: std::collections::HashMap::new(),
+            modal_catalog: None,
+            modal_catalog_leaving: None,
+            catalog_readmes: std::collections::HashMap::new(),
+            catalog_readme_loading: std::collections::HashSet::new(),
+            catalog_avatars: std::collections::HashMap::new(),
+            catalog_avatars_fetching: false,
+            detail_nav_gen: 0,
+            detail_nav_forward: true,
+            detail_nav_at: None,
+            detail_instructions_open: None,
+            detail_instructions_gen: 0,
+            detail_instructions_at: None,
+            detail_code_view: false,
+            tab_nav_gen: 0,
+            tab_nav_forward: true,
+            tab_nav_at: None,
+            filter_at: None,
+            filter_forward: true,
+        }
+    }
+}
 
 impl KeelWindow {
     pub(in crate::view) fn load_skills(&mut self, cx: &mut Context<Self>) {
@@ -76,11 +376,7 @@ impl KeelWindow {
     }
 
     pub(in crate::view) fn open_skills(&mut self, cx: &mut Context<Self>) {
-        self.close_pages();
-        // Entering a full-page view replaces Settings immediately. Otherwise
-        // its faded-out scrim still covers Skills and intercepts wheel/click input.
-        self.settings_leaving = None;
-        self.skills.open = true;
+        self.enter_main_page(crate::view::main_route::MainPage::Skills);
         self.skills.notice = None;
         self.skills.confirm = None;
         self.skills.added = None;
@@ -357,6 +653,42 @@ impl KeelWindow {
         .detach();
     }
 
+    /// Select an installed skill in the split master-detail view.
+    pub(in crate::view) fn select_installed_skill(
+        &mut self,
+        skill: &SkillRow,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .skills
+            .modal_skill
+            .as_ref()
+            .is_some_and(|p| p.path == skill.path)
+        {
+            return;
+        }
+        self.skills.modal_catalog = None;
+        self.skills.modal_catalog_leaving = None;
+        self.skills.modal_skill = Some(skill.clone());
+        self.skills.modal_leaving = None;
+        self.skills.expanded_skill = Some(skill.path.clone());
+        self.skills.creator_menu_open = false;
+        self.skills.category_menu_open = false;
+        self.skills.detail_instructions_open = None;
+        self.skills.detail_instructions_at = None;
+        self.skills
+            .modal_scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        if !self.skills.expanded_content.contains_key(&skill.path) {
+            let file = std::path::Path::new(&skill.path).join("SKILL.md");
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            self.skills
+                .expanded_content
+                .insert(skill.path.clone(), text);
+        }
+        cx.notify();
+    }
+
     pub(in crate::view) fn open_skill_modal(&mut self, skill: &SkillRow, cx: &mut Context<Self>) {
         self.skills.modal_catalog = None;
         self.skills.modal_catalog_leaving = None;
@@ -396,22 +728,6 @@ impl KeelWindow {
         }
     }
 
-    fn recent_skill_detail_nav(&self) -> bool {
-        !self.reduced()
-            && self
-                .skills
-                .detail_nav_at
-                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(220))
-    }
-
-    fn recent_skill_tab_nav(&self) -> bool {
-        !self.reduced()
-            && self
-                .skills
-                .tab_nav_at
-                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(200))
-    }
-
     fn recent_skill_filter_nav(&self) -> bool {
         !self.reduced()
             && self
@@ -444,6 +760,7 @@ impl KeelWindow {
         }
     }
 
+    #[allow(dead_code)]
     fn catalog_tldr_map(&self) -> std::collections::HashMap<String, String> {
         let Some(Ok(rows)) = self.skills.catalog_rows.as_ref() else {
             return std::collections::HashMap::new();
@@ -460,32 +777,24 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let animating = self.recent_skill_detail_nav();
-        let nav_gen = self.skills.detail_nav_gen;
-        let forward = self.skills.detail_nav_forward;
-
-        let page: gpui::Div = if let Some(skill) = self.skills.modal_skill.clone() {
-            self.render_installed_skill_detail_page(skill, t, cx)
-        } else if let Some(skill) = self.skills.modal_catalog.clone() {
+        let is_catalog_detail = self.skills.modal_catalog.is_some();
+        let page: gpui::Div = if let Some(skill) = self.skills.modal_catalog.clone() {
             self.render_catalog_skill_detail_page(skill, t, cx)
         } else {
             self.render_skills_body(t, cx)
         };
+        let max_width = if is_catalog_detail {
+            780.
+        } else {
+            crate::view::main_route::WORKSPACE_MAX_WIDTH
+        };
 
-        let sign = if forward { 1.0 } else { -1.0 };
-        let animated = page.with_animation(
-            ElementId::Name(format!("skills-nav-{nav_gen}").into()),
-            gpui::Animation::new(std::time::Duration::from_millis(180))
-                .with_easing(crate::motion::ease_out_strong),
-            move |el, delta| {
-                if animating {
-                    el.relative()
-                        .left(zpx(sign * 14.0 * (1.0 - delta)))
-                        .opacity(delta)
-                } else {
-                    el
-                }
-            },
+        let animated = crate::motion::detail_navigation(
+            page,
+            ElementId::Name(format!("skills-nav-{}", self.skills.detail_nav_gen).into()),
+            self.skills.detail_nav_forward,
+            self.skills.detail_nav_at,
+            self.reduced(),
         );
 
         div()
@@ -499,11 +808,11 @@ impl KeelWindow {
             .child(
                 div()
                     .w_full()
-                    .max_w(zpx(760.))
+                    .max_w(zpx(max_width))
                     .flex_1()
                     .min_h_0()
-                    .px(zpx(24.))
-                    .pt(crate::style::HEADER_HEIGHT + zpx(8.))
+                    .px(crate::view::main_route::workspace_gutter())
+                    .pt(crate::view::main_route::workspace_header_top())
                     .pb(zpx(24.))
                     .flex()
                     .flex_col()
@@ -532,13 +841,6 @@ impl KeelWindow {
         }
 
         let mode = self.skills.view_mode;
-        let tab_animating = self.recent_skill_tab_nav();
-        let tab_gen = self.skills.tab_nav_gen;
-        let tab_sign = if self.skills.tab_nav_forward {
-            1.0
-        } else {
-            -1.0
-        };
         body = body.child(self.render_skills_top_bar(t, missing, cx));
 
         let content = div()
@@ -554,19 +856,12 @@ impl KeelWindow {
             self.render_installed_body(content, t, cx)
         };
 
-        // Directional crossfade on Installed ↔ Discover; an instant cut under reduced motion.
-        body.child(tab_content.with_animation(
-            ElementId::Name(format!("skills-tab-body-{tab_gen}").into()),
-            gpui::Animation::new(crate::motion::BASE).with_easing(crate::motion::ease_out_strong),
-            move |el, delta| {
-                if tab_animating {
-                    el.relative()
-                        .left(zpx(tab_sign * 8.0 * (1.0 - delta)))
-                        .opacity(delta)
-                } else {
-                    el
-                }
-            },
+        body.child(crate::motion::tab_transition(
+            tab_content,
+            ElementId::Name(format!("skills-tab-body-{}", self.skills.tab_nav_gen).into()),
+            self.skills.tab_nav_forward,
+            self.skills.tab_nav_at,
+            self.reduced(),
         ))
     }
 
@@ -639,16 +934,14 @@ impl KeelWindow {
                 .then_with(|| a.0.cmp(&b.0))
         });
 
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .gap(zpx(8.))
-                .child(self.render_skills_search(t, cx))
-                .child(self.render_creator_menu(&authors, &usages, t, cx)),
-        );
+        let search_filter_row = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(zpx(8.))
+            .child(self.render_skills_search(t, cx))
+            .child(self.render_creator_menu(&authors, &usages, t, cx));
 
         let status_filter = self.skills.status_filter;
         let author_filter = self.skills.author_filter.clone();
@@ -736,180 +1029,397 @@ impl KeelWindow {
                     t,
                 )
             };
-            return body.child(empty);
+            return body.child(search_filter_row).child(empty);
         }
+
+        let groups = group_installed_skills(matched);
+        let ordered_first = groups
+            .iter()
+            .flat_map(|(_, _, items)| items.iter())
+            .next()
+            .cloned();
+        let selected_skill: Option<SkillRow> = self
+            .skills
+            .modal_skill
+            .as_ref()
+            .and_then(|sel| {
+                groups
+                    .iter()
+                    .flat_map(|(_, _, items)| items.iter())
+                    .find(|s| s.path == sel.path)
+                    .cloned()
+            })
+            .or(ordered_first);
+
+        if let Some(ref sel) = selected_skill {
+            if !self.skills.expanded_content.contains_key(&sel.path) {
+                let file = std::path::Path::new(&sel.path).join("SKILL.md");
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                self.skills.expanded_content.insert(sel.path.clone(), text);
+            }
+        }
+        let selected_path = selected_skill.as_ref().map(|s| s.path.as_str());
+
+        const RAIL_HEADER_H: f32 = 20.;
+        const RAIL_SUBHEADER_H: f32 = 20.;
+        const RAIL_HEADER_GAP: f32 = 6.;
+        const RAIL_ROW_H: f32 = 32.;
+        const RAIL_ROW_GAP: f32 = 2.;
+        const RAIL_SECTION_GAP: f32 = 14.;
+        const RAIL_DIVIDER_PT: f32 = 11.;
 
         let weak = cx.entity().downgrade();
         let row_errors = self.skills.row_errors.clone();
         let avatars = self.skills.catalog_avatars.clone();
-        let tldr_map = self.catalog_tldr_map();
 
-        let groups = group_installed_skills(matched);
-        let mut builtin_panels = Vec::new();
-        let mut builtin_count = 0;
-        let mut installed_panels = Vec::new();
-        let mut installed_count = 0;
+        let mut builtin_groups = Vec::new();
+        let mut installed_groups = Vec::new();
         for (is_builtin, group_name, items) in groups {
-            let mut list: Vec<gpui::Stateful<gpui::Div>> = Vec::with_capacity(items.len());
-            for skill in &items {
+            if is_builtin {
+                builtin_groups.push((group_name, items));
+            } else {
+                installed_groups.push((group_name, items));
+            }
+        }
+
+        let mut cursor_y: f32 = 0.;
+        let mut active_y: Option<f32> = None;
+
+        let render_rail_rows = |items: &[SkillRow],
+                                is_builtin: bool,
+                                y: &mut f32,
+                                active: &mut Option<f32>|
+         -> gpui::Div {
+            let mut col = div().w_full().flex().flex_col().gap(zpx(RAIL_ROW_GAP));
+            for (row_ix, skill) in items.iter().enumerate() {
+                if row_ix > 0 {
+                    *y += RAIL_ROW_GAP;
+                }
                 let path = skill.path.clone();
-                let name = skill.name.clone();
-                let mut summary = tldr_map
-                    .get(&name.to_ascii_lowercase())
-                    .cloned()
-                    .unwrap_or_else(|| clean_skill_summary(&skill.description));
-                let scope = skill.scope.clone();
+                let is_selected = selected_path == Some(path.as_str());
+                if is_selected {
+                    *active = Some(*y);
+                }
+                *y += RAIL_ROW_H;
+
                 let enabled = skill.enabled;
                 let has_error = row_errors.contains_key(&path);
                 let creator = installed_creator_label(skill);
                 let repo = installed_skill_repo(skill).unwrap_or_default();
-                let cmd = display_command(&skill.insert);
-                // The command repeats the name for most skills; show it only when it differs.
-                let cmd = if cmd.eq_ignore_ascii_case(&format!("/{name}")) {
-                    String::new()
-                } else {
-                    cmd
-                };
-                let title = if let Some((title, short_summary)) = builtin_skill_copy(skill) {
-                    summary = short_summary.to_string();
-                    title.to_string()
-                } else {
-                    name
-                };
-                let avatar = installed_skill_icon(skill, &creator, &repo, &avatars, 20.0, t);
-                let row_key = format!("skill-row-{path}");
+                let title = builtin_skill_copy(skill)
+                    .map(|(t, _)| t.to_string())
+                    .unwrap_or_else(|| skill.name.clone());
+                let avatar = installed_skill_icon(skill, &creator, &repo, &avatars, 16.0, t);
+                let weak_row = weak.clone();
+                let skill_for_click = skill.clone();
 
-                let control: AnyElement = if is_builtin {
-                    div().into_any_element()
-                } else if let Some(label) = skill_scope_label(&scope) {
-                    div()
-                        .t_caption()
-                        .text_color(c(t.text_faint))
-                        .child(label)
-                        .into_any_element()
-                } else {
-                    let weak_toggle = weak.clone();
-                    let path_t = path.clone();
-                    let scope_t = scope.clone();
-                    toggle(format!("skill-{path_t}"), enabled, t)
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let path = path_t.clone();
-                            let scope = scope_t.clone();
-                            let _ = weak_toggle.update(cx, |this, cx| {
-                                this.toggle_skill(path, !enabled, scope, cx);
-                            });
-                        })
-                        .into_any_element()
-                };
-                let trailing = div()
+                let row = div()
+                    .id(ElementId::Name(format!("skill-row-{path}").into()))
+                    .w_full()
+                    .h(zpx(RAIL_ROW_H))
+                    .px(zpx(10.))
+                    .rounded(r_md())
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(zpx(8.))
-                    .when(has_error, |d| {
-                        d.child(div().t_caption().text_color(c(t.danger)).child("Error"))
-                    })
-                    .child(control);
-
-                let weak_row = weak.clone();
-                let skill_for_click = skill.clone();
-                list.push(
-                    skill_list_row(
-                        row_key,
-                        avatar,
-                        title,
-                        cmd,
-                        if is_builtin { String::new() } else { creator },
-                        summary,
-                        !enabled,
-                        enabled && !is_builtin,
-                        trailing.into_any_element(),
-                        t,
+                    .gap(zpx(9.))
+                    .cursor_pointer()
+                    .hover_fade_when(!is_selected, c(t.hover), None)
+                    .when(!enabled && !is_selected, |d| d.opacity(0.58))
+                    .child(
+                        div()
+                            .size(zpx(18.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(avatar.unwrap_or_else(|| {
+                                Icon::Puzzle
+                                    .el(zpx(13.))
+                                    .text_color(c(t.text_muted))
+                                    .into_any_element()
+                            })),
                     )
-                    .when(is_builtin, |row| row.py(zpx(7.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .t_small()
+                            .font_weight(if is_selected {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(c(if is_selected { t.text } else { t.text_muted }))
+                            .child(title),
+                    )
+                    .when(has_error, |d| {
+                        d.child(
+                            div()
+                                .size(zpx(6.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(c(t.danger)),
+                        )
+                    })
+                    .when(!has_error && !is_builtin && enabled, |d| {
+                        d.child(status_dot(t))
+                    })
                     .on_click(move |_, _, cx| {
                         let skill = skill_for_click.clone();
                         let _ = weak_row.update(cx, |this, cx| {
-                            this.open_skill_modal(&skill, cx);
+                            this.select_installed_skill(&skill, cx);
                         });
-                    }),
+                    });
+                col = col.child(row);
+            }
+            col
+        };
+
+        let mut built_sections: Vec<gpui::Div> = Vec::new();
+        if !builtin_groups.is_empty() {
+            let count: usize = builtin_groups.iter().map(|(_, items)| items.len()).sum();
+            cursor_y += RAIL_HEADER_H;
+            let mut section = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(zpx(RAIL_HEADER_GAP))
+                .child(
+                    div()
+                        .h(zpx(RAIL_HEADER_H))
+                        .px(zpx(10.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .t_caption()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text_faint))
+                                .child("Built-in"),
+                        )
+                        .child(
+                            div()
+                                .t_caption()
+                                .text_color(c(t.text_faint))
+                                .child(count.to_string()),
+                        ),
                 );
+            for (_group_name, items) in &builtin_groups {
+                cursor_y += RAIL_HEADER_GAP;
+                section =
+                    section.child(render_rail_rows(items, true, &mut cursor_y, &mut active_y));
             }
-            let section = skill_section(&group_name, list, t);
-            if is_builtin {
-                builtin_count += items.len();
-                builtin_panels.push(section);
-            } else {
-                installed_count += items.len();
-                installed_panels.push(section);
-            }
+            built_sections.push(section);
         }
 
-        let sections = div()
+        {
+            let count: usize = installed_groups.iter().map(|(_, items)| items.len()).sum();
+            let separated = !builtin_groups.is_empty();
+            if separated {
+                cursor_y += RAIL_SECTION_GAP + RAIL_DIVIDER_PT;
+            }
+            cursor_y += RAIL_HEADER_H;
+            let weak_add = weak.clone();
+            let new_skill_row = div()
+                .id("skills-rail-new")
+                .w_full()
+                .h(zpx(RAIL_ROW_H))
+                .px(zpx(10.))
+                .rounded(r_md())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(9.))
+                .cursor_pointer()
+                .hover_fade(c(t.hover), None)
+                .child(
+                    div()
+                        .size(zpx(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::Plus.el(zpx(13.)).text_color(c(t.text_muted))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .t_small()
+                        .text_color(c(t.text_muted))
+                        .child("New skill"),
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = weak_add.update(cx, |this, cx| {
+                        this.choose_skill_folder(cx);
+                    });
+                });
+
+            let mut section = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(zpx(RAIL_HEADER_GAP))
+                .when(separated, |d| {
+                    d.pt(zpx(RAIL_DIVIDER_PT - 1.))
+                        .border_t_1()
+                        .border_color(c(t.border))
+                })
+                .child(
+                    div()
+                        .h(zpx(RAIL_HEADER_H))
+                        .px(zpx(10.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .t_caption()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text_faint))
+                                .child("Installed"),
+                        )
+                        .child(
+                            div()
+                                .t_caption()
+                                .text_color(c(t.text_faint))
+                                .child(count.to_string()),
+                        ),
+                )
+                .child(new_skill_row);
+            cursor_y += RAIL_HEADER_GAP + RAIL_ROW_H;
+
+            let show_subheaders = installed_groups.len() > 1;
+            for (group_name, items) in &installed_groups {
+                if show_subheaders {
+                    cursor_y += RAIL_HEADER_GAP;
+                    section = section.child(
+                        div()
+                            .h(zpx(RAIL_SUBHEADER_H))
+                            .px(zpx(10.))
+                            .flex()
+                            .items_end()
+                            .t_caption()
+                            .text_color(c(t.text_faint))
+                            .child((*group_name).to_string()),
+                    );
+                    cursor_y += RAIL_SUBHEADER_H;
+                }
+                cursor_y += RAIL_HEADER_GAP;
+                section =
+                    section.child(render_rail_rows(items, false, &mut cursor_y, &mut active_y));
+            }
+            built_sections.push(section);
+        }
+
+        let sliding_pill = active_y.map(|y| {
+            let base = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(zpx(RAIL_ROW_H))
+                .rounded(r_md())
+                .bg(c(t.selected));
+            if reduced {
+                base.top(zpx(y)).into_any_element()
+            } else {
+                base.with_spring(
+                    "skills-installed-rail-pill",
+                    SpringAnimation::new(crate::motion::PILL_SPRING).to(zpx(y)),
+                    |el, y| el.top(y),
+                )
+                .into_any_element()
+            }
+        });
+
+        let list_sections = div()
+            .relative()
             .w_full()
-            // The viewport clips; this stack must keep its full natural height.
             .flex_none()
             .flex()
             .flex_col()
-            .gap(zpx(24.))
-            .pt(zpx(6.))
+            .gap(zpx(RAIL_SECTION_GAP))
             .pb(zpx(20.))
-            .when(!builtin_panels.is_empty(), |d| {
-                d.child(skill_collection(
-                    "Built-in skills",
-                    builtin_count,
-                    builtin_panels,
-                    false,
-                    t,
-                ))
-            })
-            .when(!installed_panels.is_empty(), |d| {
-                d.child(skill_collection(
-                    "Installed skills",
-                    installed_count,
-                    installed_panels,
-                    builtin_count > 0,
-                    t,
-                ))
-            });
+            .children(sliding_pill)
+            .children(built_sections);
 
-        // Keep the scroll owner stable while search and filters change its children.
-        // Only the list scrolls; the title, tabs, search and filter remain pinned.
-        let scroll = &self.skills.installed_scroll;
+        let scroll = self.skills.installed_scroll.clone();
+        let left_rail = div()
+            .w(zpx(276.))
+            .flex_none()
+            .min_h_0()
+            .h_full()
+            .pr(zpx(14.))
+            .border_r_1()
+            .border_color(c(t.border))
+            .flex()
+            .flex_col()
+            .gap(zpx(12.))
+            .child(search_filter_row)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("skills-installed-scroll")
+                            .track_scroll(&scroll)
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .pr(zpx(6.))
+                            .child(list_sections),
+                    )
+                    .child(
+                        gpui_base::Scrollbar::vertical(&scroll)
+                            .id("skills-installed-scrollbar")
+                            .mode(gpui_base::ScrollbarMode::Scrolling),
+                    ),
+            );
+
+        let detail_body = match selected_skill {
+            Some(skill) => self.render_installed_skill_pane(skill, false, t, cx),
+            None => centered_note("Select a skill to inspect its instructions.", t),
+        };
+        let right_pane = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .pl(zpx(24.))
+            .flex()
+            .flex_col()
+            .child(detail_body);
+
         body.child(
             div()
-                .relative()
                 .w_full()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .id("skills-installed-scroll")
-                        .track_scroll(scroll)
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .overflow_y_scroll()
-                        .pr(zpx(12.))
-                        .child(sections),
-                )
-                .child(
-                    gpui_base::Scrollbar::vertical(scroll)
-                        .id("skills-installed-scrollbar")
-                        .mode(gpui_base::ScrollbarMode::Always),
-                ),
+                .flex_row()
+                .child(left_rail)
+                .child(right_pane),
         )
     }
 
     fn render_skills_top_bar(
         &mut self,
         t: Tokens,
-        missing: bool,
+        _missing: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mode = self.skills.view_mode;
@@ -927,30 +1437,14 @@ impl KeelWindow {
             .map(|rows| rows.len());
 
         let right_action: AnyElement = match mode {
-            SkillsViewMode::Installed => {
-                if missing {
-                    div().into_any_element()
-                } else {
-                    button(
-                        "skills-add-btn",
-                        "+ Add skill…",
-                        ButtonKind::Secondary,
-                        true,
-                        t,
-                    )
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.choose_skill_folder(cx)),
-                    )
-                    .into_any_element()
-                }
-            }
+            SkillsViewMode::Installed => div().into_any_element(),
             SkillsViewMode::Discover => {
                 let refreshing = self.skills.catalog_refreshing;
                 icon_button("skills-catalog-refresh", Icon::Reload, t)
                     .when(refreshing, |d| d.opacity(0.45))
-                    .tooltip(move |_, cx| {
+                    .keel_tooltip(move |_, cx| {
                         cx.new(|_| {
-                            crate::view::dotify_ui::Tip::new(
+                            crate::view::tooltip::Tip::new(
                                 if refreshing {
                                     "Refreshing…"
                                 } else {
@@ -961,7 +1455,6 @@ impl KeelWindow {
                         })
                         .into()
                     })
-                    .tooltip_show_delay(crate::view::tooltip::delay())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if !this.skills.catalog_refreshing {
                             this.load_catalog(true, cx);
@@ -978,7 +1471,7 @@ impl KeelWindow {
                         count: Option<usize>,
                         target: SkillsViewMode| {
             view_tab(id, label, count, mode == target, t).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+                move |this, event: &ClickEvent, _, cx| {
                     if this.skills.view_mode == target {
                         return;
                     }
@@ -990,7 +1483,7 @@ impl KeelWindow {
                     this.skills.notice = None;
                     this.skills.tab_nav_gen = this.skills.tab_nav_gen.wrapping_add(1);
                     this.skills.tab_nav_forward = forward;
-                    this.skills.tab_nav_at = Some(std::time::Instant::now());
+                    this.skills.tab_nav_at = (!event.is_keyboard()).then(std::time::Instant::now);
                     if target == SkillsViewMode::Discover {
                         this.load_catalog(false, cx);
                     } else {
@@ -1032,9 +1525,7 @@ impl KeelWindow {
                     .gap(zpx(16.))
                     .child(
                         div()
-                            .text_size(zpx(19.))
-                            .line_height(zpx(24.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .t_title()
                             .text_color(c(t.text))
                             .child("Skills"),
                     )
@@ -1242,172 +1733,126 @@ impl KeelWindow {
             }
         };
 
-        let catalog_row = |skill: &CatalogSkillRow| -> gpui::Stateful<gpui::Div> {
-            let summary = if !skill.tldr.trim().is_empty() {
-                skill.tldr.trim().to_string()
-            } else {
-                clean_skill_summary(&skill.description)
-            };
-            let failed = install_errors.contains_key(&skill.id);
-            let avatar = render_creator_avatar(&skill.author, &skill.repo, &avatars, 20.0, t);
-            let trailing = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(8.))
-                .when(failed, |d| {
-                    d.child(div().t_caption().text_color(c(t.danger)).child("Failed"))
-                })
-                .child(render_action(skill));
-            let weak_row = weak.clone();
-            let skill_for_modal = skill.clone();
-            skill_list_row(
-                format!("catalog-row-{}", skill.id),
-                avatar,
-                skill.name.clone(),
-                String::new(),
-                skill.author.clone(),
-                summary,
-                false,
-                skill.installed,
-                trailing.into_any_element(),
-                t,
-            )
-            .on_click(move |_, _, cx| {
-                let s = skill_for_modal.clone();
-                let _ = weak_row.update(cx, |this, cx| {
-                    this.open_catalog_modal(&s, cx);
-                });
-            })
-        };
-
         let mut sections = div().flex().flex_col().gap(zpx(24.)).pb(zpx(24.));
 
-        // One uniform card of the two-column Trending strip.
-        let trending_card = |skill: &CatalogSkillRow| -> gpui::Stateful<gpui::Div> {
-            let summary = if !skill.tldr.trim().is_empty() {
-                skill.tldr.trim().to_string()
-            } else {
-                clean_skill_summary(&skill.description)
-            };
-            let failed = install_errors.contains_key(&skill.id);
-            let avatar = render_creator_avatar(&skill.author, &skill.repo, &avatars, 20.0, t);
-            let weak_row = weak.clone();
-            let skill_for_modal = skill.clone();
-            let top = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(12.))
-                .child(icon_tile(avatar, 28., t))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .t_body()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(c(t.text))
-                                .child(skill.name.clone()),
-                        )
-                        .when(!skill.author.is_empty(), |d| {
-                            d.child(
+        // One compact card of the 3-column Discover grid (Cursor / Linear style).
+        let discover_card =
+            |skill: &CatalogSkillRow, prefix: &'static str| -> gpui::Stateful<gpui::Div> {
+                let summary = if !skill.tldr.trim().is_empty() {
+                    skill.tldr.trim().to_string()
+                } else {
+                    clean_skill_summary(&skill.description)
+                };
+                let failed = install_errors.contains_key(&skill.id);
+                let avatar = render_creator_avatar(&skill.author, &skill.repo, &avatars, 18.0, t);
+                let weak_row = weak.clone();
+                let skill_for_modal = skill.clone();
+                let top = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(10.))
+                    .child(icon_tile(avatar, 26., t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .t_caption()
-                                    .text_color(c(t.text_faint))
-                                    .child(skill.author.clone()),
+                                    .t_body()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child(skill.name.clone()),
                             )
-                        }),
-                );
-            let footer = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(8.))
-                .child(cmd_badge(format!("/{}", skill.name), t))
-                .child(div().flex_1())
-                .when(failed, |d| {
-                    d.child(div().t_caption().text_color(c(t.danger)).child("Failed"))
-                })
-                .child(div().flex_none().child(render_action(skill)));
-            div()
-                .id(ElementId::Name(
-                    format!("catalog-trending-{}", skill.id).into(),
-                ))
-                .flex_1()
-                .min_w_0()
-                .h(zpx(TRENDING_CARD_H))
-                .p(zpx(16.))
-                .flex()
-                .flex_col()
-                .gap(zpx(8.))
-                .rounded(r_lg())
-                .bg(c(t.surface))
-                .border_1()
-                .border_color(c(t.border))
-                .overflow_hidden()
-                .cursor_pointer()
-                .hover_fade(c(t.hover), None)
-                .child(top)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .t_small()
-                        .line_clamp(2)
-                        .text_color(c(t.text_muted))
-                        .child(summary),
-                )
-                .child(footer)
-                .on_click(move |_, _, cx| {
-                    let s = skill_for_modal.clone();
-                    let _ = weak_row.update(cx, |this, cx| {
-                        this.open_catalog_modal(&s, cx);
-                    });
-                })
-        };
+                            .when(!skill.author.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .t_caption()
+                                        .text_color(c(t.text_faint))
+                                        .child(skill.author.clone()),
+                                )
+                            }),
+                    );
+                let footer = div()
+                    .h(zpx(26.))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .child(cmd_badge(format!("/{}", skill.name), t)),
+                    )
+                    .when(failed, |d| {
+                        d.child(div().t_caption().text_color(c(t.danger)).child("Failed"))
+                    })
+                    .child(div().flex_none().child(render_action(skill)));
+                div()
+                    .id(ElementId::Name(
+                        format!("catalog-{prefix}-{}", skill.id).into(),
+                    ))
+                    .w_full()
+                    .h(zpx(TRENDING_CARD_H))
+                    .p(zpx(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(8.))
+                    .rounded(r_lg())
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover_fade(c(t.hover), None)
+                    .child(top)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .t_small()
+                            .line_clamp(2)
+                            .text_color(c(t.text_muted))
+                            .child(summary),
+                    )
+                    .child(footer)
+                    .on_click(move |_, _, cx| {
+                        let s = skill_for_modal.clone();
+                        let _ = weak_row.update(cx, |this, cx| {
+                            this.open_catalog_modal(&s, cx);
+                        });
+                    })
+            };
 
-        // Unfiltered: Trending leads as a two-column strip, and its skills are
+        // Unfiltered: Trending leads as a 3-column strip, and its skills are
         // left out of the categories below so none appears twice.
         let show_trending =
             category_filter.is_none() && catalog_author_filter.is_none() && needle.is_empty();
         if show_trending {
-            let mut cards = matched
+            let cards: Vec<AnyElement> = matched
                 .iter()
                 .filter(|s| s.trending)
-                .map(trending_card)
-                .peekable();
-            if cards.peek().is_some() {
-                let mut grid = div().w_full().flex().flex_col().gap(zpx(12.));
-                while let Some(first) = cards.next() {
-                    let second: AnyElement = match cards.next() {
-                        Some(card) => card.into_any_element(),
-                        None => div().flex_1().min_w_0().into_any_element(),
-                    };
-                    grid = grid.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap(zpx(12.))
-                            .child(first)
-                            .child(second),
-                    );
-                }
+                .map(|s| discover_card(s, "trending").into_any_element())
+                .collect();
+            if !cards.is_empty() {
                 sections = sections.child(
                     div()
                         .w_full()
                         .flex()
                         .flex_col()
                         .child(section_label("Trending", t))
-                        .child(grid),
+                        .child(compact_grid_3col(cards)),
                 );
             }
         }
@@ -1426,8 +1871,18 @@ impl KeelWindow {
         let mut groups: Vec<(String, Vec<&CatalogSkillRow>)> = group_map.into_iter().collect();
         groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
         for (group_name, items) in groups {
-            let list: Vec<gpui::Stateful<gpui::Div>> = items.into_iter().map(catalog_row).collect();
-            sections = sections.child(skill_section(&group_name, list, t));
+            let cards: Vec<AnyElement> = items
+                .into_iter()
+                .map(|s| discover_card(s, "grid").into_any_element())
+                .collect();
+            sections = sections.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(section_label(&group_name, t))
+                    .child(compact_grid_3col(cards)),
+            );
         }
 
         let filter_epoch = self.skills.filter_epoch as usize;
@@ -1444,7 +1899,6 @@ impl KeelWindow {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .pr(zpx(4.))
             .with_animation(
                 ("skills-catalog-filter-list", filter_epoch),
                 gpui::Animation::new(crate::motion::BASE)
@@ -1636,7 +2090,7 @@ impl KeelWindow {
                 .catalog_filter_btn_bounds
                 .get()
                 .map(|b| gpui::point(b.right(), b.bottom()));
-            super::super::floating_menu_positioned_with_max_h(
+            super::floating_menu_positioned_with_max_h(
                 MENU_ID,
                 t,
                 FILTER_MENU_W,
@@ -2035,7 +2489,7 @@ impl KeelWindow {
                 .creator_btn_bounds
                 .get()
                 .map(|b| gpui::point(b.right(), b.bottom()));
-            super::super::floating_menu_positioned_with_max_h(
+            super::floating_menu_positioned_with_max_h(
                 MENU_ID,
                 t,
                 FILTER_MENU_W,
@@ -2080,13 +2534,17 @@ impl KeelWindow {
             ))
     }
 
-    fn render_installed_skill_detail_page(
+    fn render_installed_skill_pane(
         &mut self,
         skill: SkillRow,
+        exiting: bool,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let name = skill.name.clone();
+        let display_name = builtin_skill_copy(&skill)
+            .map(|(title, _)| title.to_string())
+            .unwrap_or_else(|| name.clone());
         let path = skill.path.clone();
         let scope = skill.scope.clone();
         let enabled = skill.enabled;
@@ -2094,7 +2552,7 @@ impl KeelWindow {
         let repo = installed_skill_repo(&skill).unwrap_or_default();
         let usage = infer_skill_usage(&skill);
         let avatars = self.skills.catalog_avatars.clone();
-        let skill_icon = installed_skill_icon(&skill, &author, &repo, &avatars, 28.0, t);
+        let skill_icon = installed_skill_icon(&skill, &author, &repo, &avatars, 24.0, t);
         let catalog_summary = self.catalog_summary_for_installed(&skill);
         let source_url = skill.source_url.clone();
         let slash_cmd = display_command(&skill.insert);
@@ -2104,6 +2562,7 @@ impl KeelWindow {
             && skill.scope != "builtin";
         let row_error = self.skills.row_errors.get(&path).cloned();
         let reduced = self.reduced();
+        let code_view = self.skills.detail_code_view;
 
         let instructions = self
             .skills
@@ -2116,7 +2575,7 @@ impl KeelWindow {
             });
 
         let mut actions = div().flex().flex_row().items_center().gap(zpx(4.));
-        {
+        if skill.scope != "builtin" {
             let path_finder = path.clone();
             actions = actions.child(
                 tip_icon_button("skill-detail-finder", Icon::Folder, "Reveal in Finder", t)
@@ -2141,7 +2600,6 @@ impl KeelWindow {
             actions = actions.child(
                 tip_icon_button("skill-detail-remove", Icon::Trash, "Remove…", t).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        // Confirm in place: the detail page stays open.
                         this.skills.confirm_gen += 1;
                         this.skills.confirm_leaving = None;
                         this.skills.confirm = Some(SkillConfirm::Remove {
@@ -2155,8 +2613,14 @@ impl KeelWindow {
         }
         let control: AnyElement = if let Some(label) = skill_scope_label(&scope) {
             div()
+                .px(zpx(8.))
+                .py(zpx(3.))
+                .rounded(r_md())
+                .bg(c(t.surface))
+                .border_1()
+                .border_color(c(t.border))
                 .t_caption()
-                .text_color(c(t.text_faint))
+                .text_color(c(t.text_muted))
                 .child(label)
                 .into_any_element()
         } else {
@@ -2168,37 +2632,85 @@ impl KeelWindow {
                 }))
                 .into_any_element()
         };
-        actions = actions.child(div().pl(zpx(8.)).child(control));
+        actions = actions.child(div().pl(zpx(6.)).child(control));
 
-        let nav_bar = detail_nav_bar(
-            back_button("skill-detail-back", "Installed", t).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.dismiss_skill_modal(cx);
+        // Claude-style top header: title on the left, actions + switch on the right.
+        let header_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(zpx(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(12.))
+                    .child(icon_tile(skill_icon, 36., t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .t_title()
+                            .text_color(c(t.text))
+                            .child(display_name),
+                    ),
+            )
+            .child(actions);
+
+        // Compact metadata strip (Added by / Trigger / Category).
+        let meta_cell = |label: &'static str, value: String, mono: bool| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(zpx(2.))
+                .child(div().t_caption().text_color(c(t.text_faint)).child(label))
+                .child(
+                    div()
+                        .t_small()
+                        .when(mono, |d| d.font_family(MONO))
+                        .text_color(c(t.text))
+                        .child(value),
+                )
+        };
+        let trigger_label = if slash_cmd.is_empty() {
+            "Auto".to_string()
+        } else {
+            format!("{slash_cmd} + auto")
+        };
+        let meta_strip = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(zpx(24.))
+            .child(meta_cell(
+                "Added by",
+                if author.is_empty() {
+                    "Local".to_string()
+                } else {
+                    author
                 },
-            )),
-            actions,
-        );
+                false,
+            ))
+            .child(meta_cell("Trigger", trigger_label, !slash_cmd.is_empty()))
+            .child(meta_cell("Category", usage.to_string(), false));
 
         let (tldr, when_to_use) = catalog_summary.unwrap_or_default();
-        let has_overview = !tldr.is_empty() || !when_to_use.is_empty();
-        let subtitle = if has_overview {
-            None
+        let description_text = if !tldr.is_empty() {
+            tldr.clone()
         } else {
-            Some(clean_skill_summary(&skill.description)).filter(|s| !s.is_empty())
+            builtin_skill_copy(&skill)
+                .map(|(_, summary)| summary.to_string())
+                .unwrap_or_else(|| clean_skill_summary(&skill.description))
         };
-        let header = render_detail_header(
-            &name,
-            skill_icon,
-            &author,
-            &slash_cmd,
-            &[(usage.to_string(), false), (repo, true)],
-            Some((if enabled { "Active" } else { "Disabled" }, enabled)),
-            subtitle,
-            row_error,
-            t,
-        );
 
-        // A pending Remove for this skill confirms here, under the header.
+        // A pending Remove for this skill confirms inline under the header.
         let is_mine =
             |k: &SkillConfirm| matches!(k, SkillConfirm::Remove { path: p, .. } if *p == path);
         let confirm_el: Option<AnyElement> =
@@ -2230,49 +2742,234 @@ impl KeelWindow {
                 None
             };
 
-        let instructions_open = self
-            .skills
-            .detail_instructions_open
-            .unwrap_or(!has_overview);
-        let instructions_anim = self.recent_skill_instructions_toggle();
-        let instructions_gen = self.skills.detail_instructions_gen;
-        let line_count = skill_markdown_body(&instructions).lines().count();
-        let doc_card = self.render_detail_doc_card(
-            &tldr,
-            &when_to_use,
-            (line_count > 0).then_some(line_count),
-            instructions_open,
-            instructions_anim,
-            instructions_gen,
-            reduced,
-            render_skill_instructions(&instructions, t).into_any_element(),
-            t,
-            cx,
-        );
+        let line_count = instructions.lines().count();
+        let preview_btn = div()
+            .id("skill-doc-mode-preview")
+            .px(zpx(8.))
+            .h(zpx(24.))
+            .rounded(r_sm())
+            .flex()
+            .items_center()
+            .gap(zpx(5.))
+            .cursor_pointer()
+            .when(!code_view, |d| {
+                d.bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .text_color(c(t.text))
+            })
+            .when(code_view, |d| {
+                d.text_color(c(t.text_muted))
+                    .hover_fade(c(t.hover), Some(c(t.text)))
+            })
+            .child(Icon::Eye.el(zpx(12.)))
+            .child(div().t_caption().child("Preview"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if this.skills.detail_code_view {
+                    this.skills.detail_code_view = false;
+                    cx.notify();
+                }
+            }));
+        let code_btn = div()
+            .id("skill-doc-mode-code")
+            .px(zpx(8.))
+            .h(zpx(24.))
+            .rounded(r_sm())
+            .flex()
+            .items_center()
+            .gap(zpx(5.))
+            .cursor_pointer()
+            .when(code_view, |d| {
+                d.bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.border))
+                    .text_color(c(t.text))
+            })
+            .when(!code_view, |d| {
+                d.text_color(c(t.text_muted))
+                    .hover_fade(c(t.hover), Some(c(t.text)))
+            })
+            .child(Icon::Code.el(zpx(12.)))
+            .child(div().t_caption().child("Code"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if !this.skills.detail_code_view {
+                    this.skills.detail_code_view = true;
+                    cx.notify();
+                }
+            }));
+        let mode_switch = div()
+            .p(zpx(2.))
+            .rounded(r_md())
+            .bg(c(t.input))
+            .border_1()
+            .border_color(c(t.border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(zpx(2.))
+            .child(preview_btn)
+            .child(code_btn);
 
-        let scroll_body = div()
-            .id("skill-detail-scroll")
-            .track_scroll(&self.skills.modal_scroll)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+        let doc_header = div()
+            .w_full()
             .pt(zpx(16.))
-            .pb(zpx(24.))
-            .pr(zpx(4.))
+            .border_t_1()
+            .border_color(c(t.border))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(zpx(8.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .child(Icon::FileText.el(zpx(12.)).text_color(c(t.text_faint)))
+                    .child(
+                        div()
+                            .t_caption()
+                            .font_family(MONO)
+                            .text_color(c(t.text_muted))
+                            .child(if line_count > 0 {
+                                format!("SKILL.md · {line_count} lines")
+                            } else {
+                                "SKILL.md".to_string()
+                            }),
+                    ),
+            )
+            .child(mode_switch);
+
+        let doc_content: AnyElement = if code_view {
+            div()
+                .w_full()
+                .flex_none()
+                .rounded(r_lg())
+                .border_1()
+                .border_color(c(t.border))
+                .bg(c(t.surface))
+                .px(zpx(16.))
+                .py(zpx(14.))
+                .child(render_skill_code_view(&instructions, t))
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .flex_none()
+                .pt(zpx(4.))
+                .child(render_skill_instructions(&instructions, t))
+                .into_any_element()
+        };
+
+        let doc_section = div()
+            .w_full()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap(zpx(20.))
-            .child(header)
-            .children(confirm_el)
-            .child(doc_card);
+            .gap(zpx(12.))
+            .child(doc_header)
+            .child(doc_content);
 
+        let scroll = self.skills.modal_scroll.clone();
+        let scroll_id: ElementId = if exiting {
+            "skill-detail-scroll-exit".into()
+        } else {
+            "skill-detail-scroll".into()
+        };
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .gap(zpx(8.))
-            .child(nav_bar)
-            .child(scroll_body)
+            .child(
+                div()
+                    .id(scroll_id)
+                    .when(!exiting, |d| d.track_scroll(&scroll))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb(zpx(24.))
+                    .pr(zpx(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(16.))
+                    .child(header_row)
+                    .child(meta_strip)
+                    .when(!description_text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(zpx(4.))
+                                .child(
+                                    div()
+                                        .t_caption()
+                                        .text_color(c(t.text_faint))
+                                        .child("Description"),
+                                )
+                                .child(
+                                    div()
+                                        .t_small()
+                                        .text_color(c(t.text_muted))
+                                        .child(description_text),
+                                ),
+                        )
+                    })
+                    .when_some(row_error, |d, err| {
+                        d.child(div().t_small().text_color(c(t.danger)).child(err))
+                    })
+                    .children(confirm_el)
+                    .when(!when_to_use.is_empty(), |d| {
+                        let mut bullets = div().flex().flex_col().gap(zpx(4.));
+                        for item in &when_to_use {
+                            bullets = bullets.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap(zpx(8.))
+                                    .child(
+                                        div()
+                                            .mt(zpx(6.))
+                                            .size(zpx(4.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(c(t.text_faint)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .t_small()
+                                            .text_color(c(t.text_muted))
+                                            .child(item.clone()),
+                                    ),
+                            );
+                        }
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(zpx(6.))
+                                .child(
+                                    div()
+                                        .t_caption()
+                                        .text_color(c(t.text_faint))
+                                        .child("When to use"),
+                                )
+                                .child(bullets),
+                        )
+                    })
+                    .child(doc_section),
+            )
+            .when(!exiting, |d| {
+                d.child(
+                    gpui_base::Scrollbar::vertical(&scroll)
+                        .id("skill-detail-scrollbar")
+                        .mode(gpui_base::ScrollbarMode::Scrolling),
+                )
+            })
     }
 
     fn render_skill_confirm(
@@ -2390,7 +3087,7 @@ impl KeelWindow {
             "memory:project" => Some(MemoryTab::Project),
             _ => None,
         } {
-            self.skills.open = false;
+            self.close_pages();
             self.skills.transition = None;
             self.open_memory(cx);
             self.memory.transition = None;
@@ -2653,7 +3350,7 @@ pub(super) fn view_tab(
         })
         .text_color(c(if active { t.text } else { t.text_muted }))
         .when(!active, |d| d.hover(|s| s.text_color(c(t.text))))
-        .active(|s| s.opacity(0.8))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         .child(label)
         .when_some(count, |d, n| {
             d.child(
@@ -2729,8 +3426,8 @@ pub(super) fn search_clear_button(id: &'static str, t: Tokens) -> gpui::Stateful
         .text_color(c(t.text_faint))
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), None)
-        .active(|s| s.opacity(0.8))
-        .child(Icon::Close.el(zpx(10.)))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+        .child(Icon::Close.sized(crate::icons::IconSize::Xs))
 }
 
 /// A muted one-liner centred in the remaining space (loading states).
@@ -2764,34 +3461,17 @@ pub(super) fn empty_state(
     action: Option<AnyElement>,
     t: Tokens,
 ) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .py(zpx(32.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(zpx(8.))
-                .child(icon.el(zpx(20.)).text_color(c(t.text_faint)))
-                .child(
-                    div()
-                        .t_body()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(c(t.text))
-                        .child(title),
-                )
-                .when_some(hint, |d, h| {
-                    d.child(div().t_small().text_color(c(t.text_muted)).child(h))
-                })
-                .when_some(action, |d, a| d.child(div().pt(zpx(4.)).child(a))),
-        )
+    crate::view::controls::empty_state(
+        icon,
+        title,
+        hint.map(Into::into),
+        action,
+        crate::view::controls::EmptyDensity::Page,
+        t,
+    )
 }
 
+#[allow(dead_code)]
 fn skill_collection(
     title: &'static str,
     count: usize,
@@ -2830,16 +3510,10 @@ fn skill_collection(
 }
 
 /// Quiet group label above a card or strip.
-pub(super) fn section_label(title: &str, t: Tokens) -> gpui::Div {
-    div()
-        .pb(zpx(8.))
-        .t_small()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(c(t.text_muted))
-        .child(title.to_string())
-}
+pub(super) use crate::view::controls::section_label;
 
 /// Quiet group label over one hairline card, like Settings' card groups.
+#[allow(dead_code)]
 pub(super) fn skill_section(
     title: &str,
     rows: Vec<gpui::Stateful<gpui::Div>>,
@@ -2897,7 +3571,9 @@ pub(super) fn icon_tile(avatar: Option<AnyElement>, size: f32, t: Tokens) -> gpu
 /// A slash command as a small monospace code badge.
 pub(super) fn cmd_badge(cmd: String, t: Tokens) -> gpui::Div {
     div()
-        .flex_none()
+        .min_w_0()
+        .max_w_full()
+        .truncate()
         .px(zpx(5.))
         .py(zpx(1.))
         .rounded(r_sm())
@@ -2946,7 +3622,31 @@ pub(super) fn row_chevron(key: &str, group: String, t: Tokens) -> AnyElement {
 }
 
 /// Height of one Trending card, so every card in the strip matches.
-pub(super) const TRENDING_CARD_H: f32 = 148.;
+pub(super) const TRENDING_CARD_H: f32 = 146.;
+
+/// Arranges compact Discover cards into a crisp 3-column grid (Cursor / Linear style),
+/// using `flex_basis(0)` on every slot so partial last rows align identically with full rows.
+pub(super) fn compact_grid_3col(cards: Vec<AnyElement>) -> gpui::Div {
+    let slot =
+        |child: Option<AnyElement>| div().flex_1().flex_basis(zpx(0.)).min_w_0().children(child);
+    let mut grid = div().w_full().flex().flex_col().gap(zpx(10.));
+    let mut it = cards.into_iter();
+    while let Some(first) = it.next() {
+        let second = it.next();
+        let third = it.next();
+        grid = grid.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(zpx(10.))
+                .child(slot(Some(first)))
+                .child(slot(second))
+                .child(slot(third)),
+        );
+    }
+    grid
+}
 
 /// A list row: avatar tile, semibold name with a status dot, command badge
 /// and creator, a two-line summary, a trailing control, and a chevron that
@@ -3070,7 +3770,7 @@ fn filter_menu_item(
     t: Tokens,
     checked: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    super::super::menu_item(id, t, true, checked)
+    super::menu_item(id, t, true, checked)
         .min_h(zpx(FILTER_ROW_H))
         .py(zpx(3.))
 }
@@ -3133,7 +3833,7 @@ fn filter_trigger(
         .text_color(c(if active { t.text } else { t.text_muted }))
         .cursor_pointer()
         .hover_fade_when(!open && !active, c(t.hover), None)
-        .active(|s| s.opacity(0.8))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         .on_click(on_click)
         .child(div().min_w_0().truncate().child(label))
         .child(chevron);
@@ -3203,7 +3903,7 @@ pub(super) fn back_button(
         .text_color(c(t.text_muted))
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), None)
-        .active(|s| s.opacity(0.8))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         .child(Icon::Back.el(zpx(13.)))
         .child(label)
 }
@@ -3215,8 +3915,7 @@ pub(super) fn tip_icon_button(
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
     icon_button(id, icon, t)
-        .tooltip(move |_, cx| cx.new(|_| crate::view::dotify_ui::Tip::new(tip, t)).into())
-        .tooltip_show_delay(crate::view::tooltip::delay())
+        .keel_tooltip(move |_, cx| cx.new(|_| crate::view::tooltip::Tip::new(tip, t)).into())
 }
 
 pub(super) fn detail_nav_bar(back: gpui::Stateful<gpui::Div>, actions: gpui::Div) -> gpui::Div {
@@ -3664,6 +4363,7 @@ fn builtin_skill_presentation(skill: &SkillRow) -> Option<(&'static str, Icon)> 
         "keel-pptx-edit" => ("PowerPoint", Icon::PanelTopPen),
         "keel-pptx-extract" => ("PowerPoint", Icon::ListTree),
         "keel-document-design" => ("Document design", Icon::LayoutTemplate),
+        "keel-design-frames" => ("Design frames", Icon::AppWindow),
         _ => ("Other", Icon::LogoKeel),
     })
 }
@@ -3707,6 +4407,10 @@ fn builtin_skill_copy(skill: &SkillRow) -> Option<(&'static str, &'static str)> 
             "Document and deck design",
             "Use layout examples for polished reports, decks, and more.",
         ),
+        "keel-design-frames" => (
+            "Design frames",
+            "Create, edit, and preview native design frames on the board.",
+        ),
         _ => return None,
     })
 }
@@ -3744,7 +4448,13 @@ fn group_installed_skills(skills: Vec<SkillRow>) -> Vec<InstalledSkillGroup> {
         .into_iter()
         .map(|((is_builtin, category), skills)| (is_builtin, category, skills))
         .collect();
-    let builtin_order = ["Word", "PDF", "PowerPoint", "Document design"];
+    let builtin_order = [
+        "Word",
+        "PDF",
+        "PowerPoint",
+        "Document design",
+        "Design frames",
+    ];
     groups.sort_by(|a, b| match (a.0, b.0) {
         (true, true) => {
             let rank = |category| builtin_order.iter().position(|&name| name == category);
@@ -3880,6 +4590,64 @@ fn styled_inline(text: &str, spans: &[crate::markdown::InlineSpan], t: Tokens) -
     gpui::StyledText::new(text.to_string()).with_highlights(highlights)
 }
 
+/// Raw `SKILL.md` source view with monospace line numbers (Claude-style Code tab).
+fn render_skill_code_view(text: &str, t: Tokens) -> gpui::Div {
+    const MAX_CODE_LINES: usize = 400;
+    if text.trim().is_empty() {
+        return div()
+            .py(zpx(8.))
+            .t_small()
+            .text_color(c(t.text_faint))
+            .child("No instructions found in SKILL.md.");
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let mut out = div().w_full().flex().flex_col().gap(zpx(2.));
+    for (idx, line) in lines.iter().take(MAX_CODE_LINES).enumerate() {
+        out = out.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(zpx(12.))
+                .child(
+                    div()
+                        .w(zpx(28.))
+                        .flex_none()
+                        .text_right()
+                        .font_family(MONO)
+                        .t_caption()
+                        .text_color(c(t.text_faint))
+                        .child(format!("{}", idx + 1)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(MONO)
+                        .t_caption()
+                        .text_color(c(t.text_muted))
+                        .child(if line.is_empty() {
+                            " ".to_string()
+                        } else {
+                            (*line).to_string()
+                        }),
+                ),
+        );
+    }
+    if total > MAX_CODE_LINES {
+        out = out.child(
+            div()
+                .pt(zpx(8.))
+                .t_caption()
+                .text_color(c(t.text_faint))
+                .child(format!("Showing first {MAX_CODE_LINES} of {total} lines.")),
+        );
+    }
+    out
+}
+
 fn render_skill_instructions(text: &str, t: Tokens) -> gpui::Div {
     let body = skill_markdown_body(text);
     if body.is_empty() {
@@ -3993,10 +4761,22 @@ fn render_skill_instructions(text: &str, t: Tokens) -> gpui::Div {
                 let mut list_div = div().flex().flex_col().gap(zpx(5.));
                 for item in items {
                     let indent = zpx((item.depth as f32) * 14.0 + 4.0);
-                    let marker = match item.task {
-                        Some(true) => "☑".to_string(),
-                        Some(false) => "☐".to_string(),
-                        None => item.marker,
+                    let task = item.task;
+                    let marker = if let Some(checked) = task {
+                        div()
+                            .size(crate::icons::IconSize::Xs.px())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(c(t.text_faint))
+                            .rounded(zpx(2.))
+                            .when(checked, |d| {
+                                d.child(Icon::Check.sized(crate::icons::IconSize::Xs))
+                            })
+                            .into_any_element()
+                    } else {
+                        div().child(item.marker).into_any_element()
                     };
                     list_div = list_div.child(
                         div()
@@ -4218,5 +4998,40 @@ pub(super) fn search_clear_button",
             skills_call.contains(".flex_1()"),
             "Skills must still grow the pill horizontally beside the filter"
         );
+    }
+
+    #[test]
+    fn skill_row_parses_author_and_source_url() {
+        let row = SkillRow::parse(&serde_json::json!({
+            "name": "animate",
+            "description": "Motion craft",
+            "insert": "animate",
+            "scope": "user",
+            "path": "/Users/test/.agents/skills/animate",
+            "enabled": true,
+            "manual_only": false,
+            "removable": true,
+            "collection": "emil",
+            "author": "emilkowalski",
+            "source_url": "https://github.com/emilkowalski/skills",
+        }));
+        assert_eq!(row.name, "animate");
+        assert_eq!(row.author, "emilkowalski");
+        assert_eq!(row.source_url, "https://github.com/emilkowalski/skills");
+        assert_eq!(row.collection, "emil");
+    }
+
+    #[test]
+    fn skill_row_parses_missing_author_gracefully() {
+        let row = SkillRow::parse(&serde_json::json!({
+            "name": "local-only",
+            "description": "Local skill",
+            "scope": "user",
+            "path": "/tmp/local-only",
+            "enabled": false,
+        }));
+        assert_eq!(row.author, "");
+        assert_eq!(row.source_url, "");
+        assert_eq!(row.collection, "");
     }
 }

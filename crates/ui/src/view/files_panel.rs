@@ -10,6 +10,7 @@
 //! changed, when a turn ends, and on demand. Saving refuses to overwrite a
 //! file that changed since it was opened (the agent may have written it).
 
+use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::HoverFadeExt;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -26,7 +27,7 @@ use super::{KeelWindow, icon_button};
 use crate::files::{is_office_preview, is_pdf};
 use crate::icons::Icon;
 use crate::motion::{BASE, appear};
-use crate::style::{HEADER_HEIGHT, KeelStyled, MONO, RADIUS_MD, c, zpx};
+use crate::style::{HEADER_HEIGHT, KeelStyled, MONO, c, zpx};
 use crate::syntax::SyntaxKind;
 
 pub(super) mod fold;
@@ -143,7 +144,7 @@ pub(super) struct FilesPanel {
     /// The folder opening or closing in the tree.
     tree_fold: Option<fold::TreeFold<TreeRow>>,
     /// Dev: a tooltip shown on demand, for a look at it.
-    pub(super) dev_tip: Option<Entity<super::dotify_ui::Tip>>,
+    pub(super) dev_tip: Option<Entity<super::tooltip::Tip>>,
     selected: Option<String>,
     /// The Changes tab: every diff, stacked.
     stack: stack::Stack,
@@ -493,7 +494,7 @@ fn highlight_diff(lines: &mut [DiffLine], path: &str) {
 impl KeelWindow {
     /// ⌘⇧E: toggle the right side panel on Changes / File, or focus Changes if another tab is active.
     pub(super) fn toggle_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         if self.right_panel.open
@@ -519,7 +520,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         let path = self.projects.map_path(
@@ -554,7 +555,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         let path = crate::files::document_link_path(&path)
@@ -1146,8 +1147,7 @@ impl KeelWindow {
         } else {
             icon_button("files-refresh", Icon::Reload, t)
                 .size(zpx(24.))
-                .tooltip(move |_, cx| cx.new(|_| super::dotify_ui::Tip::new("Refresh", t)).into())
-                .tooltip_show_delay(crate::view::tooltip::delay())
+                .keel_tooltip(move |_, cx| cx.new(|_| super::tooltip::Tip::new("Refresh", t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.files_refresh_all(cx);
                 }))
@@ -1579,7 +1579,7 @@ impl KeelWindow {
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .rounded(RADIUS_MD)
+                        .rounded(crate::style::r_md())
                         .t_small()
                         .cursor_pointer()
                         .hover_fade(c(t.hover), None)
@@ -1677,7 +1677,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .t_small()
                     .cursor_pointer()
                     .map(|d| {
@@ -1917,11 +1917,10 @@ impl KeelWindow {
                 ))
                 .child(
                     icon_button("files-view-diff", Icon::FileDiff, t)
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| super::dotify_ui::Tip::new("View changes", t))
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| super::tooltip::Tip::new("View changes", t))
                                 .into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.show_file_diff(p.clone(), window, cx)
                         })),
@@ -1962,7 +1961,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .bg(c(t.warning).opacity(0.1))
                     .border_1()
                     .border_color(c(t.warning).opacity(0.25))
@@ -2285,38 +2284,16 @@ fn empty_state_with_action(
     t: Tokens,
     action: Option<AnyElement>,
 ) -> AnyElement {
-    div()
-        .flex_1()
-        .size_full()
-        .p_6()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .child(
-            div()
-                .mb_1()
-                .text_color(c(t.text_faint))
-                .child(icon.el(zpx(18.))),
-        )
-        .child(
-            div()
-                .t_small()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(c(t.text))
-                .child(title),
-        )
-        .child(
-            div()
-                .max_w(zpx(240.))
-                .t_caption()
-                .text_center()
-                .text_color(c(t.text_faint))
-                .child(body.into()),
-        )
-        .children(action)
-        .into_any_element()
+    super::controls::empty_state(
+        icon,
+        title,
+        Some(body.into()),
+        action,
+        super::controls::EmptyDensity::Compact,
+        t,
+    )
+    .size_full()
+    .into_any_element()
 }
 
 /// `+12 −3` in tabular figures; zero sides drop out.
@@ -2378,14 +2355,14 @@ fn solid_button(id: &'static str, label: &'static str, t: Tokens) -> gpui::State
         .flex()
         .items_center()
         .gap_1p5()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(t.text))
         .text_color(c(t.window))
         .t_caption()
         .font_weight(gpui::FontWeight::MEDIUM)
         .cursor_pointer()
         .hover(|s| s.opacity(0.88))
-        .active(|s| s.opacity(0.75))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         .child(label)
 }
 
@@ -2398,7 +2375,7 @@ fn text_button(id: &'static str, label: &'static str, t: Tokens) -> gpui::Statef
         .px_2()
         .flex()
         .items_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .text_color(c(t.text_muted))
         .t_caption()
         .font_weight(gpui::FontWeight::MEDIUM)

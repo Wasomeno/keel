@@ -7,6 +7,7 @@ pub mod design_frames;
 pub mod dotify;
 pub mod effort;
 pub mod event;
+pub mod mcp;
 pub mod mr;
 pub mod projects;
 pub mod question;
@@ -51,35 +52,9 @@ pub fn document_type(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-/// Built-in MCP identities shared by registrations and the desktop UI.
-pub const BROWSER_MCP_NAME: &str = "keel-browser";
-pub const DESIGN_BANK_MCP_NAME: &str = "keel-design-bank";
-
-/// Tools advertised by the built-in Design Bank MCP.
-pub const DESIGN_BANK_TOOLS: [&str; 4] = [
-    "design_search",
-    "design_view",
-    "design_inspect",
-    "design_save",
-];
-
-/// Tools the `keel-ui` MCP server advertises. A harness may prefix the name.
-pub const UI_TOOLS: [&str; 14] = [
-    "show_chart",
-    "show_choices",
-    "show_commands",
-    "show_files",
-    "show_documents",
-    "show_images",
-    "show_mr",
-    "show_steps",
-    "task_steps",
-    "show_callout",
-    "show_compare",
-    "show_diagram",
-    "show_tests",
-    "show_plan",
-];
+pub use mcp::{
+    BROWSER_MCP_NAME, BROWSER_TOOLS, DESIGN_BANK_MCP_NAME, DESIGN_BANK_TOOLS, UI_MCP_NAME, UI_TOOLS,
+};
 
 /// Trims trailing dots and ellipses (`.`, `…`) from progress labels, keeping meaningful internal punctuation.
 pub fn trim_progress_label(raw: &str) -> &str {
@@ -90,11 +65,9 @@ pub fn trim_progress_label(raw: &str) -> &str {
     s
 }
 
-/// Whether `name` is one of those tools (`show_chart`, `mcp__keel-ui__show_chart`).
+/// Whether this is an exact native card name or a known Keel encoding of it.
 pub fn is_ui_tool(name: &str) -> bool {
-    UI_TOOLS.iter().any(|tool| {
-        name == *tool || name.ends_with(&format!("__{tool}")) || name.ends_with(&format!("_{tool}"))
-    })
+    mcp::ui_tool_name(name).is_some()
 }
 
 #[cfg(test)]

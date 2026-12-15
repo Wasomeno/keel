@@ -2,6 +2,7 @@
 //! the painter. Approval is for the whole plan. Keel does not check that the
 //! later run follows the steps.
 
+use crate::view::tooltip::TooltipExt;
 use gpui::{
     Animation, AnimationExt, AnyElement, Entity, FontFeatures, IntoElement, SharedString, div,
     prelude::*, px,
@@ -14,7 +15,7 @@ use serde_json::Value;
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
 use crate::motion::ease_out;
-use crate::style::{MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, c, zpx};
+use crate::style::{MONO, c, zpx};
 use crate::transcript::{OnRowAction, RowAction, TranscriptRowItem};
 
 pub const APPROVE_RUN: &str = "Approve and run";
@@ -716,29 +717,7 @@ pub fn render(
             ));
         }
         if !plan.footer.is_empty() && phase != Phase::Editing {
-            body.push(
-                div()
-                    .px(zpx(16.))
-                    .pt(zpx(12.))
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap(zpx(6.))
-                    .text_size(zpx(12.))
-                    .child(
-                        div()
-                            .text_color(c(t.text_muted))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("Not included"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(c(t.text_faint))
-                            .child(plan.footer.clone()),
-                    )
-                    .into_any_element(),
-            );
+            body.push(plan_footer(plan.footer.clone(), t).into_any_element());
         }
         body.push(actions(
             &row_id,
@@ -780,13 +759,48 @@ pub fn render(
     div()
         .w_full()
         .my_2()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.floating))
         .flex()
         .flex_col()
         .child(inner)
+}
+
+fn plan_footer(value: String, t: Tokens) -> gpui::Div {
+    plan_footer_column(div())
+        .child(
+            div()
+                .text_color(c(t.text_muted))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child("Not included"),
+        )
+        .child(
+            plan_footer_value(div())
+                .text_color(c(t.text_faint))
+                .child(value),
+        )
+}
+
+/// Give the paragraph a definite width to shape against. A side-by-side
+/// baseline row can lay out the glyphs at their intrinsic width, even when
+/// the paragraph's flex wrapper has shrunk, and misalign the label on wrap.
+fn plan_footer_column<E: Styled>(element: E) -> E {
+    element
+        .w_full()
+        .min_w_0()
+        .px(zpx(16.))
+        .pt(zpx(12.))
+        .flex()
+        .flex_col()
+        .items_stretch()
+        .gap(zpx(3.))
+        .text_size(zpx(12.))
+}
+
+fn plan_footer_value<E: Styled>(element: E) -> E {
+    element.w_full().min_w_0().whitespace_normal()
 }
 
 fn step_row(
@@ -845,7 +859,7 @@ fn step_row(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .cursor_pointer()
                     .text_color(c(t.text_faint))
                     .hover(|s| s.text_color(c(t.danger)).bg(c(t.hover)))
@@ -946,15 +960,17 @@ fn step_body(
     for (target_ix, item) in visible_items.iter().enumerate() {
         let full = item.full.clone();
         target_chips.push(
-            div()
+            plan_target_chip(div())
                 .id(SharedString::from(format!(
                     "target-chip-{row_id}-{ix}-{target_ix}"
                 )))
+                .role(gpui::Role::Label)
+                .aria_label(full.clone())
                 .h(zpx(18.))
                 .px_1p5()
                 .flex()
                 .items_center()
-                .rounded(RADIUS_SM)
+                .rounded(crate::style::r_sm())
                 .font_family(MONO)
                 .text_size(zpx(11.))
                 .text_color(c(t.text_muted))
@@ -963,9 +979,10 @@ fn step_body(
                 .border_color(c(t.border).opacity(0.6))
                 .cursor_pointer()
                 .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
-                .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(full.clone(), t)).into())
-                .tooltip_show_delay(crate::view::tooltip::delay())
-                .child(item.display.clone())
+                .keel_tooltip(move |_, cx| {
+                    cx.new(|_| crate::view::Tip::new(full.clone(), t)).into()
+                })
+                .child(plan_target_label(div()).child(item.display.clone()))
                 .into_any_element(),
         );
     }
@@ -981,7 +998,7 @@ fn step_body(
                     .px_1p5()
                     .flex()
                     .items_center()
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .font_family(MONO)
                     .text_size(zpx(11.))
                     .text_color(c(t.accent))
@@ -989,8 +1006,8 @@ fn step_body(
                     .border_1()
                     .border_color(c(t.border).opacity(0.6))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(t.hover)))
-                    .active(|s| s.opacity(0.85))
+                    .hover_fade(c(t.hover), None)
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .child(format!("+{} more", more_count))
                     .on_click(move |_, _, cx| {
                         toggle_action(
@@ -1011,7 +1028,7 @@ fn step_body(
                     .px_1p5()
                     .flex()
                     .items_center()
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .font_family(MONO)
                     .text_size(zpx(11.))
                     .text_color(c(t.text_faint))
@@ -1020,7 +1037,7 @@ fn step_body(
                     .border_color(c(t.border).opacity(0.6))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
-                    .active(|s| s.opacity(0.85))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .child("less")
                     .on_click(move |_, _, cx| {
                         toggle_action(
@@ -1038,6 +1055,8 @@ fn step_body(
 
     let kind_label = format!("{} ·", step.kind.as_str());
     let detail_row = div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_row()
         .flex_wrap()
@@ -1051,11 +1070,19 @@ fn step_body(
         )
         .when_some(compacted.shared_dir, |d, dir| {
             d.child(
-                div()
+                plan_target_chip(div())
+                    .id(SharedString::from(format!("plan-target-dir-{row_id}-{ix}")))
+                    .role(gpui::Role::Label)
+                    .aria_label(dir.clone())
+                    .flex()
+                    .items_center()
                     .text_size(zpx(11.5))
                     .font_family(MONO)
                     .text_color(c(t.text_faint))
-                    .child(dir),
+                    .child(plan_target_label(div()).child(dir.clone()))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| crate::view::Tip::new(dir.clone(), t)).into()
+                    }),
             )
         })
         .children(target_chips);
@@ -1095,6 +1122,16 @@ fn step_body(
         })
 }
 
+/// Short chips retain their natural width. Clamp each individual chip to
+/// its wrapping row so an unusually long target cannot escape the card.
+fn plan_target_chip<E: Styled>(element: E) -> E {
+    element.max_w_full().min_w_0().overflow_hidden()
+}
+
+fn plan_target_label<E: Styled>(element: E) -> E {
+    element.w_full().min_w_0().truncate()
+}
+
 fn editor(input: Option<Entity<InputState>>, t: Tokens) -> gpui::Div {
     div()
         .w_full()
@@ -1103,11 +1140,31 @@ fn editor(input: Option<Entity<InputState>>, t: Tokens) -> gpui::Div {
         .px_2()
         .flex()
         .items_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(t.input))
         .text_size(zpx(13.))
         .text_color(c(t.text))
         .children(input)
+}
+
+fn plan_action_row<E: Styled>(element: E) -> E {
+    element
+        .w_full()
+        .min_w_0()
+        .px(zpx(16.))
+        .pt(zpx(12.))
+        .pb(zpx(16.))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(zpx(8.))
+}
+
+/// Keep a complete action on one line; the row wraps between actions only.
+/// In particular, the primary button and its menu chevron are one item.
+fn whole_plan_action<E: Styled>(element: E) -> E {
+    element.flex_none().whitespace_nowrap()
 }
 
 fn actions(
@@ -1120,14 +1177,7 @@ fn actions(
 ) -> AnyElement {
     let enabled = phase == Phase::Ready;
     let editing = phase == Phase::Editing;
-    let row = div()
-        .px(zpx(16.))
-        .pt(zpx(12.))
-        .pb(zpx(16.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(zpx(8.));
+    let row = plan_action_row(div());
 
     if editing {
         let (done_id, add_id) = (row_id.to_string(), row_id.to_string());
@@ -1184,7 +1234,7 @@ fn actions(
                 .bottom(zpx(34.))
                 .left_0()
                 .w(zpx(188.))
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .bg(c(t.floating))
                 .border_1()
                 .border_color(c(t.border))
@@ -1221,7 +1271,7 @@ fn actions(
                         .id(SharedString::from(format!("mode-auto-{row_id}")))
                         .px_2()
                         .py_1()
-                        .rounded(RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1254,7 +1304,7 @@ fn actions(
                         .id(SharedString::from(format!("mode-ask-{row_id}")))
                         .px_2()
                         .py_1()
-                        .rounded(RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1287,7 +1337,7 @@ fn actions(
                         .id(SharedString::from(format!("mode-bypass-{row_id}")))
                         .px_2()
                         .py_1()
-                        .rounded(RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1326,7 +1376,7 @@ fn actions(
         .flex_row()
         .items_center()
         .h(zpx(28.))
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(t.accent))
         .text_color(c(t.text_on_accent))
         .text_size(zpx(13.))
@@ -1342,7 +1392,7 @@ fn actions(
                     .items_center()
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
-                    .active(|s| s.opacity(0.85))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .child(APPROVE_RUN)
                     .on_click(move |_, _, cx| {
                         do_approve(
@@ -1370,12 +1420,11 @@ fn actions(
                     .items_center()
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
-                    .active(|s| s.opacity(0.85))
-                    .tooltip(move |_, cx| {
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                    .keel_tooltip(move |_, cx| {
                         cx.new(|_| crate::view::Tip::new(format!("Mode: {mode_label}"), t))
                             .into()
                     })
-                    .tooltip_show_delay(crate::view::tooltip::delay())
                     .child(Icon::ChevronDown.el(zpx(11.)))
                     .on_click(move |_, _, cx| {
                         do_toggle_menu(
@@ -1442,7 +1491,7 @@ fn actions(
             })
         });
 
-    row.child(split_primary)
+    row.child(whole_plan_action(split_primary))
         .child(edit_btn)
         .child(keep_btn)
         .into_any_element()
@@ -1454,13 +1503,12 @@ fn primary_single(
     enabled: bool,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(id))
+    whole_plan_action(div().id(SharedString::from(id)))
         .h(zpx(28.))
         .px_3()
         .flex()
         .items_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(t.accent))
         .text_color(c(t.text_on_accent))
         .text_size(zpx(13.))
@@ -1468,7 +1516,7 @@ fn primary_single(
         .when(enabled, |d| {
             d.cursor_pointer()
                 .hover(|s| s.opacity(0.9))
-                .active(|s| s.opacity(0.85))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
         .when(!enabled, |d| d.opacity(0.4))
         .child(label)
@@ -1480,13 +1528,12 @@ fn secondary(
     enabled: bool,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(id))
+    whole_plan_action(div().id(SharedString::from(id)))
         .h(zpx(28.))
         .px_3()
         .flex()
         .items_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(t.surface))
         .text_color(c(t.text))
         .text_size(zpx(13.))
@@ -1496,8 +1543,7 @@ fn secondary(
         .when(enabled, |d| {
             d.cursor_pointer()
                 .hover_fade(c(t.hover), None)
-                .hover(|s| s.bg(c(t.hover)))
-                .active(|s| s.opacity(0.85))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
         .when(!enabled, |d| d.opacity(0.4))
         .child(label)
@@ -1509,20 +1555,19 @@ fn tertiary(
     enabled: bool,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(SharedString::from(id))
+    whole_plan_action(div().id(SharedString::from(id)))
         .h(zpx(28.))
         .px_2p5()
         .flex()
         .items_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .text_size(zpx(13.))
         .text_color(c(t.text_muted))
         .when(enabled, |d| {
             d.cursor_pointer()
                 .hover_fade(c(t.hover), None)
                 .hover(|s| s.text_color(c(t.text)).bg(c(t.hover)))
-                .active(|s| s.opacity(0.85))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
         .when(!enabled, |d| d.opacity(0.4))
         .child(label)
@@ -1539,6 +1584,108 @@ mod tests {
             note: note.into(),
             kind: Kind::Edit,
             targets: vec!["ui/view/mod.rs".into()],
+        }
+    }
+
+    #[test]
+    fn narrow_card_stacks_bounded_prose_and_only_breaks_between_whole_actions() {
+        let column = plan_footer_column(gpui::StyleRefinement::default());
+        assert_eq!(column.flex_direction, Some(gpui::FlexDirection::Column));
+        assert_eq!(column.align_items, Some(gpui::AlignItems::Stretch));
+        assert_eq!(column.size.width, Some(gpui::relative(1.).into()));
+
+        let mut prose = plan_footer_value(gpui::StyleRefinement::default());
+        assert_eq!(prose.size.width, column.size.width);
+        assert_eq!(prose.min_size.width, Some(px(0.).into()));
+        assert_eq!(
+            prose.text_style().white_space,
+            Some(gpui::WhiteSpace::Normal)
+        );
+
+        let action_row = plan_action_row(gpui::StyleRefinement::default());
+        assert_eq!(action_row.flex_wrap, Some(gpui::FlexWrap::Wrap));
+        assert_eq!(action_row.min_size.width, Some(px(0.).into()));
+        let mut action = whole_plan_action(gpui::StyleRefinement::default());
+        assert_eq!(action.flex_grow, Some(0.));
+        assert_eq!(action.flex_shrink, Some(0.));
+        assert_eq!(
+            action.text_style().white_space,
+            Some(gpui::WhiteSpace::Nowrap)
+        );
+    }
+
+    // Exercise pinned GPUI and its macOS text shaper without AppKit or a
+    // second app. This checks the glyph wrapping at the footer's available
+    // width; visual layout of the whole card is a separate integration check.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn narrow_plan_footer_keeps_the_final_words_in_native_text_layout() {
+        use std::sync::Arc;
+
+        let shaper = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(Arc::new(
+            gpui_apple::AppleTextSystem::new(),
+        ))));
+        let footer = "No files, app, board, or browser content were changed during this check.";
+        let run = gpui::TextStyle {
+            font_family: crate::style::SANS.into(),
+            ..gpui::TextStyle::default()
+        }
+        .to_run(footer.len());
+        // 125% zoom, with 16pt of inset on both sides of the card. 420pt is
+        // the card width inside the observed 460pt chat pane.
+        let font_size = px(12. * 1.25);
+        let line_height = px(16. * 1.25);
+        for card_width in [420., 300.] {
+            let width = px(card_width - 2. * 16. * 1.25);
+            let lines = shaper
+                .shape_text(
+                    footer.into(),
+                    font_size,
+                    std::slice::from_ref(&run),
+                    Some(width),
+                    None,
+                )
+                .expect("shape wrapped Plan footer");
+            assert_eq!(lines.len(), 1, "one paragraph");
+            let paragraph = &lines[0];
+            assert_eq!(paragraph.text.as_ref(), footer);
+            let last = paragraph
+                .position_for_index(footer.len(), line_height)
+                .expect("final glyph position");
+            assert!(last.y >= line_height, "{card_width}: {last:?}");
+            assert!(last.x > px(0.) && last.x <= width, "{card_width}: {last:?}");
+        }
+    }
+
+    #[test]
+    fn plan_metadata_chips_shrink_and_ellipsize_without_fixed_width() {
+        let chip = plan_target_chip(gpui::StyleRefinement::default());
+        assert_eq!(chip.size.width, None);
+        assert_eq!(chip.min_size.width, Some(px(0.).into()));
+        assert_eq!(chip.max_size.width, Some(gpui::relative(1.).into()));
+
+        let mut label = plan_target_label(gpui::StyleRefinement::default());
+        assert_eq!(label.size.width, chip.max_size.width);
+        assert_eq!(label.min_size.width, chip.min_size.width);
+        assert_eq!(
+            label.text_style().white_space,
+            Some(gpui::WhiteSpace::Nowrap)
+        );
+        assert!(label.text_style().text_overflow.is_some());
+    }
+
+    #[test]
+    fn deep_target_directory_preserves_full_paths_for_single_and_multiple_targets() {
+        let dir = "crates/ui/src/design_frames/components/reference_gallery/archived_exports/render_metadata/";
+        let files = [format!("{dir}fields.rs"), format!("{dir}actions.rs")];
+        for targets in [&files[..1], &files[..]] {
+            let compacted = compact_targets(Kind::Edit, targets);
+            assert_eq!(compacted.shared_dir.as_deref(), Some(dir));
+            assert_eq!(compacted.items.len(), targets.len());
+            for (item, target) in compacted.items.iter().zip(targets) {
+                assert_eq!(&item.full, target);
+                assert_eq!(item.display, target.strip_prefix(dir).unwrap());
+            }
         }
     }
 

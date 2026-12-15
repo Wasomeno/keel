@@ -1,10 +1,14 @@
 //! Four small inspector selects built with GPUI's controlled Select and Popup.
 //! Keyed state belongs to one rendered control/layer, not to the document.
+//! These frequent editing controls cut immediately; a closing list must not
+//! retain focus or a selectable option bound to a now-different layer.
+use crate::hover_fade::HoverFadeExt;
+use crate::style::zpx;
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
     AccessibleAction, Anchor, App, Bounds, Context, ElementId, Entity, FocusHandle, FontWeight,
-    Pixels, RenderOnce, Role, Window, div, prelude::*, px,
+    Pixels, RenderOnce, Role, Window, div, prelude::*,
 };
 use gpui_base::{
     Popup, Select,
@@ -172,24 +176,24 @@ impl RenderOnce for Dropdown {
             .id((ElementId::from(self.id), "trigger"))
             .w_full()
             .min_w_0()
-            .h(px(25.))
-            .px_2()
+            .h(zpx(25.))
+            .px(crate::style::Space::Md.px())
             .flex()
             .items_center()
             .justify_between()
-            .gap_1()
+            .gap(crate::style::Space::Xs.px())
             .border_1()
             .border_color(c(if open || trigger.is_focused(window) {
                 t.focus
             } else {
                 t.border
             }))
-            .rounded(px(5.))
+            .rounded(zpx(5.))
             .bg(c(t.input))
-            .text_size(px(11.))
+            .text_size(zpx(crate::style::CAPTION.size))
             .text_color(c(t.text))
             .cursor_pointer()
-            .hover(|s| s.bg(c(t.hover)))
+            .hover_fade(c(t.hover), None)
             .when(open, |d| {
                 // Do not move focus off the open list on mouse-down:
                 // the ensuing blur would close it before the toggle click.
@@ -204,7 +208,7 @@ impl RenderOnce for Dropdown {
                 div()
                     .flex_none()
                     .text_color(c(t.text_muted))
-                    .child(Icon::ChevronDown.el(px(11.))),
+                    .child(Icon::ChevronDown.sized(crate::icons::IconSize::Xs)),
             )
             .on_click(move |_, window, cx| {
                 let next = !trigger_state.read(cx).open;
@@ -220,7 +224,7 @@ impl RenderOnce for Dropdown {
             .w_full()
             .min_w_0()
             .anchor(Anchor::TopRight)
-            .offset(px(4.))
+            .offset(zpx(4.))
             .on_position(move |_, trigger| measure.set(Some(trigger)))
             .when(open, |popup| {
                 let dismiss = state.clone();
@@ -236,16 +240,16 @@ impl RenderOnce for Dropdown {
                         .role(Role::ListBox)
                         .aria_label(self.label)
                         .track_focus(&menu)
-                        .w(px(144.))
-                        .p_1()
+                        .w(zpx(144.))
+                        .p(crate::style::Space::Xs.px())
                         .flex()
                         .flex_col()
-                        .gap(px(1.))
-                        .rounded(px(7.))
+                        .gap(zpx(1.))
+                        .rounded(zpx(7.))
                         .border_1()
                         .border_color(c(t.border))
                         .bg(c(t.floating))
-                        .shadow_xl()
+                        .shadow(crate::style::elevation_floating(t))
                         .on_action(move |_: &SelectDown, _, cx| {
                             down.update(cx, |state, cx| state.select_by(true, count, cx));
                         })
@@ -289,13 +293,13 @@ impl RenderOnce for Dropdown {
                                     d.aria_active_descendant().bg(c(t.selected))
                                 })
                                 .w_full()
-                                .h(px(23.))
-                                .px_1()
+                                .h(zpx(23.))
+                                .px(crate::style::Space::Xs.px())
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .rounded(px(4.))
-                                .text_size(px(11.))
+                                .gap(crate::style::Space::Xs.px())
+                                .rounded(zpx(4.))
+                                .text_size(zpx(crate::style::CAPTION.size))
                                 .text_color(c(t.text))
                                 .cursor_pointer()
                                 .on_hover(move |entered, _, cx| {
@@ -311,7 +315,7 @@ impl RenderOnce for Dropdown {
                                 .child(div().flex_1().min_w_0().truncate().child(option.text))
                                 .when(selected == index, |d| {
                                     d.font_weight(FontWeight::MEDIUM)
-                                        .child(Icon::Check.el(px(11.)).text_color(c(t.accent)))
+                                        .child(Icon::Check.sized(crate::icons::IconSize::Xs).text_color(c(t.accent)))
                                 })
                                 .on_click(move |_, window, cx| apply(window, cx))
                                 .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
@@ -326,12 +330,12 @@ impl RenderOnce for Dropdown {
             .min_w_0()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(crate::style::Space::Md.px())
             .child(
                 div()
-                    .w(px(63.))
+                    .w(zpx(63.))
                     .flex_none()
-                    .text_size(px(11.))
+                    .text_size(zpx(crate::style::CAPTION.size))
                     .text_color(c(t.text_muted))
                     .child(self.label),
             )

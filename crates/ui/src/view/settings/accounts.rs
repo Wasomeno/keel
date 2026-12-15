@@ -11,7 +11,7 @@ use super::{
     SavedEndpoint, SignInUi, parse_context_windows,
 };
 use crate::icons::Icon;
-use crate::style::{INPUT_H, KeelStyled, MONO, c, r_md, zpx};
+use crate::style::{KeelStyled, MONO, c, r_md, zpx};
 
 /// Caption under the "Model providers" label.
 const PROVIDERS_CAPTION: &str = "Sign-in opens in your browser. Credentials stay local to Keel.";
@@ -22,7 +22,7 @@ const CUSTOM_CHIPS: usize = 6;
 
 /// `http://` or `https://`, then a host, and no spaces: enough to enable
 /// Check. The engine normalizes and validates for real.
-pub(super) fn is_http_url(text: &str) -> bool {
+pub(in crate::view) fn is_http_url(text: &str) -> bool {
     let text = text.trim();
     let Some((scheme, rest)) = text.split_once("://") else {
         return false;
@@ -36,7 +36,7 @@ pub(super) fn is_http_url(text: &str) -> bool {
 }
 
 /// The first `cap` models and how many more there are.
-pub(super) fn chip_split(models: &[String], cap: usize) -> (&[String], usize) {
+pub(in crate::view) fn chip_split(models: &[String], cap: usize) -> (&[String], usize) {
     let shown = models.len().min(cap);
     (&models[..shown], models.len() - shown)
 }
@@ -271,7 +271,7 @@ impl KeelWindow {
         cx.notify();
     }
 
-    pub(super) fn bump_account_state(&mut self, provider: &str) {
+    pub(in crate::view) fn bump_account_state(&mut self, provider: &str) {
         self.account_state_seq
             .entry(provider.to_string())
             .and_modify(|n| *n += 1)
@@ -325,9 +325,9 @@ impl KeelWindow {
                 input.set_masked(true, window, cx);
             });
         }
-        if let Some(edit) = taken
-            && !self.reduced()
-        {
+        if self.reduced() || self.menus_cut {
+            self.api_key_closing = None;
+        } else if let Some(edit) = taken {
             let provider = edit.provider;
             let seq = edit.seq;
             self.api_key_closing = Some((provider.clone(), seq));
@@ -419,7 +419,7 @@ impl KeelWindow {
         .detach();
     }
 
-    pub(super) fn arm_account_confirm(&mut self, provider: String, cx: &mut Context<Self>) {
+    pub(in crate::view) fn arm_account_confirm(&mut self, provider: String, cx: &mut Context<Self>) {
         if self.account_busy.as_deref() == Some(provider.as_str()) {
             return;
         }
@@ -990,7 +990,7 @@ impl KeelWindow {
         .detach();
     }
 
-    pub(super) fn agent_unavailable(&self) -> bool {
+    pub(in crate::view) fn agent_unavailable(&self) -> bool {
         self.harness_status
             .as_ref()
             .is_some_and(|rows| rows.first().is_some_and(|row| !row.installed))
@@ -1123,7 +1123,7 @@ impl KeelWindow {
                     .with_animation(
                         ElementId::Name(format!("custom-new-out-{seq}").into()),
                         gpui::Animation::new(crate::motion::FAST)
-                            .with_easing(crate::motion::ease_in),
+                            .with_easing(crate::motion::ease_out),
                         |el, delta| el.opacity(1. - delta).relative().top(zpx(4. * delta)),
                     )
                     .into_any_element()
@@ -1333,7 +1333,7 @@ impl KeelWindow {
             return row
                 .with_animation(
                     ElementId::Name(format!("custom-row-out-{id}").into()),
-                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_in),
+                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
                     |el, delta| el.opacity(1. - delta).relative().top(zpx(4. * delta)),
                 )
                 .into_any_element();
@@ -1374,19 +1374,10 @@ impl KeelWindow {
                 .child(div().t_caption().text_color(c(t.text_faint)).child(label))
                 .child(input)
         };
-        let input_box = |error: bool| {
-            div()
+        let input_box = |focus, error: bool| {
+            crate::view::controls::input_shell(t, focus, error)
                 .w_full()
-                .min_w_0()
-                .h(zpx(INPUT_H))
-                .pl(zpx(8.))
                 .pr(zpx(4.))
-                .rounded(r_md())
-                .border_1()
-                .border_color(c(if error { t.danger } else { t.border }))
-                .flex()
-                .flex_row()
-                .items_center()
                 .gap(zpx(4.))
         };
         let name_text = self.custom_name_input.read(cx).value().trim().to_string();
@@ -1415,14 +1406,14 @@ impl KeelWindow {
             cx,
             |this, next, cx| this.set_custom_protocol(next, cx),
         ));
-        let name_box = input_box(name_issue.is_some_and(|why| !why.is_empty())).child(
+        let name_box = input_box(gpui::Focusable::focus_handle(self.custom_name_input.read(cx), cx), name_issue.is_some_and(|why| !why.is_empty())).child(
             div()
                 .flex_1()
                 .min_w_0()
                 .t_small()
                 .child(self.custom_name_input.clone()),
         );
-        let url_box = input_box(url_error).child(
+        let url_box = input_box(gpui::Focusable::focus_handle(self.custom_url_input.read(cx), cx), url_error).child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -1443,7 +1434,7 @@ impl KeelWindow {
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.toggle_custom_key_revealed(window, cx)
         }));
-        let key_box = input_box(false)
+        let key_box = input_box(gpui::Focusable::focus_handle(self.custom_key_input.read(cx), cx), false)
             .child(
                 div()
                     .flex_1()
@@ -1454,7 +1445,7 @@ impl KeelWindow {
             )
             .child(eye);
 
-        let models_box = input_box(false).child(
+        let models_box = input_box(gpui::Focusable::focus_handle(self.custom_models_input.read(cx), cx), false).child(
             div()
                 .flex_1()
                 .min_w_0()
@@ -1656,7 +1647,7 @@ impl KeelWindow {
             panel
                 .with_animation(
                     ElementId::Name(format!("custom-form-out-{seq}").into()),
-                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_in),
+                    gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
                     |el, delta| el.opacity(1. - delta).relative().top(zpx(4. * delta)),
                 )
                 .into_any_element()
@@ -2117,18 +2108,8 @@ impl KeelWindow {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.toggle_api_key_revealed(window, cx)
             }));
-            let input_box = div()
-                .flex_1()
-                .min_w_0()
-                .h(zpx(INPUT_H))
-                .pl(zpx(8.))
+            let input_box = crate::view::controls::input_shell(t, gpui::Focusable::focus_handle(self.api_key_input.read(cx), cx), has_error)
                 .pr(zpx(4.))
-                .rounded(r_md())
-                .border_1()
-                .border_color(c(if has_error { t.danger } else { t.border }))
-                .flex()
-                .flex_row()
-                .items_center()
                 .gap(zpx(4.))
                 .child(
                     div()
@@ -2187,18 +2168,16 @@ impl KeelWindow {
                             .child(err),
                     )
                 });
-            let open_dur = if reduced {
-                std::time::Duration::from_millis(90)
-            } else {
-                std::time::Duration::from_millis(200)
-            };
+            if reduced {
+                return panel.into_any_element();
+            }
+            let open_dur = std::time::Duration::from_millis(200);
             let animated_panel = panel.with_animation(
                 ElementId::Name(format!("apikey-panel-in-{}-{}", account.id, edit.seq).into()),
                 gpui::Animation::new(open_dur).with_easing(crate::motion::ease_out_strong),
                 move |el, delta| {
                     let vis = crate::motion::ease_out((delta / 0.7).min(1.));
-                    let dy = if reduced { 0. } else { 4. * (1. - delta) };
-                    el.opacity(vis).relative().top(zpx(dy))
+                    el.opacity(vis).relative().top(zpx(4. * (1. - delta)))
                 },
             );
             div()
@@ -2207,15 +2186,13 @@ impl KeelWindow {
                     ElementId::Name(format!("apikey-panel-{}-{}", account.id, edit.seq).into()),
                     gpui::Animation::new(open_dur).with_easing(crate::motion::ease_out_strong),
                     move |el, delta| {
-                        el.when(!reduced && delta < 1.0, |d| {
-                            d.h(zpx(42. * delta)).overflow_hidden()
-                        })
+                        el.when(delta < 1.0, |d| d.h(zpx(42. * delta)).overflow_hidden())
                     },
                 )
                 .into_any_element()
         });
 
-        let closing_editor = closing_seq.map(|seq| {
+        let closing_editor = closing_seq.filter(|_| !reduced).map(|seq| {
             div()
                 .with_animation(
                     ElementId::Name(format!("apikey-close-{}-{seq}", account.id).into()),
@@ -2241,7 +2218,7 @@ impl KeelWindow {
 }
 
 /// The first line of an engine error, without a trailing period.
-pub(super) fn one_line(err: &str) -> String {
+pub(in crate::view) fn one_line(err: &str) -> String {
     err.lines()
         .next()
         .unwrap_or_default()

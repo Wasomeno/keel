@@ -3,7 +3,12 @@ name: keel-pdf-edit
 description: Use when the deliverable is an edited PDF. Modify an existing PDF by combining, splitting, reordering, rotating, stamping, or filling pages and forms.
 metadata:
   author: Keel
-  tags: pdf, pages, forms, merge, stamp
+  tags:
+    - pdf
+    - pages
+    - forms
+    - merge
+    - stamp
 ---
 
 # Edit an existing PDF

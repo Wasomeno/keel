@@ -5,7 +5,7 @@ use gpui::{AnyElement, ClickEvent, Context, ElementId, IntoElement, div, prelude
 use keel_theme::Tokens;
 
 use super::super::KeelWindow;
-use super::controls::{ButtonKind, button, icon_button, input_shell, settings_card};
+use super::controls::{ButtonKind, button, close_icon_button, input_shell, settings_card};
 use super::{MemoryConfirm, MemoryNote, MemoryOpen, MemoryScopeView, MemoryTab};
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
@@ -232,7 +232,7 @@ impl KeelWindow {
             .gap(zpx(16.))
             .cursor_pointer()
             .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(0.8))
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.open_memory_note(tab, open.clone(), window, cx)
             }))
@@ -423,7 +423,7 @@ impl KeelWindow {
                 .text_color(c(t.text_muted))
                 .child(label)
         };
-        let input_box = || input_shell(t).w_full().flex_none();
+        let input_box = |focus| input_shell(t, focus, false).w_full().flex_none();
         let tag = |text: String, mono: bool| {
             div()
                 .flex_none()
@@ -465,7 +465,7 @@ impl KeelWindow {
                     .child(tag(note.slug.clone(), true)),
             )
             .child(
-                icon_button("memory-modal-close-x", Icon::Close, t).on_click(
+                close_icon_button("memory-modal-close-x", t).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_memory_modal(cx)),
                 ),
             );
@@ -484,11 +484,11 @@ impl KeelWindow {
             .flex_col()
             .gap(zpx(6.))
             .child(field("Description"))
-            .child(input_box().child(self.memory_desc.clone()))
+            .child(input_box(gpui::Focusable::focus_handle(self.memory_desc.read(cx), cx)).child(self.memory_desc.clone()))
             .child(div().h(zpx(8.)))
             .child(field("Body"))
             .child(
-                input_box()
+                input_box(gpui::Focusable::focus_handle(self.memory_body.read(cx), cx))
                     .h(zpx(160.))
                     .items_start()
                     .child(self.memory_body.clone()),
@@ -620,8 +620,11 @@ impl KeelWindow {
             .w(zpx(640.))
             .max_w(gpui::relative(0.92))
             .max_h(gpui::relative(0.85))
-            .floating_surface(t)
+            .bg(c(t.floating))
+            .border_1()
+            .border_color(c(t.border))
             .rounded(r_xl())
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -629,18 +632,12 @@ impl KeelWindow {
             .child(header)
             .child(body)
             .child(footer);
-        let card = if leaving {
-            crate::motion::dismiss(card, ("memory-modal-out", modal_gen as usize), reduced)
-        } else {
-            crate::motion::appear(
-                card,
-                ("memory-modal-in", modal_gen as usize),
-                crate::motion::BASE,
-                10.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card = crate::motion::modal_card(
+            card,
+            (if leaving { "memory-modal-out" } else { "memory-modal-in" }, modal_gen as usize),
+            leaving,
+            reduced,
+        );
         let scrim = div()
             .id(("memory-modal-scrim", modal_gen as usize))
             .absolute()
@@ -652,7 +649,7 @@ impl KeelWindow {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_memory_modal(cx)))
             .child(card);
         Some(
-            gpui::deferred(crate::motion::scrim(
+            gpui::deferred(crate::motion::modal_scrim(
                 scrim,
                 (
                     if leaving {
@@ -662,7 +659,6 @@ impl KeelWindow {
                     },
                     modal_gen as usize,
                 ),
-                0.24,
                 leaving,
                 reduced,
             ))

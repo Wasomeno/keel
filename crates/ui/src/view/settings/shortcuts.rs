@@ -2,6 +2,7 @@
 //! with live inline recording, conflict/duplicate validation, and per-row or
 //! global reset to defaults.
 
+use crate::view::tooltip::TooltipExt;
 use gpui::{
     AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, Keystroke, Window, div,
     prelude::*,
@@ -76,7 +77,7 @@ fn matches_query(spec: &ShortcutSpec, query: &str, effective: &str, compact: &st
 
 impl KeelWindow {
     pub(in crate::view) fn is_recording_shortcut(&self) -> bool {
-        self.settings_open
+        self.settings_surface.is_open()
             && self.settings_tab == SettingsTab::Shortcuts
             && self.shortcut_recording.is_some()
     }
@@ -245,11 +246,10 @@ impl KeelWindow {
             .when(has_query, |d| {
                 d.child(
                     icon_button("shortcuts-search-clear", Icon::Close, t)
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| crate::view::dotify_ui::Tip::new("Clear search", t))
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| crate::view::tooltip::Tip::new("Clear search", t))
                                 .into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.shortcuts_filter
                                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -553,11 +553,10 @@ impl KeelWindow {
                 .child(capture_pill)
                 .child(
                     icon_button(format!("shortcut-cancel-{id}"), Icon::Close, t)
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| crate::view::dotify_ui::Tip::new("Cancel (Esc)", t))
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| crate::view::tooltip::Tip::new("Cancel (Esc)", t))
                                 .into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.cancel_shortcut_recording(cx);
@@ -581,12 +580,11 @@ impl KeelWindow {
                 .cursor_pointer()
                 .hover(|s| s.border_color(c(t.text_faint)))
                 .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(0.8))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| crate::view::dotify_ui::Tip::new("Click to edit shortcut", t))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                .keel_tooltip(move |_, cx| {
+                    cx.new(|_| crate::view::tooltip::Tip::new("Click to edit shortcut", t))
                         .into()
                 })
-                .tooltip_show_delay(crate::view::tooltip::delay())
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.start_shortcut_recording(id, window, cx);
@@ -620,11 +618,10 @@ impl KeelWindow {
                 .when(is_custom, |d| {
                     d.child(
                         icon_button(format!("shortcut-reset-{id}"), Icon::Reset, t)
-                            .tooltip(move |_, cx| {
-                                cx.new(|_| crate::view::dotify_ui::Tip::new(reset_tip.clone(), t))
+                            .keel_tooltip(move |_, cx| {
+                                cx.new(|_| crate::view::tooltip::Tip::new(reset_tip.clone(), t))
                                     .into()
                             })
-                            .tooltip_show_delay(crate::view::tooltip::delay())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.reset_shortcut(id, cx);

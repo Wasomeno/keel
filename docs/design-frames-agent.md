@@ -7,7 +7,7 @@ reviews the native frame preview, and revises a meaningful issue before
 presenting the final frame link. The full workflow is not needed for a blank frame.
 
 These tools are built into Keel’s native agent runtime. See **Design Frames** under
-**Settings → MCP → Installed → Built-in**. No separate agent, plugin, browser, or web
+**MCP → Installed → Built-in**. No separate agent, plugin, browser, or web
 server is needed. Keep the originating desktop chat visible. Plan mode can list,
 inspect, and preview frames, but cannot change the board. Other restricted
 permission modes may ask for confirmation.

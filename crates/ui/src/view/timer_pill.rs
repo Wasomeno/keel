@@ -323,14 +323,10 @@ impl KeelWindow {
                 .left(px(if peek { out } else { rest }))
                 .into_any_element();
         }
-        let (duration, easing): (Duration, fn(f32) -> f32) = if leaving {
-            (motion::FAST, motion::ease_in)
-        } else {
-            (motion::BASE, motion::ease_out)
-        };
+        let duration = if leaving { motion::FAST } else { motion::BASE };
         base.with_animation(
             ("timer-nudge", self.peek_gen as usize),
-            gpui::Animation::new(duration).with_easing(easing),
+            gpui::Animation::new(duration).with_easing(motion::ease_out),
             move |el, d| {
                 let shown = if leaving { 1. - d } else { d };
                 el.left(px(rest + (out - rest) * shown))

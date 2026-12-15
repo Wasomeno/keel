@@ -164,7 +164,6 @@ pub(super) struct DotifyUi {
     pub open_at: Option<Instant>,
     pub close_at: Option<Instant>,
     /// Outside clicks close it; the same click landing on the pill mustn't reopen.
-    closed_by_outside: Option<Instant>,
     pub flow: Flow,
     pub view_at: Option<Instant>,
     /// Hold the view (a success check showing) until then.
@@ -228,8 +227,6 @@ pub(super) struct DotifyUi {
     pub open_fresh: bool,
     /// `KEEL_DOTIFY_FRAMELOG=1`: frame times during the popover's entry.
     pub bench: Bench,
-    /// The Settings page's scroll (the demo scrolls to Connections).
-    pub settings_scroll: gpui::ScrollHandle,
     // ── Settings → Connections → Dotify ──
     pub connect_btn: Primary,
     pub connect_error: Option<String>,
@@ -239,7 +236,6 @@ pub(super) struct DotifyUi {
     pub test_result: Option<(Result<String, String>, Instant)>,
     pub connected_at: Option<Instant>,
     pub disconnect_confirm: Confirm,
-    pub nudge_flip_at: Option<Instant>,
     // ── Repo → project switch ──
     /// Folder → repo key (`git remote get-url origin`, once per folder).
     pub repo_keys: HashMap<String, String>,
@@ -880,13 +876,6 @@ impl KeelWindow {
     pub(super) fn dotify_toggle_popover(&mut self, cx: &mut Context<Self>) {
         if self.dotify.open && self.dotify.close_at.is_none() {
             self.dotify_close_popover(cx);
-        } else if self
-            .dotify
-            .closed_by_outside
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(350))
-        {
-            // The press that closed it was on the pill: stay closed.
-            self.dotify.closed_by_outside = None;
         } else {
             self.dotify_open_popover(cx);
         }
@@ -936,20 +925,28 @@ impl KeelWindow {
         cx.notify();
     }
 
-    /// Starts the exit (120 ms); the popover goes once it has played.
+    /// Pointer close plays the common exit unless Reduce Motion cuts it.
     pub(super) fn dotify_close_popover(&mut self, cx: &mut Context<Self>) {
         if !self.dotify.open || self.dotify.close_at.is_some() {
             return;
         }
-        self.dotify.close_at = Some(Instant::now());
         self.dotify.open_toggled_at = Some(Instant::now());
         self.dotify.confirm_out.cancel();
+        if self.reduced() {
+            self.dotify_finish_close();
+        } else {
+            self.dotify.close_at = Some(Instant::now());
+        }
         cx.notify();
     }
 
-    pub(super) fn dotify_close_outside(&mut self, cx: &mut Context<Self>) {
-        if self.dotify.open && self.dotify.close_at.is_none() {
-            self.dotify.closed_by_outside = Some(Instant::now());
+    pub(super) fn dotify_close_outside(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        // The pill handles its own toggle; only presses beyond it dismiss.
+        if !self.timer_ui_painted().is_some_and(|pill| pill.contains(&event.position)) {
             self.dotify_close_popover(cx);
         }
     }
@@ -1617,20 +1614,6 @@ impl KeelWindow {
         let in_search =
             gpui::Focusable::focus_handle(self.dotify_search.read(cx), cx).is_focused(window);
         match key {
-            "escape" => {
-                if !self.dotify.query.is_empty() {
-                    self.dotify_clear_search(window, cx);
-                } else if self.dotify.confirm_out.armed(now_ms()) {
-                    self.dotify.confirm_out.cancel();
-                } else if view == View::Edit {
-                    self.dotify.flow.cancel_edit();
-                    self.dotify.view_at = Some(Instant::now());
-                } else {
-                    self.dotify_close_popover(cx);
-                }
-                cx.notify();
-                true
-            }
             "up" | "down" if picking => {
                 let len = self.dotify_rows().len();
                 self.dotify.highlight = step_highlight(self.dotify.highlight, len, key == "down");
@@ -1678,6 +1661,31 @@ impl KeelWindow {
             }
             _ => false,
         }
+    }
+
+    pub(super) fn dismiss_dotify_from_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.dotify.open {
+            return false;
+        }
+        if self.dotify.close_at.is_some() {
+            self.dotify_finish_close();
+        } else if !self.dotify.query.is_empty() {
+            self.dotify_clear_search(window, cx);
+        } else if self.dotify.confirm_out.armed(now_ms()) {
+            self.dotify.confirm_out.cancel();
+        } else if self.dotify.flow.view == View::Edit {
+            self.dotify.flow.cancel_edit();
+            self.dotify.view_at = Some(Instant::now());
+        } else {
+            self.dotify.confirm_out.cancel();
+            self.dotify_finish_close();
+        }
+        cx.notify();
+        true
     }
 
     // ── Settings ─────────────────────────────────────────────────────────
@@ -1870,7 +1878,6 @@ impl KeelWindow {
     pub(super) fn dotify_toggle_nudge(&mut self, cx: &mut Context<Self>) {
         self.state.ui_settings.dotify_nudge = !self.state.ui_settings.dotify_nudge;
         self.state.save_settings();
-        self.dotify.nudge_flip_at = Some(Instant::now());
         cx.notify();
     }
 
@@ -1977,7 +1984,7 @@ impl KeelWindow {
                 for _ in 0..4 {
                     cx.background_executor().timer(Duration::from_millis(400)).await;
                     let _ = this.update(cx, |this, cx| {
-                        this.dotify.settings_scroll.scroll_to_bottom();
+                        this.settings_detail_scroll.scroll_to_bottom();
                         cx.notify();
                     });
                 }

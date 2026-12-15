@@ -12,6 +12,7 @@
 #[path = "browser_agent.rs"]
 mod agent;
 
+use crate::view::tooltip::TooltipExt;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -28,38 +29,18 @@ use crate::browser::{PageState, normalize_address};
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
 use crate::motion::{
-    BASE, FAST, RollingLabel, SLOW, SPIN, WidthTween, ease_in, ease_out, ease_out_strong,
+    BASE, FAST, RollingLabel, SLOW, SPIN, WidthTween, ease_out, ease_out_strong,
     glide_curve,
 };
-use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_LG, RADIUS_MD, SMALL, c, zpx};
+use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_LG, SMALL, c, zpx};
 use agent::{AgentTab, BrowserControlState};
 
-/// Default share of the window, and the bounds a drag keeps it in.
-const DEFAULT_SHARE: f32 = 0.34;
-const MIN_WIDTH: f32 = 320.;
-/// The chat keeps at least this much beside the pane.
-const MIN_CHAT: f32 = 460.;
 /// The page card's inset from the pane edges, and its border.
 const PAGE_INSET: f32 = 6.;
 /// Addresses the empty pane offers: the usual dev-server ports.
 const QUICK: [&str; 3] = ["localhost:3000", "localhost:5173", "localhost:8080"];
 
-/// Match GPUI's logical-pixel drag slop, but only on the resize axis.
-const RESIZE_DRAG_SLOP: f32 = 2.;
-
-struct PanelResize {
-    press_x: f32,
-    grab: f32,
-    original_override: Option<f32>,
-    original_width: f32,
-    width: Option<f32>,
-    page: Option<std::rc::Weak<crate::browser::NativePage>>,
-}
-
 pub(super) struct BrowserPanel {
-    /// Dragged width; `None` follows the window.
-    width: Option<f32>,
-    resize: Option<PanelResize>,
     pub(super) address: Entity<InputState>,
     pub(super) focus: FocusHandle,
     /// Never empty; `active` is the one shown (and `tabs[0]` stays dormant
@@ -149,11 +130,9 @@ impl gpui::Render for BrowserLoadBarView {
                         ElementId::Name(format!("browser-bar-{}-{n}", state.tab_id).into()),
                         gpui::Animation::new(duration).with_easing(ease_out),
                         move |el, d| {
-                            el.w(relative(from + (to - from) * d)).opacity(if done {
-                                1. - ease_in(d)
-                            } else {
-                                1.
-                            })
+                            // Width and completion fade share the already eased progress.
+                            el.w(relative(from + (to - from) * d))
+                                .opacity(if done { 1. - d } else { 1. })
                         },
                     )
                     .into_any_element(),
@@ -234,12 +213,9 @@ impl gpui::Render for SpinIconView {
 
 /// Duration of the viewport-guard nudge when clicking while the agent is in control.
 const HUD_NUDGE_DUR: Duration = Duration::from_millis(320);
-/// Capsule HUD entry/exit timing: asymmetric (exit ~64% of entry), and under
-/// reduced motion movement is removed while a gentle opacity fade survives.
+/// Capsule HUD enters gently and exits sooner. Reduced motion cuts both.
 const HUD_ENTER: Duration = Duration::from_millis(220);
 const HUD_EXIT: Duration = Duration::from_millis(140);
-const HUD_REDUCED_ENTER: Duration = Duration::from_millis(140);
-const HUD_REDUCED_EXIT: Duration = Duration::from_millis(100);
 const HUD_ENTER_DY: f32 = 14.;
 const HUD_EXIT_DY: f32 = 10.;
 const HUD_MODE_SWAP: Duration = Duration::from_millis(180);
@@ -314,13 +290,6 @@ impl HudPresence {
         if raw >= 1. {
             return (target_opacity, target_dy);
         }
-        if self.reduced {
-            let e = ease_out(raw);
-            return (
-                self.from_opacity + (target_opacity - self.from_opacity) * e,
-                0.,
-            );
-        }
         if self.shown {
             let move_e = glide_curve(raw);
             // Opacity settles over the first ~72% so the capsule reads crisply
@@ -341,26 +310,25 @@ impl HudPresence {
 
     pub(super) fn set(&mut self, shown: bool, now: Instant, reduced: bool) {
         self.reduced = reduced;
+        if reduced {
+            self.shown = shown;
+            self.from_opacity = if shown { 1. } else { 0. };
+            self.from_dy = 0.;
+            self.at = None;
+            return;
+        }
         if shown == self.shown {
             return;
         }
-        let was_mounted = self.mounted(now);
-        let (cur_opacity, cur_dy) = if was_mounted {
+        let (cur_opacity, cur_dy) = if self.mounted(now) {
             self.look_at(now)
-        } else if reduced {
-            (0., 0.)
         } else {
             (0., HUD_ENTER_DY)
         };
         self.shown = shown;
         self.from_opacity = cur_opacity;
-        self.from_dy = if reduced { 0. } else { cur_dy };
-        let full = match (shown, reduced) {
-            (true, false) => HUD_ENTER,
-            (false, false) => HUD_EXIT,
-            (true, true) => HUD_REDUCED_ENTER,
-            (false, true) => HUD_REDUCED_EXIT,
-        };
+        self.from_dy = cur_dy;
+        let full = if shown { HUD_ENTER } else { HUD_EXIT };
         let target_opacity = if shown { 1. } else { 0. };
         let dist = (target_opacity - cur_opacity).abs().clamp(0.05, 1.);
         self.duration = full.mul_f32(dist).max(Duration::from_millis(1));
@@ -369,19 +337,40 @@ impl HudPresence {
 }
 
 /// Compute `(dy_px, highlight_0_to_1)` for a viewport-guard nudge at `elapsed`.
-/// Reduced motion keeps the highlight and drops the vertical lift.
+/// Under Reduce Motion the existing control stays still; neither effect is painted.
 pub(super) fn hud_nudge_frame(elapsed: Duration, reduced: bool) -> (f32, f32) {
-    if elapsed >= HUD_NUDGE_DUR {
+    if reduced || elapsed >= HUD_NUDGE_DUR {
         return (0., 0.);
     }
     let t = (elapsed.as_secs_f32() / HUD_NUDGE_DUR.as_secs_f32()).clamp(0., 1.);
     let highlight = (1. - ease_out(t)).clamp(0., 1.);
-    let dy = if reduced {
-        0.
-    } else {
-        -3. * (t * std::f32::consts::PI).sin() * (1. - t)
-    };
+    let dy = -3. * (t * std::f32::consts::PI).sin() * (1. - t);
     (dy, highlight)
+}
+
+/// Settle the label and width without leaving an old roll or tween to replay
+/// when normal motion is restored. Keep the generations for the next real change.
+fn settle_hud_label(
+    roll: &mut RollingLabel,
+    width: &mut Option<WidthTween>,
+    label: &str,
+    target_w: f32,
+    now: Instant,
+) {
+    if roll.now == label
+        && roll.prev.is_empty()
+        && width.is_some_and(|current| current.to == target_w && !current.animating(now))
+    {
+        return;
+    }
+    let roll_generation = roll.roll;
+    *roll = RollingLabel::default();
+    roll.roll = roll_generation;
+    roll.commit(label, now, false);
+
+    let mut settled = WidthTween::settled(target_w);
+    settled.generation = width.map_or(0, |current| current.generation);
+    *width = Some(settled);
 }
 
 /// Snapshot driving [`BrowserControlHudView`], compared before updating the entity.
@@ -448,6 +437,9 @@ impl BrowserControlHudView {
     }
 
     pub(super) fn trigger_nudge(&mut self, cx: &mut Context<Self>) {
+        if self.state.as_ref().is_none_or(|state| state.reduced) {
+            return;
+        }
         self.nudge_at = Some(Instant::now());
         cx.notify();
     }
@@ -464,6 +456,11 @@ impl gpui::Render for BrowserControlHudView {
         let want = state.show_page && state.mode != BrowserControlState::None;
         let was_mounted = self.presence.mounted(now);
         self.presence.set(want, now, state.reduced);
+        if state.reduced {
+            // Stop any decorative frame loop already in flight when the setting changes.
+            self.nudge_at = None;
+            self.mode_swap_at = None;
+        }
 
         let (nudge_dy, nudge_hi) = match self.nudge_at {
             Some(at) => {
@@ -543,25 +540,37 @@ impl gpui::Render for BrowserControlHudView {
 
         let target_w =
             super::composer_view::measure_label(window, &status_label, FontWeight::MEDIUM);
-        let label_changed = !self.label_roll.now.is_empty() && status_label != self.label_roll.now;
-        let animate_inner = was_mounted && !state.reduced && !leaving;
-        match &mut self.label_w {
-            None => self.label_w = Some(WidthTween::settled(target_w)),
-            Some(tween) => {
-                tween.retarget(target_w, now, label_changed && animate_inner);
+        if state.reduced {
+            settle_hud_label(
+                &mut self.label_roll,
+                &mut self.label_w,
+                &status_label,
+                target_w,
+                now,
+            );
+        } else {
+            let label_changed =
+                !self.label_roll.now.is_empty() && status_label != self.label_roll.now;
+            let animate_inner = was_mounted && !leaving;
+            match &mut self.label_w {
+                None => self.label_w = Some(WidthTween::settled(target_w)),
+                Some(tween) => {
+                    tween.retarget(target_w, now, label_changed && animate_inner);
+                }
             }
-        }
-        if self.label_roll.commit(&status_label, now, animate_inner) {
-            self.label_prev_w = self.label_cur_w;
+            if self.label_roll.commit(&status_label, now, animate_inner) {
+                self.label_prev_w = self.label_cur_w;
+            }
         }
         self.label_cur_w = target_w;
         let width = self.label_w.expect("set above");
         let width_moving = width.animating(now) && !state.reduced;
 
-        if self.presence.animating(now)
-            || self.nudge_at.is_some()
-            || swap_progress.is_some()
-            || width_moving
+        if !state.reduced
+            && (self.presence.animating(now)
+                || self.nudge_at.is_some()
+                || swap_progress.is_some()
+                || width_moving)
         {
             window.request_animation_frame();
         }
@@ -629,7 +638,7 @@ impl gpui::Render for BrowserControlHudView {
             .overflow_hidden()
             .child(spacer);
         let roll_n = self.label_roll.roll as usize;
-        let label_el: AnyElement = if roll_n == 0 || state.reduced {
+        let label_el: AnyElement = if self.label_roll.prev.is_empty() || state.reduced {
             label_frame
                 .child(label_line(status_label, target_w).when(!width_moving, |d| d.max_w_full()))
                 .into_any_element()
@@ -688,11 +697,9 @@ impl gpui::Render for BrowserControlHudView {
                 .when(!leaving, |b| {
                     b.cursor_pointer()
                         .hover_fade(c(t.accent_hover), Some(c(t.accent).opacity(0.84)))
-                        .active(|s| s.relative().top(px(0.5)))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| super::dotify_ui::Tip::new(tip_label, t)).into()
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| super::tooltip::Tip::new(tip_label, t)).into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             let _ = this.parent.update(cx, |kw, cx| {
@@ -729,11 +736,9 @@ impl gpui::Render for BrowserControlHudView {
                 .when(!leaving, |b| {
                     b.cursor_pointer()
                         .hover_fade(c(t.hover), Some(c(t.selected)))
-                        .active(|s| s.relative().top(px(0.5)))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| super::dotify_ui::Tip::new(tip_label, t)).into()
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| super::tooltip::Tip::new(tip_label, t)).into()
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             let _ = this.parent.update(cx, |kw, cx| {
@@ -1363,8 +1368,6 @@ impl BrowserPanel {
         let parent = cx.entity().downgrade();
         let control_hud = cx.new(|_| BrowserControlHudView::new(parent.clone()));
         Self {
-            width: None,
-            resize: None,
             address: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Search or enter address")),
             viewport: cx
@@ -1448,20 +1451,11 @@ impl BrowserPanel {
 }
 
 impl KeelWindow {
-    /// The pane belongs to an open chat session only: never the new-chat
-    /// screen or Settings. `was_hero` is this frame's hero state.
-    pub(super) fn browser_allowed(&self) -> bool {
-        !self.was_hero
-            && !self.settings_open
-            && self.active_bot().is_none()
-            && self.confirming_delete_chats.is_none()
-            && self.state.confirming_delete_space.is_none()
-    }
-
     /// True when the live web viewport (not the address bar or chat composer) has focus.
     pub(super) fn browser_viewport_focused(&self, window: &Window) -> bool {
         self.browser.focus.is_focused(window)
             && self.right_panel_open()
+            && !self.has_blocking_overlay()
             && matches!(
                 self.right_panel_active_kind(),
                 Some(super::right_panel::RightTabKind::Browser(_))
@@ -1489,7 +1483,7 @@ impl KeelWindow {
     /// ⌘⇧B: open/focus Browser tab in the right side panel, or close the panel
     /// if Browser is already active.
     pub(super) fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         if self.right_panel.open
@@ -1506,7 +1500,7 @@ impl KeelWindow {
 
     /// ⌘L: the address field, opening or focusing a Browser tab if needed.
     pub(super) fn focus_browser_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         if !self.right_panel.open
@@ -1685,7 +1679,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         let b = &mut self.browser;
@@ -2335,169 +2329,6 @@ impl KeelWindow {
         }
     }
 
-    /// The pane's full width for this window: the dragged width or a share of
-    /// the window, independent of the left sidebar so toggling the sidebar
-    /// never shifts the right panel.
-    pub(super) fn browser_width(&self, window: &Window) -> f32 {
-        let viewport = f32::from(window.viewport_size().width);
-        clamp_browser_width(
-            self.browser.width.unwrap_or(viewport * DEFAULT_SHARE),
-            viewport,
-        )
-    }
-
-    /// Dev: set the pane width (None: the default share); returns the old one.
-    pub(super) fn dev_set_browser_width(&mut self, width: Option<f32>) -> Option<f32> {
-        std::mem::replace(&mut self.browser.width, width)
-    }
-
-    pub(super) fn browser_resize_active(&self) -> bool {
-        self.browser
-            .resize
-            .as_ref()
-            .is_some_and(|r| r.width.is_some())
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn browser_resize_state(&self) -> &'static str {
-        if self.browser_resize_active() {
-            "dragging"
-        } else if self.browser.resize.is_some() {
-            "pressed"
-        } else {
-            "idle"
-        }
-    }
-
-    /// Pressing the handle doesn't change the width or freeze Chromium.
-    fn begin_browser_resize(&mut self, x: f32, window: &Window) {
-        self.end_browser_resize();
-        if !self.right_panel_open()
-            || self.right_panel_toggling()
-            || self.right_panel_expanding()
-            || self.right_panel_expanded()
-        {
-            return;
-        }
-        let viewport = f32::from(window.viewport_size().width);
-        let width = self.browser_width(window);
-        self.browser.resize = Some(PanelResize {
-            press_x: x,
-            grab: x - (viewport - width),
-            original_override: self.browser.width,
-            original_width: width,
-            width: None,
-            page: None,
-        });
-    }
-
-    pub(super) fn end_browser_resize(&mut self) -> bool {
-        let Some(resize) = self.browser.resize.take() else {
-            return false;
-        };
-        if let Some(page) = resize.page.and_then(|page| page.upgrade()) {
-            page.set_resizing(false);
-            if resize
-                .width
-                .is_some_and(|width| width != resize.original_width)
-            {
-                page.arm_layout();
-            }
-        }
-        true
-    }
-
-    fn drag_browser_edge(&mut self, event: &MouseMoveEvent, window: &Window) -> bool {
-        if event.pressed_button != Some(MouseButton::Left) || !self.right_panel_open() {
-            return self.end_browser_resize();
-        }
-        let viewport = f32::from(window.viewport_size().width);
-        let x = f32::from(event.position.x);
-        let current = self.browser_width(window);
-        let Some(resize) = &mut self.browser.resize else {
-            return false;
-        };
-        let width = clamp_browser_width(viewport - (x - resize.grab), viewport);
-        let starting = resize.width.is_none();
-        if width == current || (starting && (x - resize.press_x).abs() <= RESIZE_DRAG_SLOP) {
-            return false;
-        }
-        if starting
-            && matches!(
-                self.right_panel_active_kind(),
-                Some(super::right_panel::RightTabKind::Browser(_))
-            )
-            && let Some(page) = self.browser.active_native_page()
-        {
-            page.set_resizing(true);
-            if let Some(resize) = &mut self.browser.resize {
-                resize.page = Some(std::rc::Rc::downgrade(&page));
-            }
-        }
-        let Some(resize) = &mut self.browser.resize else {
-            return false;
-        };
-        resize.width = Some(width);
-        self.browser.width = if width == resize.original_width {
-            resize.original_override
-        } else {
-            Some(width)
-        };
-        true
-    }
-
-    /// Capture the gesture independently of the divider's hitbox. A release
-    /// over Chromium or outside the window still clears it when delivered.
-    pub(super) fn browser_resize_listeners(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak = cx.entity().downgrade();
-        gpui::canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                let move_target = weak.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase == gpui::DispatchPhase::Capture
-                        && let Some(view) = move_target.upgrade()
-                        && view.read(cx).browser.resize.is_some()
-                    {
-                        view.update(cx, |this, cx| {
-                            if this.drag_browser_edge(event, window) {
-                                cx.notify();
-                            }
-                            if this.browser_resize_active() {
-                                cx.stop_propagation();
-                            }
-                        });
-                    }
-                });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                    if phase == gpui::DispatchPhase::Capture
-                        && event.button == MouseButton::Left
-                        && let Some(view) = weak.upgrade()
-                        && view.read(cx).browser.resize.is_some()
-                    {
-                        view.update(cx, |this, cx| {
-                            if this.end_browser_resize() {
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        });
-                    }
-                });
-            },
-        )
-        .absolute()
-        .size_0()
-    }
-
-    /// ⌘⇧F and the header expand button: grows/restores the active right panel.
-    pub(super) fn toggle_browser_expand(&mut self, cx: &mut Context<Self>) {
-        self.toggle_right_panel_expand_from_key(cx);
-    }
-
-    pub(super) fn browser_expanding(&self) -> bool {
-        self.right_panel_expanding()
-    }
-
     /// Browser sub-toolbar (back/forward/reload/address/external/close-session)
     /// and page viewport rendered inside the unified right side panel.
     pub(super) fn render_browser_content(
@@ -2515,47 +2346,6 @@ impl KeelWindow {
             .child(self.render_browser_toolbar(t, window, cx))
             .child(self.render_browser_page(panel_width, t, window, cx))
             .into_any_element()
-    }
-
-    /// The drag handle on the pane's left edge.
-    pub(super) fn render_browser_edge(
-        &mut self,
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.browser_resize_active();
-        div()
-            .id("browser-resize-handle")
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left_0()
-            .w(zpx(6.))
-            .cursor_col_resize()
-            .child(
-                div()
-                    .w(zpx(2.))
-                    .h_full()
-                    .when(active, |d| d.bg(c(t.accent)))
-                    .when(!active, |d| d.hover(|s| s.bg(c(t.border)))),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if event.click_count >= 2 {
-                        this.end_browser_resize();
-                        let changed = this.browser.width.is_some();
-                        this.browser.width = None;
-                        if changed && let Some(page) = this.browser.active_native_page() {
-                            page.arm_layout();
-                        }
-                    } else {
-                        this.begin_browser_resize(f32::from(event.position.x), window);
-                    }
-                    cx.notify();
-                }),
-            )
     }
 
     fn render_browser_toolbar(
@@ -2586,7 +2376,7 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .gap(zpx(6.))
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .bg(c(t.input))
             .border_1()
             .border_color(c(if address_focused { t.focus } else { t.border }))
@@ -2673,18 +2463,18 @@ impl KeelWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(RADIUS_MD)
+                        .rounded(crate::style::r_md())
                         .text_color(c(t.text_muted))
                         .when(!has_page, |b| b.opacity(0.35).cursor_default())
                         .when(has_page, |b| {
                             b.cursor_pointer()
                                 .hover(|s| s.text_color(c(t.danger)))
-                                .hover_fade(c(t.hover), None)
+                                .hover_fade(c(t.hover), Some(c(t.selected)))
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.end_browser_session(window, cx)
                                 }))
                         })
-                        .child(Icon::Close.el(zpx(15.))),
+                        .child(Icon::Close.sized(crate::icons::IconSize::Xs)),
                     "browser-end",
                     cx,
                 ),
@@ -2812,6 +2602,7 @@ impl KeelWindow {
             .min_h_0()
             .mx(px(PAGE_INSET))
             .mb(px(PAGE_INSET))
+            // Match the fixed border around the native CEF clipping surface.
             .rounded(RADIUS_LG)
             .border_1()
             .border_color(if agent_controlled {
@@ -2911,8 +2702,7 @@ impl KeelWindow {
                 .text_color(c(t.text_muted))
                 .cursor_pointer()
                 .hover(|s| s.text_color(c(t.text)).border_color(c(t.border)))
-                .hover_fade(c(t.surface), None)
-                .active(|s| s.bg(c(t.selected)).opacity(0.9))
+                .hover_fade(c(t.surface), Some(c(t.selected)))
                 .child(*addr)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     if let Some(url) = normalize_address(addr) {
@@ -2963,13 +2753,6 @@ impl KeelWindow {
                     .children(chips),
             )
     }
-}
-
-fn clamp_browser_width(width: f32, viewport: f32) -> f32 {
-    // Use whole logical pixels so the edge doesn't shiver as it moves.
-    width
-        .clamp(MIN_WIDTH, (viewport - MIN_CHAT).max(MIN_WIDTH))
-        .round()
 }
 
 fn browser_image_bounds(
@@ -3526,9 +3309,9 @@ mod host_tests {
         assert!(dy < 0., "expected upward lift, got {dy}");
         assert!(hi > 0. && hi < 1., "expected decaying highlight, got {hi}");
 
-        let (reduced_dy, reduced_hi) = hud_nudge_frame(Duration::from_millis(80), true);
-        assert_eq!(reduced_dy, 0.);
-        assert!((reduced_hi - hi).abs() < 1e-5);
+        for elapsed in [Duration::ZERO, Duration::from_millis(80), HUD_NUDGE_DUR] {
+            assert_eq!(hud_nudge_frame(elapsed, true), (0., 0.));
+        }
     }
 
     #[test]
@@ -3564,13 +3347,66 @@ mod host_tests {
         assert_eq!(rev.look_at(at_rev), live);
         assert_eq!(rev.look_at(at_rev + HUD_EXIT), (0., HUD_EXIT_DY));
 
-        // Reduced motion removes all movement (dy == 0) while preserving opacity fades.
         let mut r = HudPresence::hidden();
         r.set(true, t0, true);
+        assert_eq!(r.look_at(t0), (1., 0.));
+        assert!(r.mounted(t0));
+        assert!(!r.animating(t0));
+        r.set(false, t0, true);
         assert_eq!(r.look_at(t0), (0., 0.));
-        let (r_op, r_dy) = r.look_at(t0 + Duration::from_millis(60));
-        assert!(r_op > 0. && r_op < 1.);
-        assert_eq!(r_dy, 0.);
-        assert_eq!(r.look_at(t0 + HUD_REDUCED_ENTER), (1., 0.));
+        assert!(!r.mounted(t0));
+        assert!(!r.leaving(t0));
+    }
+
+    #[test]
+    fn hud_label_cut_does_not_resume_stale_motion() {
+        let t0 = Instant::now();
+        let mut label = RollingLabel::default();
+        let mut width = Some(WidthTween::settled(120.));
+        assert!(!label.commit("Agent in control", t0, true));
+        assert!(label.commit("Agent · Read", t0, true));
+        assert!(width.as_mut().unwrap().retarget(92., t0, true));
+        let half = t0 + Duration::from_millis(80);
+        let roll_id = label.roll;
+        let width_id = width.unwrap().generation;
+
+        // Toggle reduced while text and width are both moving.
+        settle_hud_label(&mut label, &mut width, "Agent · Read", 92., half);
+        assert!(label.prev.is_empty());
+        assert_eq!(label.roll, roll_id);
+        assert!(!width.unwrap().animating(half));
+        assert_eq!(width.unwrap().value_at(half), 92.);
+
+        // Restore normal motion immediately. The old animation is gone, while
+        // a later real status change uses a fresh id and the settled width.
+        assert!(!label.commit("Agent · Read", half, true));
+        assert!(label.prev.is_empty());
+        assert!(label.commit("Agent · Navigate", half, true));
+        assert_eq!(label.roll, roll_id + 1);
+        assert!(width.as_mut().unwrap().retarget(112., half, true));
+        assert_eq!(width.unwrap().generation, width_id + 1);
+        assert_eq!(width.unwrap().from, 92.);
+    }
+
+    #[test]
+    fn hud_presence_cuts_in_flight_when_reduced_motion_changes() {
+        let t0 = Instant::now();
+        let mid = t0 + Duration::from_millis(50);
+        let mut p = HudPresence::hidden();
+        p.set(true, t0, false);
+        assert!(p.animating(mid));
+        p.set(true, mid, true);
+        assert_eq!(p.look_at(mid), (1., 0.));
+        assert!(!p.animating(mid));
+        p.set(true, mid, false);
+        assert!(!p.animating(mid), "restoring motion must not replay entry");
+
+        p.set(false, mid, false);
+        let mid_exit = mid + Duration::from_millis(30);
+        assert!(p.leaving(mid_exit));
+        p.set(false, mid_exit, true);
+        assert_eq!(p.look_at(mid_exit), (0., 0.));
+        assert!(!p.mounted(mid_exit));
+        assert!(!p.animating(mid_exit));
     }
 }

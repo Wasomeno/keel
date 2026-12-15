@@ -1,6 +1,11 @@
 ---
 name: indonesian-natural
 description: Natural Bahasa Indonesia writing style guide (register matching, active voice, everyday verbs, developer terms). Read before replying whenever the user's latest message is written in Bahasa Indonesia or asks for Indonesian text.
+metadata:
+  author: Keel
+  tags:
+    - indonesian
+    - writing
 ---
 
 # Natural Bahasa Indonesia

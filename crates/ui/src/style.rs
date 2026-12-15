@@ -11,6 +11,27 @@ pub fn c(rgba_value: u32) -> Hsla {
     rgba(rgba_value).into()
 }
 
+/// An accessible foreground for a customizable, opaque accent swatch.
+pub fn on_custom_accent(accent: u32) -> Hsla {
+    const LIGHT: u32 = 0xFFFFFFFF;
+    const DARK: u32 = 0x000000FF;
+    if keel_theme::contrast(LIGHT, accent) >= keel_theme::contrast(DARK, accent) {
+        c(LIGHT)
+    } else {
+        c(DARK)
+    }
+}
+
+/// Theme-aware foreground at a fractional strength.
+pub fn ink(t: Tokens, opacity: f32) -> Hsla {
+    c(t.text).opacity(opacity)
+}
+
+/// Override the alpha byte when preserving an existing exact tint.
+pub fn with_alpha(token: u32, alpha: u8) -> u32 {
+    (token & 0xFFFF_FF00) | u32::from(alpha)
+}
+
 pub const SANS: &str = ".SystemUIFont";
 /// SF Mono: registered at startup from Terminal.app (see `load_mono`), so
 /// code reads in the system's own monospace rather than Menlo.
@@ -40,8 +61,8 @@ pub fn load_mono(cx: &gpui::App) {
 }
 
 /// Radii: badges `SM`, buttons and inputs `MD`, cards `LG`, modals `XL`.
-/// These constants are unscaled `px`. Settings paints the same steps through
-/// [`r_sm`], [`r_md`], [`r_lg`], and [`r_xl`] so they follow zoom.
+/// These are the unscaled base metrics. View chrome uses the corresponding
+/// zoom-aware helpers; native clipping geometry can use the base metrics.
 pub const RADIUS_SM: Pixels = px(4.);
 pub const RADIUS_MD: Pixels = px(6.);
 pub const RADIUS_LG: Pixels = px(10.);
@@ -50,29 +71,46 @@ pub const RADIUS_XL: Pixels = px(14.);
 /// Spacing scale in logical pixels. Paint with [`zpx`].
 pub const SP: [f32; 9] = [2., 4., 6., 8., 12., 16., 20., 24., 32.];
 
+/// Common gaps and padding for application chrome, not document geometry.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug)]
+pub enum Space {
+    Xxs, Xs, Sm, Md, Lg, Xl, Xxl, Xxxl, Wide,
+}
+
+impl Space {
+    pub fn px(self) -> Pixels {
+        zpx(SP[self as usize])
+    }
+}
+
 /// Fixed control and settings-chrome heights, logical pixels. Paint with [`zpx`].
 pub const CONTROL_H: f32 = 26.;
+
+/// Pressed opacity for ordinary interactive chrome.
+pub const PRESS_OPACITY: f32 = 0.8;
 pub const INPUT_H: f32 = 28.;
 pub const NAV_ITEM_H: f32 = 30.;
 pub const ROW_MIN_H: f32 = 44.;
-pub const HEADER_H: f32 = 52.;
+pub const HEADER_H: f32 = 54.;
 
-/// Zoomed radii. Settings uses these; the `RADIUS_*` constants stay unscaled.
+/// Zoom-aware radii for application chrome.
 pub fn r_sm() -> Pixels {
-    zpx(4.)
+    zpx(f32::from(RADIUS_SM))
 }
 pub fn r_md() -> Pixels {
-    zpx(6.)
+    zpx(f32::from(RADIUS_MD))
 }
 pub fn r_lg() -> Pixels {
-    zpx(10.)
+    zpx(f32::from(RADIUS_LG))
 }
 pub fn r_xl() -> Pixels {
-    zpx(14.)
+    zpx(f32::from(RADIUS_XL))
 }
 
-/// Fixed chrome heights.
-pub const HEADER_HEIGHT: Pixels = px(54.);
+/// Native window chrome uses the same base metric as page chrome, but stays
+/// unscaled to align with macOS window controls and reserved titlebar insets.
+pub const HEADER_HEIGHT: Pixels = px(HEADER_H);
 /// Space the macOS traffic lights take at the left of the title bar.
 pub const TRAFFIC_LIGHTS_WIDTH: Pixels = px(78.);
 pub const TRANSCRIPT_MAX_WIDTH: Pixels = px(760.);
@@ -85,6 +123,15 @@ static ZOOM_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 
 /// Zoom levels ⌘+ / ⌘- step through.
 pub const ZOOM_STEPS: [f32; 10] = [0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// GPUI defaults a window to 16 px per rem. Scale this unit once at the
+/// window boundary: rem shorthand scales there; explicit zpx values already
+/// carry zoom and native/measured/authored px values remain absolute.
+pub const BASE_REM_SIZE: f32 = 16.;
+
+pub fn ui_rem_size() -> Pixels {
+    zpx(BASE_REM_SIZE)
+}
 
 pub fn zoom() -> f32 {
     f32::from_bits(ZOOM_BITS.load(std::sync::atomic::Ordering::Relaxed))
@@ -169,6 +216,33 @@ pub const CODE: TypeStep = TypeStep {
     weight: FontWeight::NORMAL,
 };
 
+/// Elevation levels use the theme shadow color in either appearance.
+fn elevation(t: Tokens, y: f32, blur: f32, spread: f32) -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color: c(t.shadow),
+        offset: gpui::point(px(0.), zpx(y)),
+        blur_radius: zpx(blur),
+        spread_radius: zpx(spread),
+        inset: false,
+    }]
+}
+
+pub fn elevation_control(t: Tokens) -> Vec<gpui::BoxShadow> {
+    elevation(t, 1., 2., 0.)
+}
+
+pub fn elevation_raised(t: Tokens) -> Vec<gpui::BoxShadow> {
+    elevation(t, 4., 8., -2.)
+}
+
+pub fn elevation_floating(t: Tokens) -> Vec<gpui::BoxShadow> {
+    elevation(t, 8., 24., -4.)
+}
+
+pub fn elevation_modal(t: Tokens) -> Vec<gpui::BoxShadow> {
+    elevation(t, 16., 40., -6.)
+}
+
 /// Type and surface shorthands on any styled element.
 pub trait KeelStyled: Styled + Sized {
     fn type_step(self, step: TypeStep) -> Self {
@@ -199,14 +273,8 @@ pub trait KeelStyled: Styled + Sized {
         self.bg(c(t.floating))
             .border_1()
             .border_color(c(t.border))
-            .rounded(RADIUS_LG)
-            .shadow(vec![gpui::BoxShadow {
-                color: c(t.shadow),
-                offset: gpui::point(zpx(0.), zpx(8.)),
-                blur_radius: zpx(24.),
-                spread_radius: zpx(-4.),
-                inset: false,
-            }])
+            .rounded(r_lg())
+            .shadow(elevation_floating(t))
     }
 }
 
@@ -237,7 +305,11 @@ pub fn apply_base_theme(t: Tokens, cx: &mut App) {
     colors.ring = c(t.focus);
     theme.tokens.typography.sans = SANS.into();
     theme.tokens.typography.mono = MONO.into();
-    theme.tokens.shadow = gpui_base::theme_tokens::ShadowTokens::elevations(c(t.shadow));
+    let mut shadow = gpui_base::theme_tokens::ShadowTokens::elevations(c(t.shadow));
+    shadow.sm = elevation_control(t);
+    shadow.md = elevation_raised(t);
+    shadow.lg = elevation_floating(t);
+    theme.tokens.shadow = shadow;
     theme.resizable.handle = Some(c(t.border));
     theme.resizable.active_handle = Some(c(t.accent));
 }
@@ -245,6 +317,20 @@ pub fn apply_base_theme(t: Tokens, cx: &mut App) {
 #[cfg(test)]
 mod zoom_tests {
     use super::*;
+
+    #[test]
+    fn legacy_spacing_rem_keeps_the_same_logical_scale() {
+        for factor in [0.75, 1.0, 1.25, 2.0] {
+            let window_rem = px(BASE_REM_SIZE * factor);
+            assert_eq!(gpui::rems(0.5).to_pixels(window_rem), px(8. * factor));
+        }
+    }
+
+    #[test]
+    fn custom_accent_uses_higher_contrast_ink() {
+        assert_eq!(on_custom_accent(0xD4D4D8FF), c(0x000000FF));
+        assert_eq!(on_custom_accent(0x18181BFF), c(0xFFFFFFFF));
+    }
 
     #[test]
     fn zoom_steps_and_clamps() {

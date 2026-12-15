@@ -6,12 +6,13 @@
 //! frame while something is still moving. No scale; reduced motion lands
 //! at once with short fades.
 
+use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::HoverFadeExt;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, BoxShadow, ClickEvent, Context, FontWeight, HighlightStyle, Hsla, MouseDownEvent,
-    Render, SharedString, Window, canvas, div, point, prelude::*, px,
+    SharedString, Window, canvas, div, point, prelude::*, px,
 };
 use keel_proto::dotify::{
     DotifyError, Entry, Project, Tracker, hours_label, local_hm, parse_hex_color,
@@ -26,25 +27,14 @@ use crate::dotify::{
     local_offset_s, out_quint, span,
 };
 use crate::icons::Icon;
-use crate::style::{MONO, c, zpx};
+use crate::style::{KeelStyled, MONO, c, zpx};
 use crate::timer::{clock_label, now_ms};
 
 // ── Ink ────────────────────────────────────────────────────────────────────
 
-/// "White x%" in the dark theme; the text color at x% in either.
-fn ink(t: Tokens, a: f32) -> Hsla {
-    c(t.text).opacity(a)
-}
+use crate::style::ink;
 
-fn is_dark(t: Tokens) -> bool {
-    let w = t.window;
-    let (r, g, b) = (
-        ((w >> 24) & 0xFF) as f32,
-        ((w >> 16) & 0xFF) as f32,
-        ((w >> 8) & 0xFF) as f32,
-    );
-    (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255. < 0.5
-}
+use super::controls::is_dark;
 
 /// "Black x%" (wells, the stats strip) in the dark theme; a faint ink well in light.
 fn shade(t: Tokens, a: f32) -> Hsla {
@@ -109,7 +99,7 @@ fn key_chip(label: &'static str, bg: Hsla, fg: Hsla) -> gpui::Div {
         .justify_center()
         .bg(bg)
         .font_family(MONO)
-        .text_size(zpx(11.))
+        .text_size(zpx(crate::style::CAPTION.size))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(label)
@@ -139,36 +129,7 @@ fn range_label(e: &Entry, offset: i64) -> String {
     }
 }
 
-/// A plain text tooltip. Give the element `.tooltip_show_delay(
-/// tooltip::delay())` too, so a neighbour's shows at once.
-pub(crate) struct Tip {
-    text: SharedString,
-    t: Tokens,
-    entrance: super::tooltip::Entrance,
-}
-
-impl Tip {
-    pub(crate) fn new(text: impl Into<SharedString>, t: Tokens) -> Self {
-        Self {
-            text: text.into(),
-            t,
-            entrance: super::tooltip::Entrance::new(),
-        }
-    }
-}
-
-impl Render for Tip {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // The same capsule as the toolbars' hover tooltips, and the same entrance.
-        let (opacity, dy, moving) = self.entrance.look(std::time::Instant::now());
-        if moving {
-            window.request_animation_frame();
-        }
-        super::tooltip::capsule(self.t, self.text.clone(), None)
-            .top(crate::style::zpx(dy))
-            .opacity(opacity)
-    }
-}
+use super::tooltip::Tip;
 
 /// Ease a measured width (`vertical`: height) toward the natural one.
 fn anim_size(
@@ -245,6 +206,12 @@ fn anim_size_keyed(
             .child(inner)
             .child(probe)
     };
+    if !animate {
+        // No stale clipping or in-flight tween. Keep the natural-size probe
+        // for the next frame if motion is enabled again.
+        aw.tween = None;
+        return inner;
+    }
     // Always held at the tween, even settled: new content is measured a
     // frame late, and drawing it free for that frame pops it to full size.
     match aw.tween {
@@ -293,11 +260,11 @@ fn primary_button(
     }
     let flip = ms_since(st.enabled.map(|e| e.1));
     let x = if reduced {
-        span(flip, 0., 120.)
+        1.
     } else {
         out_quint(span(flip, 0., 160.))
     };
-    if flip < 200. {
+    if !reduced && flip < 200. {
         *want = true;
     }
     let (on_bg, off_bg) = (ink(t, 0.92), ink(t, 0.10));
@@ -339,7 +306,8 @@ fn primary_button(
                 (1., 0., 0., 0.)
             } else {
                 *want = true;
-                (fade(ms, 0., 120., reduced), 0., 0., dm::error_flash(ms))
+                let flash = if reduced { 0.3 } else { dm::error_flash(ms) };
+                (fade(ms, 0., 120., reduced), 0., 0., flash)
             }
         }
     };
@@ -378,14 +346,14 @@ fn primary_button(
         } else {
             gpui::transparent_black()
         })
-        .text_size(zpx(13.))
+        .text_size(zpx(crate::style::BODY.size))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
         .when(busy && held > 0., |d| d.w(px(held)))
         .when(enabled && !busy, |d| {
             d.cursor_pointer()
                 .hover(|s| s.opacity(0.92))
-                .active(|s| s.opacity(0.84))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
         .when(!busy, |d| {
             d.child(
@@ -510,7 +478,7 @@ fn confirm_button(
         .bg(bg)
         .border_1()
         .border_color(bd)
-        .text_size(zpx(13.))
+        .text_size(zpx(crate::style::BODY.size))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
@@ -554,7 +522,7 @@ fn secondary_button(
         .bg(ink(t, 0.07))
         .border_1()
         .border_color(ink(t, 0.10))
-        .text_size(zpx(13.))
+        .text_size(zpx(crate::style::BODY.size))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink(t, 0.88))
         .cursor_pointer()
@@ -587,7 +555,7 @@ fn ghost_button(id: &'static str, label: &'static str, t: Tokens) -> gpui::State
         .rounded(zpx(8.))
         .flex()
         .items_center()
-        .text_size(zpx(13.))
+        .text_size(zpx(crate::style::BODY.size))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink(t, 0.65))
         .cursor_pointer()
@@ -949,7 +917,7 @@ impl KeelWindow {
             })
             .flex_none()
             .rounded(zpx(13.))
-            .bg(c(t.floating & 0xFFFF_FF00 | 0xB3))
+            .bg(c(crate::style::with_alpha(t.floating, 0xB3)))
             .child(
                 div()
                     .rounded(zpx(13.))
@@ -969,8 +937,7 @@ impl KeelWindow {
             )
             .when_some(tip.filter(|_| live), |d, tip| {
                 let text: SharedString = tip.into();
-                d.tooltip(move |_, cx| cx.new(|_| Tip::new(text.clone(), t)).into())
-                    .tooltip_show_delay(crate::view::tooltip::delay())
+                d.keel_tooltip(move |_, cx| cx.new(|_| Tip::new(text.clone(), t)).into())
             })
             .into_any_element()
     }
@@ -1029,7 +996,7 @@ impl KeelWindow {
                     |d, key| {
                         d.child(
                             div()
-                                .text_size(zpx(11.))
+                                .text_size(zpx(crate::style::CAPTION.size))
                                 .text_color(c(t.text_faint))
                                 .child(key),
                         )
@@ -1313,7 +1280,7 @@ impl KeelWindow {
                 dm::popover_exit(ms, up)
             }
             None => {
-                if ms_since(self.dotify.open_at) < 900. {
+                if !reduced && ms_since(self.dotify.open_at) < 900. {
                     want = true;
                 }
                 dm::popover_enter(ms_since(self.dotify.open_at), up, reduced)
@@ -1345,7 +1312,7 @@ impl KeelWindow {
         } else {
             dm::view_enter(view_ms, reduced)
         };
-        if !first_view && view_ms < 400. {
+        if !reduced && !first_view && view_ms < 400. {
             want = true;
         }
 
@@ -1388,31 +1355,13 @@ impl KeelWindow {
             &mut want,
         );
 
-        let dismiss = cx.listener(|this, _: &MouseDownEvent, _, cx| this.dotify_close_outside(cx));
+        let dismiss =
+            cx.listener(|this, event: &MouseDownEvent, _, cx| this.dotify_close_outside(event, cx));
         let panel = div()
             .id("dotify-popover")
             .w(zpx(320.))
-            .rounded(zpx(12.))
+            .floating_surface(t)
             .overflow_hidden()
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(ink(t, 0.09))
-            .shadow(vec![
-                BoxShadow {
-                    color: gpui::black().opacity(if is_dark(t) { 0.45 } else { 0.16 }),
-                    offset: point(px(0.), zpx(12.)),
-                    blur_radius: zpx(32.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: gpui::black().opacity(if is_dark(t) { 0.30 } else { 0.08 }),
-                    offset: point(px(0.), zpx(2.)),
-                    blur_radius: zpx(6.),
-                    spread_radius: px(0.),
-                    inset: false,
-                },
-            ])
             .occlude()
             .on_mouse_down_out(dismiss)
             .flex()
@@ -1459,8 +1408,10 @@ impl KeelWindow {
         // entry plays (an open-triggered sync waits, then one crossfade).
         let want_label = self.dotify_sync_label_text();
         let now = clock();
-        let entering = ms_since(self.dotify.open_at) < dm::ENTRY_DONE_MS;
-        if self.dotify.sync_label.update(&want_label, now, entering) {
+        let entering = !reduced && ms_since(self.dotify.open_at) < dm::ENTRY_DONE_MS;
+        if reduced {
+            self.dotify.sync_label.snap(&want_label);
+        } else if self.dotify.sync_label.update(&want_label, now, entering) {
             if self.dotify.bench.on {
                 self.dotify.bench.label_fades += 1;
                 tracing::info!(target: "keel_ui::dotify", open_ms = ms_since(self.dotify.open_at), from = %self.dotify.sync_label.prev, to = %self.dotify.sync_label.shown, "framelog label crossfade");
@@ -1540,7 +1491,7 @@ impl KeelWindow {
             .gap(zpx(6.))
             .child(
                 div()
-                    .text_size(zpx(13.))
+                    .text_size(zpx(crate::style::BODY.size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink(t, 0.9))
                     .child("Dotify"),
@@ -1750,7 +1701,7 @@ impl KeelWindow {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(zpx(13.))
+                    .text_size(zpx(crate::style::BODY.size))
                     .child(self.dotify_search.clone()),
             )
             .when(has_query, |d| {
@@ -1766,7 +1717,7 @@ impl KeelWindow {
                         .text_color(ink(t, 0.4))
                         .cursor_pointer()
                         .hover_fade(ink(t, 0.08), None)
-                        .child(Icon::Close.el(zpx(11.)))
+                        .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.dotify_clear_search(window, cx)
                         })),
@@ -1794,7 +1745,7 @@ impl KeelWindow {
                     .gap(zpx(6.))
                     .child(
                         div()
-                            .text_size(zpx(11.))
+                            .text_size(zpx(crate::style::CAPTION.size))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(t, 0.4))
                             .child("DESCRIPTION"),
@@ -1820,7 +1771,7 @@ impl KeelWindow {
                 well(desc_focused)
                     .px(zpx(10.))
                     .py(zpx(6.))
-                    .text_size(zpx(13.))
+                    .text_size(zpx(crate::style::BODY.size))
                     .child(self.dotify_desc.clone()),
             );
 
@@ -1838,7 +1789,7 @@ impl KeelWindow {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(zpx(12.))
+                    .text_size(zpx(crate::style::SMALL.size))
                     .text_color(ink(t, 0.4))
                     .child(if edit {
                         "Editing the entry you just stopped".to_string()
@@ -1985,7 +1936,7 @@ impl KeelWindow {
                 .text_color(ink(t, 0.4))
                 .child(text);
         }
-        if rows_ms < dm::ENTRY_DONE_MS + 40. {
+        if !reduced && rows_ms < dm::ENTRY_DONE_MS + 40. {
             *want = true;
         }
         let mut last: Option<Section> = None;
@@ -2027,7 +1978,7 @@ impl KeelWindow {
                 .get(&p.id)
                 .map(|at| ms_since(Some(*at)))
                 .unwrap_or(1e9);
-            if flip < 300. {
+            if !reduced && flip < 300. {
                 *want = true;
             }
             let star_o = if flip < 300. {
@@ -2079,7 +2030,7 @@ impl KeelWindow {
                 .when(is_hi && !is_picked, |d| d.bg(ink(t, 0.06)))
                 .hover_fade(ink(t, 0.06), None)
                 .cursor_pointer()
-                .text_size(zpx(13.))
+                .text_size(zpx(crate::style::BODY.size))
                 .text_color(if is_picked {
                     ink(t, 0.94)
                 } else {
@@ -2234,7 +2185,7 @@ impl KeelWindow {
                                 .flex()
                                 .items_center()
                                 .bg(c(t.warning).opacity(0.12))
-                                .text_size(zpx(11.))
+                                .text_size(zpx(crate::style::CAPTION.size))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(c(t.warning))
                                 .child(label),
@@ -2253,7 +2204,7 @@ impl KeelWindow {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(zpx(13.))
+                            .text_size(zpx(crate::style::BODY.size))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(t, 0.85))
                             .child(pname),
@@ -2261,7 +2212,7 @@ impl KeelWindow {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(zpx(12.))
+                            .text_size(zpx(crate::style::SMALL.size))
                             .text_color(ink(t, 0.4))
                             .child(format!("since {}", local_hm(e.start_ms, offset))),
                     ),
@@ -2289,7 +2240,7 @@ impl KeelWindow {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(zpx(12.))
+                    .text_size(zpx(crate::style::SMALL.size))
                     .text_color(ink(t, 0.4))
                     .child("Edit after clocking out"),
             )
@@ -2371,14 +2322,14 @@ impl KeelWindow {
                     .flex_col()
                     .child(
                         div()
-                            .text_size(zpx(14.))
+                            .text_size(zpx(crate::style::READING.size))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(t, 0.94))
                             .child(format!("Clocked out · {total}")),
                     )
                     .child(
                         div()
-                            .text_size(zpx(12.))
+                            .text_size(zpx(crate::style::SMALL.size))
                             .text_color(ink(t, 0.5))
                             .child(range_label(&e, offset)),
                     ),
@@ -2407,7 +2358,7 @@ impl KeelWindow {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(zpx(13.))
+                            .text_size(zpx(crate::style::BODY.size))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(t, 0.85))
                             .child(pname),
@@ -2547,7 +2498,7 @@ impl KeelWindow {
                         div()
                             .mt(zpx(2.))
                             .truncate()
-                            .text_size(zpx(12.))
+                            .text_size(zpx(crate::style::SMALL.size))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if over.is_some() {
                                 c(t.warning)
@@ -2635,7 +2586,7 @@ impl KeelWindow {
                     )
                     .child(
                         div()
-                            .text_size(zpx(12.))
+                            .text_size(zpx(crate::style::SMALL.size))
                             .text_color(ink(t, 0.5))
                             .child("Clock in and out from the timer pill."),
                     ),
@@ -2704,7 +2655,7 @@ impl KeelWindow {
                     .items_center()
                     .justify_center()
                     .bg(ink(t, 0.10))
-                    .text_size(zpx(11.))
+                    .text_size(zpx(crate::style::CAPTION.size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink(t, 0.8))
                     .child(initials(&display)),
@@ -2718,7 +2669,7 @@ impl KeelWindow {
                     .child(
                         div()
                             .truncate()
-                            .text_size(zpx(13.))
+                            .text_size(zpx(crate::style::BODY.size))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(t, 0.9))
                             .child(display),
@@ -2727,7 +2678,7 @@ impl KeelWindow {
                         d.child(
                             div()
                                 .truncate()
-                                .text_size(zpx(12.))
+                                .text_size(zpx(crate::style::SMALL.size))
                                 .text_color(ink(t, 0.5))
                                 .child(conn.email.clone()),
                         )
@@ -2750,7 +2701,7 @@ impl KeelWindow {
                 .flex_row()
                 .items_center()
                 .gap(zpx(5.))
-                .text_size(zpx(12.))
+                .text_size(zpx(crate::style::SMALL.size))
                 .text_color(color)
                 .child(icon.el(zpx(12.)))
                 .child(text)
@@ -2792,36 +2743,13 @@ impl KeelWindow {
                 ),
             );
         let on = self.state.ui_settings.dotify_nudge;
-        let flip = ms_since(self.dotify.nudge_flip_at);
-        let x = if reduced {
-            span(flip, 0., 120.)
-        } else {
-            out_quint(span(flip, 0., 180.))
-        };
-        if x < 1. {
-            *want = true;
-        }
-        let pos = if on { x } else { 1. - x };
-        let track = mix(ink(t, 0.14), c(t.accent), pos);
-        let switch = div()
-            .id("dotify-nudge-switch")
-            .flex_none()
-            .relative()
-            .w(zpx(32.))
-            .h(zpx(18.))
-            .rounded(zpx(9.))
-            .bg(track)
-            .cursor_pointer()
-            .hover_fade(ink(t, 0.06), Some(ink(t, 0.1)))
-            .child(
-                div()
-                    .absolute()
-                    .top(zpx(2.))
-                    .left(zpx(2. + 14. * pos))
-                    .size(zpx(14.))
-                    .rounded_full()
-                    .bg(gpui::white()),
-            )
+        let switch = super::controls::toggle("dotify-nudge-switch".into(), on, t)
+            .role(gpui::Role::Switch)
+            .aria_label("Remind me to clock in")
+            .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.shadow(super::controls::focus_ring(t)))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dotify_toggle_nudge(cx)));
         let nudge = div()
             .pt(zpx(12.))
@@ -2839,11 +2767,11 @@ impl KeelWindow {
                     .flex_col()
                     .child(
                         div()
-                            .text_size(zpx(13.))
+                            .text_size(zpx(crate::style::BODY.size))
                             .text_color(ink(t, 0.88))
                             .child("Remind me to clock in"),
                     )
-                    .child(div().text_size(zpx(12.)).text_color(ink(t, 0.5)).child(
+                    .child(div().text_size(zpx(crate::style::SMALL.size)).text_color(ink(t, 0.5)).child(
                         "A nudge when you start working without a running entry (Mon–Fri, 9–18).",
                     )),
             )
@@ -2903,7 +2831,7 @@ impl KeelWindow {
                     .flex_1()
                     .min_w_0()
                     .font_family(MONO)
-                    .text_size(zpx(12.))
+                    .text_size(zpx(crate::style::SMALL.size))
                     .child(self.dotify_token.clone()),
             )
             .child(
@@ -2940,14 +2868,14 @@ impl KeelWindow {
             .flex_col()
             .gap(zpx(10.))
             .child(field)
-            .when_some(err, |d, e| d.child(div().opacity(err_o).flex().flex_row().items_center().gap(zpx(5.)).text_size(zpx(12.)).text_color(c(t.danger)).child(Icon::Alert.el(zpx(12.))).child(e)))
+            .when_some(err, |d, e| d.child(div().opacity(err_o).flex().flex_row().items_center().gap(zpx(5.)).text_size(zpx(crate::style::SMALL.size)).text_color(c(t.danger)).child(Icon::Alert.el(zpx(12.))).child(e)))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(zpx(10.))
-                    .child(div().flex_1().min_w_0().text_size(zpx(12.)).text_color(ink(t, 0.45)).child("Paste your Dotify API token. It stays on this Mac, readable only by you."))
+                    .child(div().flex_1().min_w_0().text_size(zpx(crate::style::SMALL.size)).text_color(ink(t, 0.45)).child("Paste your Dotify API token. It stays on this Mac, readable only by you."))
                     .child(button),
             )
             .into_any_element()

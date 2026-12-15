@@ -69,10 +69,7 @@ fn measure_height(height: Rc<Cell<f32>>) -> impl IntoElement {
     .inset_0()
 }
 
-/// "White x%" in the dark theme; the text color at x% in either.
-fn ink(t: Tokens, alpha: f32) -> Hsla {
-    c(t.text).opacity(alpha)
-}
+use crate::style::ink;
 
 fn glyph_icon(g: Glyph) -> Icon {
     match g {
@@ -126,9 +123,9 @@ fn focus_ring(t: Tokens) -> Vec<BoxShadow> {
 /// One receipt line, styled like a tool row.
 pub(crate) fn receipt_content(line: &ReceiptLine, t: Tokens, alpha: f32) -> gpui::Div {
     let (mark, color) = match line.mark {
-        Mark::Check => (Some("✓"), c(t.success).opacity(0.8)),
-        Mark::Cross => (Some("✕"), c(t.danger).opacity(0.7)),
-        Mark::Stop => (Some("■"), ink(t, 0.45)),
+        Mark::Check => (Some(Icon::Check), c(t.success).opacity(0.8)),
+        Mark::Cross => (Some(Icon::Close), c(t.danger).opacity(0.7)),
+        Mark::Stop => (Some(Icon::Stop), ink(t, 0.45)),
         Mark::None => (None, ink(t, 0.45)),
     };
     let quiet = matches!(line.mark, Mark::Stop | Mark::None);
@@ -142,7 +139,7 @@ pub(crate) fn receipt_content(line: &ReceiptLine, t: Tokens, alpha: f32) -> gpui
         .line_height(zpx(18.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(ink(t, if quiet { 0.45 } else { 0.55 } * alpha))
-        .children(mark.map(|m| div().flex_none().text_color(color).child(m)))
+        .children(mark.map(|m| m.sized(crate::icons::IconSize::Xs).text_color(color)))
         .child(div().flex_none().child(line.verb.clone()))
         .children(
             line.title
@@ -371,6 +368,18 @@ impl KeelWindow {
             .child(self.timeline_view.clone())
     }
 
+    pub(super) fn render_floating_question_card(
+        &mut self,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(panel) = self.current_panel().cloned() {
+            self.render_card(&panel, true, None, t, cx)
+        } else {
+            self.render_orphan_card(true, t, cx)
+        }
+    }
+
     fn card_shell(&self, t: Tokens, id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
@@ -378,10 +387,12 @@ impl KeelWindow {
             .flex_none()
             .w_full()
             .max_w(self.column_max() - column_gutter())
-            .rounded(zpx(18.))
-            .bg(c(t.floating))
-            .border_1()
-            .border_color(c(t.border))
+            .when(!self.design_chat_full_view(), |d| {
+                d.rounded(zpx(18.))
+                    .bg(c(t.floating))
+                    .border_1()
+                    .border_color(c(t.border))
+            })
     }
 
     fn card_padding(el: gpui::Div) -> gpui::Div {
@@ -409,7 +420,7 @@ impl KeelWindow {
                     ))
                     .child(
                         div()
-                            .text_size(zpx(13.))
+                            .text_size(zpx(crate::style::BODY.size))
                             .line_height(zpx(18.))
                             .text_color(ink(t, 0.65))
                             .child("This chat is waiting for input, but the question was asked before this window saw it. Stop the run to continue."),
@@ -441,7 +452,7 @@ impl KeelWindow {
             .child(match icon {
                 Some(icon) => icon.el(zpx(14.)).into_any_element(),
                 None => div()
-                    .text_size(zpx(13.))
+                    .text_size(zpx(crate::style::BODY.size))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if question { "?" } else { "!" })
                     .into_any_element(),
@@ -455,7 +466,7 @@ impl KeelWindow {
             .child(div().flex_none().size(zpx(5.)).rounded_full().bg(c(color)))
             .child(
                 div()
-                    .text_size(zpx(12.))
+                    .text_size(zpx(crate::style::SMALL.size))
                     .line_height(zpx(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink(t, 0.58))
@@ -495,7 +506,7 @@ impl KeelWindow {
                         div()
                             .flex_none()
                             .font_family(MONO)
-                            .text_size(zpx(11.))
+                            .text_size(zpx(crate::style::CAPTION.size))
                             .text_color(ink(t, 0.45))
                             .child(tag)
                     }))
@@ -520,7 +531,7 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .gap(zpx(6.))
-            .text_size(zpx(12.))
+            .text_size(zpx(crate::style::SMALL.size))
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink(t, 0.52))
             .child(div().size(zpx(8.)).rounded(zpx(2.)).bg(ink(t, 0.48)))
@@ -535,7 +546,7 @@ impl KeelWindow {
                     d.child(
                         div()
                             .font_family(MONO)
-                            .text_size(zpx(11.))
+                            .text_size(zpx(crate::style::CAPTION.size))
                             .text_color(ink(t, 0.34))
                             .child(key),
                     )
@@ -597,7 +608,7 @@ impl KeelWindow {
         if let Some(description) = tool.description.clone().filter(|d| !d.trim().is_empty()) {
             rows.push(
                 div()
-                    .text_size(zpx(13.))
+                    .text_size(zpx(crate::style::BODY.size))
                     .line_height(zpx(18.))
                     .text_color(ink(t, 0.65))
                     .line_clamp(3)
@@ -707,7 +718,7 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .bg(bg)
-            .text_size(zpx(13.))
+            .text_size(zpx(crate::style::BODY.size))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
             .when(focused, |d| d.shadow(focus_ring(t)))
@@ -724,9 +735,6 @@ impl KeelWindow {
                         ButtonStyle::Secondary => s.text_color(ink(t, 0.96)),
                     })
                     .hover_fade(hover_tint, Some(press_tint))
-                    // Press: 1 px down, the closest gpui has to scale(0.97) on a
-                    // 32 px button (elements can't scale); instant, like the tint.
-                    .active(|s| s.top(px(1.)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.answer_option(pick, Some(ix), cx)
                     }))
@@ -759,7 +767,7 @@ impl KeelWindow {
         if let Some(context) = context {
             rows.push(
                 div()
-                    .text_size(zpx(13.))
+                    .text_size(zpx(crate::style::BODY.size))
                     .line_height(zpx(18.))
                     .text_color(ink(t, 0.6))
                     .line_clamp(6)
@@ -838,7 +846,7 @@ impl KeelWindow {
                         )
                         .children(option.detail.clone().map(|d| {
                             div()
-                                .text_size(zpx(12.))
+                                .text_size(zpx(crate::style::SMALL.size))
                                 .line_height(zpx(16.))
                                 .text_color(ink(t, 0.5))
                                 .child(d)
@@ -848,7 +856,7 @@ impl KeelWindow {
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(zpx(11.))
+                            .text_size(zpx(crate::style::CAPTION.size))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(c(t.accent).opacity(0.8))
                             .child("Recommended"),

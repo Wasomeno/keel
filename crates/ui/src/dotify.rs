@@ -13,7 +13,7 @@ use keel_proto::dotify::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use crate::approval::{Look, bezier, in_out, out_quint, span};
+pub use crate::approval::{Look, in_out, out_quint, span};
 
 /// Seconds east of UTC right now, from the system time zone (WIB: 25 200).
 pub fn local_offset_s() -> i64 {
@@ -627,11 +627,6 @@ pub fn pill_look(
 
 // ── Motion (spec §4) ───────────────────────────────────────────────────────
 
-/// `cubic-bezier(0.4, 0, 1, 1)`.
-pub fn ease_in(t: f32) -> f32 {
-    bezier(0.4, 0., 1., 1., t)
-}
-
 /// A value easing from `from` to `to` over `ms` on `curve`, started at a
 /// timestamp (ms, any clock). Retargeting mid-way starts from where it is.
 #[derive(Debug, Clone, Copy)]
@@ -721,33 +716,21 @@ fn rise(ms: f32, delay: f32, len: f32, px: f32) -> Look {
     }
 }
 
-/// The popover opening as every menu does (`view::menu_motion`): a fade
-/// while it drifts 4 px out from the pill's side (`up`: it opens above),
-/// over [`crate::motion::FAST`] eased out. Reduced motion cuts.
+pub const POPOVER_EXIT_MS: f32 = crate::motion::POPOVER_OUT.as_millis() as f32;
+
+/// Dotify owns its clock and docking edge; use the same entry as anchored menus.
 pub fn popover_enter(ms: f32, up: bool, reduced: bool) -> Look {
     if reduced {
-        return Look {
-            opacity: 1.,
-            dy: 0.,
-        };
+        return Look { opacity: 1., dy: 0. };
     }
-    let e = crate::motion::ease_out(span(ms, 0., POPOVER_EXIT_MS));
-    Look {
-        opacity: e,
-        dy: if up { 4. } else { -4. } * (1. - e),
-    }
+    let (opacity, dy) = crate::motion::popover_at_ms(ms, up, false);
+    Look { opacity, dy }
 }
 
-pub const POPOVER_EXIT_MS: f32 = crate::motion::FAST.as_millis() as f32;
-
-/// Closing: the entrance backwards, eased in, drifting back toward the pill.
-/// Reduced motion cuts (the caller ends the close at once).
+/// Pointer dismissal uses the common exit. Reduce Motion cuts at the caller.
 pub fn popover_exit(ms: f32, up: bool) -> Look {
-    let e = crate::motion::ease_in(span(ms, 0., POPOVER_EXIT_MS));
-    Look {
-        opacity: 1. - e,
-        dy: if up { 4. } else { -4. } * e,
-    }
+    let (opacity, dy) = crate::motion::popover_at_ms(ms, up, true);
+    Look { opacity, dy }
 }
 
 /// When section `i` starts (header, search, list, description, footer, stats).
@@ -759,7 +742,7 @@ pub fn section_delay(i: usize) -> f32 {
 pub fn section_enter(ms: f32, i: usize, reduced: bool) -> Look {
     if reduced {
         return Look {
-            opacity: span(ms, 0., 120.),
+            opacity: 1.,
             dy: 0.,
         };
     }
@@ -771,7 +754,7 @@ pub fn section_enter(ms: f32, i: usize, reduced: bool) -> Look {
 pub fn row_enter(ms: f32, i: usize, reduced: bool) -> Look {
     if reduced {
         return Look {
-            opacity: span(ms, 0., 120.),
+            opacity: 1.,
             dy: 0.,
         };
     }
@@ -788,7 +771,7 @@ pub fn row_enter(ms: f32, i: usize, reduced: bool) -> Look {
 pub fn view_enter(ms: f32, reduced: bool) -> Look {
     if reduced {
         return Look {
-            opacity: span(ms, 0., 120.),
+            opacity: 1.,
             dy: 0.,
         };
     }
@@ -833,7 +816,7 @@ impl SyncLabel {
         };
         let ms = (now - at) as f32;
         let x = if reduced {
-            span(ms, 0., 120.)
+            1.
         } else {
             in_out(span(ms, 0., LABEL_FADE_MS))
         };
@@ -846,10 +829,10 @@ impl SyncLabel {
     }
 }
 
-/// A plain crossfade-in over `len` ms (capped to 120 under reduced motion).
+/// A plain crossfade-in over `len` ms. Reduced motion immediately shows it.
 pub fn fade(ms: f32, delay: f32, len: f32, reduced: bool) -> f32 {
     if reduced {
-        span(ms, 0., len.min(120.))
+        1.
     } else {
         out_quint(span(ms, delay, len))
     }
@@ -878,7 +861,7 @@ pub fn spinner_visible(wait_ms: f32) -> bool {
 /// alpha falls from 0.25 to 0 over 700 ms. No glow under reduced motion.
 pub fn overtime_in(ms: f32, reduced: bool) -> (f32, f32) {
     if reduced {
-        return (span(ms, 0., 120.), 0.);
+        return (1., 0.);
     }
     (in_out(span(ms, 0., 400.)), 0.25 * (1. - span(ms, 0., 700.)))
 }
@@ -901,7 +884,7 @@ pub fn breathe(ms: f32, reduced: bool) -> f32 {
 pub const RECEIPT_HOLD_MS: f32 = 4000.;
 
 /// The receipt pill at `ms` of its shown time (hover-paused time excluded):
-/// in 180 OUT rising from -4, hold, out 140 IN. None once gone.
+/// 180 ms enter rising from -4, hold, 140 ms ease-out fade. None once gone.
 pub fn receipt_look(ms: f32, reduced: bool) -> Option<Look> {
     let enter = 180.;
     let out_at = enter + RECEIPT_HOLD_MS;
@@ -909,12 +892,7 @@ pub fn receipt_look(ms: f32, reduced: bool) -> Option<Look> {
         return None;
     }
     if reduced {
-        let o = if ms < out_at {
-            span(ms, 0., 120.)
-        } else {
-            1. - span(ms, out_at, 120.)
-        };
-        return Some(Look { opacity: o, dy: 0. });
+        return (ms < out_at).then_some(Look { opacity: 1., dy: 0. });
     }
     if ms < out_at {
         let e = out_quint(span(ms, 0., enter));
@@ -924,7 +902,7 @@ pub fn receipt_look(ms: f32, reduced: bool) -> Option<Look> {
         })
     } else {
         Some(Look {
-            opacity: 1. - ease_in(span(ms, out_at, 140.)),
+            opacity: 1. - crate::motion::ease_out(span(ms, out_at, 140.)),
             dy: 0.,
         })
     }
@@ -933,7 +911,7 @@ pub fn receipt_look(ms: f32, reduced: bool) -> Option<Look> {
 /// An error banner opening: (height fraction 180 OUT, opacity 140 from 40).
 pub fn banner_open(ms: f32, reduced: bool) -> (f32, f32) {
     if reduced {
-        return (1., span(ms, 0., 120.));
+        return (1., 1.);
     }
     (
         out_quint(span(ms, 0., 180.)),
@@ -1292,25 +1270,19 @@ mod tests {
     #[test]
     fn reduced_motion_lands_at_once() {
         for ms in [0., 10., 50.] {
-            assert_eq!(section_enter(ms, 3, true).dy, 0.);
-            assert_eq!(row_enter(ms, 2, true).dy, 0.);
-            assert!(section_enter(ms, 3, true).opacity == span(ms, 0., 120.));
-            assert_eq!(
-                popover_enter(ms, false, true),
-                Look {
-                    opacity: 1.,
-                    dy: 0.
-                }
-            );
-            assert_eq!(view_enter(ms, true).dy, 0.);
+            let settled = Look { opacity: 1., dy: 0. };
+            assert_eq!(section_enter(ms, 3, true), settled);
+            assert_eq!(row_enter(ms, 2, true), settled);
+            assert_eq!(popover_enter(ms, false, true), settled);
+            assert_eq!(view_enter(ms, true), settled);
             assert_eq!(breathe(ms + 5000., true), 1.);
             assert_eq!(bar_fill(ms, 1, 0.4, true, true), 0.4);
-            assert_eq!(overtime_in(ms, true).1, 0., "no glow");
-            assert_eq!(banner_open(ms, true).0, 1., "no height tween");
+            assert_eq!(overtime_in(ms, true), (1., 0.), "no glow");
+            assert_eq!(banner_open(ms, true), (1., 1.), "no fade or height tween");
+            assert_eq!(fade(ms, 80., 400., true), 1.);
+            assert_eq!(receipt_look(ms, true), Some(settled));
         }
-        // Reduced fades never run past 120 ms.
-        assert_eq!(fade(120., 0., 400., true), 1.);
-        assert_eq!(receipt_look(10., true).unwrap().dy, 0.);
+        assert_eq!(receipt_look(180. + RECEIPT_HOLD_MS, true), None);
     }
 
     #[test]
@@ -1331,7 +1303,7 @@ mod tests {
             }
         );
         assert_eq!(
-            popover_enter(POPOVER_EXIT_MS, false, false),
+            popover_enter(crate::motion::POPOVER_IN.as_millis() as f32, false, false),
             Look {
                 opacity: 1.,
                 dy: 0.
@@ -1381,7 +1353,10 @@ mod tests {
         assert_eq!(breathe(100., false), 1., "breathing waits 600 ms");
         let b = breathe(600. + 900., false);
         assert!((b - 0.45).abs() < 1e-3, "trough at half a cycle: {b}");
-        assert!(receipt_look(180. + RECEIPT_HOLD_MS + 141., false).is_none());
+        let receipt_exit = 180. + RECEIPT_HOLD_MS;
+        assert_eq!(receipt_look(receipt_exit, false).unwrap().opacity, 1.);
+        assert_eq!(receipt_look(receipt_exit + 70., false).unwrap().opacity, 0.125);
+        assert!(receipt_look(receipt_exit + 140., false).is_none());
         assert!(spinner_visible(151.) && !spinner_visible(149.));
         let (tint, glow) = overtime_in(700., false);
         assert_eq!((tint, glow), (1., 0.));
@@ -1400,6 +1375,7 @@ mod tests {
         // A new minute after entry: one crossfade.
         assert!(l.update("Synced 21:14", 500., false));
         assert!(!l.update("Synced 21:14", 520., false), "no restart");
+        assert_eq!(l.opacities(500., true), (0., 1.), "no reduced fade");
         assert_eq!(l.opacities(500. + LABEL_FADE_MS as f64, false), (0., 1.));
         assert_eq!(l.prev, "Synced 21:13");
         assert!(!l.fading(500. + LABEL_FADE_MS as f64));

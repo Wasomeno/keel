@@ -4,6 +4,7 @@
 //! server's detail with a one-step add: type the secrets it asks for, Keel
 //! tests the server, then saves it. Installed's rows live in `mcp.rs`.
 
+use crate::view::tooltip::TooltipExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -12,15 +13,15 @@ use gpui::{
 };
 use keel_theme::Tokens;
 
-use super::super::KeelWindow;
-use super::CustomFormTarget;
-use super::accounts::{chip_split, one_line};
+use super::KeelWindow;
 use super::controls::{ButtonKind, button, icon_button, open_browser_url};
 use super::mcp::{McpMode, McpTransportUi, SavedMcp, join_args};
+use super::settings::CustomFormTarget;
+use super::settings::accounts::{chip_split, one_line};
 use super::skills::{
-    TRENDING_CARD_H, back_button, centered_note, cmd_badge, detail_nav_bar, empty_state,
-    error_block, icon_tile, installed_badge, render_detail_header, search_clear_button,
-    search_pill, section_label, skill_list_row, skill_section, tip_icon_button, view_tab,
+    TRENDING_CARD_H, back_button, centered_note, cmd_badge, compact_grid_3col, detail_nav_bar,
+    empty_state, error_block, icon_tile, installed_badge, render_detail_header,
+    search_clear_button, search_pill, section_label, skill_list_row, tip_icon_button, view_tab,
     view_tabs,
 };
 use crate::hover_fade::HoverFadeExt;
@@ -300,12 +301,23 @@ pub(super) fn catalog_match<'a>(entry: &CatalogMcp, saved: &'a [SavedMcp]) -> Op
 
 /// `name`, or `name 2`, `name 3`… when a saved server has it (any case).
 pub(super) fn unique_mcp_name(name: &str, saved: &[SavedMcp]) -> String {
-    let taken = |n: &str| saved.iter().any(|s| s.name.eq_ignore_ascii_case(n));
+    let name = name.trim();
+    let taken = |n: &str| {
+        let normalized = n.to_lowercase();
+        saved
+            .iter()
+            .any(|s| s.name.trim().to_lowercase() == normalized)
+    };
     if !taken(name) {
         return name.to_string();
     }
     (2..)
-        .map(|i| format!("{name} {i}"))
+        .map(|i| {
+            let suffix = format!(" {i}");
+            let budget = keel_proto::mcp::MCP_SERVER_NAME_MAX - suffix.len();
+            let base: String = name.chars().take(budget).collect();
+            format!("{}{suffix}", base.trim_end())
+        })
         .find(|n| !taken(n))
         .unwrap_or_else(|| name.to_string())
 }
@@ -470,12 +482,9 @@ fn home_dir() -> Option<String> {
 
 impl KeelWindow {
     pub(in crate::view) fn open_mcp_page(&mut self, cx: &mut Context<Self>) {
-        self.close_pages();
-        // The full-page MCP view must not sit behind a faded Settings scrim.
-        self.settings_leaving = None;
+        self.enter_main_page(crate::view::main_route::MainPage::Mcp);
         let mcp = &mut self.mcp;
-        mcp.open = true;
-        mcp.detail = None;
+        mcp.clear_detail();
         mcp.detail_nav_at = None;
         mcp.tab_nav_at = None;
         mcp.add_error = None;
@@ -488,16 +497,22 @@ impl KeelWindow {
     }
 
     pub(super) fn set_mcp_mode(&mut self, target: McpMode, cx: &mut Context<Self>) {
-        if self.mcp.mode == target && self.mcp.detail.is_none() {
+        self.set_mcp_mode_motion(target, false, cx);
+    }
+
+    fn set_mcp_mode_motion(&mut self, target: McpMode, animate: bool, cx: &mut Context<Self>) {
+        if self.mcp.mode == target && !self.mcp.has_detail() {
             return;
         }
-        if self.mcp.detail.take().is_some() {
+        if self.mcp.has_detail() {
+            self.mcp.clear_detail();
             self.mcp.detail_nav_at = None;
         }
+        self.clear_installed_mcp_overflow();
         self.mcp.mode = target;
         self.mcp.tab_nav_gen = self.mcp.tab_nav_gen.wrapping_add(1);
         self.mcp.tab_nav_forward = target == McpMode::Discover;
-        self.mcp.tab_nav_at = Some(std::time::Instant::now());
+        self.mcp.tab_nav_at = animate.then(std::time::Instant::now);
         if target == McpMode::Discover {
             self.load_mcp_catalog(false, cx);
         } else {
@@ -649,10 +664,10 @@ impl KeelWindow {
         {
             self.mcp.add_error = None;
         }
+        self.clear_installed_mcp_overflow();
+        self.mcp.clear_detail();
         self.mcp.detail = Some(entry.clone());
-        self.mcp.detail_nav_gen = self.mcp.detail_nav_gen.wrapping_add(1);
-        self.mcp.detail_nav_forward = true;
-        self.mcp.detail_nav_at = Some(std::time::Instant::now());
+        self.mcp.start_detail_nav(true, true);
         self.mcp
             .detail_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
@@ -675,9 +690,7 @@ impl KeelWindow {
 
     pub(in crate::view) fn dismiss_mcp_detail(&mut self, cx: &mut Context<Self>) {
         if self.mcp.detail.take().is_some() {
-            self.mcp.detail_nav_gen = self.mcp.detail_nav_gen.wrapping_add(1);
-            self.mcp.detail_nav_forward = false;
-            self.mcp.detail_nav_at = Some(std::time::Instant::now());
+            self.mcp.start_detail_nav(false, true);
             cx.notify();
         }
     }
@@ -827,9 +840,24 @@ impl KeelWindow {
     }
 
     /// The manual "Add server" form, from either view.
-    fn open_manual_mcp_form(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    pub(super) fn open_manual_mcp_form(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         self.set_mcp_mode(McpMode::Installed, cx);
         self.open_mcp_form(CustomFormTarget::New, window, cx);
+    }
+
+    /// Only use catalog metadata that is already present; opening an
+    /// installed detail never loads the catalog or contacts that server.
+    pub(super) fn saved_mcp_catalog_entry(&self, server: &SavedMcp) -> Option<&CatalogMcp> {
+        let Some(Ok(entries)) = &self.mcp.catalog else {
+            return None;
+        };
+        entries
+            .iter()
+            .find(|entry| catalog_match(entry, std::slice::from_ref(server)).is_some())
     }
 
     /// A saved server's tile content: its catalog logo, else the plug.
@@ -839,22 +867,11 @@ impl KeelWindow {
         tile: f32,
         t: Tokens,
     ) -> Option<AnyElement> {
-        let (owner, icon) = match &self.mcp.catalog {
-            Some(Ok(entries)) => {
-                let entry = entries
-                    .iter()
-                    .find(|e| catalog_match(e, std::slice::from_ref(server)).is_some());
-                (
-                    entry.and_then(|e| e.avatar_owner.clone()),
-                    entry.and_then(|e| e.icon.clone()),
-                )
-            }
-            _ => (None, None),
-        };
+        let entry = self.saved_mcp_catalog_entry(server);
         mcp_tile_content(
             &self.mcp.avatars,
-            owner.as_deref(),
-            icon.as_deref(),
+            entry.and_then(|e| e.avatar_owner.as_deref()),
+            entry.and_then(|e| e.icon.as_deref()),
             tile,
             t,
         )
@@ -869,32 +886,23 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let settle = crate::motion::SLOW + std::time::Duration::from_millis(20);
-        let animating = self.recent_mcp(self.mcp.detail_nav_at, settle);
-        let nav_gen = self.mcp.detail_nav_gen;
-        let sign = if self.mcp.detail_nav_forward {
-            1.0
+        let is_catalog_detail = self.mcp.detail.is_some();
+        let page = if let Some(entry) = self.mcp.detail.clone() {
+            self.render_mcp_detail(entry, t, cx)
         } else {
-            -1.0
+            self.render_mcp_body(t, cx)
         };
-        let page = match self.mcp.detail.clone() {
-            Some(entry) => self.render_mcp_detail(entry, t, cx),
-            None => self.render_mcp_body(t, cx),
+        let max_width = if is_catalog_detail {
+            780.
+        } else {
+            crate::view::main_route::WORKSPACE_MAX_WIDTH
         };
-        // Into and out of a detail: a 14px directional slide with a fade,
-        // like Skills; reduced motion cuts.
-        let animated = page.with_animation(
-            ElementId::Name(format!("mcp-nav-{nav_gen}").into()),
-            gpui::Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease_out_strong),
-            move |el, delta| {
-                if animating {
-                    el.relative()
-                        .left(zpx(sign * 14.0 * (1.0 - delta)))
-                        .opacity(delta)
-                } else {
-                    el
-                }
-            },
+        let animated = crate::motion::detail_navigation(
+            page,
+            ElementId::Name(format!("mcp-nav-{}", self.mcp.detail_nav_gen).into()),
+            self.mcp.detail_nav_forward,
+            self.mcp.detail_nav_at,
+            self.reduced(),
         );
         div()
             .flex_1()
@@ -907,11 +915,11 @@ impl KeelWindow {
             .child(
                 div()
                     .w_full()
-                    .max_w(zpx(760.))
+                    .max_w(zpx(max_width))
                     .flex_1()
                     .min_h_0()
-                    .px(zpx(24.))
-                    .pt(crate::style::HEADER_HEIGHT + zpx(8.))
+                    .px(crate::view::main_route::workspace_gutter())
+                    .pt(crate::view::main_route::workspace_header_top())
                     .pb(zpx(24.))
                     .flex()
                     .flex_col()
@@ -921,10 +929,6 @@ impl KeelWindow {
     }
 
     fn render_mcp_body(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
-        let settle = crate::motion::BASE + std::time::Duration::from_millis(40);
-        let tab_animating = self.recent_mcp(self.mcp.tab_nav_at, settle);
-        let tab_gen = self.mcp.tab_nav_gen;
-        let tab_sign = if self.mcp.tab_nav_forward { 1.0 } else { -1.0 };
         let top = self.render_mcp_top_bar(t, cx);
         let content = div()
             .flex_1()
@@ -943,22 +947,13 @@ impl KeelWindow {
             .flex_col()
             .gap(zpx(16.))
             .child(top)
-            .child(
-                tab_content.with_animation(
-                    ElementId::Name(format!("mcp-tab-body-{tab_gen}").into()),
-                    gpui::Animation::new(crate::motion::BASE)
-                        .with_easing(crate::motion::ease_out_strong),
-                    move |el, delta| {
-                        if tab_animating {
-                            el.relative()
-                                .left(zpx(tab_sign * 8.0 * (1.0 - delta)))
-                                .opacity(delta)
-                        } else {
-                            el
-                        }
-                    },
-                ),
-            )
+            .child(crate::motion::tab_transition(
+                tab_content,
+                ElementId::Name(format!("mcp-tab-body-{}", self.mcp.tab_nav_gen).into()),
+                self.mcp.tab_nav_forward,
+                self.mcp.tab_nav_at,
+                self.reduced(),
+            ))
     }
 
     fn render_mcp_top_bar(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
@@ -968,49 +963,39 @@ impl KeelWindow {
             Some(Ok(rows)) => Some(rows.len()),
             _ => None,
         };
-        let right_action: AnyElement =
-            match mode {
-                McpMode::Installed => button(
-                    "mcp-add-btn",
-                    "+ Add server…",
-                    ButtonKind::Secondary,
-                    true,
-                    t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.open_manual_mcp_form(window, cx)
-                }))
-                .into_any_element(),
-                McpMode::Discover => {
-                    let refreshing = self.mcp.catalog_refreshing;
-                    icon_button("mcp-catalog-refresh", Icon::Reload, t)
-                        .when(refreshing, |d| d.opacity(0.45))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| {
-                                crate::view::dotify_ui::Tip::new(
-                                    if refreshing {
-                                        "Refreshing…"
-                                    } else {
-                                        "Refresh catalog"
-                                    },
-                                    t,
-                                )
-                            })
-                            .into()
+        let right_action: AnyElement = match mode {
+            McpMode::Installed => div().into_any_element(),
+            McpMode::Discover => {
+                let refreshing = self.mcp.catalog_refreshing;
+                icon_button("mcp-catalog-refresh", Icon::Reload, t)
+                    .when(refreshing, |d| d.opacity(0.45))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| {
+                            crate::view::tooltip::Tip::new(
+                                if refreshing {
+                                    "Refreshing…"
+                                } else {
+                                    "Refresh catalog"
+                                },
+                                t,
+                            )
                         })
-                        .tooltip_show_delay(crate::view::tooltip::delay())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            if !this.mcp.catalog_refreshing {
-                                this.load_mcp_catalog(true, cx);
-                            }
-                        }))
-                        .into_any_element()
-                }
-            };
+                        .into()
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if !this.mcp.catalog_refreshing {
+                            this.load_mcp_catalog(true, cx);
+                        }
+                    }))
+                    .into_any_element()
+            }
+        };
         let make_tab = |id: &'static str, label: &'static str, count, target: McpMode| {
-            view_tab(id, label, count, mode == target, t).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.set_mcp_mode(target, cx)),
-            )
+            view_tab(id, label, count, mode == target, t).on_click(cx.listener(
+                move |this, event: &ClickEvent, _, cx| {
+                    this.set_mcp_mode_motion(target, !event.is_keyboard(), cx);
+                },
+            ))
         };
         let tabs = view_tabs(t)
             .child(make_tab(
@@ -1157,35 +1142,22 @@ impl KeelWindow {
         let mut sections = div().flex().flex_col().gap(zpx(24.)).pb(zpx(24.));
         let show_featured = needle.is_empty();
         if show_featured {
-            let mut cards: Vec<AnyElement> = matched
+            let cards: Vec<AnyElement> = matched
                 .iter()
                 .filter(|e| e.featured)
-                .map(|e| self.render_mcp_featured_card(e, t, cx).into_any_element())
+                .map(|e| {
+                    self.render_mcp_featured_card(e, "featured", t, cx)
+                        .into_any_element()
+                })
                 .collect();
             if !cards.is_empty() {
-                if cards.len() % 2 == 1 {
-                    cards.push(div().flex_1().min_w_0().into_any_element());
-                }
-                let mut grid = div().w_full().flex().flex_col().gap(zpx(12.));
-                let mut it = cards.into_iter();
-                while let (Some(a), Some(b)) = (it.next(), it.next()) {
-                    grid = grid.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap(zpx(12.))
-                            .child(a)
-                            .child(b),
-                    );
-                }
                 sections = sections.child(
                     div()
                         .w_full()
                         .flex()
                         .flex_col()
                         .child(section_label("Featured", t))
-                        .child(grid),
+                        .child(compact_grid_3col(cards)),
                 );
             }
         }
@@ -1213,11 +1185,21 @@ impl KeelWindow {
         };
         groups.sort_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then(a.0.cmp(&b.0)));
         for (name, items) in groups {
-            let rows: Vec<gpui::Stateful<gpui::Div>> = items
+            let cards: Vec<AnyElement> = items
                 .into_iter()
-                .map(|e| self.render_mcp_catalog_row(e, t, cx))
+                .map(|e| {
+                    self.render_mcp_featured_card(e, "grid", t, cx)
+                        .into_any_element()
+                })
                 .collect();
-            sections = sections.child(skill_section(&name, rows, t));
+            sections = sections.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(section_label(&name, t))
+                    .child(compact_grid_3col(cards)),
+            );
         }
 
         let filter_epoch = self.mcp.filter_epoch as usize;
@@ -1231,7 +1213,6 @@ impl KeelWindow {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
-                .pr(zpx(4.))
                 .with_animation(
                     ("mcp-catalog-filter-list", filter_epoch),
                     gpui::Animation::new(crate::motion::BASE)
@@ -1249,6 +1230,7 @@ impl KeelWindow {
         )
     }
 
+    #[allow(dead_code)]
     fn render_mcp_catalog_row(
         &self,
         entry: &CatalogMcp,
@@ -1298,6 +1280,7 @@ impl KeelWindow {
     fn render_mcp_featured_card(
         &self,
         entry: &CatalogMcp,
+        prefix: &'static str,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -1307,16 +1290,16 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_center()
-            .gap(zpx(12.))
+            .gap(zpx(10.))
             .child(icon_tile(
                 mcp_tile_content(
                     &self.mcp.avatars,
                     entry.avatar_owner.as_deref(),
                     entry.icon.as_deref(),
-                    28.,
+                    26.,
                     t,
                 ),
-                28.,
+                26.,
                 t,
             ))
             .child(
@@ -1344,23 +1327,31 @@ impl KeelWindow {
                     ),
             );
         let footer = div()
+            .h(zpx(26.))
+            .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .gap(zpx(8.))
-            .child(cmd_badge(entry.runner_badge(), t))
-            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(cmd_badge(entry.runner_badge(), t)),
+            )
             .child(
                 div()
                     .flex_none()
-                    .child(self.mcp_catalog_action(entry, "card", t, cx)),
+                    .child(self.mcp_catalog_action(entry, prefix, t, cx)),
             );
         div()
-            .id(ElementId::Name(format!("mcp-featured-{}", entry.id).into()))
-            .flex_1()
-            .min_w_0()
+            .id(ElementId::Name(format!("mcp-{prefix}-{}", entry.id).into()))
+            .w_full()
             .h(zpx(TRENDING_CARD_H))
-            .p(zpx(16.))
+            .p(zpx(14.))
             .flex()
             .flex_col()
             .gap(zpx(8.))
@@ -1507,7 +1498,7 @@ impl KeelWindow {
                     .text_color(c(t.text_muted))
                     .hover(|s| s.text_color(c(t.text)))
                     .hover_fade(c(t.hover), None)
-                    .active(|s| s.opacity(0.8))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1840,6 +1831,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn duplicate_catalog_names_leave_room_for_a_suffix_at_the_install_limit() {
+        let name = "Ö".repeat(keel_proto::mcp::MCP_SERVER_NAME_MAX);
+        let installed = [saved(
+            "existing",
+            &name.to_lowercase(),
+            McpTransportUi::Command,
+            "test",
+            &[],
+        )];
+        let new_name = unique_mcp_name(&name, &installed);
+        assert!(new_name.ends_with(" 2"));
+        assert_eq!(
+            new_name.chars().count(),
+            keel_proto::mcp::MCP_SERVER_NAME_MAX
+        );
+        assert_eq!(unique_mcp_name(" New name ", &installed), "New name");
+    }
+
     fn catalog() -> Vec<CatalogMcp> {
         CatalogMcp::parse_list(&serde_json::json!({ "servers": [
             { "id": "playwright", "name": "Playwright", "author": "Microsoft",
@@ -2047,7 +2057,12 @@ mod tests {
 
 /// Debug builds only: `dev_control` hooks for the MCP page.
 impl KeelWindow {
-    pub(in crate::view) fn dev_mcp_page(&mut self, arg: &str, window: &mut gpui::Window, cx: &mut Context<Self>) -> String {
+    pub(in crate::view) fn dev_mcp_page(
+        &mut self,
+        arg: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         let (sub, rest) = arg.split_once(' ').unwrap_or((arg, ""));
         match sub {
             "" => self.open_mcp_page(cx),
@@ -2055,7 +2070,10 @@ impl KeelWindow {
             "installed" => self.set_mcp_mode(McpMode::Installed, cx),
             "list" => {
                 let ids: Vec<String> = match &self.mcp.catalog {
-                    Some(Ok(list)) => list.iter().map(|e| format!("{}|{}", e.id, e.name)).collect(),
+                    Some(Ok(list)) => list
+                        .iter()
+                        .map(|e| format!("{}|{}", e.id, e.name))
+                        .collect(),
                     _ => vec![],
                 };
                 return serde_json::json!(ids).to_string();
@@ -2069,7 +2087,8 @@ impl KeelWindow {
             }
             "search" => {
                 let q = rest.to_string();
-                self.mcp_filter.update(cx, |s, cx| s.set_value(&q, window, cx));
+                self.mcp_filter
+                    .update(cx, |s, cx| s.set_value(&q, window, cx));
                 self.mcp_filter_changed(cx);
             }
             "detail" => {
@@ -2077,12 +2096,16 @@ impl KeelWindow {
                     Some(Ok(list)) => list.iter().find(|e| e.id == rest).cloned(),
                     _ => None,
                 };
-                let Some(entry) = entry else { return "error: no catalog entry".into() };
+                let Some(entry) = entry else {
+                    return "error: no catalog entry".into();
+                };
                 self.open_mcp_detail(&entry, window, cx);
             }
             "back" => {
-                self.mcp.detail = None;
-                cx.notify();
+                if !self.dismiss_installed_mcp_detail(true, window, cx) {
+                    self.mcp.clear_detail();
+                    cx.notify();
+                }
             }
             _ => return format!("error: unknown mcp_page {sub:?}"),
         }

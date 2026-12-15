@@ -431,7 +431,7 @@ impl KeelWindow {
                 .gap(zpx(8.))
                 .cursor_pointer()
                 .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(0.85))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
                     this.todo_state.toggle(Instant::now());
                     this.kick_motion(cx);

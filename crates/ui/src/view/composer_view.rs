@@ -2,6 +2,7 @@
 
 mod suggestion_flow;
 
+use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use crate::style::zpx;
 use gpui::{AnyElement, ClickEvent, Context, IntoElement, div, prelude::*, px};
@@ -11,7 +12,7 @@ use keel_theme::Tokens;
 use super::{KeelWindow, Tip, floating_menu_at, menu_item, menu_label, menu_separator};
 use crate::composer::{PrimaryButtonAction, compute_button_action};
 use crate::icons::Icon;
-use crate::style::{KeelStyled, RADIUS_MD, c};
+use crate::style::{KeelStyled, c};
 use suggestion_flow::{SuggestionBadge, SuggestionFlow};
 
 /// Send button disc and icon ink: the same dark disc whether or not it can
@@ -116,18 +117,11 @@ impl Picker {
 
 impl KeelWindow {
     pub(super) fn open_picker(&self) -> Option<Picker> {
-        if self.show_model_picker {
-            Some(Picker::Model)
-        } else if self.state.show_branch_picker {
-            Some(Picker::Branch)
-        } else if self.show_harness_picker {
-            // The folder menu reuses the old harness flag, the repo menu the effort one.
-            Some(Picker::Folder)
-        } else if self.show_effort_picker {
-            Some(Picker::Repo)
-        } else {
-            None
-        }
+        self.composer_picker
+    }
+
+    pub(super) fn model_picker_is_open(&self) -> bool {
+        self.composer_picker == Some(Picker::Model)
     }
 
     fn close_permission_menu(&mut self, cx: &mut Context<Self>) {
@@ -137,12 +131,7 @@ impl KeelWindow {
 
     /// Which chip is showing its menu, in `Picker::slot` order.
     fn picker_chevrons(&self) -> [bool; 4] {
-        [
-            self.show_model_picker,
-            self.state.show_branch_picker,
-            self.show_harness_picker,
-            self.show_effort_picker,
-        ]
+        std::array::from_fn(|slot| self.composer_picker.is_some_and(|p| p.slot() == slot))
     }
 
     pub(super) fn set_picker(&mut self, picker: Option<Picker>, cx: &mut Context<Self>) {
@@ -150,18 +139,15 @@ impl KeelWindow {
         self.projects.close_scope();
         // Opening a picker leaves the create sheet behind, except when the
         // folder picker is already up and the sheet is what it is showing.
-        let opening_folder = picker == Some(Picker::Folder) && !self.show_harness_picker;
+        let opening_folder = picker == Some(Picker::Folder) && self.composer_picker != picker;
         if picker != Some(Picker::Folder) || opening_folder {
             self.projects.close_sheet();
         }
         self.show_permission_menu = false;
-        if picker == Some(Picker::Model) && !self.show_model_picker {
+        if picker == Some(Picker::Model) && self.composer_picker != picker {
             self.model_menu_opened();
         }
-        self.show_model_picker = picker == Some(Picker::Model);
-        self.state.show_branch_picker = picker == Some(Picker::Branch);
-        self.show_harness_picker = picker == Some(Picker::Folder);
-        self.show_effort_picker = picker == Some(Picker::Repo);
+        self.composer_picker = picker;
         match picker {
             Some(Picker::Model) if !self.selected_harness.is_empty() => {
                 self.ensure_models(self.selected_harness.clone(), cx);
@@ -418,7 +404,7 @@ impl KeelWindow {
                     .flex()
                     .items_center()
                     .gap(zpx(4.))
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .t_small()
                     .cursor_pointer()
                     .when(open, |d| d.bg(c(t.selected)))
@@ -476,7 +462,7 @@ impl KeelWindow {
             self.model_effort_chip("bot-model-picker-btn", None, t, window, cx);
 
         let primary = {
-            let chat_ready = !self.bots.page_open
+            let chat_ready = self.main_page() != crate::view::main_route::MainPage::Bots
                 || self.active_bot().map(|b| b.id.as_str()) == Some(bot.id.as_str());
             let enabled = chat_ready
                 && self.attaching == 0
@@ -496,7 +482,7 @@ impl KeelWindow {
             let fg = if action == PrimaryButtonAction::Stop {
                 c(t.text_on_accent)
             } else if enabled {
-                gpui::white()
+                crate::style::on_custom_accent(bot.appearance.color.accent_rgba())
             } else {
                 c(t.text_on_accent)
             };
@@ -515,10 +501,10 @@ impl KeelWindow {
                 .when(enabled, |s| {
                     s.cursor_pointer()
                         .hover(|s| s.opacity(0.88))
-                        .active(|s| s.opacity(0.76))
+                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 })
                 .child(icon.el(zpx(if icon == Icon::Stop { 10. } else { 15. })))
-                .tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
+                .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.handle_primary_button(window, cx)
                 }))
@@ -644,7 +630,7 @@ impl KeelWindow {
         let preview = super::bots::bot_preview_line(&reply.excerpt);
         let cancel = icon_chip("reply-cancel", Icon::Close, t).when(active, |button| {
             button
-                .tooltip(move |_, cx| cx.new(|_| Tip::new("Cancel reply", t)).into())
+                .keel_tooltip(move |_, cx| cx.new(|_| Tip::new("Cancel reply", t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.reply_draft = None;
                     cx.notify();
@@ -707,6 +693,7 @@ impl KeelWindow {
         hero: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let floating = !hero && self.design_chat_full_view();
         if hero {
             self.ensure_branches(cx);
         } else {
@@ -823,7 +810,7 @@ impl KeelWindow {
                 .opacity(opacity)
                 .when(enabled, |s| s.cursor_pointer().hover(|s| s.opacity(0.85)))
                 .child(icon.el(zpx(if icon == Icon::Stop { 10. } else { 15. })))
-                .tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
+                .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.handle_primary_button(window, cx)
                 }))
@@ -844,7 +831,12 @@ impl KeelWindow {
             .min_w_0()
             .map(|d| match suggestion {
                 Some(text) => d
-                    .child(SuggestionFlow::new(text, c(t.text_faint), composer_field, pill))
+                    .child(SuggestionFlow::new(
+                        text,
+                        c(t.text_faint),
+                        composer_field,
+                        pill,
+                    ))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.composer
                             .update(cx, |input, cx| input.focus(window, cx));
@@ -946,14 +938,15 @@ impl KeelWindow {
                     cx.stop_propagation();
                 }
             }))
-            .capture_action(cx.listener(|this, _: &gpui_base::input::Escape, _, cx| {
-                if this.mention.take().is_some() {
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
             .children(mention_menu);
-        let panel = composer_frame(panel, t)
+        // The full-view board paints one surface for history and the composer.
+        // Keep the same input, drop area, menus and controls inside that surface.
+        let panel = if floating {
+            panel.flex().flex_col()
+        } else {
+            composer_frame(panel, t)
+        };
+        let panel = panel
             // Drop images anywhere on the composer.
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.border_color(c(t.accent)))
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
@@ -1086,7 +1079,7 @@ impl KeelWindow {
         // It grows up past its slot (negative margin), so the slot and the
         // transcript above never reflow; the folder tab rides its top edge out.
         let reduced = self.reduced();
-        let leaving = (!hero)
+        let leaving = (!hero && !floating)
             .then(|| self.hero_exit.is_some().then_some(self.hero_from).flatten())
             .flatten();
         // Leaving the hero, the outgoing hero tab fades out cleanly inside the
@@ -1121,7 +1114,7 @@ impl KeelWindow {
                     .into_any_element()
             }
             None => panel
-                .when(todo_expand_h > 0., |el| {
+                .when(todo_expand_h > 0. && !floating, |el| {
                     el.mt(zpx(-todo_expand_h)).shadow(vec![gpui::BoxShadow {
                         color: c(t.shadow),
                         offset: gpui::point(zpx(0.), zpx(-6.)),
@@ -1137,17 +1130,17 @@ impl KeelWindow {
         // the rows' own px_4), interpolating smoothly across right-pane slides
         // so the composer never hits the left gutter and squeezes only its right
         // edge near the end of the motion.
-        let dropping = !hero && self.hero_exiting();
+        let dropping = !hero && !floating && self.hero_exiting();
         let cap = f32::from(self.column_max() - crate::style::column_gutter());
         let max = if hero {
             HERO_COMPOSER_WIDTH
-        } else if dropping {
+        } else if dropping || floating {
             px(cap)
         } else {
             let viewport = f32::from(window.viewport_size().width);
             let sidebar = self.state.sidebar_width() * self.sidebar_open_now();
-            let right_full = if self.browser_allowed() {
-                self.browser_width(window)
+            let right_full = if self.right_panel_allowed() {
+                self.right_panel_width(window)
             } else {
                 0.
             };
@@ -1176,29 +1169,38 @@ impl KeelWindow {
             .then(|| self.render_hero_targets(open, window, t, cx))
             .or(chat_tab);
         let subagents_pill = (!hero && !dropping)
-            .then(|| self.render_composer_subagents_pill(todo_expand_h, t, window, cx))
+            .then(|| {
+                self.render_composer_subagents_pill(
+                    if floating { 0. } else { todo_expand_h },
+                    t,
+                    window,
+                    cx,
+                )
+            })
             .flatten();
         let reserve_tab = hero || tab.is_some() || dropping;
         div()
             .flex_none()
             .w_full()
             .children(model_menu)
-            .px_4() // Room between the last message and the docked input.
+            .when(!floating, |d| d.px_4()) // The canvas already supplies the floating inset.
             // Symmetric, so the hero drop can land on the slot's center.
-            .when(!hero, |d| d.pb(zpx(16.)).pt(zpx(16.)))
+            .when(!hero && !floating, |d| d.pb(zpx(16.)).pt(zpx(16.)))
             .flex()
             .justify_center()
             .child(
-                width.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .when(reserve_tab, |d| d.mt(zpx(TAB_HEIGHT)))
-                        .child(panel)
-                        .children(tab)
-                        .children(subagents_pill)
-                        .children(self.render_create_error(t, cx)),
-                ),
+                width
+                    .when(floating && subagents_pill.is_some(), |d| d.pt(zpx(38.)))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .when(reserve_tab, |d| d.mt(zpx(TAB_HEIGHT)))
+                            .child(panel)
+                            .children(tab)
+                            .children(subagents_pill)
+                            .children(self.render_create_error(t, cx)),
+                    ),
             )
             // The slot's inner width (inside px_4), for next frame's room check.
             .when(!dropping, |d| {
@@ -1325,8 +1327,8 @@ impl KeelWindow {
             .group("composer-subagents-pill")
             .h(zpx(32. * pill_scale))
             .px_3()
-            .rounded_full()
             .floating_surface(t)
+            .rounded_full()
             .when(panel_active, |d| d.border_color(c(t.accent).opacity(0.65)))
             .flex()
             .flex_row()
@@ -1335,7 +1337,6 @@ impl KeelWindow {
             .when(active_count > 0, |d| {
                 d.cursor_pointer()
                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                    .active(|s| s.opacity(0.85))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.open_subagents_panel(window, cx);
@@ -1362,8 +1363,8 @@ impl KeelWindow {
                 div()
                     .px_2p5()
                     .py_1()
-                    .rounded(crate::style::RADIUS_MD)
                     .floating_surface(t)
+                    .rounded(crate::style::r_md())
                     .t_caption()
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(c(t.text))
@@ -1482,8 +1483,7 @@ impl KeelWindow {
                     .aria_label("Use suggestion")
                     .hover(|s| s.text_color(c(t.text)))
                     .hover_fade(c(t.hover), None)
-                    .tooltip(move |_, cx| cx.new(|_| super::Tip::new("Use suggestion", t)).into())
-                    .tooltip_show_delay(crate::view::tooltip::delay())
+                    .keel_tooltip(move |_, cx| cx.new(|_| super::Tip::new("Use suggestion", t)).into())
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.suggestion_pill_clicked = true;
@@ -1505,18 +1505,22 @@ impl KeelWindow {
     fn mention_menu_frame(&mut self, t: Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let last = self.mention_shown.take();
         let now = self.mention.clone();
+        let animate_exit = !self.reduced() && !self.menus_cut_now;
+        if !animate_exit {
+            self.mention_leaving = None;
+        }
         match (&last, &now) {
             (prev, Some(m)) if prev.as_ref().is_none_or(|p| p.slash != m.slash) => {
                 self.mention_gen += 1;
                 self.mention_leaving = None;
             }
-            (Some(prev), None) => {
+            (Some(prev), None) if animate_exit => {
                 self.mention_leave_gen += 1;
                 let n = self.mention_leave_gen;
                 self.mention_leaving = Some((n, prev.clone()));
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
-                        .timer(crate::motion::FAST + std::time::Duration::from_millis(20))
+                        .timer(crate::motion::POPOVER_OUT + std::time::Duration::from_millis(20))
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         if this.mention_leaving.as_ref().is_some_and(|(m, _)| *m == n) {
@@ -1569,7 +1573,7 @@ impl KeelWindow {
                 .is_some_and(|r| !self.folder_paths.contains_key(r))
         };
         let has_files = in_project || root.is_some();
-        let matches = self.mention_matches_for(&mention);
+        let matches = self.mention_matches_for(&mention, cx);
         let row = |id: String, active: bool| {
             div()
                 .id(gpui::ElementId::Name(id.into()))
@@ -1579,7 +1583,7 @@ impl KeelWindow {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .cursor_pointer()
                 .t_body()
                 .when(active, |d| d.bg(c(t.selected)))
@@ -1595,12 +1599,13 @@ impl KeelWindow {
                 .text_color(c(t.text_faint))
                 .child(text)
         };
-        let (mut bot_rows, mut issue_rows, mut file_rows, mut command_rows): (
+        let (mut bot_rows, mut issue_rows, mut file_rows, mut command_rows, mut frame_rows): (
             Vec<AnyElement>,
             Vec<AnyElement>,
             Vec<AnyElement>,
             Vec<AnyElement>,
-        ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            Vec<AnyElement>,
+        ) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (ix, item) in matches.into_iter().enumerate() {
             let active = ix == mention.active;
             let pick = item.clone();
@@ -1652,6 +1657,27 @@ impl KeelWindow {
                     bot_rows.push(cascade_in(
                         row.child(faint(bot.tagline.clone())).on_click(accept),
                     ))
+                }
+                super::MentionItem::Frame(frame) => {
+                    frame_rows.push(cascade_in(
+                        row(format!("mention-frame-{}", frame.id), active)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(c(t.info))
+                                    .child(Icon::LayoutTemplate.el(zpx(13.))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(c(t.text))
+                                    .child(frame.name),
+                            )
+                            .child(faint(format!("#{}", frame.id)))
+                            .on_click(accept),
+                    ));
                 }
                 super::MentionItem::Command(command) => {
                     command_rows.push(cascade_in(
@@ -1802,6 +1828,11 @@ impl KeelWindow {
                 items.push(menu_label("No matches", t).into_any_element());
             }
             items.extend(file_rows);
+            if !frame_rows.is_empty() {
+                items.push(menu_separator(t).into_any_element());
+                items.push(menu_label("Frames on this board", t).into_any_element());
+                items.extend(frame_rows);
+            }
             380.
         };
         let dismiss = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
@@ -1831,10 +1862,10 @@ impl KeelWindow {
                 .w_full()
                 .px_3()
                 .py_1p5()
-                .rounded(crate::style::RADIUS_MD)
-                .bg(c(t.danger & 0xFFFF_FF00 | 0x1A))
+                .rounded(crate::style::r_md())
+                .bg(c(crate::style::with_alpha(t.danger, 0x1A)))
                 .border_1()
-                .border_color(c(t.danger & 0xFFFF_FF00 | 0x66))
+                .border_color(c(crate::style::with_alpha(t.danger, 0x66)))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1954,6 +1985,12 @@ impl KeelWindow {
         let widths = self.chip_widths.clone();
         let key = item.key();
         let (icon, tint, tag, label) = match &item {
+            super::MentionItem::Frame(frame) => (
+                Icon::LayoutTemplate.el(zpx(13.)).into_any_element(),
+                t.info,
+                Some(format!("#{}", frame.id)),
+                frame.name.clone(),
+            ),
             super::MentionItem::Command(cmd) => (
                 (if cmd.skill { Icon::Brain } else { Icon::Tool })
                     .el(zpx(13.))
@@ -2020,7 +2057,7 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .gap_1p5()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .bg(c(t.surface))
             .border_1()
             .border_color(c(t.border))
@@ -2049,7 +2086,7 @@ impl KeelWindow {
                     .text_color(c(t.text_faint))
                     .hover(|d| d.text_color(c(t.text)))
                     .hover_fade(c(t.hover), None)
-                    .child(Icon::Close.el(zpx(11.)))
+                    .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                     .when(exit.is_none(), |d| {
                         d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.remove_ref(remove.clone(), cx)
@@ -2150,7 +2187,7 @@ impl KeelWindow {
                     .group(group.clone())
                     .relative()
                     .size(zpx(56.))
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .overflow_hidden()
                     .border_1()
                     .border_color(c(t.border))
@@ -2183,7 +2220,7 @@ impl KeelWindow {
                             .bg(gpui::rgba(0x000000A6))
                             .text_color(gpui::rgb(0xFFFFFF))
                             .cursor_pointer()
-                            .child(Icon::Close.el(zpx(10.)))
+                            .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 // Not also the tile's open.
                                 cx.stop_propagation();
@@ -2218,7 +2255,7 @@ impl KeelWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(RADIUS_MD)
+                        .rounded(crate::style::r_md())
                         .border_1()
                         .border_color(c(t.border))
                         .text_color(c(t.text_faint))
@@ -3179,7 +3216,7 @@ impl KeelWindow {
                                 div()
                                     .flex_none()
                                     .px_1p5()
-                                    .rounded(crate::style::RADIUS_SM)
+                                    .rounded(crate::style::r_sm())
                                     .bg(c(t.hover))
                                     .t_caption()
                                     .text_color(c(t.text_faint))
@@ -3644,7 +3681,7 @@ pub(super) fn model_skeleton(t: Tokens, clock_ms: f32, reduced: bool) -> Vec<Any
                 .overflow_hidden()
                 .h(zpx(MODEL_ROW_H))
                 .px_2()
-                .rounded(crate::style::RADIUS_SM)
+                .rounded(crate::style::r_sm())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -3818,7 +3855,7 @@ impl KeelWindow {
         // Mid-drop from the hero the panel is squeezed by the drop's widening:
         // decide from the slot it lands in instead, so the layout neither
         // flips nor glides during the handoff.
-        let dropping = self.hero_exiting();
+        let dropping = !self.design_chat_full_view() && self.hero_exiting();
         let (slot, max) = (self.composer_slot.get(), self.composer_max.get());
         let panel = if dropping && slot > 0. && max > 0. {
             max.min(slot - z(32.))
@@ -3920,7 +3957,7 @@ fn chip(id: &'static str, t: Tokens, active: bool) -> gpui::Stateful<gpui::Div> 
         .flex_row()
         .items_center()
         .gap_1()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .t_small()
         .text_color(c(if active { t.text } else { t.text_muted }))
         .cursor_pointer()

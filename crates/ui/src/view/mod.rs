@@ -1,22 +1,32 @@
 //! The Keel window: state and behavior here, rendering split by region.
 
+mod attached_menu;
 mod automations;
 mod bots;
 mod browser_panel;
 mod chat_timeline;
 mod composer_todo;
 mod composer_view;
+pub(crate) mod controls;
+mod design_chat;
 mod design_frame_agent;
 mod dev;
+#[cfg(debug_assertions)]
+mod dev_motion;
 mod dotify;
 mod dotify_ui;
-pub(crate) use dotify_ui::Tip;
+pub(crate) use tooltip::Tip;
 mod files_panel;
+mod frame_mentions;
 mod gitlab;
 mod keyboard;
 mod main_pane;
+mod main_route;
+mod mcp;
+mod mcp_discover;
 mod mention_inline;
 mod model_picker;
+mod overlay_routing;
 mod projects;
 mod prompt_suggestion;
 mod question;
@@ -25,6 +35,7 @@ mod session_summary;
 mod settings;
 mod sidebar;
 mod sidechat;
+mod skills;
 mod terminal_panel;
 mod timer_pill;
 pub(crate) mod tooltip;
@@ -48,8 +59,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, SharedString,
-    Subscription, Task, Window,
+    AppContext, Context, Entity, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
+    SharedString, Subscription, Task, Window,
 };
 use gpui_base::input::{InputEditorStyle, InputEvent, InputState, TextareaState};
 use keel_proto::{AgentEvent, ChatStatus, RpcStreamItem, SubscribeEvent, TurnStatus};
@@ -197,6 +208,11 @@ struct PendingImage {
     path: std::path::PathBuf,
 }
 
+enum ChatSendSource {
+    Composer,
+    Hidden,
+}
+
 pub struct KeelWindow {
     pub state: AppState,
     pub client: Option<RpcClient>,
@@ -242,6 +258,9 @@ pub struct KeelWindow {
     // Composer, questions, rename.
     composer: Entity<TextareaState>,
     draft_save: Option<Task<()>>,
+    /// Restores native annotations on in-process chat switches. Persisted
+    /// settings still keep only the main composer's ordinary draft text.
+    frame_draft_tokens: HashMap<String, gpui_base::input::InputContent>,
     prompt_suggestion: Option<String>,
     /// When the current suggestion arrived; its pill fades in from there.
     prompt_suggestion_at: Option<std::time::Instant>,
@@ -324,9 +343,7 @@ pub struct KeelWindow {
     model_chip_w: composer_view::ChipWidth,
     effort_chip_w: composer_view::ChipWidth,
     permission_chip_w: composer_view::ChipWidth,
-    show_harness_picker: bool,
-    show_model_picker: bool,
-    show_effort_picker: bool,
+    composer_picker: Option<composer_view::Picker>,
     /// The model chip's label roll: the provider and label before the latest
     /// change, the roll's number, and whether it rolls up (later in the list)
     /// or down.
@@ -377,6 +394,8 @@ pub struct KeelWindow {
     pub(super) project_modal_gen: u64,
 
     pub(super) os_reduced_motion: bool,
+    #[cfg(debug_assertions)]
+    dev_motion_override: dev_motion::MotionOverride,
     /// A drag on the sidebar's edge is in progress.
     resizing_sidebar: bool,
     /// Sidebar motion: last frame's y per item (chat id, `h:`/`m:` + space
@@ -466,7 +485,8 @@ pub struct KeelWindow {
     automations: automations::AutomationsUi,
     /// New-chat hero: shown last frame, when it last went away (for the
     /// composer's drop to the bottom), and a counter naming its animations.
-    was_hero: bool,
+    main_page: main_route::MainPage,
+    rendered_route: main_route::MainRoute,
     /// Hero → chat exit progress (0..1) and last tick. Advances at most one
     /// 60 Hz frame per paint (same idea as `page_at`), so a slow first
     /// history build delays the glide rather than skipping half of it.
@@ -502,12 +522,10 @@ pub struct KeelWindow {
     peek_closing: bool,
     peek_close: Option<Task<()>>,
     peek_gen: u64,
-    /// Settings page (⌘,): open and the agents' status as last checked.
-    settings_open: bool,
+    /// Settings sheet (⌘,): focusable, paint-only during departure, or absent.
+    settings_surface: overlay_routing::SettingsSurface,
     last_settings_toggle: Option<std::time::Instant>,
-    /// Still painted after close so the page can leave. The number names
-    /// the exit; a newer open or close wins.
-    settings_leaving: Option<u64>,
+    modal_focus: overlay_routing::ModalFocus,
     settings_gen: u64,
     /// Active category in the split-pane Settings layout. The generation and
     /// timestamp replay the tab body's opacity fade; the rail pill springs
@@ -515,10 +533,10 @@ pub struct KeelWindow {
     settings_tab: settings::SettingsTab,
     settings_tab_gen: u64,
     settings_tab_at: Option<std::time::Instant>,
-    /// The page on screen (0 chat, 1 Settings, 3 project home), the one before,
-    /// and when it changed: the new page glides in from its side.
-    page_key: u8,
-    page_from: u8,
+    settings_tab_forward: bool,
+    settings_detail_scroll: gpui::ScrollHandle,
+    /// The previous main route while the current page transitions in.
+    page_from: main_route::MainRoute,
     /// (progress 0..1, last frame).
     page_at: Option<(f32, std::time::Instant)>,
     harness_status: Option<Vec<settings::HarnessStatus>>,
@@ -543,7 +561,7 @@ pub struct KeelWindow {
     custom_url_input: Entity<InputState>,
     custom_key_input: Entity<InputState>,
     custom_models_input: Entity<InputState>,
-    mcp: settings::McpUi,
+    mcp: mcp::McpUi,
     mcp_name_input: Entity<InputState>,
     mcp_command_input: Entity<InputState>,
     mcp_args_input: Entity<InputState>,
@@ -566,7 +584,7 @@ pub struct KeelWindow {
     /// Monotonic id for account sign-in landings and API-key editor sequences.
     switch_gen: u64,
     /// Settings → Skills, and the filter field on that drill-in.
-    skills: settings::SkillsPage,
+    skills: skills::SkillsPage,
     skills_filter: Entity<InputState>,
     shortcuts_filter: Entity<InputState>,
     shortcut_recording: Option<settings::ShortcutRecordingState>,
@@ -711,6 +729,8 @@ pub struct KeelWindow {
     lightbox_fx: crate::motion::Presence,
     /// Currently open diagram copy dropdown (row_id).
     pub diagram_menu: Option<String>,
+    diagram_menu_exit: Option<(String, u64)>,
+    diagram_menu_exit_gen: u64,
     bubble_menu: Option<BubbleMenu>,
     bubble_copy_focus: gpui::FocusHandle,
     reply_draft: Option<ReplyDraft>,
@@ -740,7 +760,7 @@ pub struct KeelWindow {
     timer_ui: timer_pill::TimerUi,
     /// The menu an outside click just closed. A click on that menu's own
     /// trigger arrives right after, and must not reopen it.
-    menu_dismissed: Option<(&'static str, std::time::Instant)>,
+    menu_dismissed: Option<&'static str>,
     /// Chats with alerts you haven't looked at (sidebar marks, Dock badge).
     unread: crate::notify::Unread,
     /// The Dock badge as last set, so it is only touched on change.
@@ -925,27 +945,45 @@ impl KeelWindow {
         });
         let custom_models_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. qwen3-coder, llama-3.3-70b"));
-        let mcp_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. GitHub"));
-        let mcp_command_input = cx.new(|cx| InputState::new(window, cx).placeholder("npx"));
-        let mcp_args_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("-y @modelcontextprotocol/server-github")
+        let mcp_name_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("e.g. GitHub");
+            input.set_accessibility(mcp::mcp_form_accessibility("Name"));
+            input
         });
-        let mcp_url_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com/mcp"));
+        let mcp_command_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("npx");
+            input.set_accessibility(mcp::mcp_form_accessibility("Command"));
+            input
+        });
+        let mcp_args_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .placeholder("-y @modelcontextprotocol/server-github");
+            input.set_accessibility(mcp::mcp_form_accessibility("Arguments"));
+            input
+        });
+        let mcp_url_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("https://example.com/mcp");
+            input.set_accessibility(mcp::mcp_form_accessibility("Server URL"));
+            input
+        });
         let mcp_env_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut input = TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .submit_on_enter(false)
-                .placeholder("GITHUB_TOKEN=…  (one per line)")
+                .placeholder("GITHUB_TOKEN=…  (one per line)");
+            input.set_accessibility(mcp::mcp_form_accessibility("Environment"));
+            input
         });
         let mcp_headers_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut input = TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .submit_on_enter(false)
-                .placeholder("Authorization: Bearer …  (one per line)")
+                .placeholder("Authorization: Bearer …  (one per line)");
+            input.set_accessibility(mcp::mcp_form_accessibility("Headers"));
+            input
         });
         let mcp_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search servers"));
-        let mcp_secret_inputs: Vec<Entity<InputState>> = (0..settings::MCP_MAX_SECRETS)
+        let mcp_secret_inputs: Vec<Entity<InputState>> = (0..mcp_discover::MCP_MAX_SECRETS)
             .map(|_| cx.new(|cx| InputState::new(window, cx).masked(true)))
             .collect();
         let dotify_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects"));
@@ -1038,8 +1076,7 @@ impl KeelWindow {
                     if let InputEvent::Change = event {
                         this.shortcut_recording = None;
                         this.shortcut_reset_confirm = None;
-                        this.dotify
-                            .settings_scroll
+                        this.settings_detail_scroll
                             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
                     }
                     cx.notify()
@@ -1064,7 +1101,7 @@ impl KeelWindow {
                     if let InputEvent::Change = event {
                         this.debounce_picker_query(cx);
                         // The model menu filters as you type.
-                        if this.show_model_picker {
+                        if this.model_picker_is_open() {
                             cx.notify();
                         }
                     }
@@ -1224,11 +1261,9 @@ impl KeelWindow {
                 this.window_active = window.is_window_active();
                 if this.window_active {
                     this.os_reduced_motion = os_reduced_motion();
-                    let reduced = this.state.effective_reduced_motion(this.os_reduced_motion);
-                    this.transcript.reduced_motion = reduced;
-                    cx.set_reduce_motion(reduced);
+                    this.sync_effective_reduced_motion(cx);
                     this.mark_current_read(cx);
-                } else if this.end_browser_resize() {
+                } else if this.end_right_panel_resize() {
                     cx.notify();
                 }
                 this.dotify_on_activation(cx);
@@ -1262,6 +1297,12 @@ impl KeelWindow {
         }
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let Some(this) = weak.upgrade() else { return };
+            if this.read(cx).browser.handle.window_id() != window.window_handle().window_id() {
+                return;
+            }
+            if this.read(cx).menu_dismissed.is_some() {
+                this.update(cx, |this, _| this.clear_menu_click_handoff());
+            }
             let ks = &event.keystroke;
             if this.read(cx).is_recording_shortcut() {
                 this.update(cx, |this, cx| this.handle_shortcut_record_keystroke(ks, cx));
@@ -1279,9 +1320,39 @@ impl KeelWindow {
                 cx.stop_propagation();
                 return;
             }
-            if this.update(cx, |this, cx| {
-                this.model_menu_key(&event.keystroke, window, cx)
-            }) {
+            if ks.key == "tab"
+                && !(ks.modifiers.control
+                    || ks.modifiers.alt
+                    || ks.modifiers.platform
+                    || ks.modifiers.function)
+                && this.update(cx, |this, cx| {
+                    this.step_modal_focus(ks.modifiers.shift, window, cx)
+                        || (event.input_preference == gpui::InputPreference::KeyBindings
+                            && this.step_mcp_inline_form_focus(
+                                ks.modifiers.shift,
+                                &event.context_stack,
+                                window,
+                                cx,
+                            ))
+                })
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if crate::keys::matches_dismiss_shortcut(
+                &this.read(cx).state.ui_settings.shortcuts,
+                ks,
+                cx,
+            ) && this.update(cx, |this, cx| this.dismiss_overlay_from_key(window, cx))
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key != "escape"
+                && this.update(cx, |this, cx| {
+                    !this.has_blocking_overlay() && this.model_menu_key(ks, window, cx)
+                })
+            {
                 cx.stop_propagation();
             }
         }));
@@ -1312,10 +1383,6 @@ impl KeelWindow {
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(command) = commands.recv().await {
                     if let Some(arg) = command.line.strip_prefix("wheel_frame ") {
-                        let Some(dy) = arg.parse::<f32>().ok().filter(|v| v.is_finite()) else {
-                            let _ = command.reply.send("error: expected finite pixels".into());
-                            continue;
-                        };
                         // Dispatch outside the root borrow: the wheel listener
                         // may synchronously update the chat's follow state.
                         let Ok(list) =
@@ -1324,7 +1391,7 @@ impl KeelWindow {
                             break;
                         };
                         let Ok(answer) =
-                            cx.update(|window, cx| dev::wheel_frame(&list, dy, window, cx))
+                            cx.update(|window, cx| dev::wheel_frame(&list, arg, window, cx))
                         else {
                             break;
                         };
@@ -1341,16 +1408,18 @@ impl KeelWindow {
                             continue;
                         }
                         let Ok(handle) = this.update(cx, |this, _| {
-                            (this.skills.open
-                                && this.skills.view_mode == settings::SkillsViewMode::Installed
+                            (this.main_page() == crate::view::main_route::MainPage::Skills
+                                && this.skills.view_mode == skills::SkillsViewMode::Installed
                                 && this.skills.modal_skill.is_none()
                                 && this.skills.modal_catalog.is_none())
-                                .then(|| this.skills.installed_scroll.clone())
+                            .then(|| this.skills.installed_scroll.clone())
                         }) else {
                             break;
                         };
                         let Some(scroll) = handle else {
-                            let _ = command.reply.send("skills Installed list is not open".into());
+                            let _ = command
+                                .reply
+                                .send("skills Installed list is not open".into());
                             continue;
                         };
                         let dispatched = cx.update(|window, cx| {
@@ -1359,7 +1428,10 @@ impl KeelWindow {
                             window.dispatch_event(
                                 gpui::PlatformInput::Scroll(gpui::ScrollEvent {
                                     position: scroll.bounds().center(),
-                                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+                                    delta: gpui::ScrollDelta::Pixels(gpui::point(
+                                        gpui::px(0.),
+                                        gpui::px(dy),
+                                    )),
                                     touch_phase: gpui::TouchPhase::Moved,
                                     ..Default::default()
                                 }),
@@ -1457,7 +1529,7 @@ impl KeelWindow {
                         this.selected_harness = harness.clone();
                         this.ensure_models(harness, cx);
                     }
-                    this.show_model_picker = true;
+                    this.set_picker(Some(composer_view::Picker::Model), cx);
                     this.kick_motion(cx);
                     cx.notify();
                 });
@@ -1645,6 +1717,7 @@ impl KeelWindow {
             pending_first_message: None,
             composer,
             draft_save: None,
+            frame_draft_tokens: HashMap::new(),
             prompt_suggestion: None,
             prompt_suggestion_at: None,
             suggestion_pill: Default::default(),
@@ -1703,9 +1776,7 @@ impl KeelWindow {
             model_chip_w: Default::default(),
             effort_chip_w: Default::default(),
             permission_chip_w: Default::default(),
-            show_harness_picker: false,
-            show_model_picker: false,
-            show_effort_picker: false,
+            composer_picker: None,
             model_prev_provider: None,
             model_prev: String::new(),
             model_roll: 0,
@@ -1738,6 +1809,8 @@ impl KeelWindow {
             project_modal_leaving: None,
             project_modal_gen: 0,
             os_reduced_motion: os_reduced,
+            #[cfg(debug_assertions)]
+            dev_motion_override: dev_motion::MotionOverride::default(),
             resizing_sidebar: false,
             row_order: HashMap::new(),
             row_order_filter: None,
@@ -1789,7 +1862,8 @@ impl KeelWindow {
             right_panel_anim: None,
             right_panel_from: 0.,
             frame_probe: Default::default(),
-            was_hero: false,
+            main_page: Default::default(),
+            rendered_route: Default::default(),
             hero_exit: None,
             hero_path: Default::default(),
             hero_gen: 0,
@@ -1806,15 +1880,16 @@ impl KeelWindow {
             peek_closing: false,
             peek_close: None,
             peek_gen: 0,
-            settings_open: false,
+            settings_surface: Default::default(),
             last_settings_toggle: None,
-            settings_leaving: None,
+            modal_focus: Default::default(),
             settings_gen: 0,
             settings_tab: settings::SettingsTab::General,
             settings_tab_gen: 0,
             settings_tab_at: None,
-            page_key: 0,
-            page_from: 0,
+            settings_tab_forward: true,
+            settings_detail_scroll: gpui::ScrollHandle::default(),
+            page_from: Default::default(),
             page_at: None,
             harness_status: None,
             sign_in: None,
@@ -1847,7 +1922,7 @@ impl KeelWindow {
             dotify_search,
             dotify_desc,
             switch_gen: 0,
-            skills: settings::SkillsPage::default(),
+            skills: skills::SkillsPage::default(),
             skills_filter,
             shortcuts_filter,
             shortcut_recording: None,
@@ -1927,6 +2002,8 @@ impl KeelWindow {
                 std::time::Duration::from_millis(150),
             ),
             diagram_menu: None,
+            diagram_menu_exit: None,
+            diagram_menu_exit_gen: 0,
             bubble_menu: None,
             bubble_copy_focus: cx.focus_handle().tab_stop(true),
             reply_draft: None,
@@ -2202,7 +2279,7 @@ impl KeelWindow {
 
     /// Whether the unified right side panel is currently open and allowed.
     pub(super) fn right_panel_open(&self) -> bool {
-        self.browser_allowed() && self.right_panel.open
+        self.right_panel_allowed() && self.right_panel.open
     }
 
     /// Target open fraction for the right side panel (0.0 or 1.0).
@@ -2294,6 +2371,36 @@ impl KeelWindow {
         crate::style::TRANSCRIPT_MAX_WIDTH
     }
 
+    fn effective_reduced_motion(&self) -> bool {
+        let reduced = self.state.effective_reduced_motion(self.os_reduced_motion);
+        #[cfg(debug_assertions)]
+        let reduced = self.dev_motion_override.effective(reduced);
+        reduced
+    }
+
+    fn sync_effective_reduced_motion(&mut self, cx: &mut Context<Self>) {
+        let reduced = self.effective_reduced_motion();
+        let was_reduced = self.reduced();
+        if reduced != was_reduced {
+            self.cut_other_reduced_motion_modal_tails();
+            Lightbox::settle_motion(
+                &mut self.lightbox,
+                &mut self.lightbox_fx,
+                std::time::Instant::now(),
+            );
+        }
+        overlay_routing::cut_settings_automation_tails(
+            was_reduced,
+            reduced,
+            &mut self.settings_surface,
+            &mut self.memory.modal_leaving,
+            &mut self.automations.draft_leaving,
+            &mut self.automations.memory_leaving,
+        );
+        self.transcript.reduced_motion = reduced;
+        cx.set_reduce_motion(reduced);
+    }
+
     fn reduced(&self) -> bool {
         self.transcript.reduced_motion
     }
@@ -2363,7 +2470,7 @@ impl KeelWindow {
         }
 
         self.load_harnesses(cx);
-        if self.settings_open {
+        if self.settings_surface.is_open() {
             self.load_skills(cx);
         }
 
@@ -2407,7 +2514,7 @@ impl KeelWindow {
     /// Close-by-outside-click bookkeeping for toggle triggers.
     /// Where the menu `key` is this frame: `None` hidden, `Some(None)` open,
     /// `Some(Some(n))` playing exit `n`. Read against last frame, so a close
-    /// from any path (a click away, Escape, a pick) plays the exit.
+    /// from a pointer or a pick plays the exit. Escape and Reduce Motion cut.
     fn menu_phase(
         &mut self,
         key: impl Into<SharedString>,
@@ -2420,20 +2527,20 @@ impl KeelWindow {
             self.menus_open.insert(key);
             return Some(None);
         }
-        if self.menus_cut_now {
-            // Escape: keyboard closes are instant.
+        if self.menus_cut_now || self.reduced() {
+            // Also discard any exit already in flight when Reduce Motion changes.
             self.menus_open.remove(&key);
             self.menus_leaving.remove(&key);
             return None;
         }
-        if self.menus_open.remove(&key) && !self.reduced() {
+        if self.menus_open.remove(&key) {
             self.menu_leave_gen += 1;
             let n = self.menu_leave_gen;
             self.menus_leaving.insert(key.clone(), n);
             let k = key.clone();
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(crate::motion::FAST + Duration::from_millis(20))
+                    .timer(crate::motion::POPOVER_OUT + Duration::from_millis(20))
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.menus_leaving.get(&k) == Some(&n) {
@@ -2448,20 +2555,53 @@ impl KeelWindow {
     }
 
     pub(super) fn note_menu_dismissed(&mut self, menu: &'static str) {
-        self.menu_dismissed = Some((menu, std::time::Instant::now()));
+        self.menu_dismissed = Some(menu);
     }
 
-    /// True when `menu` was closed by the press that is now clicking its trigger.
+    /// The click can be the release of the press that just closed this menu.
+    /// Never let a timer suppress a later, independent click.
     pub(super) fn menu_just_dismissed(&mut self, menu: &'static str) -> bool {
-        match self.menu_dismissed.take() {
-            Some((id, at)) => id == menu && at.elapsed() < Duration::from_millis(400),
-            None => false,
-        }
+        self.menu_dismissed.take() == Some(menu)
+    }
+
+    pub(super) fn clear_menu_click_handoff(&mut self) {
+        self.menu_dismissed = None;
+    }
+
+    /// Paint at the start of the root. GPUI dispatches capture forwards and
+    /// bubble backwards, so start a fresh gesture before outside-click
+    /// listeners and clear it after the trigger's click on mouse-up. The
+    /// window listener deliberately does not depend on a root hitbox.
+    pub(super) fn menu_click_lifecycle(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let on_down = view.clone();
+                window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        let _ = on_down.update(cx, |view, _| view.clear_menu_click_handoff());
+                    }
+                });
+                let on_up = view.clone();
+                window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Bubble {
+                        let _ = on_up.update(cx, |view, _| view.clear_menu_click_handoff());
+                    }
+                });
+            },
+        )
+        .absolute()
+        .w_0()
+        .h_0()
     }
 
     fn report<E: std::fmt::Display>(&mut self, what: &str, err: E) {
         tracing::warn!("{what}: {err}");
-        let message = format!("{what}: {err}");
+        self.stage_notice(format!("{what}: {err}"));
+    }
+
+    fn stage_notice(&mut self, message: String) {
         // The same error again (a retry loop) keeps the toast still.
         if self.notice_leaving || self.status_message.as_ref() != Some(&message) {
             self.notice_gen += 1;
@@ -2476,11 +2616,19 @@ impl KeelWindow {
         if self.status_message.is_none() || self.notice_leaving {
             return;
         }
+        if self.reduced() {
+            self.status_message = None;
+            self.notice_hold = None;
+            self.notice_exit = None;
+            self.notice_leaving = false;
+            cx.notify();
+            return;
+        }
         self.notice_leaving = true;
         let generation = self.notice_gen;
         self.notice_exit = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(NOTICE_EXIT + Duration::from_millis(20))
+                .timer(crate::motion::NOTICE_OUT + Duration::from_millis(20))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.notice_gen == generation && this.notice_leaving {
@@ -2522,13 +2670,19 @@ impl KeelWindow {
 
         // Persist the outgoing chat's draft right away.
         if let Some(old) = self.current_chat.take() {
-            let text = self.composer.read(cx).value().to_string();
-            self.state.set_draft(&old, &text);
+            let draft = self.composer.read(cx).content();
+            self.state.set_draft(&old, draft.text().as_str());
+            if frame_mentions::has_frames(&draft) {
+                self.frame_draft_tokens.insert(old, draft);
+            } else {
+                self.frame_draft_tokens.remove(&old);
+            }
         }
         self.draft_save = None;
+        self.mention = None;
 
         self.current_chat = want.clone();
-        if self.settings_open {
+        if self.settings_surface.is_open() {
             self.load_skills(cx);
         }
         self.mark_current_read(cx);
@@ -2553,6 +2707,9 @@ impl KeelWindow {
         self.queued_sends = Default::default();
         self.queue_card.cut();
         self.todo_state.reset();
+        // Live wording belongs to the active chat, just like its step line.
+        self.loader_verbs = &["Thinking"];
+        self.loader_seed = (std::time::Instant::now(), 0);
         self.step_line = None;
         self.tool_lines.clear();
         self.msg_order.clear();
@@ -2594,12 +2751,27 @@ impl KeelWindow {
 
         let draft = want
             .as_deref()
-            .map(|id| self.state.draft(id))
-            .unwrap_or_default();
+            .map(|id| {
+                frame_mentions::restore(
+                    id,
+                    self.state.draft(id),
+                    self.frame_draft_tokens.remove(id),
+                )
+            })
+            .unwrap_or_else(|| gpui_base::input::InputContent::new(""));
+        let full_design = self.design_chat_full_view();
         self.composer.update(cx, |s, cx| {
             s.set_value(draft, window, cx);
-            s.focus(window, cx);
+            if !full_design {
+                s.focus(window, cx);
+            }
         });
+        if full_design {
+            // Switching boards keeps the canvas as the first focus target.
+            if let Some(editor) = self.design_editor(window, cx) {
+                editor.update(cx, |editor, cx| editor.focus(window, cx));
+            }
+        }
         {
             let value = self.composer.read(cx).value();
             self.composer_was_empty = value.is_empty();
@@ -2740,7 +2912,7 @@ impl KeelWindow {
         if self.effective_permission() != before {
             self.permission_prev = before;
             self.permission_roll += 1;
-            }
+        }
         if let Some(id) = self.current_chat.clone()
             && let Some(chat) = self.state.chats.get_mut(&id)
         {
@@ -2794,7 +2966,9 @@ impl KeelWindow {
                 cx.notify();
                 true
             });
-            if !matches!(adopted, Ok(true)) && let Ok(stream) = res {
+            if !matches!(adopted, Ok(true))
+                && let Ok(stream) = res
+            {
                 let _ = client.unsubscribe_chat(&stream).await;
             }
         })
@@ -3009,7 +3183,7 @@ impl KeelWindow {
     ) {
         use crate::notify::{NotifyEvent, should_alert, should_play_sound};
         let settings = self.state.ui_settings.notifications.clone();
-        let on_screen = !self.settings_open
+        let on_screen = !self.settings_surface.is_open()
             && (self.current_chat.as_deref() == Some(chat_id.as_str())
                 || (self.right_panel_open()
                     && matches!(self.right_panel_active_kind(), Some(right_panel::RightTabKind::Sidechat(id)) if id == &chat_id)));
@@ -3023,9 +3197,7 @@ impl KeelWindow {
         }
         if settings.banner {
             let chat = self.state.chats.get(&chat_id);
-            let title = chat
-                .map(|c| c.title.clone())
-                .filter(|t| !t.is_empty());
+            let title = chat.map(|c| c.title.clone()).filter(|t| !t.is_empty());
             let is_auto = chat.is_some_and(|c| c.automation_source.is_some());
             let body = if is_auto {
                 match event {
@@ -3083,7 +3255,7 @@ impl KeelWindow {
 
     /// The open chat is read (when the window is in front to show it).
     pub(super) fn mark_current_read(&mut self, cx: &mut Context<Self>) {
-        if !self.window_active || self.settings_open {
+        if !self.window_active || self.settings_surface.is_open() {
             return;
         }
         if let Some(id) = self.current_chat.clone()
@@ -3134,6 +3306,19 @@ impl KeelWindow {
         {
             self.last_sent_prompt = Some((chat.clone(), text.to_string()));
             if let Some(target) = self.submitted_sends.remove(id) {
+                // The real local user row is now published; not a queued
+                // send, historical replay, or a partial assistant update.
+                if self.design_chat_full_view()
+                    && !self.reduced()
+                    && !self.messages.contains_key(id)
+                {
+                    self.right_panel.design_chat.recent.local_user_published(
+                        &chat,
+                        self.chat_gen,
+                        id,
+                        std::time::Instant::now(),
+                    );
+                }
                 self.start_prompt_loader(&chat, target, text);
             }
         }
@@ -3349,6 +3534,7 @@ impl KeelWindow {
                 AgentEvent::Question { .. } => {}
                 AgentEvent::Done { status } => {
                     self.todo_state.turn_start = self.msg_order.len();
+                    self.loader_verbs = &["Thinking"];
                     self.invalidate_suggestion();
                     self.awaiting_first_output = false;
                     // The turn is over: its file chips and MR links get a fresh look.
@@ -3564,7 +3750,12 @@ impl KeelWindow {
         if !streaming {
             settle_stale_live_rows(&mut rows);
         }
-        if last_turn && matches!(status, Some(ChatStatus::AwaitingInput | ChatStatus::Aborted)) {
+        if last_turn
+            && matches!(
+                status,
+                Some(ChatStatus::AwaitingInput | ChatStatus::Aborted)
+            )
+        {
             // This turn hasn't finished successfully; don't graft even an
             // older stored preview reference into an in-progress reply.
             rows.retain(|row| !matches!(row, TranscriptBlock::DesignFrames { .. }));
@@ -3856,7 +4047,7 @@ impl KeelWindow {
             FileKind::of(&path),
             FileKind::Image | FileKind::Svg | FileKind::Html
         );
-        if previewable && cfg!(target_os = "macos") && self.browser_allowed() {
+        if previewable && cfg!(target_os = "macos") && self.right_panel_allowed() {
             self.browser_preview(path, window, cx);
             return;
         }
@@ -3979,7 +4170,7 @@ impl KeelWindow {
                                 crate::trace_view::now_ms(),
                             ));
                     // The model picker's skeleton, and its crossfade into rows.
-                    let picker = this.show_model_picker
+                    let picker = this.model_picker_is_open()
                         && (this.demo_model_loader
                             || this.models_loading.contains(&this.selected_harness)
                             || this
@@ -4290,31 +4481,31 @@ impl KeelWindow {
             let input = self.composer.read(cx);
             (input.value().to_string(), input.cursor())
         };
-        let bot_names: Vec<&str> = self
-            .bots
-            .store
-            .bots
-            .iter()
-            .filter(|bot| !bot.builtin)
-            .map(|bot| bot.name.as_str())
-            .collect();
-        let (at, query, slash) = match crate::mention::slash_query(&text, cursor) {
-            Some((at, query)) => (at, query, true),
-            // A bot name may contain spaces; keep the menu open while the
-            // typed text is still a prefix of one.
-            None => match crate::mention::bot_mention_query(&text, cursor, &bot_names) {
-                Some((at, query)) => (at, query, false),
-                None => match crate::mention::mention_query(&text, cursor) {
-                    Some((at, query)) => (at, query, false),
-                    None => {
-                        self.mention = None;
-                        return;
-                    }
-                },
-            },
+        let (at, query, slash) = if let Some((at, query)) =
+            crate::mention::slash_query(&text, cursor)
+        {
+            (at, query, true)
+        } else if let Some((at, query)) = self.regular_at_query(&text, cursor).or_else(|| {
+            let board = self.full_view_mention_board()?;
+            let owner = self.current_chat.as_deref()?;
+            let input = self.composer.read(cx);
+            if !input.selected_range().is_empty() {
+                return None;
+            }
+            let (at, query) = frame_mentions::query(
+                &text,
+                cursor,
+                input.tokens().iter().map(|span| span.range()),
+            )?;
+            (!frame_mentions::rank_frames(board.read(cx).composer_frames(owner), query).is_empty())
+                .then_some((at, query))
+        }) {
+            (at, query, false)
+        } else {
+            self.mention = None;
+            return;
         };
-        // The `@` of a bot pill already in the text is that mention, not a
-        // new one: the caret resting against a pill must not reopen the menu.
+        // The `@` of a bot or frame pill should not reopen the picker.
         if mention_inline::inside_token(
             self.composer
                 .read(cx)
@@ -4345,17 +4536,47 @@ impl KeelWindow {
             // Mid-sentence a `/word` is often just text: the menu only comes up
             // when something matches, so it never sits empty or eats Enter.
             let loaded = self.commands.contains_key(&self.commands_key());
-            if at > 0 && loaded && self.mention_matches().is_empty() {
+            if at > 0 && loaded && self.mention_matches(cx).is_empty() {
                 self.mention = None;
             }
-        } else if let Some(dirs) = self
+        } else {
+            self.ensure_at_candidates(cx);
+        }
+    }
+
+    fn regular_at_query<'a>(&self, text: &'a str, cursor: usize) -> Option<(usize, &'a str)> {
+        let names: Vec<_> = self
+            .bots
+            .store
+            .bots
+            .iter()
+            .filter(|bot| !bot.builtin)
+            .map(|bot| bot.name.as_str())
+            .collect();
+        crate::mention::bot_mention_query(text, cursor, &names)
+            .or_else(|| crate::mention::mention_query(text, cursor))
+    }
+
+    fn full_view_mention_board(&self) -> Option<Entity<crate::design_frames::DesignEditor>> {
+        if !self.design_chat_full_view() {
+            return None;
+        }
+        self.existing_design_editor(self.current_chat.as_deref()?)
+    }
+
+    fn ensure_at_candidates(&mut self, cx: &mut Context<Self>) {
+        if self.active_bot().is_some() {
+            return;
+        }
+        let root = self.mention_root();
+        if let Some(dirs) = self
             .projects
-            .mention_dirs(self.current_chat.as_deref(), self.mention_root().as_deref())
+            .mention_dirs(self.current_chat.as_deref(), root.as_deref())
         {
             for dir in dirs {
                 self.ensure_folder_paths(dir, cx);
             }
-        } else if let Some(root) = self.mention_root() {
+        } else if let Some(root) = root {
             self.ensure_folder_paths(root, cx);
         }
     }
@@ -4448,13 +4669,13 @@ impl KeelWindow {
     }
 
     fn ensure_folder_paths(&mut self, root: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         if self.folder_paths.contains_key(&root) || !self.folder_paths_loading.insert(root.clone())
         {
             return;
         }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
         cx.spawn(async move |this, cx| {
             let paths = client.list_paths(&root).await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
@@ -4467,16 +4688,16 @@ impl KeelWindow {
     }
 
     /// The `@` menu's rows right now.
-    fn mention_matches(&self) -> Vec<MentionItem> {
+    fn mention_matches(&self, cx: &gpui::App) -> Vec<MentionItem> {
         self.mention
             .as_ref()
-            .map(|m| self.mention_matches_for(m))
+            .map(|m| self.mention_matches_for(m, cx))
             .unwrap_or_default()
     }
 
     /// Up/down in the open `@` menu. False when it is closed.
     pub(super) fn mention_step(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
-        let count = self.mention_matches().len();
+        let count = self.mention_matches(cx).len();
         let Some(m) = self.mention.as_mut() else {
             return false;
         };
@@ -4504,59 +4725,94 @@ impl KeelWindow {
         let Some(m) = self.mention.take() else {
             return false;
         };
-        let Some(item) = item.or_else(|| self.mention_matches_for(&m).into_iter().nth(m.active))
+        let Some(item) =
+            item.or_else(|| self.mention_matches_for(&m, cx).into_iter().nth(m.active))
         else {
             return true;
         };
-        let text = match item {
-            MentionItem::Path(path) if drill && path.ends_with('/') => format!("@{path}"),
-            // One command per message, first among the cards: it leads the
-            // message on send, where the CLI expands it.
-            MentionItem::Command(command) => {
-                self.pending_refs
-                    .retain(|r| !matches!(r, MentionItem::Command(_)));
-                self.refs_leaving.remove(&command.insert);
-                self.pending_refs.insert(0, MentionItem::Command(command));
-                String::new()
-            }
-            // A created bot goes into the text at the caret, as an inline pill
-            // that is the `@Name` mention itself. Where it was picked is where
-            // it is sent and shown; several can be picked, and routing reads
-            // them from the text like a typed `@Name`.
-            MentionItem::Bot(bot) => {
-                self.insert_bot_mention(m.at, &bot, window, cx);
-                self.update_mention(cx);
-                cx.notify();
-                return true;
-            }
-            item => {
-                // Picking one that is folding away brings it back instead.
-                if self.refs_leaving.remove(&item.key()).is_none()
-                    && !self.pending_refs.contains(&item)
-                {
-                    self.pending_refs.push(item);
+        let text = if let Some(path) = item.drill_text(drill) {
+            path
+        } else {
+            match item {
+                // One command per message, first among the cards: it leads the
+                // message on send, where the CLI expands it.
+                MentionItem::Command(command) => {
+                    self.pending_refs
+                        .retain(|r| !matches!(r, MentionItem::Command(_)));
+                    self.refs_leaving.remove(&command.insert);
+                    self.pending_refs.insert(0, MentionItem::Command(command));
+                    String::new()
                 }
-                String::new()
+                // A created bot goes into the text at the caret, as an inline pill
+                // that is the `@Name` mention itself. Where it was picked is where
+                // it is sent and shown; several can be picked, and routing reads
+                // them from the text like a typed `@Name`.
+                MentionItem::Bot(bot) => {
+                    self.insert_bot_mention(m.at, &bot, window, cx);
+                    self.update_mention(cx);
+                    cx.notify();
+                    return true;
+                }
+                MentionItem::Frame(frame) => {
+                    self.accept_frame_mention(&m, &frame, window, cx);
+                    self.update_mention(cx);
+                    cx.notify();
+                    return true;
+                }
+                item => {
+                    // Picking one that is folding away brings it back instead.
+                    if self.refs_leaving.remove(&item.key()).is_none()
+                        && !self.pending_refs.contains(&item)
+                    {
+                        self.pending_refs.push(item);
+                    }
+                    String::new()
+                }
             }
         };
         self.composer.update(cx, |input, cx| {
-            let cursor = input.cursor();
-            let value = input.value().to_string();
-            // Taking a `/word` or `@word` out of the middle of a sentence:
-            // take one of the spaces around it too, or two are left touching.
-            let mut start = m.at;
-            if text.is_empty()
-                && value[..start].ends_with(' ')
-                && (cursor == value.len() || value[cursor..].starts_with(' '))
-            {
-                start -= 1;
-            }
-            input.set_selected_range(start..cursor, cx);
-            input.replace(text, window, cx);
+            let end = input.cursor();
+            replace_mention_query(input, m.at..end, text, window, cx);
         });
         self.update_mention(cx);
         cx.notify();
         true
+    }
+
+    fn accept_frame_mention(
+        &mut self,
+        mention: &Mention,
+        picked: &keel_proto::design_frames::FrameRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self
+            .current_chat
+            .clone()
+            .filter(|owner| picked.belongs_to_chat(owner))
+        else {
+            return;
+        };
+        let Some(board) = self.full_view_mention_board() else {
+            return;
+        };
+        let Some(live) = board.read(cx).composer_frame(&owner, picked.id) else {
+            return;
+        };
+        self.composer.update(cx, |input, cx| {
+            let cursor = input.cursor();
+            let value = input.value();
+            let Some((at, query)) = frame_mentions::query(
+                value.as_str(),
+                cursor,
+                input.tokens().iter().map(|span| span.range()),
+            ) else {
+                return;
+            };
+            if !mention.slash && at == mention.at && query == mention.query {
+                frame_mentions::insert(input, at..cursor, &owner, &live, window, cx);
+            }
+        });
     }
 
     /// Picked references that aren't folding away: what a send includes.
@@ -4589,7 +4845,7 @@ impl KeelWindow {
     }
 
     /// The picked repo's matching issues (none without a repo), then files.
-    fn mention_matches_for(&self, m: &Mention) -> Vec<MentionItem> {
+    fn mention_matches_for(&self, m: &Mention, cx: &gpui::App) -> Vec<MentionItem> {
         if m.slash {
             let commands = self
                 .commands
@@ -4606,6 +4862,29 @@ impl KeelWindow {
                 .map(|ix| MentionItem::Command(commands[ix].clone()))
                 .collect();
         }
+        self.regular_at_matches_with_frames(&m.query, cx)
+    }
+
+    fn regular_at_matches_with_frames(&self, query: &str, cx: &gpui::App) -> Vec<MentionItem> {
+        let mut items = self.regular_at_matches(query);
+        if self.active_bot().is_none()
+            && let Some(owner) = self.current_chat.as_deref()
+            && let Some(editor) = self.full_view_mention_board()
+        {
+            items.extend(
+                frame_mentions::rank_frames(editor.read(cx).composer_frames(owner), query)
+                    .into_iter()
+                    .map(MentionItem::Frame),
+            );
+        }
+        items
+    }
+
+    /// The regular composer’s created bots, repo issues, and scoped files.
+    fn regular_at_matches(&self, query: &str) -> Vec<MentionItem> {
+        if self.active_bot().is_some() {
+            return Vec::new();
+        }
         // Created bots first: `@` in a regular chat is how you hand the turn
         // to one. Dr. Keelee and other built-ins stay out.
         let bots: Vec<keel_proto::bots::Bot> = self
@@ -4621,7 +4900,7 @@ impl KeelWindow {
             .map(|bot| (bot.id.as_str(), bot.name.as_str(), bot.tagline.as_str()))
             .collect();
         let mut items: Vec<MentionItem> =
-            crate::mention::rank_bots(&bot_keys, &m.query, MENTION_BOT_ROWS)
+            crate::mention::rank_bots(&bot_keys, query, MENTION_BOT_ROWS)
                 .into_iter()
                 .map(|ix| MentionItem::Bot(bots[ix].clone()))
                 .collect();
@@ -4632,7 +4911,7 @@ impl KeelWindow {
             .unwrap_or_default();
         let keys: Vec<(u64, &str)> = issues.iter().map(|i| (i.iid, i.title.as_str())).collect();
         items.extend(
-            crate::mention::rank_issues(&keys, &m.query, MENTION_ISSUE_ROWS)
+            crate::mention::rank_issues(&keys, query, MENTION_ISSUE_ROWS)
                 .into_iter()
                 .map(|ix| MentionItem::Issue(issues[ix].clone())),
         );
@@ -4643,13 +4922,13 @@ impl KeelWindow {
             &self.folder_paths,
         ) {
             items.extend(
-                crate::mention::rank(&paths, &m.query, MENTION_ROWS)
+                crate::mention::rank(&paths, query, MENTION_ROWS)
                     .into_iter()
                     .map(|p| MentionItem::Path(p.to_string())),
             );
         } else if let Some(paths) = cwd.as_ref().and_then(|r| self.folder_paths.get(r)) {
             items.extend(
-                crate::mention::rank(paths, &m.query, MENTION_ROWS)
+                crate::mention::rank(paths, query, MENTION_ROWS)
                     .into_iter()
                     .map(|p| MentionItem::Path(p.to_string())),
             );
@@ -4665,15 +4944,45 @@ impl KeelWindow {
     }
 
     pub fn handle_primary_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.bots.page_open
+        if self.main_page() == crate::view::main_route::MainPage::Bots
             && let Some(selected) = self.bots.selected_bot.as_deref()
             && self.active_bot().map(|b| b.id.as_str()) != Some(selected)
         {
             return; // bot chat is still resolving; never send into the previous session
         }
+        let draft = self.composer.read(cx).content();
+        let tagged = frame_mentions::has_frames(&draft);
+        let typed = if tagged {
+            let owner = self
+                .current_chat
+                .clone()
+                .filter(|chat| self.state.active_tab.as_ref() == Some(chat));
+            let wire = owner
+                .as_deref()
+                .and_then(|owner| {
+                    let editor = self
+                        .existing_design_editor(owner)
+                        .or_else(|| self.design_editor(window, cx))?;
+                    Some(frame_mentions::encode(&draft, owner, |id| {
+                        editor.read(cx).composer_frame(owner, id)
+                    }))
+                })
+                .unwrap_or(Err(frame_mentions::STALE));
+            let Ok(wire) = wire else {
+                self.report("Not sent", frame_mentions::STALE);
+                cx.notify();
+                return;
+            };
+            wire
+        } else {
+            draft.text().trim().to_owned()
+        };
         let live: Vec<MentionItem> = self.live_refs().cloned().collect();
-        let text = with_refs(self.composer.read(cx).value().trim(), &live);
-        let reply_bot = self.reply_draft.as_ref().and_then(|reply| reply.bot_id.as_deref());
+        let text = with_refs(&typed, &live);
+        let reply_bot = self
+            .reply_draft
+            .as_ref()
+            .and_then(|reply| reply.bot_id.as_deref());
         let target_bot = send_target(&text, &self.bots.store, reply_bot);
         if self.attaching > 0 {
             return; // an image is still being stored; sending now would drop it
@@ -4703,6 +5012,11 @@ impl KeelWindow {
             && !self.selected_harness.is_empty()
             && chat_harness != self.selected_harness
         {
+            if tagged {
+                self.report("Not sent", frame_mentions::NEW_CHAT);
+                cx.notify();
+                return;
+            }
             self.clear_composer(window, cx);
             self.create_new_session(Some(text), target_bot, cx);
             cx.notify();
@@ -4735,6 +5049,7 @@ impl KeelWindow {
         self.draft_save = None;
         if let Some(chat) = self.current_chat.clone() {
             self.state.set_draft(&chat, "");
+            self.frame_draft_tokens.remove(&chat);
         }
     }
 
@@ -5157,6 +5472,23 @@ impl KeelWindow {
         target_bot: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let source = if shown {
+            ChatSendSource::Composer
+        } else {
+            ChatSendSource::Hidden
+        };
+        self.send_chat_text(chat_id, text, source, target_bot, cx);
+    }
+
+    fn send_chat_text(
+        &mut self,
+        chat_id: &str,
+        text: String,
+        source: ChatSendSource,
+        target_bot: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let shown = !matches!(source, ChatSendSource::Hidden);
         if shown && !self.plan_on_value() {
             self.reject_open_plans();
         }
@@ -5165,7 +5497,7 @@ impl KeelWindow {
         };
         self.invalidate_suggestion();
         let message_id = uuid::Uuid::new_v4().to_string();
-        let images = if shown {
+        let images = if matches!(source, ChatSendSource::Composer) {
             std::mem::take(&mut self.pending_images)
         } else {
             Vec::new()
@@ -5191,7 +5523,8 @@ impl KeelWindow {
         };
         let chat_id = chat_id.to_string();
         cx.spawn(async move |this, cx| {
-            let error = match client.queue_command(&chat_id, cmd).await {
+            let sent = client.queue_command(&chat_id, cmd).await;
+            let error = match sent {
                 Ok(status) if status == "rejected" => {
                     Some("the engine rejected the message".into())
                 }
@@ -5222,7 +5555,8 @@ impl KeelWindow {
             }
         }
         if !pending.is_empty() {
-            self.pending_target_bots.insert(chat_id.to_string(), pending);
+            self.pending_target_bots
+                .insert(chat_id.to_string(), pending);
         } else {
             self.pending_target_bots.remove(chat_id);
         }
@@ -5659,6 +5993,21 @@ impl KeelWindow {
     /// Tab/arrows move the focus. Question: digits pick (multi: toggle),
     /// O = Other…, Enter chooses, Esc skips an optional one. Cmd+. stops.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        // The approval dock and design editor are both visible here. A key
+        // pressed on the canvas or in Properties must not pick an approval.
+        if self.design_chat_full_view()
+            && !self.focus_handle.is_focused(window)
+            && !self
+                .question_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return;
+        }
         use crate::approval::{
             CardKey, parse_key, permission_buttons, permission_key, question_key,
         };
@@ -5796,56 +6145,69 @@ impl KeelWindow {
         }
     }
 
-    /// Leave Settings / project home / skills / bots page for the chat area. Settings stays painted
-    /// for one leave so it can exit.
+    /// Route changes cut the old page and its Settings scrim together.
     pub(super) fn close_pages(&mut self) {
-        self.begin_settings_exit();
+        self.begin_settings_exit(false);
+        self.main_page = main_route::MainPage::Chat;
         self.projects.close_home();
         self.projects.folder_card = None;
-        self.skills.open = false;
         self.skills.modal_skill = None;
         self.skills.modal_catalog = None;
         self.skills.creator_menu_open = false;
         self.skills.category_menu_open = false;
-        self.mcp.open = false;
-        self.mcp.detail = None;
-        self.bots.page_open = false;
+        self.clear_installed_mcp_overflow();
+        self.mcp.clear_detail();
         self.bots.selected_bot = None;
         self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;
-        self.automations.open = false;
         self.automations.draft = None;
         self.automations.memory_draft = None;
+        self.automations.draft_leaving = None;
+        self.automations.memory_leaving = None;
     }
 
-    pub(super) fn begin_settings_exit(&mut self) {
-        if !self.settings_open {
+    pub(super) fn begin_settings_exit(&mut self, animate: bool) {
+        if !self.settings_surface.is_open() {
+            if !animate || self.reduced() {
+                self.settings_surface.begin_close(None);
+            }
             return;
         }
-        self.settings_open = false;
         self.api_key_edit = None;
         self.api_key_closing = None;
         self.account_confirm = None;
         self.custom.form = None;
         self.custom.closing = None;
         self.custom.leaving = None;
-        if self.reduced() {
-            self.settings_leaving = None;
-            return;
-        }
-        self.settings_gen += 1;
-        self.settings_leaving = Some(self.settings_gen);
+        self.memory.open = false;
+        self.memory.transition = None;
+        self.memory.modal = None;
+        self.memory.modal_leaving = None;
+        self.memory.confirm = None;
+        self.show_sound_menu = false;
+        self.shortcut_recording = None;
+        self.shortcut_reset_confirm = None;
+        self.menus_open.remove("sound-list");
+        self.menus_leaving.remove("sound-list");
+
+        let generation = if animate && !self.reduced() {
+            self.settings_gen += 1;
+            Some(self.settings_gen)
+        } else {
+            None
+        };
+        self.settings_surface.begin_close(generation);
     }
 
     /// Unmount a settings exit once its sheet-close has had time to play.
     /// Call once per close, from the site that has a context.
     pub(super) fn finish_settings_exit(&mut self, cx: &mut Context<Self>) {
-        let Some(n) = self.settings_leaving else {
+        let Some(n) = self.settings_surface.leaving() else {
             return;
         };
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(crate::motion::BASE + std::time::Duration::from_millis(20))
+                .timer(crate::motion::MODAL_OUT)
                 .await;
             let _ = this.update(cx, |this, cx| this.clear_settings_exit(n, cx));
         })
@@ -5854,8 +6216,7 @@ impl KeelWindow {
 
     /// Drop a finished settings exit, unless a newer one replaced it.
     fn clear_settings_exit(&mut self, n: u64, cx: &mut Context<Self>) {
-        if self.settings_leaving == Some(n) {
-            self.settings_leaving = None;
+        if self.settings_surface.finish_close(n) {
             cx.notify();
         }
     }
@@ -6136,11 +6497,15 @@ impl KeelWindow {
                 if busy || !this.sidebar_peek {
                     return;
                 }
-                // Slide out, then stop drawing it once the exit has played.
+                // Keep the pointer grace period above, but cut the visual exit
+                // without retaining an outgoing surface under Reduce Motion.
                 this.sidebar_peek = false;
-                this.peek_closing = true;
+                this.peek_closing = !this.reduced();
                 this.peek_gen += 1;
                 cx.notify();
+                if !this.peek_closing {
+                    return;
+                }
                 let generation = this.peek_gen;
                 this.peek_close = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor()
@@ -6690,7 +7055,9 @@ impl KeelWindow {
             self.permission_prev = permission;
             self.permission_roll += 1;
         }
-        self.show_harness_picker = false;
+        if self.open_picker() == Some(composer_view::Picker::Folder) {
+            self.set_picker(None, cx);
+        }
         self.start_model_roll(before, true);
         self.ensure_models(id, cx);
         cx.notify();
@@ -6722,10 +7089,7 @@ impl KeelWindow {
                     if raw.is_empty() {
                         0
                     } else {
-                        levels
-                            .iter()
-                            .position(|lv| lv == raw)
-                            .map_or(0, |i| i + 1)
+                        levels.iter().position(|lv| lv == raw).map_or(0, |i| i + 1)
                     }
                 };
                 rank(&next_effort) >= rank(&before_effort)
@@ -6901,7 +7265,7 @@ impl KeelWindow {
 // ── Shared widgets ──────────────────────────────────────────────────────
 
 use crate::icons::Icon;
-use crate::style::{KeelStyled, RADIUS_MD};
+use crate::style::KeelStyled;
 use gpui::{Anchor, AnyElement, ElementId, div, prelude::*};
 
 /// One row of a menu or picker: full-width, hover overlay, optional check.
@@ -6919,7 +7283,7 @@ fn menu_item(
         .px_2()
         .py_1()
         .when(checked, |d| d.pr(zpx(28.)))
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .flex()
         .flex_row()
         .items_center()
@@ -6930,7 +7294,6 @@ fn menu_item(
             s.cursor_pointer()
                 .hover(|s| s.text_color(c(t.text)))
                 .hover_fade(c(t.hover), Some(c(t.selected)))
-                .active(|s| s.opacity(0.85))
         })
         // The check sits at the row's right end, so every label starts on
         // the same inset as the section labels above it.
@@ -6961,17 +7324,19 @@ fn menu_action(
     danger: bool,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
-    let tint: gpui::Hsla = if danger {
-        gpui::rgba(0xff44441c).into()
+    let (hover, press) = if danger {
+        // Tint only the surface; dimming the whole row also dims danger ink.
+        // The light floating surface has the tighter contrast budget.
+        (c(t.danger).opacity(0.02), c(t.danger).opacity(0.045))
     } else {
-        c(t.hover)
+        (c(t.hover), c(t.selected))
     };
     div()
         .id(ElementId::Name(id.into()))
         .flex_none()
         .h(zpx(MENU_ROW_H))
         .px_2()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .flex()
         .flex_row()
         .items_center()
@@ -6979,8 +7344,7 @@ fn menu_action(
         .cursor_pointer()
         .t_small()
         .text_color(c(if danger { t.danger } else { t.text }))
-        .hover_fade(tint, (!danger).then(|| c(t.selected)))
-        .active(|s| s.opacity(0.85))
+        .hover_fade(hover, Some(press))
         .child(
             div()
                 .w(zpx(14.))
@@ -7157,14 +7521,39 @@ pub(super) fn floating_menu_positioned_with_max_h(
     on_dismiss: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     items: Vec<AnyElement>,
 ) -> AnyElement {
-    let panel = menu_panel_with_max_h(id, t, width, max_h, up, items)
-        .when(leaving.is_none(), |d| d.on_mouse_down_out(on_dismiss));
-    anchored_menu_positioned(anchor, at, menu_motion(panel, id, up, leaving, reduced))
+    floating_menu_positioned_with_max_h_in_layer(
+        id, t, width, max_h, anchor, at, up, leaving, reduced, on_dismiss, items, 1,
+    )
 }
 
-/// Every floating surface's motion. In: fades while drifting 4 px out from
-/// its trigger's side. `leaving`: the entrance played backwards, drifting
-/// back toward the trigger and quickening as it goes; `n` new per close.
+/// Place a menu owned by a modal in its parent's tier. Deferred painting
+/// sorts globally: a regular tier-1 menu would paint under its own scrim.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn floating_menu_positioned_with_max_h_in_layer(
+    id: &'static str,
+    t: Tokens,
+    width: f32,
+    max_h: f32,
+    anchor: Anchor,
+    at: Option<gpui::Point<gpui::Pixels>>,
+    up: bool,
+    leaving: Option<u64>,
+    reduced: bool,
+    on_dismiss: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    items: Vec<AnyElement>,
+    layer: usize,
+) -> AnyElement {
+    let panel = menu_panel_with_max_h(id, t, width, max_h, up, items)
+        .when(leaving.is_none(), |d| d.on_mouse_down_out(on_dismiss));
+    anchored_menu_positioned_in_layer(
+        anchor,
+        at,
+        menu_motion(panel, id, up, leaving, reduced),
+        layer,
+    )
+}
+
+/// Ordinary anchored menu motion. The caller owns the anchor and any exit retention.
 pub(super) fn menu_motion<E: IntoElement + Styled + 'static>(
     el: E,
     id: &str,
@@ -7172,27 +7561,7 @@ pub(super) fn menu_motion<E: IntoElement + Styled + 'static>(
     leaving: Option<u64>,
     reduced: bool,
 ) -> AnyElement {
-    use gpui::AnimationExt as _;
-    let rise = if up { 6. } else { -6. };
-    match leaving {
-        Some(_) if reduced => gpui::Empty.into_any_element(),
-        // In over BASE (160 ms), out over FAST (120 ms), as the model menu.
-        None => el
-            .with_animation(
-                gpui::ElementId::Name(format!("{id}-appear").into()),
-                gpui::Animation::new(crate::motion::BASE)
-                    .with_easing(crate::motion::ease_out_strong),
-                move |el, delta| el.opacity(delta).relative().top(zpx(rise * (1. - delta))),
-            )
-            .into_any_element(),
-        Some(n) => el
-            .with_animation(
-                gpui::ElementId::Name(format!("{id}-leave-{n}").into()),
-                gpui::Animation::new(crate::motion::FAST).with_easing(crate::motion::ease_out),
-                move |el, delta| el.opacity(1. - delta).relative().top(zpx(rise * delta)),
-            )
-            .into_any_element(),
-    }
+    crate::motion::popover(el, id, up, leaving, reduced)
 }
 
 /// The floating surface shared by menus: fixed width, scrolls past 360 px.
@@ -7215,13 +7584,22 @@ fn menu_panel_with_max_h(
     up: bool,
     items: Vec<AnyElement>,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    menu_panel_surface(id, t, items)
         .when(up, |d| d.mb_1())
         .when(!up, |d| d.mt_1())
         .w(zpx(width))
-        .occlude()
         .max_h(zpx(max_h))
+}
+
+/// Ordinary floating menu chrome; the host supplies size and external gap.
+fn menu_panel_surface(
+    id: &'static str,
+    t: Tokens,
+    items: Vec<AnyElement>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .occlude()
         .overflow_y_scroll()
         .on_scroll(|_, _, cx| {
             cx.stop_propagation();
@@ -7233,16 +7611,25 @@ fn menu_panel_with_max_h(
         .bg(c(t.floating))
         .border_1()
         .border_color(c(t.border))
-        .rounded(crate::style::RADIUS_LG)
-        .shadow_xl()
+        .rounded(crate::style::r_lg())
+        .shadow(crate::style::elevation_floating(t))
         .children(items)
 }
 
-/// Above everything, beside its trigger, kept inside the window.
 fn anchored_menu_positioned(
     anchor: Anchor,
     at: Option<gpui::Point<gpui::Pixels>>,
     menu: AnyElement,
+) -> AnyElement {
+    anchored_menu_positioned_in_layer(anchor, at, menu, 1)
+}
+
+/// Beside its trigger at the specified overlay tier, kept inside the window.
+fn anchored_menu_positioned_in_layer(
+    anchor: Anchor,
+    at: Option<gpui::Point<gpui::Pixels>>,
+    menu: AnyElement,
+    layer: usize,
 ) -> AnyElement {
     let mut a = gpui::anchored()
         .anchor(anchor)
@@ -7251,7 +7638,7 @@ fn anchored_menu_positioned(
         a = a.position(pos);
     }
     gpui::deferred(a.child(menu))
-        .with_priority(1)
+        .with_priority(layer)
         .into_any_element()
 }
 
@@ -7264,12 +7651,11 @@ fn icon_button(id: &'static str, icon: Icon, t: Tokens) -> gpui::Stateful<gpui::
         .flex()
         .items_center()
         .justify_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .text_color(c(t.text))
         .cursor_pointer()
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), Some(c(t.selected)))
-        .active(|s| s.text_color(c(t.text)).opacity(0.85))
         .child(icon.el(zpx(15.)))
 }
 
@@ -7371,8 +7757,6 @@ impl SlashCommand {
 pub(super) const ZOOM_TOAST: Duration = Duration::from_millis(1300);
 /// How long an error toast stays before it leaves on its own.
 pub(super) const NOTICE_HOLD: Duration = Duration::from_secs(6);
-pub(super) const NOTICE_ENTER: Duration = Duration::from_millis(240);
-pub(super) const NOTICE_EXIT: Duration = Duration::from_millis(120);
 
 /// How long reasoning deltas gather before their rows are rebuilt.
 const PUBLISH_BATCH: Duration = Duration::from_millis(33);
@@ -7419,7 +7803,7 @@ fn with_refs(typed: &str, refs: &[MentionItem]) -> String {
     let refs: Vec<String> = refs
         .iter()
         .filter_map(|item| match item {
-            MentionItem::Command(_) | MentionItem::Bot(_) => None,
+            MentionItem::Command(_) | MentionItem::Bot(_) | MentionItem::Frame(_) => None,
             MentionItem::Path(path) => Some(format!("@{path}")),
             MentionItem::Issue(i) => {
                 let title: String = i
@@ -7451,11 +7835,20 @@ enum MentionItem {
     Path(String),
     /// A created bot addressed by `@Name`. Multiple bots dispatch in parallel.
     Bot(keel_proto::bots::Bot),
+    /// A native current-board reference inserted as an atomic text token.
+    Frame(keel_proto::design_frames::FrameRef),
     /// A card like the rest, but it leads the message when sent.
     Command(SlashCommand),
 }
 
 impl MentionItem {
+    fn drill_text(&self, drill: bool) -> Option<String> {
+        match self {
+            Self::Path(path) if drill && path.ends_with('/') => Some(format!("@{path}")),
+            _ => None,
+        }
+    }
+
     /// Stable identity for a card: the issue's address, path, bot id, or
     /// command insertion.
     fn key(&self) -> String {
@@ -7463,9 +7856,34 @@ impl MentionItem {
             MentionItem::Issue(i) => i.web_url.clone(),
             MentionItem::Path(p) => p.clone(),
             MentionItem::Bot(b) => format!("bot:{}", b.id),
+            MentionItem::Frame(frame) => format!("frame:{}", frame.id),
             MentionItem::Command(c) => c.insert.clone(),
         }
     }
+}
+
+/// The same range edit removes a picked card query or drills into a folder in
+/// either composer, without leaving doubled spaces in surrounding prose.
+fn replace_mention_query(
+    input: &mut TextareaState,
+    mut range: std::ops::Range<usize>,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let value = input.value();
+    let value = value.as_str();
+    if value.get(range.clone()).is_none() {
+        return;
+    }
+    if text.is_empty()
+        && value[..range.start].ends_with(' ')
+        && (range.end == value.len() || value[range.end..].starts_with(' '))
+    {
+        range.start -= 1;
+    }
+    input.set_selected_range(range, cx);
+    input.replace(text, window, cx);
 }
 
 /// Direct single-bot target for a send.
@@ -8558,12 +8976,18 @@ mod turn_tests {
             answer("third"),
         ];
         let live = super::present_turn_rows("first", rows.clone(), None, false, false, true);
-        assert!(!live.iter().any(|row| matches!(row, TranscriptBlock::DesignFrames { .. })));
+        assert!(
+            !live
+                .iter()
+                .any(|row| matches!(row, TranscriptBlock::DesignFrames { .. }))
+        );
         let mut settled = super::present_turn_rows("first", rows, None, false, false, false);
         assert_eq!(settled.len(), 2);
         assert_eq!(settled[0].id(), "third#reply");
-        assert!(matches!(&settled[1], TranscriptBlock::DesignFrames { id, tags }
-            if id == "first#ui-design-frames" && tags.iter().map(|tag| tag.reference().id).eq([7, 8])));
+        assert!(
+            matches!(&settled[1], TranscriptBlock::DesignFrames { id, tags }
+            if id == "first#ui-design-frames" && tags.iter().map(|tag| tag.reference().id).eq([7, 8]))
+        );
 
         let next = super::present_turn_rows(
             "fourth",
@@ -8584,26 +9008,43 @@ mod turn_tests {
         let tag = crate::frame_tag::FrameTag::from_spec(&serde_json::json!({
             "component": "design_frame",
             "frame": {"id": 7, "name": "Desktop", "x": 30, "y": -25},
-        })).unwrap();
+        }))
+        .unwrap();
         let para = |id: &str, content: &str| TranscriptBlock::Paragraph {
-            id: id.into(), content: content.into(), spans: Vec::new(),
+            id: id.into(),
+            content: content.into(),
+            spans: Vec::new(),
         };
         let rows = vec![
             para("draft", "I will make Desktop."),
             TranscriptBlock::ToolGroup {
                 id: "tool".into(),
-                tools: vec![crate::markdown::ToolEntry {name:"frame_create".into(), ..Default::default()}],
+                tools: vec![crate::markdown::ToolEntry {
+                    name: "frame_create".into(),
+                    ..Default::default()
+                }],
                 expanded: false,
                 overrides: Vec::new(),
             },
             para("final", "You can open Desktop now."),
-            TranscriptBlock::DesignFrames { id: "tag".into(), tags: vec![tag] },
+            TranscriptBlock::DesignFrames {
+                id: "tag".into(),
+                tags: vec![tag],
+            },
         ];
         let finished = super::present_turn_rows("first", rows, None, false, false, false);
-        assert!(matches!(&finished[0], TranscriptBlock::Paragraph { spans, .. } if spans.is_empty()));
-        assert!(matches!(&finished[2], TranscriptBlock::Paragraph { spans, .. }
-            if spans.iter().any(|span| span.frame_link.is_some())));
-        assert!(!finished.iter().any(|row| matches!(row, TranscriptBlock::DesignFrames { .. })));
+        assert!(
+            matches!(&finished[0], TranscriptBlock::Paragraph { spans, .. } if spans.is_empty())
+        );
+        assert!(
+            matches!(&finished[2], TranscriptBlock::Paragraph { spans, .. }
+            if spans.iter().any(|span| span.frame_link.is_some()))
+        );
+        assert!(
+            !finished
+                .iter()
+                .any(|row| matches!(row, TranscriptBlock::DesignFrames { .. }))
+        );
     }
 
     #[test]
@@ -9259,7 +9700,10 @@ mod refs_tests {
             avatar: None,
             created_at: 0,
         };
-        let multi = [MentionItem::Bot(bot.clone()), MentionItem::Bot(rivet.clone())];
+        let multi = [
+            MentionItem::Bot(bot.clone()),
+            MentionItem::Bot(rivet.clone()),
+        ];
         assert_eq!(with_refs("audit this", &multi), "audit this @Scout @Rivet");
         assert_eq!(with_refs("@Scout audit", &multi), "@Scout audit @Rivet");
 
@@ -9295,8 +9739,31 @@ mod refs_tests {
 }
 
 impl KeelWindow {
+    fn close_diagram_menu_from_pointer(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.diagram_menu.take() else { return; };
+        if self.reduced() || self.menus_cut {
+            self.diagram_menu_exit = None;
+            cx.notify();
+            return;
+        }
+        self.diagram_menu_exit_gen = self.diagram_menu_exit_gen.wrapping_add(1);
+        let seq = self.diagram_menu_exit_gen;
+        self.diagram_menu_exit = Some((row, seq));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(crate::motion::POPOVER_OUT).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diagram_menu_exit.as_ref().is_some_and(|(_, n)| *n == seq) {
+                    this.diagram_menu_exit = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn open_lightbox(&mut self, lightbox: Lightbox, cx: &mut Context<Self>) {
         self.diagram_menu = None;
+        self.diagram_menu_exit = None;
         self.diagram_menu_keyboard = false;
         self.lightbox = Some(lightbox);
         self.lightbox_fx
@@ -9310,6 +9777,7 @@ impl KeelWindow {
             return false;
         }
         self.diagram_menu = None;
+        self.diagram_menu_exit = None;
         self.diagram_menu_keyboard = false;
         self.lightbox_fx
             .set(false, std::time::Instant::now(), self.reduced());
@@ -9323,6 +9791,7 @@ impl KeelWindow {
             return false;
         }
         self.diagram_menu = None;
+        self.diagram_menu_exit = None;
         self.diagram_menu_keyboard = false;
         self.lightbox = None;
         self.lightbox_fx.cut();
@@ -9363,6 +9832,14 @@ impl KeelWindow {
             },
             cx,
         );
+    }
+
+    pub(super) fn lightbox_step_from_key(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let handled = self.lightbox_step(delta, cx);
+        if handled && let Some(Lightbox::Images { nav_dir, .. }) = &mut self.lightbox {
+            *nav_dir = 0;
+        }
+        handled
     }
 
     pub(super) fn lightbox_step(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
@@ -9637,6 +10114,22 @@ enum Lightbox {
 }
 
 impl Lightbox {
+    /// Cut the old fade and decorative image swap on either effective motion edge.
+    /// An already dismissed viewer only held its payload for the tail's paint.
+    fn settle_motion(
+        viewer: &mut Option<Self>,
+        presence: &mut crate::motion::Presence,
+        now: std::time::Instant,
+    ) {
+        let shown = presence.shown();
+        presence.set(shown, now, true);
+        if !shown {
+            *viewer = None;
+        } else if let Some(Self::Images { nav_dir, .. }) = viewer {
+            *nav_dir = 0;
+        }
+    }
+
     pub(super) fn single_image(path: std::path::PathBuf) -> Self {
         Self::Images {
             items: vec![path],
@@ -9644,6 +10137,74 @@ impl Lightbox {
             nav_gen: 0,
             nav_dir: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod lightbox_motion_tests {
+    use super::Lightbox;
+    use crate::motion::{Look, Presence};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn settling_open_lightbox_keeps_the_photo_and_ends_pending_motion() {
+        let now = Instant::now();
+        let mut presence = Presence::hidden();
+        presence.set(true, now, false);
+        let mut viewer = Some(Lightbox::Images {
+            items: vec!["first.png".into(), "second.png".into()],
+            index: 1,
+            nav_gen: 8,
+            nav_dir: -1,
+        });
+        let mid = now + Duration::from_millis(25);
+        assert!(presence.animating(mid));
+        Lightbox::settle_motion(&mut viewer, &mut presence, mid);
+        assert_eq!(presence.look_at(mid), Look::REST);
+        presence.set(true, mid, false);
+        assert!(presence.mounted(mid));
+        assert!(!presence.animating(mid));
+        let Some(Lightbox::Images { items, index, nav_gen, nav_dir }) = viewer else {
+            panic!("open gallery must remain open");
+        };
+        assert_eq!((index, nav_gen, nav_dir), (1, 8, 0));
+        assert_eq!(items[index], std::path::Path::new("second.png"));
+    }
+
+    #[test]
+    fn a_closed_lightbox_cannot_remount_when_normal_motion_returns() {
+        let now = Instant::now();
+        let mut presence = Presence::hidden();
+        presence.set(true, now, true);
+        presence.set(false, now, false);
+        let mut viewer = Some(Lightbox::single_image("previous.png".into()));
+        let mid = now + Duration::from_millis(25);
+        assert!(presence.leaving(mid));
+        Lightbox::settle_motion(&mut viewer, &mut presence, mid);
+        presence.set(false, mid, false);
+        assert!(viewer.is_none());
+        assert!(!presence.mounted(mid));
+    }
+
+    #[test]
+    fn settling_open_diagram_keeps_the_same_live_viewport() {
+        let now = Instant::now();
+        let mut presence = Presence::hidden();
+        presence.set(true, now, false);
+        let view: crate::mermaid_viewer::SharedViewport = Default::default();
+        view.borrow_mut().zoom = 2.;
+        let mut viewer = Some(Lightbox::Diagram {
+            row_id: "row".into(),
+            source: "diagram".into(),
+            view: view.clone(),
+        });
+        Lightbox::settle_motion(&mut viewer, &mut presence, now);
+        let Some(Lightbox::Diagram { row_id, view: kept, .. }) = viewer else {
+            panic!("open diagram must remain open");
+        };
+        assert_eq!(row_id, "row");
+        assert!(std::rc::Rc::ptr_eq(&kept, &view));
+        assert_eq!(kept.borrow().zoom, 2.);
     }
 }
 
@@ -10304,7 +10865,9 @@ fn present_turn_rows(
     // messages in this turn. Never merge across turns; present them together
     // under the settled reply just like newly deferred frame references.
     let mut frame_tags = Vec::new();
-    for row in rows.extract_if(.., |row| matches!(row, TranscriptBlock::DesignFrames { .. })) {
+    for row in rows.extract_if(.., |row| {
+        matches!(row, TranscriptBlock::DesignFrames { .. })
+    }) {
         if let TranscriptBlock::DesignFrames { tags, .. } = row {
             for tag in tags {
                 tag.push_into(&mut frame_tags);

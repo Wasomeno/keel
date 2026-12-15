@@ -14,11 +14,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyElement, Bounds, Pixels, div, point, prelude::*, px};
+use gpui::{AnyElement, AnyView, App, Bounds, Context, Pixels, SharedString, Window, div, point, prelude::*, px};
 
 use keel_theme::Tokens;
 
-use crate::style::{KeelStyled, RADIUS_SM, c, zpx};
+use crate::style::{KeelStyled, c, zpx};
 
 /// Hover this long before a tooltip shows.
 pub(super) const TIP_DELAY: Duration = Duration::from_millis(400);
@@ -126,8 +126,12 @@ impl HoverTips {
     /// `None` when nothing shows. Also says whether it's still moving.
     fn phase(&mut self, now: Instant, reduced: bool) -> Option<(&'static str, f32, f32, bool)> {
         if let Some((id, at, animate)) = self.shown {
+            if reduced && animate {
+                self.shown = Some((id, at, false));
+                return Some((id, 1., 0., false));
+            }
             let x = now.saturating_duration_since(at).as_secs_f32() * 1000. / TIP_IN;
-            if !animate || reduced || x >= 1. {
+            if !animate || x >= 1. {
                 return Some((id, 1., 0., false));
             }
             let p = crate::motion::ease_out(x);
@@ -187,22 +191,13 @@ pub(crate) fn capsule(
     text: impl Into<gpui::SharedString>,
     keys: Option<gpui::SharedString>,
 ) -> gpui::Div {
-    div()
-        .relative()
+    surface(t)
         .flex()
         .flex_row()
         .items_center()
         .gap(zpx(6.))
         .px(zpx(9.))
         .py(zpx(6.))
-        .floating_surface(t)
-        .shadow(vec![gpui::BoxShadow {
-            color: c(t.shadow),
-            offset: point(px(0.), zpx(4.)),
-            blur_radius: zpx(14.),
-            spread_radius: zpx(-2.),
-            inset: false,
-        }])
         .whitespace_nowrap()
         .text_size(zpx(TEXT))
         .line_height(zpx(16.))
@@ -212,7 +207,7 @@ pub(crate) fn capsule(
             div()
                 .relative()
                 .px(zpx(4.))
-                .rounded(RADIUS_SM)
+                .rounded(crate::style::r_sm())
                 .border_1()
                 .border_color(c(t.border))
                 .bg(c(t.hover))
@@ -264,7 +259,7 @@ pub(crate) fn delay() -> Duration {
 /// itself while it lives, for [`delay`].
 pub(crate) struct Entrance {
     born: Instant,
-    animate: bool,
+    animate: Cell<bool>,
 }
 
 impl Entrance {
@@ -272,7 +267,10 @@ impl Entrance {
         let now = Instant::now();
         let animate = !tips_warm(now) && !REDUCED.with(Cell::get);
         ALIVE.with(|a| a.set(a.get() + 1));
-        Self { born: now, animate }
+        Self {
+            born: now,
+            animate: Cell::new(animate),
+        }
     }
 
     /// (opacity, y offset) now, and whether it's still moving.
@@ -288,8 +286,11 @@ impl Entrance {
         rise: f32,
         curve: fn(f32) -> f32,
     ) -> (f32, f32, bool) {
+        if reduced() {
+            self.animate.set(false);
+        }
         let x = now.saturating_duration_since(self.born).as_secs_f32() * 1000. / ms;
-        if !self.animate || x >= 1. {
+        if !self.animate.get() || x >= 1. {
             return (1., 0., false);
         }
         let p = curve(x);
@@ -340,7 +341,7 @@ mod tests {
         GONE_AT.with(|g| g.set(None));
         assert_eq!(delay(), TIP_DELAY);
         let first = Entrance::new();
-        assert!(first.animate);
+        assert!(first.animate.get());
         let (o, dy, moving) = first.look(first.born);
         assert!(o == 0. && dy == -TIP_RISE && moving);
         assert_eq!(
@@ -352,7 +353,7 @@ mod tests {
         // Straight onto a neighbour: no wait and no entrance.
         assert_eq!(delay(), Duration::ZERO);
         let next = Entrance::new();
-        assert!(!next.animate);
+        assert!(!next.animate.get());
         drop(next);
         GONE_AT.with(|g| g.set(Some(Instant::now() - TIP_WARM)));
         assert_eq!(delay(), TIP_DELAY);
@@ -365,6 +366,31 @@ mod tests {
         let tip = Entrance::new();
         set_reduced(false);
         assert_eq!(tip.look(tip.born).0, 1.);
+    }
+
+    #[test]
+    fn reducing_motion_mid_entrance_does_not_replay_the_gpui_tip() {
+        GONE_AT.with(|g| g.set(None));
+        let tip = Entrance::new();
+        let mid = tip.born + Duration::from_millis(40);
+        assert!(tip.look(mid).2);
+        set_reduced(true);
+        let reduced = tip.look(mid);
+        set_reduced(false);
+        assert_eq!(reduced, (1., 0., false));
+        assert_eq!(tip.look(mid), (1., 0., false));
+    }
+
+    #[test]
+    fn reducing_motion_mid_entrance_does_not_replay_the_toolbar_tip() {
+        let t0 = Instant::now();
+        let mut tips = HoverTips::default();
+        tips.hover("back", true, t0);
+        tips.ripen("back", t0, at(t0, 400));
+        let mid = at(t0, 440);
+        assert!(tips.phase(mid, false).unwrap().3);
+        assert_eq!(tips.phase(mid, true), Some(("back", 1., 0., false)));
+        assert_eq!(tips.phase(mid, false), Some(("back", 1., 0., false)));
     }
 
     fn at(t0: Instant, ms: u64) -> Instant {
@@ -445,4 +471,58 @@ mod tests {
         tips.hover("back", false, at(t0, 500));
         assert!(tips.phase(at(t0, 501), true).is_none());
     }
+}
+
+/// A plain text tooltip. Use `TooltipExt::keel_tooltip` for shared hover timing.
+pub(crate) struct Tip {
+    text: SharedString,
+    t: Tokens,
+    entrance: Entrance,
+}
+
+impl Tip {
+    pub(crate) fn new(text: impl Into<SharedString>, t: Tokens) -> Self {
+        Self {
+            text: text.into(),
+            t,
+            entrance: Entrance::new(),
+        }
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        enter(capsule(self.t, self.text.clone(), None), &self.entrance, window)
+    }
+}
+
+
+/// Bind every Keel tooltip to the same cold/warm delay.
+pub(crate) trait TooltipExt: gpui::StatefulInteractiveElement {
+    fn keel_tooltip(self, build: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip(build).tooltip_show_delay(delay())
+    }
+}
+
+impl<T: gpui::StatefulInteractiveElement> TooltipExt for T {}
+
+pub(crate) fn surface(t: Tokens) -> gpui::Div {
+    div().relative()
+        .floating_surface(t)
+        .shadow(vec![gpui::BoxShadow {
+            color: c(t.shadow),
+            offset: point(px(0.), zpx(4.)),
+            blur_radius: zpx(14.),
+            spread_radius: zpx(-2.),
+            inset: false,
+        }])
+}
+
+/// Apply the standard plain/rich tooltip entrance without changing its content.
+pub(crate) fn enter(body: gpui::Div, entrance: &Entrance, window: &Window) -> gpui::Div {
+    let (opacity, dy, moving) = entrance.look(Instant::now());
+    if moving {
+        window.request_animation_frame();
+    }
+    body.top(zpx(dy)).opacity(opacity)
 }

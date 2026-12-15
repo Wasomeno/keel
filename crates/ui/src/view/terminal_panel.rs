@@ -94,7 +94,7 @@ impl TerminalPanel {
 impl KeelWindow {
     /// ⌃`: toggle/focus a terminal tab in the right panel; starts a shell on first use.
     pub(super) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         if self.right_panel.open
@@ -225,7 +225,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         if !self.right_panel.open {
@@ -245,7 +245,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser_allowed() {
+        if !self.right_panel_allowed() {
             return;
         }
         let chat = self.current_chat.clone();
@@ -657,7 +657,7 @@ impl KeelWindow {
                         .top(px(PAD / 2. + row as f32 * LINE_HEIGHT))
                         .w(px(cell_width))
                         .h(px(LINE_HEIGHT))
-                        .when(focused, |d| d.bg(c(t.accent & 0xFFFF_FF00 | 0x99)))
+                        .when(focused, |d| d.bg(c(crate::style::with_alpha(t.accent, 0x99))))
                         .when(!focused, |d| d.border_1().border_color(c(t.accent)))
                 }))
             });

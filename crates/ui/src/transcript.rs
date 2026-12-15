@@ -15,6 +15,7 @@
 //! - Code block height is `lines * line_height`, independent of syntax highlight.
 //! - Paint-only syntax colors.
 
+use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::HoverFadeExt;
 use crate::motion::reveal_on_hover_curved;
 use crate::style::zpx;
@@ -25,7 +26,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use gpui::{
-    AnimationExt as _, AnyElement, Context, ElementId, FollowMode, Hsla, IntoElement,
+    AnyElement, Context, ElementId, FollowMode, Hsla, IntoElement,
     ListAlignment, ListState, Pixels, Render, SharedString, Styled, TextAlign, TextRun, Window,
     div, prelude::*, px, relative,
 };
@@ -37,7 +38,7 @@ use crate::frame_tag::FrameTag;
 use crate::icons::Icon;
 use crate::markdown::TranscriptBlock;
 use crate::markdown::{ColumnAlign, ImageRef, Inline, InlineSpan, ToolEntry};
-use crate::style::{KeelStyled, MONO, RADIUS_LG, RADIUS_MD, RADIUS_SM, READING, c};
+use crate::style::{KeelStyled, MONO, READING, c};
 
 /// Height memo key: row, content length, container width, and the prose measure.
 /// The measure is design pixels (`prose_max_w()`). A narrower reading column wraps
@@ -1180,6 +1181,7 @@ pub struct RowContext {
     pub reduced: bool,
     /// Currently open diagram copy dropdown (row_id).
     pub diagram_menu: Option<String>,
+    pub diagram_menu_exit: Option<(String, u64)>,
     pub diagram_menu_ix: usize,
     pub diagram_menu_keyboard: bool,
     /// Folded rows the user just opened or closed: row id → (toggle number,
@@ -1335,7 +1337,7 @@ fn render_mermaid(
         .group(group.clone())
         .w_full()
         .my_2()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .border_1()
         .border_color(if on_accent {
             c(t.text_on_accent).opacity(0.22)
@@ -1360,6 +1362,7 @@ fn render_mermaid(
                 None
             },
             menu_open,
+            rc.diagram_menu_exit.as_ref().filter(|(row, _)| row == item.row_id()).map(|(_, n)| *n),
             rc.diagram_menu_ix,
             rc.diagram_menu_keyboard,
             rc.reduced,
@@ -1407,7 +1410,7 @@ fn render_diagram(
         .id(ElementId::Name(format!("diagram-{}", item.row_id()).into()))
         .w_full()
         .my_2()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .bg(if on_accent {
             c(t.text_on_accent).opacity(0.12)
         } else {
@@ -1477,6 +1480,7 @@ fn chart_bar(
     chart: &crate::chart::Chart,
     group: gpui::SharedString,
     menu_open: bool,
+    menu_exit: Option<u64>,
     menu_ix: usize,
     keyboard_opened: bool,
     copied: Option<&str>,
@@ -1525,6 +1529,7 @@ fn chart_bar(
         is_copied,
         copied_at,
         menu_open,
+        menu_exit,
         menu_ix,
         keyboard_opened,
         reduced,
@@ -1554,6 +1559,35 @@ fn chart_bar(
         .child(reveal)
 }
 
+/// The inline toolbar retains its geometry; the menu gets its own viewport
+/// anchor and paint tier rather than being clipped by a virtual transcript row.
+pub(crate) fn anchored_copy_dropdown(
+    menu: impl IntoElement + Styled + 'static,
+    id: &str,
+    top: Pixels,
+    leaving: Option<u64>,
+    cut: bool,
+    layer: usize,
+) -> AnyElement {
+    let el = crate::motion::popover(menu, id, false, leaving, cut);
+    div()
+        .absolute()
+        .top(top)
+        .right_0()
+        .w_0()
+        .h_0()
+        .child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopRight)
+                    .snap_to_window_with_margin(zpx(8.))
+                    .child(el),
+            )
+            .with_priority(layer),
+        )
+        .into_any_element()
+}
+
 fn chart_copy_dropdown(
     id: &str,
     row_id: String,
@@ -1561,6 +1595,7 @@ fn chart_copy_dropdown(
     copied: bool,
     copied_at: Option<std::time::Instant>,
     menu_open: bool,
+    menu_exit: Option<u64>,
     menu_ix: usize,
     keyboard_opened: bool,
     reduced: bool,
@@ -1579,7 +1614,7 @@ fn chart_copy_dropdown(
         .id(ElementId::Name(format!("copy-trigger-{id}").into()))
         .flex_none()
         .size(zpx(28.))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .flex()
         .items_center()
         .justify_center()
@@ -1587,7 +1622,6 @@ fn chart_copy_dropdown(
         .text_color(c(t.text_muted))
         .hover_fade(c(t.hover), Some(c(t.selected)))
         .hover(move |s| s.text_color(c(t.text)))
-        .active(|s| s.opacity(0.85))
         .on_click(move |_, _, cx| {
             action_toggle(
                 RowAction::ToggleDiagramMenu {
@@ -1596,30 +1630,26 @@ fn chart_copy_dropdown(
                 cx,
             );
         })
-        .tooltip(move |_, cx| {
+        .keel_tooltip(move |_, cx| {
             let tip = if copied { "Copied" } else { "Copy" };
             cx.new(|_| crate::view::Tip::new(tip, t)).into()
         })
-        .tooltip_show_delay(crate::view::tooltip::delay())
         .child(copy_swap_icon(copied, copied_at, zpx(13.), t, reduced));
 
     let selected_csv = keyboard_opened && menu_ix == 0;
     let selected_img = keyboard_opened && menu_ix == 1;
 
-    let menu = if menu_open {
+    let menu = if menu_open || menu_exit.is_some() {
         let menu_el = div()
             .id(ElementId::Name(format!("copy-menu-{id}").into()))
-            .absolute()
-            .top(zpx(32.))
-            .right_0()
             .w(zpx(136.))
-            .occlude()
+            .when(menu_open, |menu| menu.occlude())
             .p(zpx(3.))
             .flex()
             .flex_col()
             .gap_0p5()
             .bg(c(t.floating))
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .border_1()
             .border_color(c(t.border).opacity(0.20))
             .shadow(vec![gpui::BoxShadow {
@@ -1629,9 +1659,13 @@ fn chart_copy_dropdown(
                 spread_radius: zpx(-2.),
                 inset: false,
             }])
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(menu_open, |menu| {
+                menu.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .on_mouse_down_out(move |_, _, cx| {
-                action_close(RowAction::CloseDiagramMenu, cx);
+                if menu_open {
+                    action_close(RowAction::CloseDiagramMenu, cx);
+                }
             })
             .child(dropdown_row(
                 format!("copy-csv-{id}"),
@@ -1640,6 +1674,7 @@ fn chart_copy_dropdown(
                 selected_csv,
                 t,
                 move |_, _, cx| {
+                    if !menu_open { return; }
                     action_copy_csv(
                         RowAction::Copy {
                             row_id: format!("{csv_row}#csv"),
@@ -1656,6 +1691,7 @@ fn chart_copy_dropdown(
                 selected_img,
                 t,
                 move |_, _, cx| {
+                    if !menu_open { return; }
                     action_copy_img(
                         RowAction::CopyChartImage {
                             row_id: format!("{img_row}#image"),
@@ -1667,18 +1703,14 @@ fn chart_copy_dropdown(
                 },
             ));
 
-        Some(if keyboard_opened || reduced {
-            menu_el.into_any_element()
-        } else {
-            menu_el
-                .with_animation(
-                    ElementId::Name(format!("copy-menu-in-{id}").into()),
-                    gpui::Animation::new(std::time::Duration::from_millis(150))
-                        .with_easing(crate::motion::ease_out_strong),
-                    |el, delta| el.opacity(delta).top(zpx(32. - 3. * (1. - delta))),
-                )
-                .into_any_element()
-        })
+        Some(anchored_copy_dropdown(
+            menu_el,
+            &format!("inline-copy-{id}"),
+            zpx(32.),
+            menu_exit,
+            reduced || (keyboard_opened && menu_exit.is_none()),
+            1,
+        ))
     } else {
         None
     };
@@ -1703,6 +1735,7 @@ fn render_chart(
         chart,
         group.clone(),
         menu_open,
+            rc.diagram_menu_exit.as_ref().filter(|(row, _)| row == item.row_id()).map(|(_, n)| *n),
         rc.diagram_menu_ix,
         rc.diagram_menu_keyboard,
         rc.copied.as_deref(),
@@ -1789,7 +1822,7 @@ fn render_chart(
             .id(ElementId::Name(format!("legend-{row_id_str}-{ix}").into()))
             .px(zpx(6.))
             .py(zpx(3.))
-            .rounded(RADIUS_SM)
+            .rounded(crate::style::r_sm())
             .flex()
             .items_center()
             .gap(zpx(6.))
@@ -1798,7 +1831,6 @@ fn render_chart(
                 d.cursor_pointer()
                     .hover_fade_outset(c(t.hover), Some(c(t.selected)), zpx(2.), zpx(1.))
                     .hover(|s| s.text_color(c(t.text)))
-                    .active(|s| s.opacity(0.8))
                     .on_click(move |_, _, cx| {
                         on_toggle(
                             RowAction::Toggle {
@@ -1876,7 +1908,7 @@ fn render_chart(
         .relative()
         .hover_probe(group)
         .w_full()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .bg(c(t.floating))
         .border_1()
         .border_color(c(t.border))
@@ -1996,7 +2028,7 @@ fn render_choices(
             })
             .when(live, |d| {
                 d.cursor_pointer()
-                    .active(|s| s.opacity(0.85))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .on_click(move |_, _, cx| {
                         on_action(RowAction::Choose { text: text.clone() }, cx)
                     })
@@ -2018,7 +2050,7 @@ fn render_choices(
     div().w_full().py_1().child(
         div()
             .w_full()
-            .rounded(RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .border_1()
             .border_color(c(t.border))
             .bg(c(t.floating))
@@ -2153,7 +2185,7 @@ fn render_tests(
     });
     let card = div()
         .w_full()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.floating))
@@ -2249,7 +2281,7 @@ fn render_mr_card(
             .truncate()
             .px_1p5()
             .py(px(2.))
-            .rounded(RADIUS_SM)
+            .rounded(crate::style::r_sm())
             .border_1()
             .border_color(c(t.border).opacity(0.6))
             .bg(c(t.surface).opacity(0.75))
@@ -2257,7 +2289,7 @@ fn render_mr_card(
             .text_size(zpx(11.5))
             .line_height(zpx(14.))
             .text_color(c(t.text_muted))
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(tip.clone(), t)).into())
+            .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(tip.clone(), t)).into())
             .child(name)
     };
     let branches = (!snap.source_branch.is_empty()).then(|| {
@@ -2284,7 +2316,7 @@ fn render_mr_card(
             .flex()
             .items_center()
             .justify_center()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .border_1()
             .border_color(gpui::transparent_black())
             .text_color(c(if muted { t.text_faint } else { t.text_muted }))
@@ -2293,7 +2325,6 @@ fn render_mr_card(
         d.cursor_pointer()
             .hover(|s| s.text_color(c(t.text)))
             .hover_fade(c(t.hover), Some(c(t.selected)))
-            .active(|s| s.opacity(0.85))
             .focusable()
             .tab_stop(true)
             .focus_visible(|s| s.opacity(1.).border_color(c(t.accent)))
@@ -2302,7 +2333,7 @@ fn render_mr_card(
         let (url, on_action) = (card.url(), rc.on_action.clone());
         interactive_ctrl(icon_ctrl(format!("mr-open-{row_id}"), false))
             .aria_label("Open merge request")
-            .tooltip(move |_, cx| {
+            .keel_tooltip(move |_, cx| {
                 cx.new(|_| crate::view::Tip::new("Open on GitLab", t))
                     .into()
             })
@@ -2330,7 +2361,7 @@ fn render_mr_card(
                     )
                 })
             })
-            .tooltip(move |_, cx| {
+            .keel_tooltip(move |_, cx| {
                 cx.new(|_| crate::view::Tip::new("Refresh MR from GitLab", t))
                     .into()
             })
@@ -2354,11 +2385,10 @@ fn render_mr_card(
         let tip_rows = rows.clone();
         interactive_ctrl(icon_ctrl(format!("mr-details-{row_id}"), false))
             .aria_label(spoken)
-            .tooltip(move |_, cx| {
+            .keel_tooltip(move |_, cx| {
                 let (heading, rows) = (heading.clone(), tip_rows.clone());
-                cx.new(|_| MrDetailsTip { heading, rows, t }).into()
+                cx.new(|_| MrDetailsTip { heading, rows, t, entrance: crate::view::tooltip::Entrance::new() }).into()
             })
-            .tooltip_show_delay(crate::view::tooltip::delay())
             .child(Icon::Info.el(zpx(13.)))
     };
     let badge = if snap.draft {
@@ -2396,7 +2426,7 @@ fn render_mr_card(
             .line_height(zpx(19.))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(c(t.text))
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(full.clone(), t)).into())
+            .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(full.clone(), t)).into())
             .child(snap.title.clone())
             .into_any_element()
     } else if refreshing {
@@ -2506,12 +2536,11 @@ fn render_mr_card(
                     .h(zpx(22.))
                     .flex()
                     .items_center()
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .text_size(zpx(11.5))
                     .text_color(c(t.accent))
                     .cursor_pointer()
                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                    .active(|s| s.opacity(0.85))
                     .on_click(move |_, _, cx| {
                         on_action(
                             RowAction::RefreshMr {
@@ -2544,7 +2573,7 @@ fn render_mr_card(
             .flex()
             .items_center()
             .gap_1p5()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .text_size(zpx(12.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(c(t.text_on_accent))
@@ -2553,7 +2582,7 @@ fn render_mr_card(
             .when(!busy, |d| {
                 d.cursor_pointer()
                     .hover(move |s| s.opacity(0.9))
-                    .active(move |s| s.opacity(0.75))
+                    .active(move |s| s.opacity(crate::style::PRESS_OPACITY))
                     .on_click(move |_, _, cx| {
                         on_action(
                             RowAction::Merge {
@@ -2616,7 +2645,7 @@ fn render_mr_card(
     let card_el = div()
         .id(ElementId::Name(format!("mr-card-{row_id}").into()))
         .w_full()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.floating))
@@ -2786,12 +2815,13 @@ struct MrDetailsTip {
     heading: SharedString,
     rows: Vec<MrDetailRow>,
     t: Tokens,
+    entrance: crate::view::tooltip::Entrance,
 }
 
 impl Render for MrDetailsTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = self.t;
-        div()
+        let body = crate::view::tooltip::surface(t)
             .w(zpx(328.))
             .min_w_0()
             .overflow_hidden()
@@ -2800,7 +2830,6 @@ impl Render for MrDetailsTip {
             .gap(zpx(6.))
             .px(zpx(12.))
             .py(zpx(10.))
-            .floating_surface(t)
             .text_size(zpx(12.))
             .line_height(zpx(16.))
             .text_color(c(t.text))
@@ -2897,7 +2926,8 @@ impl Render for MrDetailsTip {
                                     .child(note)
                             })),
                     )
-            }))
+            }));
+        crate::view::tooltip::enter(body, &self.entrance, window)
     }
 }
 
@@ -3004,7 +3034,7 @@ fn render_steps(
     div().w_full().py_1().child(
         div()
             .w_full()
-            .rounded(RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .border_1()
             .border_color(c(t.border))
             .bg(c(t.floating))
@@ -3033,7 +3063,7 @@ fn render_callout(
         .flex()
         .flex_col()
         .gap_1()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.floating))
@@ -3229,7 +3259,7 @@ fn render_compare(
 
     let card = div()
         .w_full()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.floating))
@@ -3320,7 +3350,7 @@ fn render_document(
         div()
             .flex_none()
             .size(zpx(40.))
-            .rounded(RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .bg(c(t.hover))
             .flex()
             .items_center()
@@ -3365,7 +3395,7 @@ fn render_document(
         .flex()
         .items_center()
         .gap(zpx(12.))
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.floating))
@@ -3375,9 +3405,9 @@ fn render_document(
         .aria_label(format!("{hint} — {name}"))
         .focus_visible(|s| s.border_color(c(t.focus)))
         .hover_fade(c(t.hover), Some(c(t.selected)))
-        .active(|s| s.opacity(0.85))
-        .tooltip(move |_, cx| {
+        .keel_tooltip(move |_, cx| {
             cx.new(|_| FileTip {
+                entrance: crate::view::tooltip::Entrance::new(),
                 icon: Icon::ArrowUpRight,
                 title: tip.clone(),
                 hint: hint.into(),
@@ -3502,7 +3532,6 @@ fn render_file_changes(
             .gap_2()
             .cursor_pointer()
             .hover_fade(c(t.hover), Some(c(t.selected)))
-            .active(|s| s.opacity(0.85))
             .on_click(move |_, _, cx| on_action(RowAction::OpenFileDiff { path: path.clone() }, cx))
             .child(
                 div()
@@ -3511,7 +3540,7 @@ fn render_file_changes(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(crate::style::RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .bg(c(tone).opacity(0.15))
                     .text_color(c(tone))
                     .font_family(MONO)
@@ -3550,7 +3579,7 @@ fn render_file_changes(
         return div().w_full().py_1().child(
             div()
                 .w_full()
-                .rounded(RADIUS_LG)
+                .rounded(crate::style::r_lg())
                 .border_1()
                 .border_color(c(t.border))
                 .bg(c(t.floating))
@@ -3571,7 +3600,6 @@ fn render_file_changes(
         .gap_2()
         .cursor_pointer()
         .hover_fade(c(t.hover), Some(c(t.selected)))
-        .active(|s| s.opacity(0.85))
         .on_click(move |_, _, cx| {
             on_action(
                 RowAction::Toggle {
@@ -3635,7 +3663,6 @@ fn render_file_changes(
             .gap_2()
             .cursor_pointer()
             .hover_fade(c(t.hover), Some(c(t.selected)))
-            .active(|s| s.opacity(0.85))
             .on_click(move |_, _, cx| on_action(RowAction::OpenFileDiff { path: path.clone() }, cx))
             .child(
                 div()
@@ -3644,7 +3671,7 @@ fn render_file_changes(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(crate::style::RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .bg(c(tone).opacity(0.15))
                     .text_color(c(tone))
                     .font_family(MONO)
@@ -3704,7 +3731,7 @@ fn render_file_changes(
     div().w_full().py_1().child(
         div()
             .w_full()
-            .rounded(RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .border_1()
             .border_color(c(t.border))
             .bg(c(t.floating))
@@ -5181,7 +5208,6 @@ pub fn bar_button(
         .text_color(c(color))
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), Some(c(t.selected)))
-        .active(|s| s.opacity(0.85))
         .child(icon.el(zpx(11.)))
         .when(!label.is_empty(), |d| d.child(label))
 }
@@ -5366,6 +5392,7 @@ fn diagram_header(
     copied: bool,
     copied_at: Option<std::time::Instant>,
     menu_open: bool,
+    menu_exit: Option<u64>,
     menu_ix: usize,
     keyboard_opened: bool,
     reduced: bool,
@@ -5403,7 +5430,7 @@ fn diagram_header(
         .id(ElementId::Name(format!("expand-{}", id).into()))
         .flex_none()
         .size(zpx(28.))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .flex()
         .items_center()
         .justify_center()
@@ -5411,7 +5438,6 @@ fn diagram_header(
         .text_color(c(t.text_muted))
         .hover_fade(c(t.hover), Some(c(t.selected)))
         .hover(move |s| s.text_color(c(t.text)))
-        .active(|s| s.opacity(0.85))
         .on_click(move |_, _, cx| {
             open(
                 RowAction::OpenDiagram {
@@ -5421,8 +5447,7 @@ fn diagram_header(
                 cx,
             );
         })
-        .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Expand", t)).into())
-        .tooltip_show_delay(crate::view::tooltip::delay())
+        .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Expand", t)).into())
         .child(Icon::Expand.el(zpx(13.)));
 
     let copy_trigger = copy_dropdown(
@@ -5432,6 +5457,7 @@ fn diagram_header(
         copied,
         copied_at,
         menu_open,
+        menu_exit,
         menu_ix,
         keyboard_opened,
         reduced,
@@ -5475,6 +5501,7 @@ fn copy_dropdown(
     copied: bool,
     copied_at: Option<std::time::Instant>,
     menu_open: bool,
+    menu_exit: Option<u64>,
     menu_ix: usize,
     keyboard_opened: bool,
     reduced: bool,
@@ -5493,7 +5520,7 @@ fn copy_dropdown(
         .id(ElementId::Name(format!("copy-trigger-{id}").into()))
         .flex_none()
         .size(zpx(28.))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .flex()
         .items_center()
         .justify_center()
@@ -5501,7 +5528,6 @@ fn copy_dropdown(
         .text_color(c(t.text_muted))
         .hover_fade(c(t.hover), Some(c(t.selected)))
         .hover(move |s| s.text_color(c(t.text)))
-        .active(|s| s.opacity(0.85))
         .on_click(move |_, _, cx| {
             action_toggle(
                 RowAction::ToggleDiagramMenu {
@@ -5510,30 +5536,26 @@ fn copy_dropdown(
                 cx,
             );
         })
-        .tooltip(move |_, cx| {
+        .keel_tooltip(move |_, cx| {
             let tip = if copied { "Copied" } else { "Copy" };
             cx.new(|_| crate::view::Tip::new(tip, t)).into()
         })
-        .tooltip_show_delay(crate::view::tooltip::delay())
         .child(copy_swap_icon(copied, copied_at, zpx(13.), t, reduced));
 
     let selected_code = keyboard_opened && menu_ix == 0;
     let selected_img = keyboard_opened && menu_ix == 1;
 
-    let menu = if menu_open {
+    let menu = if menu_open || menu_exit.is_some() {
         let menu_el = div()
             .id(ElementId::Name(format!("copy-menu-{id}").into()))
-            .absolute()
-            .top(zpx(32.))
-            .right_0()
             .w(zpx(136.))
-            .occlude()
+            .when(menu_open, |menu| menu.occlude())
             .p(zpx(3.))
             .flex()
             .flex_col()
             .gap_0p5()
             .bg(c(t.floating))
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .border_1()
             .border_color(c(t.border).opacity(0.20))
             .shadow(vec![gpui::BoxShadow {
@@ -5543,9 +5565,13 @@ fn copy_dropdown(
                 spread_radius: zpx(-2.),
                 inset: false,
             }])
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(menu_open, |menu| {
+                menu.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
             .on_mouse_down_out(move |_, _, cx| {
-                action_close(RowAction::CloseDiagramMenu, cx);
+                if menu_open {
+                    action_close(RowAction::CloseDiagramMenu, cx);
+                }
             })
             .child(dropdown_row(
                 format!("copy-code-{id}"),
@@ -5554,6 +5580,7 @@ fn copy_dropdown(
                 selected_code,
                 t,
                 move |_, _, cx| {
+                    if !menu_open { return; }
                     action_copy_code(
                         RowAction::Copy {
                             row_id: c_row.clone(),
@@ -5570,6 +5597,7 @@ fn copy_dropdown(
                 selected_img,
                 t,
                 move |_, _, cx| {
+                    if !menu_open { return; }
                     action_copy_img(
                         RowAction::CopyImage {
                             row_id: i_row.clone(),
@@ -5581,18 +5609,14 @@ fn copy_dropdown(
                 },
             ));
 
-        Some(if keyboard_opened {
-            menu_el.into_any_element()
-        } else {
-            menu_el
-                .with_animation(
-                    ElementId::Name(format!("copy-menu-in-{id}").into()),
-                    gpui::Animation::new(std::time::Duration::from_millis(150))
-                        .with_easing(crate::motion::ease_out),
-                    |el, delta| el.opacity(delta).top(zpx(32. - 3. * (1. - delta))),
-                )
-                .into_any_element()
-        })
+        Some(anchored_copy_dropdown(
+            menu_el,
+            &format!("inline-copy-{id}"),
+            zpx(32.),
+            menu_exit,
+            reduced || (keyboard_opened && menu_exit.is_none()),
+            1,
+        ))
     } else {
         None
     };
@@ -5612,7 +5636,7 @@ fn dropdown_row(
         .id(ElementId::Name(id.into()))
         .h(zpx(26.))
         .px_2()
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .flex()
         .flex_row()
         .items_center()
@@ -5623,7 +5647,7 @@ fn dropdown_row(
         .text_color(c(t.text))
         .when(selected, |d| d.bg(c(t.selected)))
         .when(!selected, |d| d.hover_fade(c(t.hover), Some(c(t.selected))))
-        .active(|s| s.opacity(0.85))
+        .when(selected, |d| d.active(|s| s.opacity(crate::style::PRESS_OPACITY)))
         .on_click(on_click)
         .child(
             div()
@@ -6116,7 +6140,7 @@ pub(crate) fn message_actions_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .border_1()
         .border_color(gpui::transparent_black())
         .text_color(c(t.text_muted))
@@ -6127,11 +6151,10 @@ pub(crate) fn message_actions_button(
         .tab_stop(true)
         .focus_visible(|s| s.opacity(1.).border_color(c(t.accent)))
         .aria_label("Message actions")
-        .tooltip(move |_, cx| {
+        .keel_tooltip(move |_, cx| {
             cx.new(|_| crate::view::Tip::new("Message actions", t))
                 .into()
         })
-        .tooltip_show_delay(crate::view::tooltip::delay())
         .on_click(move |event, _, cx| {
             cx.stop_propagation();
             action(
@@ -6546,6 +6569,17 @@ fn render_row_body_with_head(
     render_row_body_inner(item, rc, false, bot_head)
 }
 
+// Local turn errors carry one historical marker in the stored text.
+// Consume it only at paint time: other readers and original reason bytes
+// remain unchanged, including a second marker originating in the reason.
+fn generated_warning_body<'a>(role: &str, content: &'a str) -> (&'a str, usize) {
+    const MARKER: &str = "⚠ ";
+    if role == "error" && let Some(body) = content.strip_prefix(MARKER) {
+        return (body, MARKER.len());
+    }
+    (content, 0)
+}
+
 fn render_row_body_inner(
     item: &TranscriptRowItem,
     rc: &RowContext,
@@ -6587,7 +6621,7 @@ fn render_row_body_inner(
                 div()
                     .w_full()
                     .p_4()
-                    .rounded(RADIUS_LG)
+                    .rounded(crate::style::r_lg())
                     .border_1()
                     .border_color(c(t.border))
                     .bg(c(t.surface))
@@ -6631,12 +6665,12 @@ fn render_row_body_inner(
                                     .id("resume-retry-btn")
                                     .px_3()
                                     .py_1p5()
-                                    .rounded(RADIUS_MD)
+                                    .rounded(crate::style::r_md())
                                     .border_1()
                                     .border_color(c(t.border))
                                     .bg(c(t.surface))
                                     .hover(|s| s.bg(c(t.hover)))
-                                    .active(|s| s.opacity(0.8))
+                                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                     .cursor_pointer()
                                     .t_small()
                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -6649,10 +6683,10 @@ fn render_row_body_inner(
                                     .id("resume-fresh-btn")
                                     .px_3()
                                     .py_1p5()
-                                    .rounded(RADIUS_MD)
+                                    .rounded(crate::style::r_md())
                                     .bg(c(t.accent))
                                     .hover(|s| s.opacity(0.9))
-                                    .active(|s| s.opacity(0.8))
+                                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                     .cursor_pointer()
                                     .t_small()
                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -6885,6 +6919,24 @@ fn render_row_body_inner(
         TranscriptBlock::Interim(_) => div(),
         TranscriptBlock::Paragraph { content, spans, .. } => {
             let id = format!("p-{}", item.row_id());
+            let (content, warning_prefix) = generated_warning_body(&item.role, content);
+            let shifted_spans;
+            let spans = if warning_prefix > 0 {
+                shifted_spans = spans
+                    .iter()
+                    .filter_map(|span| {
+                        let start = span.range.start.saturating_sub(warning_prefix);
+                        let end = span.range.end.saturating_sub(warning_prefix);
+                        (start < end).then(|| InlineSpan {
+                            range: start..end,
+                            ..span.clone()
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                shifted_spans.as_slice()
+            } else {
+                spans.as_slice()
+            };
             let mut paragraph = prose(div());
             let mentions = bot_mention_ranges(content, spans, &rc.mention_bots);
             if content.contains('\n')
@@ -6919,7 +6971,23 @@ fn render_row_body_inner(
             } else {
                 paragraph = paragraph.child(inline_text(id, content, spans, 0, rc));
             }
-            paragraph
+            if warning_prefix > 0 {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(zpx(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .pt(zpx(2.))
+                            .text_color(c(t.warning))
+                            .child(Icon::Alert.el(zpx(16.))),
+                    )
+                    .child(paragraph.flex_1().min_w_0())
+            } else {
+                paragraph
+            }
         }
         TranscriptBlock::Quote { content, spans, .. } => prose(div())
             .pl_3()
@@ -6956,7 +7024,7 @@ fn render_row_body_inner(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(crate::style::RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .border_1()
                         .border_color(c(if checked { t.accent } else { t.text_faint }))
                         .when(checked, |d| {
@@ -7182,7 +7250,7 @@ fn render_row_body_inner(
                             .rounded_br(zpx(4.))
                             .bg(accent)
                             .text_color(c(t.text_on_accent))
-                            .shadow_sm()
+                            .shadow(crate::style::elevation_control(t))
                             .child(with_bot_head(content_elem.into_any_element())),
                         item,
                         rc,
@@ -7248,14 +7316,14 @@ fn render_row_body_inner(
                 .overflow_hidden()
                 .px_3()
                 .py_2()
-                .rounded(RADIUS_LG)
+                .rounded(crate::style::r_lg())
                 .bg(c(t.surface))
         })
         .when(!role_is_user, |s| s.w_full())
         .when(role_is_error, |s| {
             s.px_3()
                 .py_2()
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .border_l_2()
                 .border_color(c(t.danger))
                 .bg(c(t.surface))
@@ -7368,7 +7436,7 @@ fn render_hatched_bot_card(
                     .bg(c(t.floating))
                     .border_1()
                     .border_color(accent.opacity(0.36))
-                    .shadow_sm()
+                    .shadow(crate::style::elevation_control(t))
                     .flex()
                     .flex_col()
                     .gap_2p5()
@@ -7437,7 +7505,7 @@ fn render_hatched_bot_card(
                                 div()
                                     .px_2()
                                     .py(zpx(2.))
-                                    .rounded(RADIUS_SM)
+                                    .rounded(crate::style::r_sm())
                                     .bg(c(t.surface))
                                     .border_1()
                                     .border_color(c(t.border).opacity(0.65))
@@ -7459,7 +7527,7 @@ fn render_hatched_bot_card(
                                     .id(ElementId::Name(format!("hatched-cust-{bot_id}").into()))
                                     .h(zpx(28.))
                                     .px_3()
-                                    .rounded(RADIUS_MD)
+                                    .rounded(crate::style::r_md())
                                     .bg(accent)
                                     .text_color(gpui::white())
                                     .flex()
@@ -7470,7 +7538,7 @@ fn render_hatched_bot_card(
                                     .t_small()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .hover(|s| s.opacity(0.92))
-                                    .active(|s| s.opacity(0.78))
+                                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                                     .child(Icon::SparkleFilled.el(zpx(12.)))
                                     .child("Customize look")
                                     .on_click(move |_, _, cx| {
@@ -7487,7 +7555,7 @@ fn render_hatched_bot_card(
                                     .id(ElementId::Name(format!("hatched-open-{bot_id}").into()))
                                     .h(zpx(28.))
                                     .px_3()
-                                    .rounded(RADIUS_MD)
+                                    .rounded(crate::style::r_md())
                                     .bg(c(t.surface))
                                     .border_1()
                                     .border_color(c(t.border))
@@ -7500,7 +7568,6 @@ fn render_hatched_bot_card(
                                     .t_small()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .hover_fade(c(t.hover), Some(c(t.selected)))
-                                    .active(|s| s.opacity(0.78))
                                     .child(Icon::Comment.el(zpx(12.)))
                                     .child(format!("Message {name}"))
                                     .on_click(move |_, _, cx| {
@@ -8112,7 +8179,7 @@ fn url_card(card: &UrlCard) -> gpui::Div {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(RADIUS_SM)
+                        .rounded(crate::style::r_sm())
                         .bg(c(t.hover))
                         .child(favicon_badge(&card.host, 14., t)),
                 )
@@ -8325,7 +8392,7 @@ fn citation_marker(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .border_1()
         .font_family(MONO)
         .text_size(zpx(9.5))
@@ -8372,7 +8439,7 @@ fn link_chip(
         .flex_row()
         .items_center()
         .gap(zpx(5.))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.code))
@@ -8399,9 +8466,8 @@ fn link_chip(
                 .text_color(c(t.text_faint).opacity(0.7))
                 .child(Icon::External.el(zpx(9.))),
         )
-        .tooltip_show_delay(crate::view::tooltip::delay())
         .on_mouse_down(gpui::MouseButton::Left, |_, _, _| note_url_press())
-        .tooltip(move |_, cx| {
+        .keel_tooltip(move |_, cx| {
             cx.new(|cx| {
                 UrlTip::new(
                     &tip_url,
@@ -8437,9 +8503,8 @@ fn compact_link_chip(
     .cursor_pointer()
     .hover(|s| s.text_color(c(t.text)).border_color(c(t.border)))
     .hover_fade(c(t.hover), Some(c(t.selected)))
-    .tooltip_show_delay(crate::view::tooltip::delay())
     .on_mouse_down(gpui::MouseButton::Left, |_, _, _| note_url_press())
-    .tooltip(move |_, cx| {
+    .keel_tooltip(move |_, cx| {
         cx.new(|cx| {
             UrlTip::new(
                 &tip_url,
@@ -8666,13 +8731,13 @@ struct FileTip {
     title: String,
     hint: String,
     tokens: Tokens,
+    entrance: crate::view::tooltip::Entrance,
 }
 
 impl Render for FileTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = self.tokens;
-        div()
-            .relative()
+        let body = crate::view::tooltip::surface(t)
             .max_w(zpx(320.))
             .flex()
             .flex_row()
@@ -8680,11 +8745,6 @@ impl Render for FileTip {
             .gap(zpx(6.))
             .px(zpx(10.))
             .py(zpx(6.))
-            .rounded(RADIUS_MD)
-            .border_1()
-            .border_color(c(t.border))
-            .bg(c(t.surface))
-            .floating_surface(t)
             .child(
                 div()
                     .flex_none()
@@ -8713,7 +8773,8 @@ impl Render for FileTip {
                             .text_color(c(t.text_muted))
                             .child(self.hint.clone()),
                     ),
-            )
+            );
+        crate::view::tooltip::enter(body, &self.entrance, window)
     }
 }
 
@@ -8758,7 +8819,7 @@ fn file_inline_chip(
         .flex_row()
         .items_center()
         .gap(zpx(4.))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .bg(c(t.surface))
         .border_1()
         .border_color(c(t.border))
@@ -8788,8 +8849,9 @@ fn file_inline_chip(
                 .text_color(c(t.text))
                 .child(flow_text(display_path, true, runs)),
         )
-        .tooltip(move |_, cx| {
+        .keel_tooltip(move |_, cx| {
             cx.new(|_| FileTip {
+                entrance: crate::view::tooltip::Entrance::new(),
                 icon,
                 title: tip_title.clone(),
                 hint: tip_hint.into(),
@@ -8943,7 +9005,7 @@ pub(crate) fn bot_chip(
         .flex_row()
         .items_center()
         .gap(zpx(3.))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .bg(accent.opacity(0.10))
         .border_1()
         .border_color(accent.opacity(0.28))
@@ -9069,6 +9131,7 @@ fn frame_text_ranges(spans: &[InlineSpan]) -> Vec<(Range<usize>, FrameTag)> {
 
 fn design_frame_tip(tag: &FrameTag, t: Tokens, cx: &mut gpui::App) -> gpui::AnyView {
     cx.new(|_| FileTip {
+        entrance: crate::view::tooltip::Entrance::new(),
         icon: Icon::LayoutTemplate,
         title: tag.title(),
         hint: format!("Open in Design Frames · {}", tag.coordinates()),
@@ -9121,7 +9184,7 @@ fn design_frame_chip(
         .flex_row()
         .items_center()
         .gap(zpx(4.))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .border_1()
         .border_color(blue.opacity(0.22))
         .bg(blue.opacity(0.10))
@@ -9129,7 +9192,7 @@ fn design_frame_chip(
         .cursor_pointer()
         .focus_visible(|s| s.border_color(c(t.focus)))
         .hover(|s| s.bg(blue.opacity(0.16)).border_color(blue.opacity(0.38)))
-        .tooltip(move |_, cx| design_frame_tip(&tip, t, cx))
+        .keel_tooltip(move |_, cx| design_frame_tip(&tip, t, cx))
         .on_click(move |event, window, cx| {
             if is_frame_activation(event, window, cx) {
                 on_action(RowAction::OpenDesignFrame { frame: frame.clone() }, cx);
@@ -10018,7 +10081,7 @@ fn render_table(
         .w_full()
         .when(inside_bubble, |d| d.min_w_0())
         .my_1()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .border_1()
         .border_color(c(t.border))
         .overflow_hidden()
@@ -10045,7 +10108,7 @@ fn thumbnail(
         .w(zpx(THUMB_W))
         .h(zpx(THUMB_H))
         .flex_none()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .overflow_hidden()
         .border_1()
         .border_color(c(t.border))
@@ -10137,7 +10200,7 @@ fn shot(
         .relative()
         .size(zpx(SHOT_SQ))
         .flex_none()
-        .rounded(RADIUS_LG)
+        .rounded(crate::style::r_lg())
         .overflow_hidden()
         .border_1()
         .border_color(c(t.border))
@@ -10145,8 +10208,9 @@ fn shot(
         .cursor_pointer()
         .hover(|s| s.border_color(c(t.focus)))
         .active(|s| s.border_color(c(t.focus)).opacity(0.86))
-        .tooltip(move |_, cx| {
+        .keel_tooltip(move |_, cx| {
             cx.new(|_| FileTip {
+                entrance: crate::view::tooltip::Entrance::new(),
                 icon: Icon::Image,
                 title: tip_title.clone(),
                 hint: tip_hint.clone(),
@@ -10247,9 +10311,9 @@ fn file_chip(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(crate::style::RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .overflow_hidden()
-        .bg(c(t.accent & 0xFFFF_FF00 | 0x24))
+        .bg(c(crate::style::with_alpha(t.accent, 0x24)))
         .text_color(c(t.accent));
     let badge = match kind {
         FileKind::Image | FileKind::Svg => {
@@ -10277,7 +10341,7 @@ fn file_chip(
         .flex_row()
         .items_center()
         .gap_2()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .border_1()
         .border_color(c(t.border))
         .bg(c(t.surface))
@@ -10437,7 +10501,7 @@ fn render_receipt(
         .flex_row()
         .items_center()
         .gap_2()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .when(has_body, |d| d.hover_fade(c(t.hover), None))
         .child(crate::view::receipt_line_el(&line, t))
         .when(has_body, |d| {
@@ -10718,6 +10782,17 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn generated_warning_consumes_only_one_exact_typed_marker() {
+        let marker_bytes = "⚠ ".len();
+        assert_eq!(generated_warning_body("error", "⚠ Failed"), ("Failed", marker_bytes));
+        assert_eq!(generated_warning_body("error", "⚠ ⚠ Original\nreason"), ("⚠ Original\nreason", marker_bytes));
+        assert_eq!(generated_warning_body("error", "⚠without delimiter"), ("⚠without delimiter", 0));
+        assert_eq!(generated_warning_body("error", "Plain reason"), ("Plain reason", 0));
+        assert_eq!(generated_warning_body("user", "⚠ User text"), ("⚠ User text", 0));
+        assert_eq!(generated_warning_body("assistant", "⚠ Assistant text"), ("⚠ Assistant text", 0));
     }
 
     #[test]

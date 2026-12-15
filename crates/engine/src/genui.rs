@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use keel_proto::UI_TOOLS;
+use keel_proto::{UI_TOOLS, mcp::ui_tool_name};
 
 const MAX_ROWS: usize = 50;
 /// The MR card's spec. `offer_merge` shows the Merge button; the engine
@@ -55,9 +55,25 @@ fn risky_words(command: &str) -> bool {
 /// The tool list `keel mcp-ui` advertises. Descriptions tell the agent when
 /// a card is worth calling; the schema is what it must pass.
 pub fn ui_tools() -> Value {
+    let [
+        show_chart,
+        show_choices,
+        show_commands,
+        show_files,
+        show_documents,
+        show_images,
+        show_mr,
+        show_steps,
+        task_steps,
+        show_callout,
+        show_compare,
+        show_diagram,
+        show_tests,
+        show_plan,
+    ] = UI_TOOLS;
     json!([
         {
-            "name": "show_chart",
+            "name": show_chart,
             "description": "Show a native bar or line chart in place of a markdown table you wrote in this reply. Call it only when the table compares a measured quantity (sizes, times, counts, costs, scores) across items, or shows one quantity changing over a sequence. Do not call it for ids, codes, ranks, versions, or status. The numbers must be the table's numbers.",
             "inputSchema": {
                 "type": "object",
@@ -93,7 +109,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_choices",
+            "name": show_choices,
             "description": "Show choice buttons when this reply asks the user to pick one of 2 to 6 alternatives. Do not call it for steps, facts, or a report. A click sends that option as the user's next message.",
             "inputSchema": {
                 "type": "object",
@@ -105,7 +121,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_commands",
+            "name": show_commands,
             "description": "Add a Run button to a shell block you wrote for the user to type. Do not call it for program output, a file's contents, or code in another language. Mark risky when the command deletes or overwrites data, changes remote or shared state, or needs admin rights.",
             "inputSchema": {
                 "type": "object",
@@ -128,7 +144,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_documents",
+            "name": show_documents,
             "description": "Present finished PDF, PPTX, DOCX, DOC, RTF or ODT files as clickable document cards. Pass local file paths. Keel supplies file sizes and opens each document in the right panel.",
             "inputSchema": {
                 "type": "object",
@@ -139,7 +155,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_files",
+            "name": show_files,
             "description": "Show the files this turn changed, when the reply is about those edits. Pass the paths you changed, relative to the working directory. Omit removed documents. The host fills status and line counts. A single HTML file gets a browser preview card.",
             "inputSchema": {
                 "type": "object",
@@ -150,7 +166,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_images",
+            "name": show_images,
             "description": "Show local images or screenshots inline in your reply as a compact clickable gallery (up to 3 squares with a 3+ overflow; clicking any square opens a full-screen viewer). Call this whenever you want to send screenshots or images directly to the user in your reply instead of only naming paths.",
             "inputSchema": {
                 "type": "object",
@@ -159,14 +175,20 @@ pub fn ui_tools() -> Value {
                         "type": "array",
                         "minItems": 1,
                         "items": {"type": "string"},
-                        "description": "Paths to image files on disk (workspace-relative or absolute)"
+                        "description": "Preferred. Paths to image files on disk (workspace-relative or absolute)"
+                    },
+                    "images": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Compatibility alias for paths. Use paths in new calls."
                     }
                 },
-                "required": ["paths"]
+                "anyOf": [{"required": ["paths"]}, {"required": ["images"]}]
             }
         },
         {
-            "name": "show_steps",
+            "name": show_steps,
             "description": "Show a numbered step list. Use kind: 'task' (default) to show main task execution progress in the todo bar above the composer. Use kind: 'guide' to show how-to instructions in the chat reply. At most eight steps. current is the index of the step in progress; omit it when every step is done.",
             "inputSchema": {
                 "type": "object",
@@ -179,8 +201,8 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "task_steps",
-            "description": "Show or update the live todo list above the composer for multi-step tasks. Call at the start with current: 0, advance current as each step starts, and omit current when every step is done. At most eight steps.",
+            "name": task_steps,
+            "description": "Compatibility alias for the live todo list. Use keel-ui__show_steps with kind: task for new calls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -191,7 +213,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_callout",
+            "name": show_callout,
             "description": "Use at most once, only if a concrete risk or prerequisite changes what the user should do with the delivered result or in their next step. Skip background facts, product caveats, progress, diagnoses and summaries. When creating a document, keep its subject matter inside the document. A risk from sharing the actual file qualifies.",
             "inputSchema": {
                 "type": "object",
@@ -204,7 +226,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_compare",
+            "name": show_compare,
             "description": "Show two or three columns comparing competing options to choose between (or a before/after change) as short qualitative claims, never numbers. Do not call it to summarize task results, verification findings, or status splits (such as matched vs missing, verified vs unverified, done vs remaining, or passed vs failed) — report those in plain prose instead, because compare cards visually frame columns as choices to pick between. The card is the user's copy of the comparison: do not also write it in your reply.",
             "inputSchema": {
                 "type": "object",
@@ -229,7 +251,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_diagram",
+            "name": show_diagram,
             "description": "Show a diagram card drawn from Mermaid source: a flow, architecture, sequence, state machine, or data model. The card is the user's copy of the diagram: do not also write it, or a drawing of it, in your reply. Use Mermaid's own syntax (flowchart TD, sequenceDiagram, stateDiagram-v2, erDiagram, classDiagram); quote labels with punctuation, A[\"POST /auth/oidc\"], use <br/> for a second line, and label arrows with A -->|click| B. If the source does not parse, the error comes back: fix it and call again. Do not call it for a list or a table.",
             "inputSchema": {
                 "type": "object",
@@ -240,7 +262,7 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_tests",
+            "name": show_tests,
             "description": "Show a test-result card for a run you reported in this reply. Pass the counts from that run, and the failing test names. Do not call it for a run you did not report, or invent counts.",
             "inputSchema": {
                 "type": "object",
@@ -255,19 +277,19 @@ pub fn ui_tools() -> Value {
             }
         },
         {
-            "name": "show_mr",
+            "name": show_mr,
             "description": "Show a merge request card when this reply is about that merge request: opening it, updating it, or reporting where it stands. Do not call it for a mention in passing. offer_merge only when you say it is done and ready to merge now. The host checks GitLab before merging.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "The merge request URL you wrote, or a !42 mention"},
+                    "url": {"type": "string", "description": "The full HTTP(S) GitLab merge request URL, not a !42 shorthand"},
                     "offer_merge": {"type": "boolean"}
                 },
                 "required": ["url"]
             }
         },
         {
-            "name": "show_plan",
+            "name": show_plan,
             "description": "Show one plan card and stop. Call it only in plan mode, after you have researched with read-only tools. Exactly one call. The card is the user's copy of the plan: do not also write the steps in your reply.",
             "inputSchema": {
                 "type": "object",
@@ -300,10 +322,8 @@ pub fn ui_tools() -> Value {
 /// the `ui` part. Numbers are the agent's; the host drops a spec its card
 /// cannot draw.
 pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
-    let tool = UI_TOOLS
-        .iter()
-        .find(|tool| name == **tool || name.ends_with(*tool))?;
-    let spec = match *tool {
+    let tool = ui_tool_name(name)?;
+    let spec = match tool {
         "show_chart" => chart_spec(args),
         "show_choices" => choices_spec(args),
         "show_commands" => commands_spec(args),
@@ -321,7 +341,7 @@ pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
         _ => return None,
     };
     // The spec stays the last JSON line: the engine reads the card from it.
-    Some(spec.map(|spec| match *tool {
+    Some(spec.map(|spec| match tool {
         "show_steps" | "task_steps" | "show_compare" | "show_diagram" | "show_plan"
         | "show_images" | "show_documents" => {
             format!("Shown to the user as a card. Do not repeat it in your reply.\n{spec}")
@@ -840,6 +860,22 @@ fn strings(value: &Value) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_ui_tools_match_the_canonical_namespaces() {
+        let wire = ui_tools();
+        let mut names: Vec<_> = wire
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let mut expected = UI_TOOLS;
+        names.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+    }
+
     use serde_json::json;
 
     #[test]
@@ -961,12 +997,37 @@ mod tests {
     }
 
     #[test]
-    fn ui_tool_names_match_with_a_harness_prefix() {
-        assert!(keel_proto::is_ui_tool("show_chart"));
-        assert!(keel_proto::is_ui_tool("mcp__keel-ui__show_choices"));
-        assert!(keel_proto::is_ui_tool("mcp__keel_ui__show_mr"));
-        assert!(!keel_proto::is_ui_tool("bash"));
-        assert!(!keel_proto::is_ui_tool("show_chart_extra"));
+    fn ui_card_dispatch_requires_an_exact_name_and_preserves_aliases() {
+        let args = json!({"options": ["A", "B"]});
+        let expected = ui_call("show_choices", &args).unwrap().unwrap();
+        for name in [
+            "show_choices",
+            "keel-ui__show_choices",
+            "mcp__keel-ui__show_choices",
+            "mcp__keel_ui__show_choices",
+            "keel-ui_show_choices",
+        ] {
+            assert!(keel_proto::is_ui_tool(name), "{name}");
+            assert_eq!(ui_call(name, &args), Some(Ok(expected.clone())), "{name}");
+        }
+
+        for name in [
+            "other__show_choices",
+            "mcp__other__show_choices",
+            "other_show_choices",
+            "other__keel-ui__show_choices",
+            "mcp__keel-ui__different_show_choices",
+            "show_choices_extra",
+            "show_stats",
+        ] {
+            assert!(!keel_proto::is_ui_tool(name), "{name}");
+            assert!(ui_call(name, &args).is_none(), "{name}");
+        }
+        let args = json!({"items": ["One", "Two"]});
+        assert_eq!(
+            card(ui_call("keel-ui__task_steps", &args)),
+            card(ui_call("keel-ui__show_steps", &args)),
+        );
     }
 
     /// The spec a call printed: its last line, as the engine reads it.
@@ -1158,6 +1219,20 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!chart.contains("\"component\":\"plan\""));
+    }
+
+    #[test]
+    fn current_image_schema_and_legacy_argument_render_the_same_gallery() {
+        let tools = ui_tools();
+        let schema = &tools.as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "show_images").unwrap()["inputSchema"];
+        assert_eq!(schema["properties"]["images"]["type"], "array");
+        assert_eq!(schema["anyOf"], json!([
+            {"required": ["paths"]}, {"required": ["images"]}
+        ]));
+        let preferred = ui_call("show_images", &json!({"paths": ["docs/cover.png"]}));
+        let legacy = ui_call("show_images", &json!({"images": ["docs/cover.png"]}));
+        assert_eq!(card(preferred), card(legacy));
     }
 
     #[test]

@@ -136,7 +136,7 @@ pub(super) fn reveal_glow(n: u64, t: Tokens, reduced: bool) -> AnyElement {
     let wash = div()
         .absolute()
         .inset_0()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .bg(c(t.accent).opacity(0.16))
         .border_1()
         .border_color(c(t.accent).opacity(0.45));
@@ -617,6 +617,7 @@ impl KeelWindow {
             syntax,
             reduced: self.reduced(),
             diagram_menu: None,
+            diagram_menu_exit: None,
             diagram_menu_ix: 0,
             diagram_menu_keyboard: false,
             toggles: Rc::new(self.fold_toggles.clone()),
@@ -771,7 +772,7 @@ impl KeelWindow {
                 ok("ok")
             }
             "files_width" => {
-                let was = self.dev_set_browser_width(arg.parse::<f32>().ok());
+                let was = self.dev_set_right_panel_width(arg.parse::<f32>().ok());
                 Some(serde_json::json!({ "was": was }).to_string())
             }
             // Fold a diff section and record each frame of it (`files_trace`).
@@ -794,7 +795,7 @@ impl KeelWindow {
             }
             "files_tip" => {
                 let t = self.state.effective_tokens(matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark));
-                self.files.dev_tip = (arg != "off").then(|| cx.new(|_| super::super::dotify_ui::Tip::new(arg.to_string(), t)));
+                self.files.dev_tip = (arg != "off").then(|| cx.new(|_| super::super::tooltip::Tip::new(arg.to_string(), t)));
                 ok("ok")
             }
             "files_back" => {
@@ -827,7 +828,7 @@ impl KeelWindow {
                         super::ChangeDetailTab::Diff => "diff",
                         super::ChangeDetailTab::File => "file",
                     },
-                    "width": self.browser_width(window),
+                    "width": self.right_panel_width(window),
                     "stack": self.files.stack.state_json(),
                     "viewer": self.files.viewer.state_json(),
                 })

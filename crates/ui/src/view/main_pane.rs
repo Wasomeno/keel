@@ -2,12 +2,16 @@
 
 use crate::hover_fade::HoverFadeExt;
 use crate::style::zpx;
+use crate::view::tooltip::TooltipExt;
 use gpui::{
-    AnimationExt as _, ClickEvent, Context, ElementId, IntoElement, Render, Window,
+    AnyElement, ClickEvent, Context, ElementId, IntoElement, Render, Window,
     WindowAppearance, div, prelude::*, px,
 };
 use keel_proto::ChatStatus;
 use keel_theme::{SyntaxPaintMap, Tokens, resolve_syntax_theme};
+
+use super::main_route::MainRoute;
+use super::overlay_routing::{BlockingOverlay, MODAL_LAYER, NOTICE_LAYER};
 
 fn image_toolbar_bottom(
     stage_height: gpui::Pixels,
@@ -29,6 +33,7 @@ pub(super) struct TranscriptSyncKey {
     syntax: SyntaxPaintMap,
     reduced: bool,
     diagram_menu: Option<String>,
+    diagram_menu_exit: Option<(String, u64)>,
     diagram_menu_ix: usize,
     diagram_menu_keyboard: bool,
     fold_gen: u64,
@@ -67,11 +72,12 @@ pub(super) struct TranscriptSyncKey {
 
 use super::{KeelWindow, drag_region, editor_style, icon_button};
 use crate::icons::Icon;
-use crate::style::{HEADER_HEIGHT, KeelStyled, RADIUS_MD, RADIUS_SM, SANS, apply_base_theme, c};
+use crate::style::{HEADER_HEIGHT, KeelStyled, SANS, apply_base_theme, c};
 use crate::transcript::{RowAction, RowContext};
 
 impl Render for KeelWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(crate::style::ui_rem_size());
         if let Some((target_chat, text)) = self.pending_composer_restore.take() {
             if self.current_chat.as_ref() == Some(&target_chat) {
                 self.composer.update(cx, |s, cx| {
@@ -91,9 +97,8 @@ impl Render for KeelWindow {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let t = self.state.effective_tokens(system_dark);
-        // Live: follows the overflow-menu override; the OS value is cached.
-        self.transcript.reduced_motion =
-            self.state.effective_reduced_motion(self.os_reduced_motion);
+        // Live: the OS value is cached, and the user's override takes precedence.
+        self.transcript.reduced_motion = self.effective_reduced_motion();
         super::tooltip::set_reduced(self.transcript.reduced_motion);
 
         if self.input_style_for != Some(t) {
@@ -160,19 +165,11 @@ impl Render for KeelWindow {
             }
         }
 
-        let panel_needs_text = self
-            .current_chat
-            .as_ref()
-            .and_then(|c| self.question_panels.get(c))
-            .map(|p| p.needs_text());
-        let resolved = self
-            .current_chat
-            .as_ref()
-            .is_some_and(|c| self.question_resolved.contains(c));
-        let show_question = self.current_chat.is_some()
-            && (panel_needs_text.is_some()
-                || (!resolved && self.active_status() == Some(ChatStatus::AwaitingInput)));
-        if self.focus_question && show_question {
+        let route = self.main_route();
+        let panel_needs_text = self.current_panel().map(|panel| panel.needs_text());
+        let show_question =
+            (route.uses_message_dock() || route == MainRoute::Bots) && self.question_dock_visible();
+        if self.focus_question && show_question && !self.has_blocking_overlay() {
             self.focus_question = false;
             if panel_needs_text == Some(true) {
                 self.question_input.update(cx, |s, cx| s.focus(window, cx));
@@ -185,49 +182,33 @@ impl Render for KeelWindow {
 
         // New-chat hero: on entry its animations replay; on exit the composer
         // drops from the middle to its dock while the transcript fills in.
-        let skills_open = self.skills.open;
-        let mcp_open = self.mcp.open;
-        let bots_open = self.bots.page_open;
-        let automations_open = self.automations.open;
-        let hero = self.hero_visible()
-            && !show_question
-            && !self.projects.home_open()
-            && !skills_open
-            && !mcp_open
-            && !bots_open
-            && !automations_open
-            && self.active_bot().is_none();
-        if hero != self.was_hero {
+        let hero = route == MainRoute::NewChat;
+        if hero != (self.rendered_route == MainRoute::NewChat) {
             self.hero_gen += 1;
-            self.hero_exit = (!hero).then(|| (0., std::time::Instant::now()));
-            self.hero_from = self.hero_panel.get();
+            let composer_drop = self.rendered_route == MainRoute::NewChat
+                && route == MainRoute::Chat
+                && !reduced;
+            self.hero_exit = composer_drop.then(|| (0., std::time::Instant::now()));
+            self.hero_from = composer_drop.then(|| self.hero_panel.get()).flatten();
             self.dock_slot.set(None);
-            self.sync_right_panel_hero_transition(hero);
-            self.was_hero = hero;
+            if matches!(self.rendered_route, MainRoute::Chat | MainRoute::NewChat)
+                && matches!(route, MainRoute::Chat | MainRoute::NewChat)
+            {
+                self.sync_right_panel_hero_transition(hero);
+            }
+        } else if route != MainRoute::Chat {
+            self.hero_exit = None;
         }
-        // Page switch (chat ↔ bots directory ↔ project home ↔ skills ↔ MCP ↔ bot DM):
-        // the arriving page glides 16 px in from its side and fades up; the sidebar holds still.
-        // Putting Bot DM (6) higher than Bots directory (2) makes Bots → Bot DM glide forward
-        // (from right) and Back → Bots glide backward (from left).
-        let page_key = if self.projects.home_open() {
-            3
-        } else if skills_open {
-            4
-        } else if mcp_open {
-            5
-        } else if automations_open {
-            7
-        } else if bots_open {
-            2
-        } else if self.active_bot().is_some() {
-            6
-        } else {
-            0
-        };
-        if page_key != self.page_key {
-            self.page_from = std::mem::replace(&mut self.page_key, page_key);
+        // Hero and ordinary chat have their own composer motion and share a
+        // page rank; do not also replay a full-page slide on that transition.
+        if route.motion_rank() != self.rendered_route.motion_rank() {
+            self.page_from = self.rendered_route;
             self.page_at = (!reduced).then(|| (0., std::time::Instant::now()));
         }
+        if reduced {
+            self.page_at = None;
+        }
+        self.rendered_route = route;
         // Progress advances at most one 60 Hz frame per frame: the new page's
         // slow first build delays the glide rather than skipping half of it.
         let page_look = self.page_at.and_then(|(t, last)| {
@@ -235,7 +216,7 @@ impl Render for KeelWindow {
                 t + last.elapsed().as_secs_f32().min(1. / 60.) / crate::motion::SLOW.as_secs_f32();
             self.page_at = (t < 1.).then(|| (t, std::time::Instant::now()));
             let e = crate::motion::ease_out(t.min(1.));
-            let side = if self.page_key > self.page_from {
+            let side = if route.motion_rank() > self.page_from.motion_rank() {
                 1.
             } else {
                 -1.
@@ -277,13 +258,14 @@ impl Render for KeelWindow {
             .then(|| self.render_timer_corners(t, HEADER_HEIGHT, cx))
             .flatten();
 
+        let floating_design_chat = self.design_chat_full_view();
         let question_dock = self.prepare_question_dock(show_question, exiting, window);
         let card_moving = question_dock.moving;
         let sliding = self.sidebar_anim.is_some_and(|(at, _)| {
             at.elapsed() < crate::motion::SHEET_OPEN + std::time::Duration::from_millis(400)
         });
         let right_sliding = self.right_panel_toggling();
-        let expanding = self.browser_expanding();
+        let expanding = self.right_panel_expanding();
         if sliding || right_sliding || expanding {
             window.request_animation_frame();
         }
@@ -332,18 +314,16 @@ impl Render for KeelWindow {
             .t_body()
             .bg(c(t.window))
             .text_color(c(t.text))
-            .child(self.browser_resize_listeners(cx))
-            .when(self.resizing_sidebar || self.browser_resize_active(), |d| {
+            .child(self.right_panel_resize_listeners(cx))
+            .when(self.resizing_sidebar || self.right_panel_resize_active(), |d| {
                 d.cursor_col_resize()
             })
-            .on_mouse_move(
-                cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                    if this.resizing_sidebar {
-                        this.state.set_sidebar_width(f32::from(event.position.x));
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.resizing_sidebar {
+                    this.state.set_sidebar_width(f32::from(event.position.x));
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
@@ -367,11 +347,7 @@ impl Render for KeelWindow {
                     .bg(c(t.window))
                     .when(
                         hero || exiting
-                            || (!self.projects.home_open()
-                                && !skills_open
-                                && !mcp_open
-                                && !bots_open
-                                && !automations_open
+                            || (route.uses_message_dock()
                                 && self.current_chat.is_some()
                                 && !self.state.ui_settings.chat_glow_off),
                         |d| {
@@ -393,23 +369,23 @@ impl Render for KeelWindow {
                             })
                             .map(|d| {
                                 let active_bot = self.active_bot().cloned();
-                                if self.projects.home_open() {
+                                if route == MainRoute::ProjectHome {
                                     d.child(self.render_project_home(t, cx)).child(
                                         self.render_header(t, window, true, false, false, cx),
                                     )
-                                } else if skills_open {
+                                } else if route == MainRoute::Skills {
                                     d.child(self.render_skills_page(t, cx)).child(
                                         self.render_header(t, window, true, false, false, cx),
                                     )
-                                } else if mcp_open {
+                                } else if route == MainRoute::Mcp {
                                     d.child(self.render_mcp_page(t, cx)).child(
                                         self.render_header(t, window, true, false, false, cx),
                                     )
-                                } else if automations_open {
+                                } else if route == MainRoute::Automations {
                                     d.child(self.render_automations_page(t, window, cx)).child(
                                         self.render_header(t, window, true, false, false, cx),
                                     )
-                                } else if bots_open {
+                                } else if route == MainRoute::Bots {
                                     d.child(self.render_bots_page(t, question_dock, window, cx))
                                 } else if hero {
                                     let composer = self
@@ -419,7 +395,9 @@ impl Render for KeelWindow {
                                         .child(
                                             self.render_header(t, window, true, false, false, cx),
                                         )
-                                } else if let Some(bot) = active_bot {
+                                } else if route == MainRoute::BotChat
+                                    && let Some(bot) = active_bot
+                                {
                                     // Wait until the chat subscription + initial snapshot have
                                     // hydrated (`chat_stream.is_some()`) so switching to a bot
                                     // with history never flashes `render_bot_welcome`, while a
@@ -469,70 +447,63 @@ impl Render for KeelWindow {
                                 }
                             })
                             .children(page_timer)
-                            .when(
-                                !hero
-                                    && !self.projects.home_open()
-                                    && !skills_open
-                                    && !mcp_open
-                                    && !bots_open
-                                    && !automations_open,
-                                |d| {
-                                    self.sync_chat_timeline(t, cx);
-                                    let composer = (!question_dock.show_card
-                                        || question_dock.moving)
-                                        .then(|| {
-                                            let composer =
-                                                if let Some(bot) = self.active_bot().cloned() {
-                                                    self.render_bot_composer(&bot, t, window, cx)
-                                                        .into_any_element()
-                                                } else {
-                                                    self.render_composer(t, window, false, cx)
-                                                        .into_any_element()
-                                                };
-                                            let composer = if exiting {
-                                                self.render_composer_drop(
-                                                    composer, window, hero_gen, reduced,
-                                                )
-                                            } else {
-                                                composer
-                                            };
-                                            div()
-                                                .children(self.render_queued_sends(t))
-                                                .child(composer)
+                            .when(!floating_design_chat && route.uses_message_dock(), |d| {
+                                self.sync_chat_timeline(t, cx);
+                                let composer = (!question_dock.show_card || question_dock.moving)
+                                    .then(|| {
+                                        let composer = if let Some(bot) = self.active_bot().cloned()
+                                        {
+                                            self.render_bot_composer(&bot, t, window, cx)
                                                 .into_any_element()
-                                        });
-                                    d.child(self.render_chat_dock(
-                                        question_dock,
-                                        composer,
-                                        exiting,
-                                        t,
-                                        window,
-                                        cx,
-                                    ))
-                                },
-                            )
-                            .children(self.render_chat_menu(t, cx))
-                            .children(self.render_lightbox(t, window, cx)),
+                                        } else {
+                                            self.render_composer(t, window, false, cx)
+                                                .into_any_element()
+                                        };
+                                        let composer = if exiting {
+                                            self.render_composer_drop(
+                                                composer, window, hero_gen, reduced,
+                                            )
+                                        } else {
+                                            composer
+                                        };
+                                        div()
+                                            .children(self.render_queued_sends(t, false))
+                                            .child(composer)
+                                            .into_any_element()
+                                    });
+                                d.child(self.render_chat_dock(
+                                    question_dock,
+                                    composer,
+                                    exiting,
+                                    t,
+                                    window,
+                                    cx,
+                                ))
+                            })
+                            .children(self.render_chat_menu(t, cx)),
                     ),
             )
-            .children(self.render_right_panel(t, t == keel_theme::Tokens::dark(), window, cx))
-            // Last children: paint over the content.
-            .children(self.render_sidebar_trigger(t, window, cx))
-            .children(self.render_right_panel_trigger(
+            .children(self.render_right_panel(
                 t,
-                hero || self.projects.home_open()
-                    || skills_open
-                    || mcp_open
-                    || bots_open
-                    || automations_open
-                    || self.active_bot().is_some(),
+                t == keel_theme::Tokens::dark(),
+                floating_design_chat.then_some(show_question),
+                window,
                 cx,
             ))
+            // Last children: paint over the content.
+            .children(self.render_sidebar_trigger(t, window, cx))
+            .children(self.render_right_panel_trigger(t, !route.allows_right_panel(), cx))
             .children(self.render_sidebar_peek(t, cx))
-            .children(self.render_zoom_toast(t))
+            .children(
+                self.render_zoom_toast(t)
+                    .map(|notice| gpui::deferred(notice).with_priority(NOTICE_LAYER)),
+            )
             // A link tooltip fading out (gpui drops the real one at once).
             .children(crate::transcript::url_tip_ghosts(window))
-            .children(self.render_notice(t, cx))
+            .children(
+                self.render_notice(t, cx)
+                    .map(|notice| gpui::deferred(notice).with_priority(NOTICE_LAYER)),
+            )
             .children(self.render_timer_menu(t, cx))
             .children(if self.dotify_visible() {
                 self.render_dotify_overlay(t, window, cx)
@@ -542,28 +513,87 @@ impl Render for KeelWindow {
             .children(self.render_timer_drag(t, cx))
             .children(self.render_session_summary_card(t, window, cx))
             .children(self.render_project_folder_card(t, window, cx))
-            // Settings modal floats over the workspace; delete & update modals sit above it.
             .children(
-                (self.settings_open || self.settings_leaving.is_some())
-                    .then(|| self.render_settings_modal(t, window, cx)),
+                (!self.has_blocking_overlay())
+                    .then(|| self.render_bubble_menu(t, cx))
+                    .flatten(),
             )
-            .children(self.render_delete_space_modal(t, cx))
-            .children(self.render_delete_chats_modal(t, cx))
-            .children(self.render_update_confirm(t, cx))
-            .children(self.render_project_modal(t, window, cx))
-            .children(self.render_delete_projects_modal(t, cx))
-            .children(self.render_bot_customize_modal(t, window, cx))
-            .children(self.render_bot_info_modal(t, cx))
-            .children(self.render_bubble_menu(t, cx))
-            .children(self.render_delete_bot_modal(t, cx))
-            .children(self.render_automation_modal_overlay(t, window, cx))
-            .children(self.render_automation_memory_modal_overlay(t, window, cx))
+            .children(self.render_blocking_overlay(t, window, cx))
             .children(self.render_app_refresh_bar(t, window))
             .children(probe_end)
     }
 }
 
 impl KeelWindow {
+    /// Only the highest blocking surface is mounted. Lower sheets keep their
+    /// draft/state but contribute no scrim, tab stops or deferred popovers.
+    fn render_blocking_overlay(
+        &mut self,
+        t: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use BlockingOverlay::*;
+        let active = self.topmost_blocking_overlay();
+        self.sync_modal_focus(active, window, cx);
+        let active = active?;
+        let modal = match active {
+            AutomationMemory => self
+                .render_automation_memory_modal_overlay(t, window, cx)
+                .map(|modal| {
+                    gpui::deferred(modal)
+                        .with_priority(MODAL_LAYER)
+                        .into_any_element()
+                }),
+            Automation => self
+                .render_automation_modal_overlay(t, window, cx)
+                .map(|modal| {
+                    gpui::deferred(modal)
+                        .with_priority(MODAL_LAYER)
+                        .into_any_element()
+                }),
+            DeleteBot => self.render_delete_bot_modal(t, cx).map(|modal| {
+                gpui::deferred(modal)
+                    .with_priority(MODAL_LAYER)
+                    .into_any_element()
+            }),
+            BotInfo => self.render_bot_info_modal(t, cx).map(|modal| {
+                gpui::deferred(modal)
+                    .with_priority(MODAL_LAYER)
+                    .into_any_element()
+            }),
+            BotCustomize => self.render_bot_customize_modal(t, window, cx).map(|modal| {
+                gpui::deferred(modal)
+                    .with_priority(MODAL_LAYER)
+                    .into_any_element()
+            }),
+            DeleteProjects => self
+                .render_delete_projects_modal(t, cx)
+                .map(IntoElement::into_any_element),
+            Project => self
+                .render_project_modal(t, window, cx)
+                .map(IntoElement::into_any_element),
+            Update => self
+                .render_update_confirm(t, cx)
+                .map(IntoElement::into_any_element),
+            DeleteChats => self
+                .render_delete_chats_modal(t, cx)
+                .map(IntoElement::into_any_element),
+            DeleteSpace => self
+                .render_delete_space_modal(t, cx)
+                .map(IntoElement::into_any_element),
+            Settings => Some(
+                gpui::deferred(self.render_settings_modal(t, window, cx))
+                    .with_priority(MODAL_LAYER)
+                    .into_any_element(),
+            ),
+            Lightbox => self
+                .render_lightbox(t, window, cx)
+                .map(IntoElement::into_any_element),
+        };
+        modal.map(|modal| self.mount_blocking_scope(active, modal))
+    }
+
     fn open_bubble_menu(
         &mut self,
         position: gpui::Point<gpui::Pixels>,
@@ -612,7 +642,9 @@ impl KeelWindow {
             self.diagram_menu = None;
             self.bubble_menu = Some(super::BubbleMenu {
                 position,
-                focus_return: keyboard_window.as_ref().and_then(|window| window.focused(cx)),
+                focus_return: keyboard_window
+                    .as_ref()
+                    .and_then(|window| window.focused(cx)),
                 author,
                 bot_id,
                 text,
@@ -625,11 +657,9 @@ impl KeelWindow {
         }
     }
 
-    fn render_bubble_menu(
-        &self,
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    /// Context actions close immediately: the transcript anchor may be recycled,
+    /// and Copy/Reply must not keep a selectable stale message or steal composer focus.
+    fn render_bubble_menu(&self, t: Tokens, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let menu = self.bubble_menu.as_ref()?;
         let mut items = vec![
             super::menu_action("bubble-copy", Icon::Copy.el(zpx(14.)), false, t)
@@ -714,24 +744,15 @@ impl KeelWindow {
     ) -> Option<gpui::AnyElement> {
         let (started, _gen) = self.app_refresh?;
         let elapsed_ms = started.elapsed().as_secs_f32() * 1000.;
-        let reduced = self.reduced();
-        let total_ms = if reduced { 200. } else { 460. };
-        if elapsed_ms >= total_ms {
+        if self.reduced() || elapsed_ms >= 460. {
             self.app_refresh = None;
             return None;
         }
         window.request_animation_frame();
-
-        let (width_frac, opacity) = if reduced {
-            let u = (elapsed_ms / total_ms).clamp(0., 1.);
-            (1.0, (1.0 - crate::motion::ease_out(u)) * 0.85)
-        } else {
-            let sweep_u = (elapsed_ms / 320.).clamp(0., 1.);
-            let width = crate::motion::ease_out_strong(sweep_u);
-            let fade_u = ((elapsed_ms - 240.) / 220.).clamp(0., 1.);
-            let alpha = 1.0 - crate::motion::ease_out(fade_u);
-            (width, alpha)
-        };
+        let sweep_u = (elapsed_ms / 320.).clamp(0., 1.);
+        let width_frac = crate::motion::ease_out_strong(sweep_u);
+        let fade_u = ((elapsed_ms - 240.) / 220.).clamp(0., 1.);
+        let opacity = 1.0 - crate::motion::ease_out(fade_u);
 
         if opacity <= 0.004 {
             return None;
@@ -766,22 +787,20 @@ impl KeelWindow {
                             gpui::linear_color_stop(soft, 0.),
                             gpui::linear_color_stop(tail, 0.72),
                         ))
-                        .when(!reduced, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .w(px(56.))
-                                    .rounded_r(px(2.))
-                                    .bg(gpui::linear_gradient(
-                                        90.,
-                                        gpui::linear_color_stop(gpui::transparent_black(), 0.),
-                                        gpui::linear_color_stop(tip, 1.),
-                                    )),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(56.))
+                                .rounded_r(px(2.))
+                                .bg(gpui::linear_gradient(
+                                    90.,
+                                    gpui::linear_color_stop(gpui::transparent_black(), 0.),
+                                    gpui::linear_color_stop(tip, 1.),
+                                )),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -881,7 +900,7 @@ pub(super) const WRITING_VERBS: &[&str] = &[
 impl KeelWindow {
     /// A chat with nothing in it yet, or no chat at all (first run too): the
     /// composer sits mid-window over the landscape.
-    fn hero_visible(&self) -> bool {
+    pub(super) fn hero_visible(&self) -> bool {
         match &self.current_chat {
             // A never-used chat needs no history load, so it skips the skeleton.
             Some(id) => {
@@ -905,8 +924,8 @@ impl KeelWindow {
     pub(super) fn pane_width(&self, window: &Window) -> Option<f32> {
         let viewport = f32::from(window.viewport_size().width);
         let sidebar = self.state.sidebar_width() * self.sidebar_open_now();
-        let browser = if self.browser_allowed() {
-            self.browser_width(window) * self.right_panel_open_now()
+        let browser = if self.right_panel_allowed() {
+            self.right_panel_width(window) * self.right_panel_open_now()
         } else {
             0.
         };
@@ -986,11 +1005,10 @@ impl KeelWindow {
             (false, None) => "Expand sidebar".to_string(),
         };
         let btn = icon_button("sidebar-toggle-btn", Icon::PanelLeft, t)
-            .tooltip(move |_, cx| {
-                cx.new(|_| super::dotify_ui::Tip::new(tip_text.clone(), t))
+            .keel_tooltip(move |_, cx| {
+                cx.new(|_| super::tooltip::Tip::new(tip_text.clone(), t))
                     .into()
             })
-            .tooltip_show_delay(crate::view::tooltip::delay())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)));
 
         Some(
@@ -1041,11 +1059,10 @@ impl KeelWindow {
         let btn = icon_button("toggle-right-panel-btn", Icon::PanelRight, t)
             .relative()
             .when(vis > 0.25, |b| {
-                b.tooltip(move |_, cx| {
-                    cx.new(|_| super::dotify_ui::Tip::new(tip_text.clone(), t))
+                b.keel_tooltip(move |_, cx| {
+                    cx.new(|_| super::tooltip::Tip::new(tip_text.clone(), t))
                         .into()
                 })
-                .tooltip_show_delay(crate::view::tooltip::delay())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.toggle_right_panel(window, cx)
                 }))
@@ -1227,8 +1244,8 @@ impl KeelWindow {
             // both centers so the 2D path glides continuously with zero horizontal snap.
             let sidebar_w = self.state.sidebar_width() * self.sidebar_open_now();
             let viewport_w = f32::from(window.viewport_size().width);
-            let browser_w = if self.browser_allowed() {
-                self.browser_width(window) * self.right_panel_open_now()
+            let browser_w = if self.right_panel_allowed() {
+                self.right_panel_width(window) * self.right_panel_open_now()
             } else {
                 0.
             };
@@ -1287,14 +1304,11 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    /// "110%", top center, for a moment after each zoom change: fades and
-    /// rises in over the first ~120 ms, holds, fades out over the last ~200.
+    /// "110%", top center. Repeated zoom changes renew the reading hold.
     fn render_zoom_toast(&self, t: Tokens) -> Option<gpui::AnyElement> {
         use gpui::AnimationExt as _;
         let (generation, continuing) = self.zoom_toast?;
         let percent = (crate::style::zoom() * 100.).round() as u32;
-        let total = super::ZOOM_TOAST.as_secs_f32();
-        let (fade_in, fade_out) = (0.12 / total, 0.2 / total);
         let pill = div()
             .flex()
             .flex_row()
@@ -1302,8 +1316,8 @@ impl KeelWindow {
             .gap_2()
             .px_3()
             .py_1p5()
-            .rounded_full()
             .floating_surface(t)
+            .rounded_full()
             .child(
                 div()
                     .t_body()
@@ -1330,17 +1344,6 @@ impl KeelWindow {
                     )
                 },
             );
-        let shown = move |p: f32| -> f32 {
-            if p < fade_in && continuing {
-                1.
-            } else if p < fade_in {
-                crate::motion::ease_out(p / fade_in)
-            } else if p > 1. - fade_out {
-                1. - crate::motion::ease_in((p - (1. - fade_out)) / fade_out)
-            } else {
-                1.
-            }
-        };
         let pill: gpui::AnyElement = if self.reduced() {
             pill.into_any_element()
         } else {
@@ -1348,14 +1351,8 @@ impl KeelWindow {
                 ("zoom-toast", generation as usize),
                 gpui::Animation::new(super::ZOOM_TOAST),
                 move |el, p| {
-                    let a = shown(p);
-                    // Only the entrance moves; the exit just fades.
-                    let rise = if p < fade_in && !continuing {
-                        6. * (1. - a)
-                    } else {
-                        0.
-                    };
-                    el.opacity(a).relative().top(px(rise))
+                    let (opacity, dy) = crate::motion::notice_at(super::ZOOM_TOAST, p, continuing);
+                    el.opacity(opacity).relative().top(zpx(dy))
                 },
             )
             .into_any_element()
@@ -1377,7 +1374,7 @@ impl KeelWindow {
     /// chat, its merge request and the pane toggles. Everything else drags
     /// the window. `bare` is the Settings header: no
     /// clock in / clock out. That stays off through the exit, when
-    /// `settings_open` is already false.
+    /// Settings is already closed for input.
     fn render_header(
         &mut self,
         t: Tokens,
@@ -1387,20 +1384,9 @@ impl KeelWindow {
         bare: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let open = if self.sidebar_toggling() {
-            self.sidebar_open_now()
-        } else if self.state.ui_settings.sidebar_collapsed {
-            0.0
-        } else {
-            1.0
-        };
-        // The session timer rides beside the sidebar toggle.
+        // The timer rides beside the sidebar toggle.
         let timer = (!bare).then(|| self.render_timer_header(t, cx)).flatten();
-        // Left padding smoothly interpolates from clearing the traffic lights plus the
-        // fixed top-left sidebar trigger (collapsed) to a compact margin (expanded).
-        let collapsed_pl = f32::from(self.traffic_lights_inset() + zpx(38.));
-        let expanded_pl = f32::from(zpx(10.));
-        let left_pad = (1.0 - open) * collapsed_pl + open * expanded_pl;
+        let left_pad = self.workspace_titlebar_left(10.);
         let right_spacer_w = if hero {
             0.
         } else {
@@ -1502,7 +1488,7 @@ impl KeelWindow {
                     .px_2()
                     .flex()
                     .items_center()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .bg(c(t.surface))
                     .border_1()
                     .border_color(c(t.focus))
@@ -1537,13 +1523,12 @@ impl KeelWindow {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(RADIUS_MD)
+            .rounded(crate::style::r_md())
             .text_color(c(if menu_open { t.text } else { t.text_muted }))
             .when(menu_open, |b| b.bg(c(t.selected)))
             .cursor_pointer()
             .hover(|s| s.text_color(c(t.text)))
             .hover_fade(c(t.hover), Some(c(t.selected)))
-            .active(|s| s.opacity(0.85))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if !this.menu_just_dismissed("chat-title-menu") {
@@ -1578,11 +1563,7 @@ impl KeelWindow {
                 gpui::FontWeight::BOLD
             })
             .text_color(c(if is_placeholder { t.text_muted } else { t.text }))
-            .tooltip(move |_, cx| {
-                cx.new(|_| super::dotify_ui::Tip::new(tip.clone(), t))
-                    .into()
-            })
-            .tooltip_show_delay(crate::view::tooltip::delay())
+            .keel_tooltip(move |_, cx| cx.new(|_| super::tooltip::Tip::new(tip.clone(), t)).into())
             .child(display_title);
         let label_el = match anim_rev {
             Some(rev) => {
@@ -1601,7 +1582,7 @@ impl KeelWindow {
                 .flex()
                 .items_center()
                 .gap_1p5()
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .child(label_el)
                 .child(more_trigger)
                 .into_any_element(),
@@ -1680,11 +1661,9 @@ impl KeelWindow {
                     .items_center()
                     .text_size(zpx(13.5))
                     .text_color(c(t.text_muted))
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| super::dotify_ui::Tip::new(tip.clone(), t))
-                            .into()
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| super::tooltip::Tip::new(tip.clone(), t)).into()
                     })
-                    .tooltip_show_delay(crate::view::tooltip::delay())
                     .child(div().min_w_0().truncate().child(label)),
             );
         }
@@ -1719,24 +1698,23 @@ impl KeelWindow {
         use gpui::AnimationExt as _;
         let bounds = self.hero_title.clone();
         let words = HERO_TITLE.split(' ').enumerate().map(move |(i, word)| {
+            let label = div().relative().child(word);
+            if reduced {
+                return label.into_any_element();
+            }
             let (delay, length) = (i as f32 * 45., 520.);
             let total = std::time::Duration::from_millis((delay + length) as u64);
-            div().relative().child(word).with_animation(
-                ("hero-title-word", n * 16 + i as u64),
-                gpui::Animation::new(total).with_easing(move |t| {
-                    crate::motion::ease_out_strong(
-                        ((t * (delay + length) - delay) / length).clamp(0., 1.),
-                    )
-                }),
-                move |el, d| {
-                    let el = el.opacity(d);
-                    if reduced {
-                        el
-                    } else {
-                        el.top(zpx(14. * (1. - d)))
-                    }
-                },
-            )
+            label
+                .with_animation(
+                    ("hero-title-word", n * 16 + i as u64),
+                    gpui::Animation::new(total).with_easing(move |t| {
+                        crate::motion::ease_out_strong(
+                            ((t * (delay + length) - delay) / length).clamp(0., 1.),
+                        )
+                    }),
+                    move |el, d| el.opacity(d).top(zpx(14. * (1. - d))),
+                )
+                .into_any_element()
         });
         hero_title_text()
             .mb(zpx(26.))
@@ -1752,6 +1730,9 @@ impl KeelWindow {
     /// composer's drop, quicker than it came in.
     fn render_hero_title_exit(&self, n: u64, reduced: bool) -> Option<gpui::AnyElement> {
         use gpui::AnimationExt as _;
+        if reduced {
+            return None;
+        }
         let at = self.hero_title.get()?;
         Some(
             div()
@@ -1763,10 +1744,7 @@ impl KeelWindow {
                 .with_animation(
                     ("hero-title-out", n),
                     gpui::Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease_out),
-                    move |el, d| {
-                        let el = el.opacity(1. - d);
-                        if reduced { el } else { el.mt(zpx(-8. * d)) }
-                    },
+                    move |el, d| el.opacity(1. - d).mt(zpx(-8. * d)),
                 )
                 .into_any_element(),
         )
@@ -2134,6 +2112,11 @@ impl KeelWindow {
                 } else {
                     self.diagram_menu.clone()
                 };
+                let diagram_menu_exit = if self.lightbox.is_some() || reduced {
+                    None
+                } else {
+                    self.diagram_menu_exit.clone()
+                };
                 let choice_turn = self.choice_turn();
                 let plan_running = self.active_status() == Some(ChatStatus::Running);
                 let run_at = running.then_some(self.loader_seed.0);
@@ -2158,6 +2141,7 @@ impl KeelWindow {
                     syntax,
                     reduced,
                     diagram_menu: diagram_menu.clone(),
+                    diagram_menu_exit: diagram_menu_exit.clone(),
                     diagram_menu_ix: self.diagram_menu_ix,
                     diagram_menu_keyboard: self.diagram_menu_keyboard,
                     fold_gen: self.fold_gen,
@@ -2234,6 +2218,7 @@ impl KeelWindow {
                         syntax,
                         reduced,
                         diagram_menu,
+                        diagram_menu_exit,
                         diagram_menu_ix: self.diagram_menu_ix,
                         diagram_menu_keyboard: self.diagram_menu_keyboard,
                         toggles: std::rc::Rc::new(self.fold_toggles.clone()),
@@ -2250,7 +2235,12 @@ impl KeelWindow {
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
                                         weak.update(cx, |view, cx| {
-                                            view.open_bubble_menu(position, &row_id, Some(window), cx)
+                                            view.open_bubble_menu(
+                                                position,
+                                                &row_id,
+                                                Some(window),
+                                                cx,
+                                            )
                                         })
                                     });
                                 });
@@ -2353,12 +2343,14 @@ impl KeelWindow {
                                 return;
                             }
                             let _ = weak.update(cx, |view, cx| match action {
-                                RowAction::BubbleMenu { position, row_id, .. } => {
+                                RowAction::BubbleMenu {
+                                    position, row_id, ..
+                                } => {
                                     view.open_bubble_menu(position, &row_id, None, cx);
                                 }
                                 RowAction::Toggle { row_id } => view.toggle_row(&row_id, cx),
                                 RowAction::Copy { row_id, content } => {
-                                    view.diagram_menu = None;
+                                    view.close_diagram_menu_from_pointer(cx);
                                     view.copy_code(row_id, content, cx);
                                 }
                                 RowAction::OpenImage { path } => view.open_inline_image(&path, cx),
@@ -2383,7 +2375,7 @@ impl KeelWindow {
                                     source,
                                     tokens,
                                 } => {
-                                    view.diagram_menu = None;
+                                    view.close_diagram_menu_from_pointer(cx);
                                     view.copy_image(row_id, source, tokens, cx);
                                     cx.notify();
                                 }
@@ -2392,17 +2384,18 @@ impl KeelWindow {
                                     chart,
                                     tokens,
                                 } => {
-                                    view.diagram_menu = None;
+                                    view.close_diagram_menu_from_pointer(cx);
                                     view.copy_chart_image(row_id, *chart, tokens, cx);
                                     cx.notify();
                                 }
                                 RowAction::ToggleDiagramMenu { row_id } => {
                                     if !view.menu_just_dismissed("inline-diagram-menu") {
                                         if view.diagram_menu.as_deref() == Some(&row_id) {
-                                            view.diagram_menu = None;
+                                            view.close_diagram_menu_from_pointer(cx);
                                         } else {
                                             view.diagram_menu_ix = 0;
                                             view.diagram_menu_keyboard = false;
+                                            view.diagram_menu_exit = None;
                                             view.diagram_menu = Some(row_id);
                                         }
                                         cx.notify();
@@ -2410,7 +2403,7 @@ impl KeelWindow {
                                 }
                                 RowAction::CloseDiagramMenu => {
                                     if view.diagram_menu.is_some() {
-                                        view.diagram_menu = None;
+                                        view.close_diagram_menu_from_pointer(cx);
                                         view.note_menu_dismissed("inline-diagram-menu");
                                         cx.notify();
                                     }
@@ -2535,8 +2528,7 @@ impl KeelWindow {
                                                     parts
                                                         .iter()
                                                         .filter(|p| {
-                                                            p.get("kind")
-                                                                .and_then(|k| k.as_str())
+                                                            p.get("kind").and_then(|k| k.as_str())
                                                                 == Some("tool")
                                                         })
                                                         .count()
@@ -2655,7 +2647,7 @@ impl KeelWindow {
                 div()
                     .h(zpx(12.))
                     .w(gpui::relative(width))
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .bg(c(t.surface)),
                 id,
                 reduced,
@@ -2717,7 +2709,7 @@ impl KeelWindow {
     }
 
     /// Centered Settings modal (⌘,) floating over the active workspace.
-    /// Scrim alpha 0.36. The card rises 8px over 180ms and drops 4px over 120ms.
+    /// Uses the shared blocking wash and card motion.
     fn render_settings_modal(
         &mut self,
         t: Tokens,
@@ -2732,7 +2724,7 @@ impl KeelWindow {
         }
         let reduced = self.reduced();
         let sheet = self.settings_gen;
-        let leaving = self.settings_leaving == Some(sheet);
+        let leaving = self.settings_surface.leaving() == Some(sheet);
 
         let card = div()
             .id(("settings-modal-card", sheet as usize))
@@ -2746,26 +2738,25 @@ impl KeelWindow {
             .border_color(c(t.border))
             .overflow_hidden()
             .occlude()
-            .shadow(vec![gpui::BoxShadow {
-                color: c(t.shadow),
-                offset: gpui::point(zpx(0.), zpx(16.)),
-                blur_radius: zpx(40.),
-                spread_radius: zpx(-8.),
-                inset: false,
-            }])
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             .child(self.render_settings(t, cx));
 
-        // Local motion: 8px rise in, 4px drop out. gpui snaps both when
-        // reduced motion is on. `dismiss` stays a 6px drop for the rest of the app.
-        let card = if leaving {
-            super::settings::settings_close_motion(card, ("settings-modal-out", sheet as usize))
-        } else {
-            super::settings::settings_open_motion(card, ("settings-modal-in", sheet as usize))
-                .into_any_element()
-        };
+        let card = crate::motion::modal_card(
+            card,
+            (
+                if leaving {
+                    "settings-modal-out"
+                } else {
+                    "settings-modal-in"
+                },
+                sheet as usize,
+            ),
+            leaving,
+            reduced,
+        );
 
         let backdrop = div()
             .id(("settings-modal-scrim", sheet as usize))
@@ -2776,13 +2767,19 @@ impl KeelWindow {
             .items_center()
             .justify_center()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if this.settings_open {
+                // Sound's capture-phase outside dismissal owns this gesture.
+                // Let the next independent backdrop click close Settings.
+                if this.menu_dismissed == Some("sound-list") {
+                    this.clear_menu_click_handoff();
+                    return;
+                }
+                if this.settings_surface.is_open() {
                     this.close_settings(cx);
                 }
             }))
             .child(card);
 
-        crate::motion::scrim(
+        crate::motion::modal_scrim(
             backdrop,
             (
                 if leaving {
@@ -2792,7 +2789,6 @@ impl KeelWindow {
                 },
                 sheet as usize,
             ),
-            0.36,
             leaving,
             reduced,
         )
@@ -2816,18 +2812,19 @@ impl KeelWindow {
         let reduced = self.reduced();
         let card = self.render_delete_prompt_card(t, space_id, cx)?;
         // The card rises in and drops out; the wash fades under it.
-        let card = if leaving {
-            crate::motion::dismiss(card, ("delete-space-out", modal_gen as usize), reduced)
-        } else {
-            crate::motion::appear(
-                card,
-                ("delete-space-in", modal_gen as usize),
-                crate::motion::BASE,
-                14.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card = crate::motion::modal_card(
+            card,
+            (
+                if leaving {
+                    "delete-space-out"
+                } else {
+                    "delete-space-in"
+                },
+                modal_gen as usize,
+            ),
+            leaving,
+            reduced,
+        );
         let backdrop = div()
             .id(("delete-space-modal", modal_gen as usize))
             .absolute()
@@ -2840,7 +2837,7 @@ impl KeelWindow {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_delete_space(cx)))
             .child(card);
         Some(
-            gpui::deferred(crate::motion::scrim(
+            gpui::deferred(crate::motion::modal_scrim(
                 backdrop,
                 (
                     if leaving {
@@ -2850,7 +2847,6 @@ impl KeelWindow {
                     },
                     modal_gen as usize,
                 ),
-                0.7,
                 leaving,
                 reduced,
             ))
@@ -2889,11 +2885,11 @@ impl KeelWindow {
             .w(zpx(360.))
             .max_w(gpui::relative(0.9))
             .p_4()
-            .rounded(crate::style::RADIUS_LG)
-            .bg(c(t.surface))
+            .bg(c(t.floating))
             .border_1()
             .border_color(c(t.border))
-            .floating_surface(t)
+            .rounded(crate::style::r_xl())
+            .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
             .gap_3()
@@ -2936,20 +2932,21 @@ impl KeelWindow {
                         )),
                     ),
             );
-        let card = if leaving {
-            crate::motion::dismiss(card, ("delete-modal-out", modal_gen as usize), reduced)
-        } else {
-            crate::motion::appear(
-                card,
-                ("delete-modal-in", modal_gen as usize),
-                crate::motion::BASE,
-                14.,
-                reduced,
-            )
-            .into_any_element()
-        };
+        let card = crate::motion::modal_card(
+            card,
+            (
+                if leaving {
+                    "delete-modal-out"
+                } else {
+                    "delete-modal-in"
+                },
+                modal_gen as usize,
+            ),
+            leaving,
+            reduced,
+        );
         Some(
-            gpui::deferred(crate::motion::scrim(
+            gpui::deferred(crate::motion::modal_scrim(
                 div()
                     .id(("delete-chats-modal", modal_gen as usize))
                     .absolute()
@@ -2971,7 +2968,6 @@ impl KeelWindow {
                     },
                     modal_gen as usize,
                 ),
-                0.7,
                 leaving,
                 reduced,
             ))
@@ -2989,16 +2985,21 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let now = std::time::Instant::now();
-        if !self.lightbox_fx.mounted(now) {
+        let reduced = self.reduced();
+        if (reduced && !self.lightbox_fx.shown()) || !self.lightbox_fx.mounted(now) {
             self.lightbox = None;
             return None;
         }
         // Its own frames: the transcript's render (which asks for the
         // pill's) does not run on the new-chat page.
-        if self.lightbox_fx.animating(now) {
+        if !reduced && self.lightbox_fx.animating(now) {
             window.request_animation_frame();
         }
-        let look = self.lightbox_fx.look_at(now);
+        let look = if reduced {
+            crate::motion::Look::REST
+        } else {
+            self.lightbox_fx.look_at(now)
+        };
         let live = !self.lightbox_fx.leaving(now);
         let content = match self.lightbox.clone()? {
             super::Lightbox::Images {
@@ -3015,7 +3016,7 @@ impl KeelWindow {
                 .id("lightbox-diagram")
                 .relative()
                 .size_full()
-                .rounded(crate::style::RADIUS_LG)
+                .rounded(crate::style::r_lg())
                 .bg(crate::style::c(t.code))
                 .border_1()
                 .border_color(crate::style::c(t.border))
@@ -3035,20 +3036,22 @@ impl KeelWindow {
                 error,
             } => self.render_output_lightbox(t, title, content, error, cx),
         };
-        // Scale is drawn by sizing about the centre: gpui divs have no transform.
-        let k = 0.96 * look.scale;
+        // Keep the viewer geometry fixed while it fades. Resizing the media
+        // during entry would also move the fitted toolbar and hit targets.
+        const VIEWPORT_FRACTION: f32 = 0.96;
         Some(
             gpui::deferred(
                 div()
                     .id("lightbox")
                     .absolute()
                     .inset_0()
-                    .bg(gpui::black().opacity(0.85 * look.opacity))
+                    .occlude()
+                    .bg(gpui::black().opacity(crate::motion::LIGHTBOX_SCRIM_ALPHA * look.opacity))
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(live, |d| {
-                        d.occlude().cursor_pointer().on_click(cx.listener(
+                        d.cursor_pointer().on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.close_lightbox(cx);
                             },
@@ -3059,12 +3062,14 @@ impl KeelWindow {
                             .relative()
                             .top(zpx(look.dy))
                             .opacity(look.opacity)
-                            .w(gpui::relative(k))
-                            .h(gpui::relative(k))
+                            .w(gpui::relative(VIEWPORT_FRACTION))
+                            .h(gpui::relative(VIEWPORT_FRACTION))
                             .child(content),
-                    ),
+                    )
+                    // The fade retains the old controls for paint, not input.
+                    .when(!live, |d| d.child(div().absolute().inset_0().occlude())),
             )
-            .with_priority(2),
+            .with_priority(MODAL_LAYER),
         )
     }
 
@@ -3123,11 +3128,10 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .gap_2()
-            .tooltip(move |_, cx| {
+            .keel_tooltip(move |_, cx| {
                 cx.new(|_| crate::view::Tip::new(full_name.clone(), t))
                     .into()
             })
-            .tooltip_show_delay(crate::view::tooltip::delay())
             .child(
                 div()
                     .flex_none()
@@ -3278,13 +3282,11 @@ impl KeelWindow {
             .text_color(copy_fg)
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             .hover(move |s| s.text_color(copy_hover_fg))
-            .active(|s| s.opacity(0.85))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.copy_local_image_file("lightbox-image".into(), copy_path.clone(), cx);
                 cx.stop_propagation();
             }))
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(copy_tip, t)).into())
-            .tooltip_show_delay(crate::view::tooltip::delay())
+            .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(copy_tip, t)).into())
             .child(copy_icon)
             .child(copy_label);
 
@@ -3303,14 +3305,12 @@ impl KeelWindow {
             .text_color(crate::style::c(t.text_muted))
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             .hover(move |s| s.text_color(crate::style::c(t.text)))
-            .active(|s| s.opacity(0.85))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.close_lightbox(cx);
                 this.open_file_result(open_path.clone(), window, cx);
                 cx.stop_propagation();
             }))
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Open in Files", t)).into())
-            .tooltip_show_delay(crate::view::tooltip::delay())
+            .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Open in Files", t)).into())
             .child(Icon::External.el(zpx(12.)))
             .child("Open");
 
@@ -3330,15 +3330,13 @@ impl KeelWindow {
             .text_color(crate::style::c(t.text_muted))
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             .hover(move |s| s.text_color(crate::style::c(t.text)))
-            .active(|s| s.opacity(0.85))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_lightbox(cx);
                 cx.stop_propagation();
             }))
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Close (Esc)", t)).into())
-            .tooltip_show_delay(crate::view::tooltip::delay())
-            .child(Icon::Close.el(zpx(13.)));
+            .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Close (Esc)", t)).into())
+            .child(Icon::Close.sized(crate::icons::IconSize::Xs));
 
         let toolbar_height = zpx(36.);
         let toolbar = div()
@@ -3402,9 +3400,7 @@ impl KeelWindow {
                     btn.cursor_pointer()
                         .text_color(crate::style::c(t.text))
                         .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
-                        .active(|s| s.opacity(0.82))
-                        .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(tip, t)).into())
-                        .tooltip_show_delay(crate::view::tooltip::delay())
+                        .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new(tip, t)).into())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.lightbox_step(delta, cx);
                             cx.stop_propagation();
@@ -3431,7 +3427,7 @@ impl KeelWindow {
                 div()
                     .px_6()
                     .py_4()
-                    .rounded(crate::style::RADIUS_LG)
+                    .rounded(crate::style::r_lg())
                     .bg(crate::style::c(t.surface))
                     .border_1()
                     .border_color(crate::style::c(t.border))
@@ -3455,19 +3451,15 @@ impl KeelWindow {
             .justify_center()
             .child(img_el);
 
-        let image = if nav_gen > 0 {
+        let image = if nav_gen > 0 && nav_dir != 0 && !reduced {
             image
                 .with_animation(
                     ElementId::Name(format!("lightbox-img-swap-{nav_gen}").into()),
                     gpui::Animation::new(std::time::Duration::from_millis(140))
                         .with_easing(crate::motion::ease_out_strong),
                     move |el, d| {
-                        let offset = if reduced {
-                            0.
-                        } else {
-                            10. * nav_dir as f32 * (1. - d)
-                        };
-                        el.opacity(0.35 + 0.65 * d).left(zpx(offset))
+                        el.opacity(0.35 + 0.65 * d)
+                            .left(zpx(10. * nav_dir as f32 * (1. - d)))
                     },
                 )
                 .into_any_element()
@@ -3571,7 +3563,7 @@ impl KeelWindow {
                     .max_w_full()
                     .overflow_x_scroll()
                     .p(zpx(6.))
-                    .rounded(crate::style::RADIUS_LG)
+                    .rounded(crate::style::r_lg())
                     .bg(crate::style::c(t.floating))
                     .border_1()
                     .border_color(crate::style::c(t.border).opacity(0.25))
@@ -3592,7 +3584,7 @@ impl KeelWindow {
                             .id(ElementId::Name(format!("lightbox-thumb-{ix}").into()))
                             .size(zpx(48.))
                             .flex_none()
-                            .rounded(crate::style::RADIUS_MD)
+                            .rounded(crate::style::r_md())
                             .overflow_hidden()
                             .bg(crate::style::c(t.surface))
                             .cursor_pointer()
@@ -3611,11 +3603,10 @@ impl KeelWindow {
                                     })
                             })
                             .active(|s| s.opacity(0.85))
-                            .tooltip(move |_, cx| {
+                            .keel_tooltip(move |_, cx| {
                                 let label = thumb_name.clone();
                                 cx.new(move |_| crate::view::Tip::new(label, t)).into()
                             })
-                            .tooltip_show_delay(crate::view::tooltip::delay())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.lightbox_select(ix, cx);
                                 cx.stop_propagation();
@@ -3679,14 +3670,12 @@ impl KeelWindow {
                 .text_color(crate::style::c(t.text_muted))
                 .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
                 .hover(move |s| s.text_color(crate::style::c(t.text)))
-                .active(|s| s.opacity(0.85))
                 .on_click(move |_, window, _| {
                     view.borrow_mut()
                         .zoom_center_animated(1. / 1.25, natural, reduced);
                     window.refresh();
                 })
-                .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Zoom out", t)).into())
-                .tooltip_show_delay(crate::view::tooltip::delay())
+                .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Zoom out", t)).into())
                 .child(Icon::Minus.el(zpx(13.)))
         };
 
@@ -3705,16 +3694,14 @@ impl KeelWindow {
                 .text_color(crate::style::c(t.text_muted))
                 .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
                 .hover(move |s| s.text_color(crate::style::c(t.text)))
-                .active(|s| s.opacity(0.85))
                 .on_click(move |_, window, _| {
                     fit.borrow_mut().reset();
                     window.refresh();
                 })
-                .tooltip(move |_, cx| {
+                .keel_tooltip(move |_, cx| {
                     cx.new(|_| crate::view::Tip::new("Reset to fit (100%)", t))
                         .into()
                 })
-                .tooltip_show_delay(crate::view::tooltip::delay())
                 .child(format!("{percent}%"))
         };
 
@@ -3731,14 +3718,12 @@ impl KeelWindow {
                 .text_color(crate::style::c(t.text_muted))
                 .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
                 .hover(move |s| s.text_color(crate::style::c(t.text)))
-                .active(|s| s.opacity(0.85))
                 .on_click(move |_, window, _| {
                     view.borrow_mut()
                         .zoom_center_animated(1.25, natural, reduced);
                     window.refresh();
                 })
-                .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Zoom in", t)).into())
-                .tooltip_show_delay(crate::view::tooltip::delay())
+                .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Zoom in", t)).into())
                 .child(Icon::Plus.el(zpx(13.)))
         };
 
@@ -3778,6 +3763,7 @@ impl KeelWindow {
 
         // Top right: Copy trigger + dropdown and Close button in plain solid pill
         let menu_open = self.diagram_menu.as_deref() == Some(&row_id);
+        let menu_exit = self.diagram_menu_exit.as_ref().filter(|(row, _)| row == &row_id).map(|(_, n)| *n);
         let toggle_id = row_id.clone();
         let copy_trigger = div()
             .id("viewer-copy-trigger")
@@ -3790,27 +3776,26 @@ impl KeelWindow {
             .text_color(crate::style::c(t.text_muted))
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             .hover(move |s| s.text_color(crate::style::c(t.text)))
-            .active(|s| s.opacity(0.85))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if this.menu_just_dismissed("viewer-diagram-menu") {
                     cx.stop_propagation();
                     return;
                 }
                 if this.diagram_menu.as_deref() == Some(&toggle_id) {
-                    this.diagram_menu = None;
+                    this.close_diagram_menu_from_pointer(cx);
                 } else {
                     this.diagram_menu_ix = 0;
                     this.diagram_menu_keyboard = false;
+                    this.diagram_menu_exit = None;
                     this.diagram_menu = Some(toggle_id.clone());
                 }
                 cx.stop_propagation();
                 cx.notify();
             }))
-            .tooltip(move |_, cx| {
+            .keel_tooltip(move |_, cx| {
                 let tip = if copied { "Copied" } else { "Copy" };
                 cx.new(|_| crate::view::Tip::new(tip, t)).into()
             })
-            .tooltip_show_delay(crate::view::tooltip::delay())
             .child(crate::transcript::copy_swap_icon(
                 copied,
                 copied_at,
@@ -3819,24 +3804,21 @@ impl KeelWindow {
                 reduced,
             ));
 
-        let copy_menu = if menu_open {
+        let copy_menu = if menu_open || menu_exit.is_some() {
             let (code_id, code_src) = (row_id.clone(), source.clone());
             let (image_id, image_src) = (row_id.clone(), source.clone());
             let selected_ix = self.diagram_menu_ix;
             let keyboard_opened = self.diagram_menu_keyboard;
             let menu_el = div()
                 .id("viewer-copy-dropdown")
-                .absolute()
-                .top(zpx(42.))
-                .right_0()
                 .w(zpx(156.))
-                .occlude()
+                .when(menu_open, |menu| menu.occlude())
                 .p_1()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .bg(crate::style::c(t.floating))
-                .rounded(RADIUS_MD)
+                .rounded(crate::style::r_md())
                 .border_1()
                 .border_color(crate::style::c(t.border).opacity(0.20))
                 .shadow(vec![gpui::BoxShadow {
@@ -3846,9 +3828,12 @@ impl KeelWindow {
                     spread_radius: zpx(-2.),
                     inset: false,
                 }])
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.diagram_menu = None;
+                .when(menu_open, |menu| {
+                    menu.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                })
+                .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                    if !menu_open { return; }
+                    this.close_diagram_menu_from_pointer(cx);
                     this.note_menu_dismissed("viewer-diagram-menu");
                     cx.notify();
                 }))
@@ -3859,7 +3844,8 @@ impl KeelWindow {
                     keyboard_opened && selected_ix == 0,
                     t,
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.diagram_menu = None;
+                        if !menu_open { return; }
+                        this.close_diagram_menu_from_pointer(cx);
                         this.copy_code(code_id.clone(), code_src.clone(), cx);
                         cx.stop_propagation();
                     }),
@@ -3871,25 +3857,22 @@ impl KeelWindow {
                     keyboard_opened && selected_ix == 1,
                     t,
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.diagram_menu = None;
+                        if !menu_open { return; }
+                        this.close_diagram_menu_from_pointer(cx);
                         this.copy_image(image_id.clone(), image_src.clone(), t, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }),
                 ));
 
-            Some(if keyboard_opened || reduced {
-                menu_el.into_any_element()
-            } else {
-                menu_el
-                    .with_animation(
-                        ElementId::Name(format!("viewer-copy-menu-in-{row_id}").into()),
-                        gpui::Animation::new(std::time::Duration::from_millis(150))
-                            .with_easing(crate::motion::ease_out_strong),
-                        |el, delta| el.opacity(delta).top(zpx(42. - 4. * (1. - delta))),
-                    )
-                    .into_any_element()
-            })
+            Some(crate::transcript::anchored_copy_dropdown(
+                menu_el,
+                &format!("viewer-copy-{row_id}"),
+                zpx(42.),
+                menu_exit,
+                reduced || (keyboard_opened && menu_exit.is_none()),
+                MODAL_LAYER,
+            ))
         } else {
             None
         };
@@ -3905,14 +3888,12 @@ impl KeelWindow {
             .text_color(crate::style::c(t.text_muted))
             .hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             .hover(move |s| s.text_color(crate::style::c(t.text)))
-            .active(|s| s.opacity(0.85))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_lightbox(cx);
                 cx.stop_propagation();
             }))
-            .tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Close (Esc)", t)).into())
-            .tooltip_show_delay(crate::view::tooltip::delay())
-            .child(Icon::Close.el(zpx(13.)));
+            .keel_tooltip(move |_, cx| cx.new(|_| crate::view::Tip::new("Close (Esc)", t)).into())
+            .child(Icon::Close.sized(crate::icons::IconSize::Xs));
 
         let top_right_pill = div()
             .id("viewer-top-right-pill")
@@ -3967,7 +3948,7 @@ impl KeelWindow {
             .id(id)
             .h(zpx(32.))
             .px_2p5()
-            .rounded(RADIUS_SM)
+            .rounded(crate::style::r_sm())
             .flex()
             .flex_row()
             .items_center()
@@ -3979,7 +3960,7 @@ impl KeelWindow {
             .when(!selected, |d| {
                 d.hover_fade(crate::style::c(t.hover), Some(crate::style::c(t.selected)))
             })
-            .active(|s| s.opacity(0.85))
+            .when(selected, |d| d.active(|s| s.opacity(crate::style::PRESS_OPACITY)))
             .on_click(on_click)
             .child(
                 div()
@@ -4045,7 +4026,7 @@ impl KeelWindow {
             .id("lightbox-output")
             .relative()
             .size_full()
-            .rounded(crate::style::RADIUS_LG)
+            .rounded(crate::style::r_lg())
             .bg(crate::style::c(bg_color))
             .border_1()
             .border_color(border_color)
@@ -4175,7 +4156,11 @@ impl KeelWindow {
     /// width and sits [`QUEUE_GAP`] above it. It rises in over `BASE` and, once
     /// the engine picks the message up, falls out over `FAST` from retained
     /// content (the live queue is already empty by then).
-    fn render_queued_sends(&mut self, t: Tokens) -> Option<gpui::AnyElement> {
+    pub(super) fn render_queued_sends(
+        &mut self,
+        t: Tokens,
+        floating: bool,
+    ) -> Option<gpui::AnyElement> {
         use crate::style::{KeelStyled, c};
 
         let now = std::time::Instant::now();
@@ -4206,20 +4191,23 @@ impl KeelWindow {
                 .w_full()
                 .flex()
                 .justify_center()
-                .px_4()
-                // The composer's own `pt(16)` follows: net gap is QUEUE_GAP.
-                .mb(zpx(QUEUE_GAP - 16.))
+                .when(!floating, |d| d.px_4())
+                // The docked composer's own pt(16) follows in its usual slot.
+                .mb(zpx(if floating { QUEUE_GAP } else { QUEUE_GAP - 16. }))
                 .relative()
                 .top(zpx(dy))
                 .opacity(v)
                 .child(
                     div()
                         .w_full()
+                        .id("queued-sends-card")
                         .max_w(max_w)
-                        .rounded(zpx(10.))
-                        .border_1()
-                        .border_color(c(t.border))
-                        .bg(c(t.surface))
+                        .when(!floating, |d| {
+                            d.rounded(zpx(10.))
+                                .border_1()
+                                .border_color(c(t.border))
+                                .bg(c(t.surface))
+                        })
                         .px(zpx(12.))
                         .py(zpx(7.))
                         .flex()
@@ -4358,7 +4346,6 @@ impl KeelWindow {
     /// The error toast: top center under the header. Drops in, leaves on
     /// its own after [`super::NOTICE_HOLD`] or on ×, lifting back up.
     fn render_notice(&mut self, t: Tokens, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        use gpui::AnimationExt as _;
         let message = self.status_message.clone()?;
         let generation = self.notice_gen;
         let leaving = self.notice_leaving;
@@ -4418,7 +4405,7 @@ impl KeelWindow {
                     .id("status-message-close")
                     .size(zpx(22.))
                     .flex_none()
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -4426,29 +4413,17 @@ impl KeelWindow {
                     .cursor_pointer()
                     .hover(|s| s.text_color(c(t.text)))
                     .hover_fade(c(t.hover), None)
-                    .child(Icon::Close.el(zpx(11.)))
+                    .child(Icon::Close.sized(crate::icons::IconSize::Xs))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_notice(cx))),
             );
-        // In: drop 10 px from above, strong ease-out. Out: lift 6 px, faster.
-        // Reduced motion keeps the fades, drops the travel.
-        let reduced = self.reduced();
-        let travel = if reduced { 0. } else { 1. };
-        let card: gpui::AnyElement = if leaving {
-            card.with_animation(
-                ElementId::Name(format!("notice-out-{generation}").into()),
-                gpui::Animation::new(super::NOTICE_EXIT).with_easing(crate::motion::ease_out),
-                move |el, d| el.opacity(1. - d).relative().top(zpx(-6. * d * travel)),
-            )
-            .into_any_element()
-        } else {
-            card.with_animation(
-                ElementId::Name(format!("notice-in-{generation}").into()),
-                gpui::Animation::new(super::NOTICE_ENTER)
-                    .with_easing(crate::motion::ease_out_strong),
-                move |el, d| el.opacity(d).relative().top(zpx(-10. * (1. - d) * travel)),
-            )
-            .into_any_element()
-        };
+        let card = crate::motion::notice(
+            card,
+            ElementId::Name(
+                format!("notice-{}-{generation}", if leaving { "out" } else { "in" }).into(),
+            ),
+            leaving,
+            self.reduced(),
+        );
         Some(
             div()
                 .absolute()
@@ -4679,6 +4654,23 @@ impl InlineLoader {
         clock_epoch: std::time::Instant,
         label: Option<&str>,
     ) -> gpui::AnyElement {
+        self.render_in(clock_epoch, label, true)
+    }
+
+    pub(super) fn render_compact(
+        self,
+        clock_epoch: std::time::Instant,
+        label: Option<&str>,
+    ) -> gpui::AnyElement {
+        self.render_in(clock_epoch, label, false)
+    }
+
+    fn render_in(
+        self,
+        clock_epoch: std::time::Instant,
+        label: Option<&str>,
+        transcript_insets: bool,
+    ) -> gpui::AnyElement {
         let t = self.tokens;
         if let Some((bot, label)) = self.bot {
             if let Some(label) = label {
@@ -4750,8 +4742,7 @@ impl InlineLoader {
             .flex_none()
             .overflow_hidden()
             .h(zpx(crate::trace_view::LINE_H * look.height))
-            .mt(zpx(14. * look.height))
-            .px_4()
+            .when(transcript_insets, |d| d.mt(zpx(14. * look.height)).px_4())
             .child(
                 crate::trace_view::live_status_chrome(
                     div()
@@ -5003,7 +4994,10 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut card = super::QueueCard::new();
         let empty = QueuedSends::default();
-        assert!(card.frame(&empty, t0, false).is_none(), "idle draws nothing");
+        assert!(
+            card.frame(&empty, t0, false).is_none(),
+            "idle draws nothing"
+        );
 
         let one = QueuedSends {
             count: 1,

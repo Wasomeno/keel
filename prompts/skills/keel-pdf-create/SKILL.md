@@ -3,7 +3,12 @@ name: keel-pdf-create
 description: Use when the deliverable is a newly authored or exported PDF. Create a new PDF or turn authored content into a PDF when pagination, print layout, typography, or visual quality matters.
 metadata:
   author: Keel
-  tags: pdf, layout, typography, export, print
+  tags:
+    - pdf
+    - layout
+    - typography
+    - export
+    - print
 ---
 
 # Create and review a PDF

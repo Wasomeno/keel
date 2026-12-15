@@ -6,6 +6,7 @@
 //! huge files start folded; long diffs show their first lines and a way to
 //! the rest. Wide panes pair old and new side by side.
 
+use crate::view::tooltip::TooltipExt;
 use super::*;
 use crate::hover_fade::HoverFadeExt;
 use gpui::{AnimationExt, ListAlignment, ListState, Pixels, WeakEntity};
@@ -891,7 +892,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .t_small()
                     .cursor_pointer()
                     .map(|d| {
@@ -989,7 +990,7 @@ impl KeelWindow {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .rounded(RADIUS_MD)
+                        .rounded(crate::style::r_md())
                         .t_small()
                         .cursor_pointer()
                         .hover_fade(c(t.hover), Some(c(t.selected)))
@@ -1228,11 +1229,10 @@ impl KeelWindow {
         let reduced = self.reduced();
 
         let back_btn = icon_button("changes-detail-back", Icon::Back, t)
-            .tooltip(move |_, cx| {
-                cx.new(|_| crate::view::dotify_ui::Tip::new("Back to changed files", t))
+            .keel_tooltip(move |_, cx| {
+                cx.new(|_| crate::view::tooltip::Tip::new("Back to changed files", t))
                     .into()
             })
-            .tooltip_show_delay(crate::view::tooltip::delay())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.files.viewer.clear_quick_look(cx);
                 this.files.selected = None;
@@ -1411,7 +1411,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .bg(c(t.warning).opacity(0.1))
                     .border_1()
                     .border_color(c(t.warning).opacity(0.25))

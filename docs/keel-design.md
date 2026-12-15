@@ -1,6 +1,6 @@
 # Keel Design
 
-Keel’s native agent can use the built-in browser MCP to research a design without opening a gallery or configuring another service. The agent decides whether to call the tools.
+Keel’s native agent can use the built-in Design Bank MCP to research a design without opening a gallery or configuring another service. The agent decides whether to call the tools.
 
 For example, ask “Build a SaaS landing page with a pricing section. First compare two indexed desktop references and use their spacing and hierarchy to inform the implementation.”
 

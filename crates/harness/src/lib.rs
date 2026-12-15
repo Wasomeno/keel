@@ -1106,16 +1106,13 @@ pub fn saved_paths(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Server name for Keel's browser pane tools. They are exposed as
-/// `mcp__keel-browser__browser_navigate`.
-pub use keel_proto::{BROWSER_MCP_NAME, DESIGN_BANK_MCP_NAME};
-pub const DESIGN_FRAMES_MCP_NAME: &str = "keel-design-frames";
+// Keep these re-exports for callers; wire identities are defined in keel-proto.
+pub use keel_proto::mcp::{
+    BROWSER_MCP_NAME, DESIGN_BANK_MCP_NAME, DESIGN_FRAMES_MCP_NAME, UI_MCP_NAME,
+};
 
-/// Server name for the chat-card tools (`show_chart`, `show_choices`, …).
-pub const UI_MCP_NAME: &str = "keel-ui";
-
-/// Read-only tool bases allowed while Plan mode is on. Anything else,
-/// including edit, write, shell, and a mutating MCP call, is denied by Keel.
+/// Bare host tools already available for research while Plan mode is on.
+/// MCP tools never inherit these permissions just by matching a tool name.
 pub fn plan_readonly_tools() -> &'static [&'static str] {
     &[
         "read",
@@ -1132,19 +1129,31 @@ pub fn plan_readonly_tools() -> &'static [&'static str] {
         "web_search",
         "web_fetch",
         "fetch",
-        "open_page",
-        "browser_navigate",
-        "browser_snapshot",
-        "design_search",
-        "design_view",
-        "design_inspect",
-        "browser_read",
-        "browser_screenshot",
-        "browser_tabs",
-        "browser_console",
-        "browser_list",
-        "browser_get",
+        "view_image",
+        "skill",
+        keel_core::AGENT_TOOL_NAME,
+        keel_core::SPAWN_TOOL_NAME,
     ]
+}
+
+fn is_bare_plan_tool(name: &str) -> bool {
+    !name.contains("__") && !name.contains(['/', ':'])
+}
+
+fn plan_mcp_name(name: &str) -> Option<(&'static str, &str)> {
+    let name = name.trim();
+    let name = name.strip_prefix("mcp__").unwrap_or(name);
+    let (server, tool) = name.split_once("__")?;
+    let (canonical, tools): (&str, &[&str]) = match server {
+        BROWSER_MCP_NAME | "keel_browser" => (BROWSER_MCP_NAME, &keel_proto::mcp::BROWSER_TOOLS),
+        DESIGN_BANK_MCP_NAME | "keel_design_bank" => (DESIGN_BANK_MCP_NAME, &keel_proto::DESIGN_BANK_TOOLS),
+        DESIGN_FRAMES_MCP_NAME | "keel_design_frames" => {
+            (DESIGN_FRAMES_MCP_NAME, &keel_proto::design_frames::TOOLS)
+        }
+        UI_MCP_NAME | "keel_ui" => (UI_MCP_NAME, &keel_proto::UI_TOOLS),
+        _ => return None,
+    };
+    tools.contains(&tool).then_some((canonical, tool))
 }
 
 /// The tool's own name: the last `__` segment, lowercase, dashes as underscores.
@@ -1167,15 +1176,35 @@ fn is_readonly_design_frames_tool(name: &str) -> bool {
     ) && matches!(name, "frame_list" | "frame_inspect" | "frame_preview")
 }
 
+/// Discovery allowlist: real MCP tools are scoped to a Keel-owned server.
 pub fn plan_mode_allows(name: &str) -> bool {
-    if is_readonly_design_frames_tool(name) {
-        return true;
+    if let Some((server, tool)) = plan_mcp_name(name) {
+        return match server {
+            // Navigation and app-owned captures remain available for research.
+            BROWSER_MCP_NAME => matches!(
+                tool,
+                "browser_navigate" | "browser_snapshot" | "browser_screenshot" | "browser_console"
+            ),
+            DESIGN_BANK_MCP_NAME => matches!(tool, "design_search" | "design_view" | "design_inspect"),
+            DESIGN_FRAMES_MCP_NAME => keel_proto::design_frames::FrameOp::from_tool(tool)
+                .is_some_and(keel_proto::design_frames::FrameOp::allowed_in_plan),
+            UI_MCP_NAME => true,
+            _ => false,
+        };
     }
-    let base = tool_base(name);
-    if keel_proto::is_ui_tool(&base) {
-        return true;
+    if !is_bare_plan_tool(name) {
+        return false;
     }
-    plan_readonly_tools().contains(&base.as_str())
+    let bare = tool_base(name);
+    keel_proto::UI_TOOLS.contains(&bare.as_str()) || plan_readonly_tools().contains(&bare.as_str())
+}
+
+/// Execution uses the same identity check as discovery, then rejects the
+/// state-changing console operation. Omitting clear reads the existing log.
+fn plan_mode_allows_call(name: &str, args: &serde_json::Value) -> bool {
+    plan_mode_allows(name)
+        && !(plan_mcp_name(name) == Some((BROWSER_MCP_NAME, "browser_console"))
+            && args["clear"].as_bool() == Some(true))
 }
 
 /// Told to the agent only while Plan mode is on.
@@ -1922,6 +1951,39 @@ mod browser_mcp_tests {
 
 #[cfg(test)]
 mod plan_mode_tests {
+
+    #[test]
+    fn plan_research_requires_the_host_or_the_real_namespace() {
+        for name in [
+            "read", "view_image", "skill", "show_plan", "keel-ui__show_choices",
+            "keel-browser__browser_navigate", "mcp__keel_browser__browser_snapshot",
+            "keel-browser__browser_screenshot", "keel-browser__browser_console",
+            "mcp__keel_design_bank__design_search", "keel-design-bank__design_view",
+            "keel-design-bank__design_inspect", "keel-design-frames__frame_preview",
+        ] {
+            assert!(super::plan_mode_allows(name), "{name}");
+        }
+        for name in [
+            "open_page", "browser_read", "browser_tabs", "browser_list", "browser_get",
+            "keel-browser__browser_open_pane", "keel-browser__browser_click",
+            "browser_snapshot", "design_search", "frame_inspect",
+            "other__show_plan", "other__read", "other__view_image", "other__spawn_subagents",
+            "other__browser_snapshot", "other__design_search", "other__keel-browser__browser_snapshot",
+            "other:read", "other/read", "keel-browser__design_search",
+            "keel-design-bank__design_save", "keel-design-frames__frame_create",
+        ] {
+            assert!(!super::plan_mode_allows(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn plan_console_reads_but_never_clears_logs() {
+        let name = "mcp__keel_browser__browser_console";
+        assert!(super::plan_mode_allows_call(name, &serde_json::json!({})));
+        assert!(super::plan_mode_allows_call(name, &serde_json::json!({"clear": false})));
+        assert!(!super::plan_mode_allows_call(name, &serde_json::json!({"clear": true})));
+        assert!(!super::plan_mode_allows_call("other__browser_console", &serde_json::json!({})));
+    }
 
     #[test]
     fn native_plan_mode_allows_reads_and_denies_mutations() {

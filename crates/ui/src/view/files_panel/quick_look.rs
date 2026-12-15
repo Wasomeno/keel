@@ -1,3 +1,4 @@
+use crate::view::tooltip::TooltipExt;
 use super::*;
 use std::path::{Path, PathBuf};
 
@@ -318,11 +319,10 @@ impl KeelWindow {
         };
         let source = source.clone();
         let button = icon_button("files-open-presentation-external", Icon::External, t)
-            .tooltip(move |_, cx| {
-                cx.new(|_| super::super::dotify_ui::Tip::new("Open in default app", t))
+            .keel_tooltip(move |_, cx| {
+                cx.new(|_| super::super::tooltip::Tip::new("Open in default app", t))
                     .into()
             })
-            .tooltip_show_delay(super::super::tooltip::delay())
             .on_click(move |_, _, cx| cx.open_with_system(&source));
         Some(
             crate::motion::appear(
@@ -354,26 +354,9 @@ impl KeelWindow {
     fn quick_look_can_show(&self) -> bool {
         // AppKit subviews sit above the GPUI scene, including its modal scrims.
         self.quick_look_tab_ready()
-            && self.settings_leaving.is_none()
-            && self.lightbox.is_none()
+            && !self.has_blocking_overlay()
             && self.bubble_menu.is_none()
             && !self.show_chat_menu
-            && self.delete_confirm_leaving.is_none()
-            && self.delete_space_leaving.is_none()
-            && !self.project_modal_open
-            && self.project_modal_leaving.is_none()
-            && self.confirming_delete_projects.is_none()
-            && self.delete_projects_confirm_leaving.is_none()
-            && !self.bots.customize_open
-            && self.bots.customize_leaving.is_none()
-            && self.bots.info_bot.is_none()
-            && self.bots.info_leaving.is_none()
-            && self.bots.confirming_delete.is_none()
-            && self.bots.delete_leaving.is_none()
-            && self.automations.draft.is_none()
-            && self.automations.memory_draft.is_none()
-            && !self.updates.confirm
-            && self.updates.confirm_leaving.is_none()
     }
 
     pub(super) fn render_quick_look(

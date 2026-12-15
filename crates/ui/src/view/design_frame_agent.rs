@@ -59,7 +59,7 @@ impl KeelWindow {
     }
 
     fn frame_chat_visible(&self, chat: &str) -> bool {
-        self.current_chat.as_deref() == Some(chat) && !self.settings_open
+        self.current_chat.as_deref() == Some(chat) && !self.settings_surface.is_open()
     }
 
     fn run_frame_request(

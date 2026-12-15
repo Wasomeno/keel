@@ -1,3 +1,4 @@
+use crate::view::tooltip::TooltipExt;
 use super::*;
 use crate::view::chat_timeline::{pdf_rail_capacity, pdf_rail_width, pdf_timeline};
 use gpui::{Pixels, Point, RenderImage, ScrollEvent, ScrollHandle, Task, point};
@@ -643,7 +644,7 @@ impl KeelWindow {
                     .items_center()
                     .gap_1()
                     .px_1()
-                    .rounded(RADIUS_MD)
+                    .rounded(crate::style::r_md())
                     .border_1()
                     .border_color(c(t.border))
                     .child(pdf_zoom_button(
@@ -759,7 +760,7 @@ fn pdf_zoom_button(
             .focusable()
             .tab_stop(true)
             .focus_visible(|s| s.bg(c(t.selected)))
-            .tooltip(move |_, cx| cx.new(|_| super::super::Tip::new(label, t)).into())
+            .keel_tooltip(move |_, cx| cx.new(|_| super::super::Tip::new(label, t)).into())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if let Some(pdf) = &mut this.files.viewer.pdf {
                     pdf.zoom = Some(scale);

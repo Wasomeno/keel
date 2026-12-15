@@ -3,6 +3,10 @@ name: keel-document-design
 description: Choose visual styles, page structures and slide compositions for new or explicitly redesigned PDF, DOCX and PPTX work. Includes an offline gallery of reports, proposals, papers, invoices, résumés, pitches, guides and briefs. Skip for extraction, faithful conversion and narrow edits.
 metadata:
   author: Keel
+  tags:
+    - document-design
+    - typography
+    - layout
 ---
 
 # Design a document or deck

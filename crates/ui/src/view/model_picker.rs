@@ -10,6 +10,7 @@
 //! (`cubic-bezier(0.23, 1, 0.32, 1)`) at 200 ms or less; frames run only
 //! while something moves, and reduced motion cuts instead.
 
+use crate::view::tooltip::TooltipExt;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -22,12 +23,12 @@ use keel_theme::Tokens;
 
 use super::KeelWindow;
 use super::composer_view::effort_label;
-use super::dotify_ui::Tip;
+use super::tooltip::Tip;
 use crate::composer::ModelOption;
 use crate::icons::Icon;
 use crate::model_menu;
 use crate::motion::{ease_out_strong, unit};
-use crate::style::{KeelStyled, RADIUS_SM, c, zpx};
+use crate::style::{KeelStyled, c, zpx};
 
 /// Row heights by tier: a model (and the older-versions line), a provider
 /// header, a section label. Then the list's tallest before it scrolls (the
@@ -47,9 +48,6 @@ const DIVIDER_GAP: f32 = 6.;
 const LIST_PAD: f32 = 4.;
 /// A family's older versions opening or folding.
 const EXPAND: Duration = Duration::from_millis(180);
-/// The menu arriving and leaving.
-const MENU_IN: Duration = Duration::from_millis(140);
-const MENU_OUT: Duration = Duration::from_millis(100);
 /// The popover hugs the longest name between these widths.
 const MENU_MIN_W: f32 = 294.;
 const MENU_MAX_W: f32 = 380.;
@@ -744,8 +742,11 @@ pub(super) struct ModelMenu {
     rehighlight: Option<String>,
 }
 
-/// How open a fold is (0..1) at `now`.
-fn fold_amount(state: Option<&(bool, Option<Instant>)>, now: Instant) -> f32 {
+/// How open a fold is (0..1) at `now`, or its settled state in Reduce Motion.
+fn fold_amount(state: Option<&(bool, Option<Instant>)>, now: Instant, reduced: bool) -> f32 {
+    if reduced {
+        return f32::from(u8::from(state.is_some_and(|(open, _)| *open)));
+    }
     match state {
         None => 0.,
         Some(&(open, None)) => f32::from(u8::from(open)),
@@ -818,7 +819,7 @@ impl KeelWindow {
 
     /// Repaint while a fold or the effort slider moves.
     pub(super) fn model_menu_animating(&self) -> bool {
-        self.show_model_picker
+        self.model_picker_is_open()
             && (self
                 .model_menu
                 .expanded
@@ -835,7 +836,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.show_model_picker {
+        if !self.model_picker_is_open() {
             return false;
         }
         let m = key.modifiers;
@@ -974,7 +975,7 @@ impl KeelWindow {
     }
 
     fn model_menu_pick(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_model_picker {
+        if !self.model_picker_is_open() {
             return;
         }
         let now = Instant::now();
@@ -1008,7 +1009,7 @@ impl KeelWindow {
     }
 
     fn model_menu_set_effort(&mut self, level: String, cx: &mut Context<Self>) {
-        if self.show_model_picker && self.selected_effort != level {
+        if self.model_picker_is_open() && self.selected_effort != level {
             self.select_model(self.selected_model.clone(), Some(level), cx);
         }
     }
@@ -1066,7 +1067,7 @@ impl KeelWindow {
                         && down_hb.is_hovered(w)
                     {
                         let _ = down.update(cx, |this, cx| {
-                            if this.show_model_picker {
+                            if this.model_picker_is_open() {
                                 let now = Instant::now();
                                 let reduced = this.reduced();
                                 this.model_menu
@@ -1091,7 +1092,7 @@ impl KeelWindow {
                     }
                     let hovered = move_hb.is_hovered(w);
                     let _ = moved.update(cx, |this, cx| {
-                        if !this.show_model_picker {
+                        if !this.model_picker_is_open() {
                             return;
                         }
                         let now = Instant::now();
@@ -1142,7 +1143,7 @@ impl KeelWindow {
                     }
                     let hovered = up_hb.is_hovered(w);
                     let _ = weak.update(cx, |this, cx| {
-                        if !this.show_model_picker {
+                        if !this.model_picker_is_open() {
                             return;
                         }
                         let now = Instant::now();
@@ -1297,7 +1298,7 @@ impl KeelWindow {
         let at = if reduced || !animate {
             None
         } else {
-            let amount = fold_amount(was.as_ref(), now);
+            let amount = fold_amount(was.as_ref(), now, false);
             let done = unit(if open { amount } else { 1. - amount });
             Some(now.checked_sub(EXPAND.mul_f32(done * 0.999)).unwrap_or(now))
         };
@@ -1483,7 +1484,7 @@ impl KeelWindow {
                 .flex_row()
                 .items_center()
                 .gap(zpx(6.))
-                .rounded(RADIUS_SM)
+                .rounded(crate::style::r_sm())
                 .t_small()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(c(t.text_muted))
@@ -1552,7 +1553,7 @@ impl KeelWindow {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .rounded(RADIUS_SM)
+                .rounded(crate::style::r_sm())
                 .t_body()
                 .text_color(c(if older { t.text_muted } else { t.text }))
                 .cursor_pointer()
@@ -1609,8 +1610,7 @@ impl KeelWindow {
                             .child(n),
                     )
                 })
-                .tooltip(move |_, cx| cx.new(|_| Tip::new(tip.clone(), t)).into())
-                .tooltip_show_delay(crate::view::tooltip::delay())
+                .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(tip.clone(), t)).into())
                 .on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
                     this.model_menu_hover(ix, cx)
                 }))
@@ -1635,7 +1635,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .t_small()
                     .text_color(c(if ix == hi { t.text_muted } else { t.text_faint }))
                     .cursor_pointer()
@@ -1739,7 +1739,7 @@ impl KeelWindow {
                 let pkey = provider_key(&s.provider);
                 let pstate = self.model_menu.expanded.get(&pkey).copied();
                 let popen = pstate.is_some_and(|(open, _)| open);
-                let pamount = fold_amount(pstate.as_ref(), now);
+                let pamount = fold_amount(pstate.as_ref(), now, reduced);
                 let ix = nav.len();
                 nav.push(Nav::Fold(pkey.clone()));
                 spans.push((y, z(PROV_H)));
@@ -1800,7 +1800,7 @@ impl KeelWindow {
                     let okey = older_key(&s.provider);
                     let ostate = self.model_menu.expanded.get(&okey).copied();
                     let oopen = ostate.is_some_and(|(open, _)| open);
-                    let oamount = fold_amount(ostate.as_ref(), now);
+                    let oamount = fold_amount(ostate.as_ref(), now, reduced);
                     if oamount > 0. {
                         let mut older = Vec::new();
                         for &i in &s.older {
@@ -1983,8 +1983,8 @@ impl KeelWindow {
     }
 }
 
-/// The model menu's surface: the shared menu panel, with its own entrance
-/// and exit on the strong ease-out.
+/// The model menu's shared panel, clipping its own scrollable list while
+/// keeping the ordinary anchored menu motion.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn model_menu_shell(
     id: &'static str,
@@ -1998,30 +1998,10 @@ pub(super) fn model_menu_shell(
     on_dismiss: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     items: Vec<AnyElement>,
 ) -> AnyElement {
-    use gpui::AnimationExt as _;
     let panel = super::menu_panel(id, t, width, up, items)
         .overflow_hidden()
         .when(leaving.is_none(), |d| d.on_mouse_down_out(on_dismiss));
-    let rise = if up { 3. } else { -3. };
-    let curve = |p: f32| ease_out_strong(p);
-    let el = match leaving {
-        Some(_) if reduced => gpui::Empty.into_any_element(),
-        _ if reduced => panel.into_any_element(),
-        None => panel
-            .with_animation(
-                ElementId::Name(format!("{id}-in").into()),
-                gpui::Animation::new(MENU_IN).with_easing(curve),
-                move |el, d| el.opacity(d).relative().top(zpx(rise * (1. - d))),
-            )
-            .into_any_element(),
-        Some(n) => panel
-            .with_animation(
-                ElementId::Name(format!("{id}-out-{n}").into()),
-                gpui::Animation::new(MENU_OUT).with_easing(curve),
-                move |el, d| el.opacity(1. - d).relative().top(zpx(rise * 0.66 * d)),
-            )
-            .into_any_element(),
-    };
+    let el = crate::motion::popover(panel, id, up, leaving, reduced);
     super::anchored_menu_positioned(anchor, at, el)
 }
 
@@ -2064,14 +2044,16 @@ mod tests {
     #[test]
     fn fold_amount_stays_a_fraction() {
         let now = Instant::now();
-        assert_eq!(fold_amount(None, now), 0.);
-        assert_eq!(fold_amount(Some(&(true, None)), now), 1.);
-        assert_eq!(fold_amount(Some(&(false, None)), now), 0.);
+        assert_eq!(fold_amount(None, now, false), 0.);
+        assert_eq!(fold_amount(Some(&(true, None)), now, false), 1.);
+        assert_eq!(fold_amount(Some(&(false, None)), now, false), 0.);
+        assert_eq!(fold_amount(Some(&(true, Some(now))), now, true), 1.);
+        assert_eq!(fold_amount(Some(&(false, Some(now))), now, true), 0.);
         // A start in the future, mid-way and long done, both directions.
         let later = now + Duration::from_secs(1);
         for at in [later, now, now - EXPAND / 2, now - EXPAND * 10] {
             for open in [true, false] {
-                let a = fold_amount(Some(&(open, Some(at))), now);
+                let a = fold_amount(Some(&(open, Some(at))), now, false);
                 assert!((0. ..=1.).contains(&a), "{a}");
             }
         }
@@ -2209,15 +2191,22 @@ mod tests {
         assert!(s.label_roll(t0).is_none());
         // Moving to a higher stop rolls up (+1.0).
         assert!(s.sync_label(3, "High", t0, false));
-        let (prev, p, dir) = s.label_roll(t0 + Duration::from_millis(50)).expect("rolling");
+        let (prev, p, dir) = s
+            .label_roll(t0 + Duration::from_millis(50))
+            .expect("rolling");
         assert_eq!(prev, "Low");
         assert!(p > 0.1 && p < 1.0);
         assert_eq!(dir, 1.0);
-        assert!(s.label_roll(t0 + SLIDER_LABEL_DUR + Duration::from_millis(10)).is_none());
+        assert!(
+            s.label_roll(t0 + SLIDER_LABEL_DUR + Duration::from_millis(10))
+                .is_none()
+        );
         // Moving to a lower stop rolls down (-1.0).
         let t1 = t0 + Duration::from_millis(200);
         assert!(s.sync_label(0, "Default", t1, false));
-        let (prev, _, dir) = s.label_roll(t1 + Duration::from_millis(30)).expect("rolling");
+        let (prev, _, dir) = s
+            .label_roll(t1 + Duration::from_millis(30))
+            .expect("rolling");
         assert_eq!(prev, "High");
         assert_eq!(dir, -1.0);
         // Reduced motion cuts immediately.

@@ -1,3 +1,4 @@
+use crate::view::tooltip::TooltipExt;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
@@ -20,7 +21,7 @@ use super::right_panel::RightTabKind;
 use super::{InputEvent, KeelWindow, TextareaState};
 use crate::icons::Icon;
 use crate::markdown::MessageBlockState;
-use crate::style::{KeelStyled, RADIUS_LG, RADIUS_MD, c, zpx};
+use crate::style::{KeelStyled, c, zpx};
 use crate::transcript::{RowAction, RowContext};
 use keel_theme::Tokens;
 
@@ -1023,10 +1024,10 @@ impl KeelWindow {
             } else {
                 Icon::Send.el(zpx(15.))
             })
-            .tooltip(move |_, cx| cx.new(|_| super::Tip::new(label, t)).into())
+            .keel_tooltip(move |_, cx| cx.new(|_| super::Tip::new(label, t)).into())
             .when(can_submit, |el| {
                 el.hover(|d| d.opacity(0.85))
-                    .active(|d| d.opacity(0.8))
+                    .active(|d| d.opacity(crate::style::PRESS_OPACITY))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.sidechat_send(&target, window, cx);
@@ -1047,7 +1048,7 @@ impl KeelWindow {
                 .id("sidechat-question")
                 .max_h(zpx(244.))
                 .overflow_y_scroll()
-                .rounded(RADIUS_LG)
+                .rounded(crate::style::r_lg())
                 .bg(c(t.surface))
                 .border_1()
                 .border_color(c(t.border))
@@ -1076,7 +1077,7 @@ impl KeelWindow {
                         .t_caption()
                         .text_color(c(t.text_muted))
                         .bg(c(t.code))
-                        .rounded(RADIUS_MD)
+                        .rounded(crate::style::r_md())
                         .p_2()
                         .child(format!(
                             "{} {}",
@@ -1316,6 +1317,7 @@ impl KeelWindow {
             syntax: keel_theme::resolve_syntax_theme(self.state.ui_settings.theme, system_dark),
             reduced,
             diagram_menu: None,
+            diagram_menu_exit: None,
             diagram_menu_ix: 0,
             diagram_menu_keyboard: false,
             toggles,
@@ -1494,7 +1496,7 @@ fn control(id: impl Into<gpui::ElementId>, t: Tokens) -> gpui::Stateful<gpui::Di
     control_base(id, t)
         .cursor_pointer()
         .hover(move |d| d.bg(c(t.hover)))
-        .active(|d| d.opacity(0.75))
+        .active(|d| d.opacity(crate::style::PRESS_OPACITY))
 }
 
 fn control_base(id: impl Into<gpui::ElementId>, t: Tokens) -> gpui::Stateful<gpui::Div> {
@@ -1506,7 +1508,7 @@ fn control_base(id: impl Into<gpui::ElementId>, t: Tokens) -> gpui::Stateful<gpu
         .gap_1()
         .px_2()
         .py_1()
-        .rounded(RADIUS_MD)
+        .rounded(crate::style::r_md())
         .t_caption()
         .text_color(c(t.text))
 }

@@ -3,6 +3,10 @@ name: keel-docx
 description: Create, read, edit, or convert Word documents and templates, including DOCX, DOTX, DOCM, DOC, ODT, and RTF. Use when a word-processing document is the source or requested deliverable.
 metadata:
   author: Keel
+  tags:
+    - docx
+    - word
+    - documents
 ---
 
 # Work with Word documents

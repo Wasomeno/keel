@@ -1,26 +1,19 @@
-//! Settings primitives: one button, cards, rows, toggles, and segmented controls.
+//! Shared Keel control primitives: buttons, cards, toggles, and segmented controls.
 //!
 //! Motion that is specific to Settings lives here. Shared helpers in
 //! `crate::motion` (`appear`, `dismiss`, `scrim`) stay as they are.
 
 use gpui::{
     AnimationExt, AnyElement, ClickEvent, Context, ElementId, IntoElement, SharedString,
-    SpringAnimation, SpringConfig, div, prelude::*,
+    SpringAnimation, div, prelude::*,
 };
 use keel_theme::Tokens;
 
-use super::super::KeelWindow;
+use super::KeelWindow;
 use crate::hover_fade::HoverFadeExt;
-use crate::icons::Icon;
+use crate::icons::{Icon, IconSize};
+use crate::motion::{KNOB_SPRING, PILL_SPRING};
 use crate::style::{CONTROL_H, INPUT_H, KeelStyled, ROW_MIN_H, c, r_lg, r_md, r_sm, zpx};
-
-/// Rail and segmented pills. Critically damped (ζ = 1): stiffness 1400,
-/// damping 74.8, mass 1 settles to 0.1% in about 0.2s.
-pub(crate) const PILL_SPRING: SpringConfig = SpringConfig::new(1400., 74.8, 1.);
-/// Toggle knob. Critically damped, about 0.2s: ω ≈ sqrt(2100), damping = 2ω.
-pub(crate) const KNOB_SPRING: SpringConfig = SpringConfig::new(2100., 91.6, 1.);
-
-const PRESS: f32 = 0.8;
 
 /// The four button treatments Settings uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +41,9 @@ pub(crate) fn button(
     let label = label.into();
     div()
         .id(ElementId::Name(id.into()))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .when(!enabled, |d| d.aria_description("Unavailable"))
         .h(zpx(CONTROL_H))
         .px(zpx(10.))
         .flex_none()
@@ -77,34 +73,56 @@ pub(crate) fn button(
                     .border_color(c(t.accent))
                     .text_color(c(t.text_on_accent))
                     .cursor_pointer()
-                    .active(|s| s.opacity(PRESS)),
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY)),
                 ButtonKind::Secondary => d
                     .border_color(c(t.border))
                     .text_color(c(t.text))
                     .cursor_pointer()
                     .hover_fade(c(t.hover), None)
-                    .active(|s| s.opacity(PRESS)),
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY)),
                 ButtonKind::Ghost => d
                     .border_color(gpui::transparent_black())
                     .text_color(c(t.text))
                     .cursor_pointer()
                     .hover_fade(c(t.hover), None)
-                    .active(|s| s.opacity(PRESS)),
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY)),
                 ButtonKind::Danger => d
                     .border_color(c(t.danger))
                     .text_color(c(t.danger))
                     .cursor_pointer()
                     .hover_fade(c(t.hover), None)
-                    .active(|s| s.opacity(PRESS)),
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY)),
             }
+        })
+        .when(enabled, |d| {
+            d.focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.border_color(c(t.focus)))
         })
         .child(label)
 }
 
-/// A 26px square ghost icon button. The settings close control.
+/// A standard ghost icon button on a 26 pt control.
 pub(crate) fn icon_button(
     id: impl Into<SharedString>,
     icon: Icon,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button_at_size(id, icon, IconSize::Sm, t)
+}
+
+/// A dialog's Close glyph is 12 pt without shrinking its hit area.
+pub(crate) fn close_icon_button(
+    id: impl Into<SharedString>,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button_at_size(id, Icon::Close, IconSize::Xs, t)
+}
+
+fn icon_button_at_size(
+    id: impl Into<SharedString>,
+    icon: Icon,
+    glyph_size: IconSize,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -119,8 +137,8 @@ pub(crate) fn icon_button(
         .cursor_pointer()
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), None)
-        .active(|s| s.opacity(PRESS))
-        .child(icon.el(zpx(14.)))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+        .child(icon.sized(glyph_size))
 }
 
 /// Sentence-case group label, 8px above its card. `info` is a one-line
@@ -237,7 +255,7 @@ pub(crate) fn setting_row_info(
     setting_row(t, label, hint, control)
 }
 
-fn focus_ring(t: Tokens) -> Vec<gpui::BoxShadow> {
+pub(in crate::view) fn focus_ring(t: Tokens) -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow {
         color: c(t.focus),
         offset: gpui::point(zpx(0.), zpx(0.)),
@@ -247,8 +265,31 @@ fn focus_ring(t: Tokens) -> Vec<gpui::BoxShadow> {
     }]
 }
 
-pub(crate) fn input_shell(t: Tokens) -> gpui::Div {
+/// Settings' transparent keyboard targets need a true outline rather than
+/// an outer spread shadow, whose fill is visible through the entire target.
+pub(in crate::view) fn settings_focus_outline(t: Tokens) -> Vec<gpui::BoxShadow> {
+    inset_focus_outline(c(t.accent))
+}
+
+fn inset_focus_outline(color: gpui::Hsla) -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow {
+        color,
+        offset: gpui::point(zpx(0.), zpx(0.)),
+        blur_radius: zpx(0.),
+        spread_radius: zpx(1.),
+        inset: true,
+    }]
+}
+
+/// The editor owns focus. Paint its shell stroke without another focusable
+/// element; an invalid editor keeps its red border outside the focus stroke.
+pub(crate) fn input_shell(
+    t: Tokens,
+    editor_focus: gpui::FocusHandle,
+    invalid: bool,
+) -> gpui::Div {
     div()
+        .relative()
         .flex_1()
         .min_w_0()
         .h(zpx(INPUT_H))
@@ -257,9 +298,41 @@ pub(crate) fn input_shell(t: Tokens) -> gpui::Div {
         .items_center()
         .rounded(r_md())
         .border_1()
-        .border_color(c(t.border))
-        .focus(|s| s.border_color(c(t.focus)).shadow(focus_ring(t)))
+        .border_color(c(if invalid { t.danger } else { t.border }))
         .t_body()
+        .child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    if editor_focus.is_focused(window) {
+                        let inset = input_focus_inset(invalid);
+                        window.paint_quad(gpui::quad(
+                            bounds.inset(inset),
+                            (r_md() - inset).max(gpui::px(0.)),
+                            gpui::transparent_black(),
+                            gpui::px(1.),
+                            c(t.focus),
+                            gpui::BorderStyle::default(),
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
+fn input_focus_inset(invalid: bool) -> gpui::Pixels {
+    gpui::px(if invalid { 1. } else { 0. })
+}
+
+#[cfg(test)]
+mod input_focus_tests {
+    #[test]
+    fn validation_border_keeps_its_own_pixel_when_editor_is_focused() {
+        assert_eq!(super::input_focus_inset(false), gpui::px(0.));
+        assert_eq!(super::input_focus_inset(true), gpui::px(1.));
+    }
 }
 
 /// 1px drop under a raised pill or knob, painted with the shadow role.
@@ -300,6 +373,36 @@ fn hover_halo(t: Tokens) -> Vec<gpui::BoxShadow> {
     }]
 }
 
+/// An optional accessible name opts a segmented group into ordinary Tab
+/// traversal. Other callers keep their existing interaction and layout.
+pub(crate) struct SegmentedGroup {
+    id: &'static str,
+    name: Option<&'static str>,
+}
+
+impl SegmentedGroup {
+    pub(crate) const fn labeled(id: &'static str, name: &'static str) -> Self {
+        Self {
+            id,
+            name: Some(name),
+        }
+    }
+}
+
+impl From<&'static str> for SegmentedGroup {
+    fn from(id: &'static str) -> Self {
+        Self { id, name: None }
+    }
+}
+
+fn toggled_state(selected: bool) -> gpui::Toggled {
+    if selected {
+        gpui::Toggled::True
+    } else {
+        gpui::Toggled::False
+    }
+}
+
 impl KeelWindow {
     /// Segmented control. The track is the input fill at [`CONTROL_H`]; the
     /// selected pill sits 1px inside its border on every side. The pill is a
@@ -307,7 +410,7 @@ impl KeelWindow {
     /// in dark), not an accent fill. Its left edge springs per group.
     pub(crate) fn render_segmented_control<T: Copy + PartialEq + 'static, F>(
         &self,
-        group_id: &'static str,
+        group: impl Into<SegmentedGroup>,
         options: &[(&'static str, T)],
         current: T,
         item_w: f32,
@@ -318,6 +421,7 @@ impl KeelWindow {
     where
         F: Fn(&mut Self, T, &mut Context<Self>) + Copy + 'static,
     {
+        let SegmentedGroup { id: group_id, name } = group.into();
         let current_ix = options
             .iter()
             .position(|(_, val)| *val == current)
@@ -364,6 +468,14 @@ impl KeelWindow {
                 let val = *val;
                 div()
                     .id(ElementId::Name(format!("{group_id}-{label}").into()))
+                    .when(name.is_some(), |d| {
+                        d.role(gpui::Role::Button)
+                            .aria_label(*label)
+                            .aria_toggled(toggled_state(selected))
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |style| style.shadow(settings_focus_outline(t)))
+                    })
                     .w(zpx(item_w))
                     .h(zpx(pill_h))
                     .flex()
@@ -385,6 +497,15 @@ impl KeelWindow {
                     }))
                     .child(*label)
             }));
+        let hit_targets = if let Some(name) = name {
+            hit_targets
+                .id(ElementId::Name(format!("{group_id}-options").into()))
+                .role(gpui::Role::Group)
+                .aria_label(name)
+                .into_any_element()
+        } else {
+            hit_targets.into_any_element()
+        };
 
         div()
             .relative()
@@ -403,13 +524,23 @@ impl KeelWindow {
 /// A 30×18 switch. The knob springs on a bool; the track color follows the
 /// same phase as an interpolated [`gpui::Hsla`].
 pub(in crate::view) fn toggle(id: String, on: bool, t: Tokens) -> gpui::Stateful<gpui::Div> {
+    let track = toggle_track(id.clone(), on, t, false);
+    div()
+        .id(ElementId::Name(id.into()))
+        .flex_none()
+        .rounded_full()
+        .cursor_pointer()
+        .hover(|s| s.shadow(hover_halo(t)))
+        .child(track)
+}
+
+fn toggle_track(id: String, on: bool, t: Tokens, hover_track: bool) -> impl IntoElement {
     const TRACK_W: f32 = 30.;
     const TRACK_H: f32 = 18.;
     const BORDER: f32 = 1.;
     const KNOB: f32 = 14.;
     // Knob gap inside the border: 16px inner height - 14px knob = 1px a side.
     const INSET: f32 = 1.;
-    let spring_id = id.clone();
     let (knob_off, knob_on) = knob_fills(t);
     let off_fill = c(t.input);
     let on_fill = c(t.accent);
@@ -417,15 +548,16 @@ pub(in crate::view) fn toggle(id: String, on: bool, t: Tokens) -> gpui::Stateful
     let on_edge = c(t.accent);
     let shadow = raised_shadow(t);
 
-    let track = div()
+    div()
         .w(zpx(TRACK_W))
         .h(zpx(TRACK_H))
         .relative()
         .flex_none()
         .rounded_full()
         .border_1()
+        .when(hover_track, |d| d.hover(|s| s.shadow(hover_halo(t))))
         .with_spring(
-            ElementId::Name(format!("settings-toggle-{spring_id}").into()),
+            ElementId::Name(format!("settings-toggle-{id}").into()),
             SpringAnimation::new(KNOB_SPRING).to(on),
             move |el, phase| {
                 let left = phase.interpolate(zpx(INSET), zpx(TRACK_W - BORDER * 2. - KNOB - INSET));
@@ -442,15 +574,38 @@ pub(in crate::view) fn toggle(id: String, on: bool, t: Tokens) -> gpui::Stateful
                             .shadow(shadow.clone()),
                     )
             },
-        );
+        )
+}
 
+/// One click target sits above the track: GPUI paints an inset shadow before
+/// children, so an opaque child track would otherwise cover the focus ring.
+pub(in crate::view) fn labeled_toggle(
+    id: String,
+    label: &'static str,
+    on: bool,
+    t: Tokens,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Div {
+    let outline = c(if on { t.text_on_accent } else { t.accent });
     div()
-        .id(ElementId::Name(id.into()))
+        .relative()
         .flex_none()
-        .rounded_full()
-        .cursor_pointer()
-        .hover(|s| s.shadow(hover_halo(t)))
-        .child(track)
+        .child(toggle_track(id.clone(), on, t, true))
+        .child(
+            div()
+                .id(ElementId::Name(id.into()))
+                .absolute()
+                .inset_0()
+                .rounded_full()
+                .cursor_pointer()
+                .role(gpui::Role::Switch)
+                .aria_label(label)
+                .aria_toggled(toggled_state(on))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.shadow(inset_focus_outline(outline)))
+                .on_click(on_click),
+        )
 }
 
 /// Preview control. A bool spring crossfades idle and playing; reduced motion
@@ -511,36 +666,8 @@ pub(crate) fn render_sound_preview_btn(is_playing: bool, t: Tokens) -> gpui::Sta
         .id("sound-preview-btn")
         .flex_none()
         .cursor_pointer()
-        .active(|s| s.opacity(PRESS))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         .child(body)
-}
-
-/// Settings modal entrance: 180ms, opacity and an 8px rise, `ease_out_strong`.
-/// Reduced motion snaps to the resting state inside gpui.
-pub(in crate::view) fn settings_open_motion<E>(el: E, id: impl Into<ElementId>) -> impl IntoElement
-where
-    E: IntoElement + gpui::Styled + 'static,
-{
-    el.with_animation(
-        id,
-        gpui::Animation::new(std::time::Duration::from_millis(180))
-            .with_easing(crate::motion::ease_out_strong),
-        |el, delta| el.opacity(delta).relative().top(zpx(8. * (1. - delta))),
-    )
-}
-
-/// Settings modal exit: 120ms, opacity and a 4px drop, `ease_out`.
-pub(in crate::view) fn settings_close_motion<E>(el: E, id: impl Into<ElementId>) -> gpui::AnyElement
-where
-    E: IntoElement + gpui::Styled + 'static,
-{
-    el.with_animation(
-        id,
-        gpui::Animation::new(std::time::Duration::from_millis(120))
-            .with_easing(crate::motion::ease_out),
-        |el, delta| el.opacity(1. - delta).relative().top(zpx(4. * delta)),
-    )
-    .into_any_element()
 }
 
 pub(crate) fn reveal_in_finder(path: &str) {
@@ -565,4 +692,75 @@ pub(crate) fn open_browser_url(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(not(target_os = "macos"))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+/// Shared empty view hierarchy: title and supporting text, with optional
+/// recovery action. Compact is for a docked pane; Page is for the main view.
+#[derive(Clone, Copy)]
+pub(in crate::view) enum EmptyDensity {
+    Compact,
+    Page,
+}
+
+pub(in crate::view) fn empty_state(
+    icon: Icon,
+    title: &'static str,
+    hint: Option<SharedString>,
+    action: Option<AnyElement>,
+    density: EmptyDensity,
+    t: Tokens,
+) -> gpui::Div {
+    let compact = matches!(density, EmptyDensity::Compact);
+    let content = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(zpx(8.))
+        .child(
+            icon.sized(crate::icons::IconSize::Lg)
+                .text_color(c(t.text_faint)),
+        )
+        .child(
+            div()
+                .type_step(if compact {
+                    crate::style::SMALL
+                } else {
+                    crate::style::BODY
+                })
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(c(t.text))
+                .child(title),
+        )
+        .children(hint.map(|hint| {
+            div()
+                .max_w(zpx(if compact { 240. } else { 360. }))
+                .text_center()
+                .type_step(if compact {
+                    crate::style::CAPTION
+                } else {
+                    crate::style::SMALL
+                })
+                .text_color(c(if compact { t.text_faint } else { t.text_muted }))
+                .child(hint)
+        }))
+        .children(action.map(|action| div().pt(zpx(4.)).child(action)));
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p(zpx(if compact { 24. } else { 32. }))
+        .child(content)
+}
+
+/// Quiet label above a card/list collection, distinct from page headings.
+pub(in crate::view) fn section_label(title: &str, t: Tokens) -> gpui::Div {
+    div()
+        .pb(crate::style::Space::Md.px())
+        .t_small()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(c(t.text_muted))
+        .child(title.to_string())
 }

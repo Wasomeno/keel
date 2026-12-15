@@ -193,6 +193,7 @@ not its value. API-key and custom endpoints do not get this header.
 
 ## Documentation
 
+- [Implementation standards (working draft)](docs/implementation-standards.md): desktop components, motion, overlay behavior, built-in skills and MCP tools.
 - [assets/brand/USAGE.md](assets/brand/USAGE.md) — Brand guidelines and mark specifications.
 
 ---

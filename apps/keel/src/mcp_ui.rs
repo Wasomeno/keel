@@ -7,9 +7,8 @@
 
 use std::io::{BufRead, Write};
 
+use keel_proto::UI_MCP_NAME as NAME;
 use serde_json::{Value, json};
-
-const NAME: &str = "keel-ui";
 
 pub fn run() -> i32 {
     let stdin = std::io::stdin();

@@ -173,7 +173,6 @@ pub struct AppState {
     pub confirming_delete_space: Option<String>,
     pub selected_branch: Option<String>,
     pub available_branches: Vec<String>,
-    pub show_branch_picker: bool,
     /// The folder the branch fields describe; `None` until fetched.
     pub branch_folder: Option<String>,
     /// That folder's checked-out branch.
@@ -212,7 +211,6 @@ impl AppState {
             confirming_delete_space: None,
             selected_branch: None,
             available_branches: Vec::new(),
-            show_branch_picker: false,
             branch_folder: None,
             current_branch: None,
             detached_head: None,

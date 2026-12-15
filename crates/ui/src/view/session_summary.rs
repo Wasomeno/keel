@@ -15,7 +15,7 @@ use keel_proto::DisplayStatus;
 use keel_theme::Tokens;
 
 use crate::icons::Icon;
-use crate::style::{CAPTION, KeelStyled, MONO, RADIUS_LG, RADIUS_SM, SMALL, TITLE, c, zpx};
+use crate::style::{CAPTION, KeelStyled, MONO, SMALL, TITLE, c, zpx};
 
 /// Width of the summary card popover.
 pub const SUMMARY_CARD_WIDTH: f32 = 340.;
@@ -174,12 +174,28 @@ impl ChatSummary {
 /// - 350ms warm-up delay before initial entrance
 /// - 500ms warm window for instant adjacent switches
 /// - 160ms entrance on `cubic-bezier(0.23, 1, 0.32, 1)` with origin-aware horizontal drift
-/// - 120ms exit on `ease_in` (slow start, fast acceleration out) with subtle retraction
+/// - 120ms exit on ease-out with subtle retraction
 pub const SUMMARY_HOVER_DELAY: Duration = Duration::from_millis(350);
 pub const SUMMARY_WARM_WINDOW: Duration = Duration::from_millis(500);
 pub const SUMMARY_ENTER_MS: f32 = 160.0;
 pub const SUMMARY_EXIT_MS: f32 = 120.0;
 pub const SUMMARY_SWITCH_MS: f32 = 140.0;
+
+/// Shared sidebar hover-card chrome; content and hit testing belong to the caller.
+pub(super) fn hover_card_surface(t: Tokens) -> gpui::Div {
+    div()
+        .bg(c(t.floating))
+        .border_1()
+        .border_color(c(t.border))
+        .rounded(crate::style::r_lg())
+        .shadow(vec![gpui::BoxShadow {
+            color: c(t.shadow),
+            offset: point(px(0.), zpx(8.)),
+            blur_radius: zpx(24.),
+            spread_radius: zpx(-4.),
+            inset: false,
+        }])
+}
 
 /// Tracks hover and entrance/exit motion for session summary cards.
 #[derive(Debug, Default)]
@@ -336,8 +352,7 @@ impl SessionSummaryHover {
                 self.leaving = None;
                 return None;
             }
-            // Emil's ease-in: slow start, fast acceleration out
-            let p = crate::motion::ease_in(x.clamp(0.0, 1.0));
+            let p = crate::motion::ease_out(x.clamp(0.0, 1.0));
             return Some(SummaryMotionLook {
                 chat_id: chat_id.clone(),
                 anchor_y: *anchor_y,
@@ -514,7 +529,7 @@ fn render_handoff(handoff: &SessionHandoff, t: Tokens) -> impl IntoElement {
         .bg(c(t.window))
         .border_1()
         .border_color(c(t.border).opacity(0.6))
-        .rounded(RADIUS_SM)
+        .rounded(crate::style::r_sm())
         .px(zpx(10.))
         .py(zpx(7.))
         .flex()
@@ -605,7 +620,7 @@ fn render_git_impact(
                     .bg(c(t.window))
                     .border_1()
                     .border_color(c(t.border).opacity(0.6))
-                    .rounded(RADIUS_SM)
+                    .rounded(crate::style::r_sm())
                     .px(zpx(7.))
                     .py(zpx(4.))
                     .flex()
@@ -627,9 +642,9 @@ fn render_git_impact(
 
 fn render_checks(checks: &SessionChecks, t: Tokens) -> impl IntoElement {
     let (icon, color) = if checks.passed {
-        ("✓", t.success)
+        (Icon::Check, t.success)
     } else {
-        ("✗", t.danger)
+        (Icon::Close, t.danger)
     };
 
     div()
@@ -640,12 +655,7 @@ fn render_checks(checks: &SessionChecks, t: Tokens) -> impl IntoElement {
         .font_family(MONO)
         .type_step(CAPTION)
         .text_color(c(t.text_muted))
-        .child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .text_color(c(color))
-                .child(icon),
-        )
+        .child(icon.sized(crate::icons::IconSize::Xs).text_color(c(color)))
         .child(div().child(checks.summary_label.clone()))
 }
 
@@ -1024,31 +1034,11 @@ impl super::KeelWindow {
                     .position(point(px(target_x), px(target_y)))
                     .snap_to_window_with_margin(zpx(8.))
                     .child(
-                        div()
+                        hover_card_surface(t)
                             .id(ElementId::Name(
                                 format!("session-summary-popover-{}", summary.chat_id).into(),
                             ))
                             .w(zpx(SUMMARY_CARD_WIDTH))
-                            .bg(c(t.floating))
-                            .border_1()
-                            .border_color(c(t.border))
-                            .rounded(RADIUS_LG)
-                            .shadow(vec![
-                                gpui::BoxShadow {
-                                    color: c(t.shadow),
-                                    offset: point(px(0.), zpx(8.)),
-                                    blur_radius: zpx(24.),
-                                    spread_radius: zpx(-4.),
-                                    inset: false,
-                                },
-                                gpui::BoxShadow {
-                                    color: c(t.border),
-                                    offset: point(px(0.), px(0.)),
-                                    blur_radius: px(1.),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                },
-                            ])
                             .p(zpx(12.))
                             .overflow_hidden()
                             .flex()

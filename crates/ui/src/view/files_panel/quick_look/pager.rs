@@ -1,3 +1,4 @@
+use crate::view::tooltip::TooltipExt;
 use super::*;
 use gpui::{ObjectFit, RenderImage, Task};
 use std::sync::Arc;
@@ -178,9 +179,9 @@ impl Pager {
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(c(t.text_muted))
                                 .child(format!("{} / {total}", self.current + 1))
-                                .tooltip(move |_, cx| {
+                                .keel_tooltip(move |_, cx| {
                                     cx.new(|_| {
-                                        crate::view::dotify_ui::Tip::new(
+                                        crate::view::tooltip::Tip::new(
                                             "Current slide / total slides",
                                             t,
                                         )
@@ -231,7 +232,7 @@ fn zoom_button(
     icon_button(id, icon, t)
         .aria_label(hint)
         .when(next == zoom, |b| b.opacity(0.35).cursor_default())
-        .tooltip(move |_, cx| cx.new(|_| crate::view::dotify_ui::Tip::new(hint, t)).into())
+        .keel_tooltip(move |_, cx| cx.new(|_| crate::view::tooltip::Tip::new(hint, t)).into())
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             if let Some(pager) = this
                 .files
@@ -254,7 +255,7 @@ fn fullscreen_button(full: bool, t: Tokens, cx: &mut Context<KeelWindow>) -> imp
     };
     icon_button("presentation-fullscreen", icon, t)
         .aria_label(hint)
-        .tooltip(move |_, cx| cx.new(|_| crate::view::dotify_ui::Tip::new(hint, t)).into())
+        .keel_tooltip(move |_, cx| cx.new(|_| crate::view::tooltip::Tip::new(hint, t)).into())
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             if !full && !this.right_panel_expanded() {
                 this.toggle_right_panel_expand(cx);
@@ -281,7 +282,7 @@ fn slide_button(
         .tab_stop(true)
         .focus_visible(|style| style.bg(c(t.selected)))
         .when(!enabled, |button| button.opacity(0.35).cursor_default())
-        .tooltip(move |_, cx| cx.new(|_| crate::view::dotify_ui::Tip::new(hint, t)).into())
+        .keel_tooltip(move |_, cx| cx.new(|_| crate::view::tooltip::Tip::new(hint, t)).into())
         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
             if enabled {
                 this.quick_look_step(direction, !matches!(event, ClickEvent::Keyboard(_)), cx);

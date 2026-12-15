@@ -1,7 +1,9 @@
 //! Multi-layer arrangement. UI transactions use the same history/persistence
 //! boundary as other edits, and the geometry is independent of GPUI.
 
-use gpui::{Context, IntoElement, Role, div, prelude::*, px};
+use crate::view::tooltip::TooltipExt;
+use crate::style::zpx;
+use gpui::{Context, IntoElement, Role, div, prelude::*};
 use keel_theme::Tokens;
 
 use crate::style::c;
@@ -19,16 +21,16 @@ impl DesignEditor {
             .id("multi-arrange")
             .role(Role::Group)
             .aria_label("Arrange selection")
-            .px_3()
-            .pb_2()
+            .px(crate::style::Space::Lg.px())
+            .pb(crate::style::Space::Md.px())
             .flex()
             .flex_col()
-            .gap_1();
+            .gap(crate::style::Space::Xs.px());
         let ids = self.selection_ids();
         if let Err(reason) = Arrangement::scope(&self.document, &ids) {
             return controls.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(zpx(crate::style::CAPTION.size))
                     .text_color(c(t.text_muted))
                     .child(reason),
             );
@@ -37,7 +39,7 @@ impl DesignEditor {
             .child(
                 div()
                     .text_color(c(t.text_muted))
-                    .text_size(px(11.))
+                    .text_size(zpx(crate::style::CAPTION.size))
                     .child("Align"),
             )
             .children(
@@ -80,7 +82,7 @@ impl DesignEditor {
                 ]
                 .into_iter()
                 .map(|row| {
-                    div().flex().gap_1().children(row.into_iter().map(
+                    div().flex().gap(crate::style::Space::Xs.px()).children(row.into_iter().map(
                         |(id, label, tooltip, action)| {
                             arrange_button(id, label, tooltip, true, t).on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -93,13 +95,13 @@ impl DesignEditor {
             )
             .child(
                 div()
-                    .pt_1()
+                    .pt(crate::style::Space::Xs.px())
                     .text_color(c(t.text_muted))
-                    .text_size(px(11.))
+                    .text_size(zpx(crate::style::CAPTION.size))
                     .child("Space evenly"),
             )
             .child(
-                div().flex().gap_1().children(
+                div().flex().gap(crate::style::Space::Xs.px()).children(
                     [
                         (
                             "selection-distribute-x",
@@ -183,12 +185,12 @@ fn arrange_button(
         .flex_1()
         .min_w_0()
         .justify_center()
-        .px_1()
+        .px(crate::style::Space::Xs.px())
         .bg(c(t.input))
-        .text_size(px(11.))
+        .text_size(zpx(crate::style::CAPTION.size))
         .when(enabled, |b| {
             b.focus(|b| b.border_1().border_color(c(t.focus)))
-                .tooltip(move |_, cx| cx.new(|_| EditorHint(tooltip, t)).into())
+                .keel_tooltip(move |_, cx| cx.new(|_| EditorHint::new(tooltip, t)).into())
         })
 }
 

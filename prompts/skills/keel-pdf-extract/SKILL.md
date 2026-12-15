@@ -3,7 +3,12 @@ name: keel-pdf-extract
 description: Use for searchable, scanned, or mixed PDFs when the output is data, citations, or answers. Extract or summarize text, tables, and fields with page references. Not for creating or editing PDFs.
 metadata:
   author: Keel
-  tags: pdf, extraction, ocr, tables, citations
+  tags:
+    - pdf
+    - extraction
+    - ocr
+    - tables
+    - citations
 ---
 
 # Extract and verify PDF content

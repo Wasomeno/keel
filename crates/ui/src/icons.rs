@@ -1,4 +1,10 @@
 //! Lucide icons (ISC), embedded. `Assets` serves them to gpui's `svg()`.
+//! Use the shared size scale for chrome. Filled transport symbols and active
+//! sparkle/star variants encode distinct states; DocumentSheet is a filled
+//! file-type mark. Keep these intentional exceptions distinct from outlines.
+//! Public asset IDs are kept stable: AgentOff, Moon, Pause, Power, RepoNode,
+//! SidebarClose, SidebarOpen and Sun are registered but have no Rust view callers.
+//! Keep these state/transport variants available without making them menu defaults.
 
 use std::borrow::Cow;
 
@@ -42,6 +48,7 @@ icons! {
     Archive => "inbox",
     Send => "arrow-up",
     Stop => "square",
+    Rectangle => "rectangle",
     Alert => "triangle-alert",
     Tool => "square-terminal",
     SidebarClose => "panel-left-close",
@@ -144,7 +151,31 @@ icons! {
     LogoCopilot => "logo-copilot",
 }
 
+/// The shared zoom-aware scale for standard interface glyphs.
+#[derive(Clone, Copy, Debug)]
+pub enum IconSize {
+    Xs,
+    Sm,
+    Md,
+    Lg,
+}
+
+impl IconSize {
+    pub fn px(self) -> Pixels {
+        crate::style::zpx(match self {
+            Self::Xs => 12.,
+            Self::Sm => 14.,
+            Self::Md => 16.,
+            Self::Lg => 20.,
+        })
+    }
+}
+
 impl Icon {
+    pub fn sized(self, size: IconSize) -> IconSvg {
+        self.el(size.px())
+    }
+
     /// Monochrome icon in the surrounding text color (hover included), or
     /// its own `text_color` when set.
     pub fn el(self, size: Pixels) -> IconSvg {

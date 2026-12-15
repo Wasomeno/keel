@@ -1,4 +1,4 @@
-//! Separate browser and Design Bank MCP surfaces on the same local socket.
+//! Browser, Design Bank, and Design Frames MCP surfaces on the same local socket.
 //!
 //! Keel’s native agent spawns this as a built-in tool server. It speaks MCP
 //! on stdio and dials
@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use keel_proto::DESIGN_BANK_TOOLS as DESIGN;
+use keel_proto::{BROWSER_TOOLS, DESIGN_BANK_TOOLS as DESIGN, mcp::BROWSER_SNAPSHOT_MODES};
 use serde_json::{Value, json};
 
 const SNAP: &str = r#""snapshot":{"type":"string","enum":["diff","full","none"],"description":"Page state in the reply: diff (default; what changed since your last look), full, or none"}"#;
@@ -35,21 +35,37 @@ fn design_tools() -> Value {
 }
 
 fn browser_tools() -> Value {
+    let [
+        browser_open_pane,
+        browser_navigate,
+        browser_snapshot,
+        browser_click,
+        browser_type,
+        browser_select_option,
+        browser_press_key,
+        browser_scroll,
+        browser_wait_for,
+        browser_handle_dialog,
+        browser_upload,
+        browser_console,
+        browser_screenshot,
+    ] = BROWSER_TOOLS;
+    let snapshot_modes = json!(BROWSER_SNAPSHOT_MODES);
     let raw = format!(
         r#"[
-  {{"name":"browser_open_pane","description":"Show Keel's browser pane to the user. Every other tool works without it.","inputSchema":{{"type":"object","properties":{{}}}}}},
-  {{"name":"browser_navigate","description":"Open a URL in Keel's built-in browser, the default for local previews and interactive pages. Use web_search or web_fetch for public information.","inputSchema":{{"type":"object","properties":{{"url":{{"type":"string","description":"HTTP(S) URL, localhost address, or data: URL if Browser settings allow it."}},{SNAP}}},"required":["url"]}}}},
-  {{"name":"browser_snapshot","description":"The page as a list of elements with refs (e12) for the other tools: roles, names, values, states. mode text gives the visible text instead.","inputSchema":{{"type":"object","properties":{{"mode":{{"type":"string","enum":["interactive","text"],"description":"interactive (default) or text"}}}}}}}},
-  {{"name":"browser_click","description":"Click an element by ref (or selector, or x/y viewport pixels). Waits for any navigation it starts, then returns what changed.","inputSchema":{{"type":"object","properties":{{{REF},{SEL},"x":{{"type":"number"}},"y":{{"type":"number"}},"double":{{"type":"boolean"}},{SNAP}}}}}}},
-  {{"name":"browser_type","description":"Replace the text of a field (by ref or selector; else the focused one). submit presses Enter after.","inputSchema":{{"type":"object","properties":{{"text":{{"type":"string"}},{REF},{SEL},"submit":{{"type":"boolean"}},{SNAP}}},"required":["text"]}}}},
-  {{"name":"browser_select_option","description":"Choose options in a <select> by label or value.","inputSchema":{{"type":"object","properties":{{{REF},{SEL},"values":{{"type":"array","items":{{"type":"string"}}}},{SNAP}}},"required":["values"]}}}},
-  {{"name":"browser_press_key","description":"Press a key on an element (by ref or selector) or the focused one: Enter, Escape, Tab, ArrowDown, Meta+a.","inputSchema":{{"type":"object","properties":{{"key":{{"type":"string"}},{REF},{SEL},{SNAP}}},"required":["key"]}}}},
-  {{"name":"browser_scroll","description":"Scroll the page or an element by dx/dy pixels, to an edge, or bring a ref into view.","inputSchema":{{"type":"object","properties":{{"dx":{{"type":"number"}},"dy":{{"type":"number","description":"Positive scrolls down"}},"to":{{"type":"string","enum":["top","bottom","left","right"]}},{REF},{SEL},{SNAP}}}}}}},
-  {{"name":"browser_wait_for","description":"Wait until text appears, an element (ref or selector) appears, the URL matches, or the page loads; gone waits for it to disappear instead. Or wait a number of seconds.","inputSchema":{{"type":"object","properties":{{"text":{{"type":"string"}},{REF},{SEL},"url":{{"type":"string","description":"URL or substring; * matches anything"}},"load":{{"type":"boolean"}},"gone":{{"type":"boolean"}},"seconds":{{"type":"number"}},"timeout_ms":{{"type":"number","description":"Default 5000, max 30000"}},{SNAP}}}}}}},
-  {{"name":"browser_handle_dialog","description":"Answer the page's open confirm or prompt dialog. Unanswered ones are dismissed after 30 s.","inputSchema":{{"type":"object","properties":{{"accept":{{"type":"boolean","description":"Default true"}},"text":{{"type":"string","description":"A prompt's answer"}},{SNAP}}}}}}},
-  {{"name":"browser_upload","description":"Put files into a file input (by ref). Paths are relative to the project folder; files outside it are refused.","inputSchema":{{"type":"object","properties":{{{REF},{SEL},"paths":{{"type":"array","items":{{"type":"string"}}}},{SNAP}}},"required":["paths"]}}}},
-  {{"name":"browser_console","description":"The tab's recent console messages and page errors.","inputSchema":{{"type":"object","properties":{{"level":{{"type":"string","enum":["all","error","warning","info"]}},"limit":{{"type":"number","description":"Default 50"}},"clear":{{"type":"boolean"}}}}}}}},
-  {{"name":"browser_screenshot","description":"Capture the viewport, or the whole page with full_page. The PNG is saved (path in the result) and shown to the user automatically.","inputSchema":{{"type":"object","properties":{{"full_page":{{"type":"boolean"}}}}}}}}
+  {{"name":"{browser_open_pane}","description":"Show Keel's browser pane to the user. Every other tool works without it.","inputSchema":{{"type":"object","properties":{{}}}}}},
+  {{"name":"{browser_navigate}","description":"Open a URL in Keel's built-in browser, the default for local previews and interactive pages. Use web_search or web_fetch for public information.","inputSchema":{{"type":"object","properties":{{"url":{{"type":"string","description":"HTTP(S) URL, localhost address, or data: URL if Browser settings allow it."}},{SNAP}}},"required":["url"]}}}},
+  {{"name":"{browser_snapshot}","description":"Read interactive elements with refs, visible text, or a sample of computed design styles from the live tab.","inputSchema":{{"type":"object","properties":{{"mode":{{"type":"string","enum":{snapshot_modes},"description":"interactive (default), text (visible text), or design (computed styles)"}}}}}}}},
+  {{"name":"{browser_click}","description":"Click an element by ref (or selector, or x/y viewport pixels). Waits for any navigation it starts, then returns what changed.","inputSchema":{{"type":"object","properties":{{{REF},{SEL},"x":{{"type":"number"}},"y":{{"type":"number"}},"double":{{"type":"boolean"}},{SNAP}}}}}}},
+  {{"name":"{browser_type}","description":"Replace the text of a field (by ref or selector; else the focused one). submit presses Enter after.","inputSchema":{{"type":"object","properties":{{"text":{{"type":"string"}},{REF},{SEL},"submit":{{"type":"boolean"}},{SNAP}}},"required":["text"]}}}},
+  {{"name":"{browser_select_option}","description":"Choose options in a <select> by label or value.","inputSchema":{{"type":"object","properties":{{{REF},{SEL},"values":{{"type":"array","items":{{"type":"string"}}}},{SNAP}}},"required":["values"]}}}},
+  {{"name":"{browser_press_key}","description":"Press a key on an element (by ref or selector) or the focused one: Enter, Escape, Tab, ArrowDown, Meta+a.","inputSchema":{{"type":"object","properties":{{"key":{{"type":"string"}},{REF},{SEL},{SNAP}}},"required":["key"]}}}},
+  {{"name":"{browser_scroll}","description":"Scroll the page or an element by dx/dy pixels, to an edge, or bring a ref into view.","inputSchema":{{"type":"object","properties":{{"dx":{{"type":"number"}},"dy":{{"type":"number","description":"Positive scrolls down"}},"to":{{"type":"string","enum":["top","bottom","left","right"]}},{REF},{SEL},{SNAP}}}}}}},
+  {{"name":"{browser_wait_for}","description":"Wait until text appears, an element (ref or selector) appears, the URL matches, or the page loads; gone waits for it to disappear instead. Or wait a number of seconds.","inputSchema":{{"type":"object","properties":{{"text":{{"type":"string"}},{REF},{SEL},"url":{{"type":"string","description":"URL or substring; * matches anything"}},"load":{{"type":"boolean"}},"gone":{{"type":"boolean"}},"seconds":{{"type":"number"}},"timeout_ms":{{"type":"number","description":"Default 5000, max 30000"}},{SNAP}}}}}}},
+  {{"name":"{browser_handle_dialog}","description":"Answer the page's open confirm or prompt dialog. Unanswered ones are dismissed after 30 s.","inputSchema":{{"type":"object","properties":{{"accept":{{"type":"boolean","description":"Default true"}},"text":{{"type":"string","description":"A prompt's answer"}},{SNAP}}}}}}},
+  {{"name":"{browser_upload}","description":"Put files into a file input (by ref). Paths are relative to the project folder; files outside it are refused.","inputSchema":{{"type":"object","properties":{{{REF},{SEL},"paths":{{"type":"array","items":{{"type":"string"}}}},{SNAP}}},"required":["paths"]}}}},
+  {{"name":"{browser_console}","description":"The tab's recent console messages and page errors.","inputSchema":{{"type":"object","properties":{{"level":{{"type":"string","enum":["all","error","warning","info"]}},"limit":{{"type":"number","description":"Default 50"}},"clear":{{"type":"boolean"}}}}}}}},
+  {{"name":"{browser_screenshot}","description":"Capture the viewport, or the whole page with full_page. The PNG is saved (path in the result) and shown to the user automatically.","inputSchema":{{"type":"object","properties":{{"full_page":{{"type":"boolean"}}}}}}}}
 ]"#
     );
     serde_json::from_str(&raw).expect("tool list is valid JSON")
@@ -357,6 +373,13 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        assert_eq!(names, BROWSER_TOOLS);
+        let snapshot = tools.as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "browser_snapshot").unwrap();
+        assert_eq!(
+            snapshot["inputSchema"]["properties"]["mode"]["enum"],
+            json!(BROWSER_SNAPSHOT_MODES),
+        );
         assert_eq!(names.len(), METHODS.len());
         for (name, method) in names.iter().zip(METHODS) {
             assert_eq!(name.strip_prefix("browser_"), Some(*method));

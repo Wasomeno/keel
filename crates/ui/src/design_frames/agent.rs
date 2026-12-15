@@ -167,6 +167,28 @@ impl DesignEditor {
         Ok(staged.response)
     }
 
+    /// The compact composer only offers top-level artboards that the native
+    /// Frame MCP can address, from the editor whose board owns this chat.
+    pub(crate) fn composer_frames(&self, owner: &str) -> impl Iterator<Item = DesignFrameTag> + '_ {
+        let scope = self.composer_scope(owner);
+        self.document
+            .nodes
+            .iter()
+            .filter_map(move |node| scoped_composer_frame(node, scope?))
+    }
+
+    pub(crate) fn composer_frame(&self, owner: &str, id: u64) -> Option<DesignFrameTag> {
+        scoped_composer_frame(
+            root_frame(&self.document, id).ok()?,
+            self.composer_scope(owner)?,
+        )
+    }
+
+    fn composer_scope(&self, owner: &str) -> Option<&str> {
+        let scope = self.board_store.as_ref()?.chat_id.as_str();
+        (!self.unreadable && !scope.is_empty() && scope == owner).then_some(scope)
+    }
+
     /// Chat references change view state only, and never open a replacement
     /// for a deleted, hidden, or otherwise unavailable positive stable ID.
     pub(crate) fn open_design_frame(
@@ -260,19 +282,37 @@ fn text_preview(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-pub(super) fn summary(node: &Node, item: Resolved, layer_count: usize) -> Value {
+fn frame_name(node: &Node) -> String {
     let clean_name: String = text_preview(&node.name, MAX_NAME_BYTES)
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
         .collect();
-    let name = if clean_name.trim().is_empty() {
+    if clean_name.trim().is_empty() {
         format!("Frame {}", node.id)
     } else {
         clean_name
+    }
+}
+
+fn scoped_composer_frame(node: &Node, scope: &str) -> Option<DesignFrameTag> {
+    if !visible_root(node) {
+        return None;
+    }
+    let tag = DesignFrameTag {
+        id: node.id,
+        name: frame_name(node).trim().to_owned(),
+        // A top-level frame's authored origin is its canvas origin.
+        x: node.rect.x,
+        y: node.rect.y,
+        board_chat_id: Some(scope.to_owned()),
     };
+    tag.valid().then_some(tag)
+}
+
+pub(super) fn summary(node: &Node, item: Resolved, layer_count: usize) -> Value {
     let reference = DesignFrameTag {
         id: node.id,
-        name,
+        name: frame_name(node),
         x: item.rect.x,
         y: item.rect.y,
         // The engine stamps the originating chat on the trusted UI part.
@@ -964,6 +1004,32 @@ mod tests {
         frame.id = 0;
         assert!(match_chat_frame_reference(&first.document, "first", &frame).is_some());
         assert!(match_chat_frame_reference(&other.document, "other", &frame).is_none());
+    }
+
+    #[test]
+    fn composer_references_use_only_visible_root_artboards_and_keep_duplicate_names_distinct() {
+        let mut doc = Document::default();
+        let rect = Rect::new(10., 20., 320., 600.);
+        let first = doc.add(Kind::Frame, None, rect);
+        let other = doc.add(Kind::Frame, None, rect);
+        let hidden = doc.add(Kind::Frame, None, rect);
+        let child = doc.add(Kind::Frame, Some(first), rect);
+        let shape = doc.add(Kind::Rect, None, rect);
+        for id in [first, other] {
+            doc.node_mut(id).unwrap().name = "  Book\u{2028} cover  ".into();
+        }
+        doc.node_mut(hidden).unwrap().hidden = true;
+        for id in [hidden, child, shape] {
+            assert!(scoped_composer_frame(doc.node(id).unwrap(), "chat-a").is_none());
+        }
+        let first = scoped_composer_frame(doc.node(first).unwrap(), "chat-a").unwrap();
+        let other = scoped_composer_frame(doc.node(other).unwrap(), "chat-a").unwrap();
+        assert_eq!(first.name, "Book cover");
+        assert_eq!(first.name, other.name);
+        assert_ne!(first.id, other.id);
+        assert_eq!((first.x, first.y), (10., 20.));
+        assert!(first.belongs_to_chat("chat-a"));
+        assert!(!first.belongs_to_chat("chat-b"));
     }
 
     #[test]

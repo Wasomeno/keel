@@ -282,8 +282,7 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
                 // A Keel UI call is the card below it, not a second row.
                 // Keep retired stats calls out of the trace when reopening older chats.
                 if keel_proto::is_ui_tool(&tool.name)
-                    || matches!(tool.name.as_str(), "show_stats" | "keel-ui__show_stats")
-                    || tool.name.ends_with("__keel-ui__show_stats")
+                    || keel_proto::mcp::is_retired_ui_tool(&tool.name)
                 {
                     continue;
                 }
@@ -1475,6 +1474,20 @@ mod tests {
         let mut rows = Vec::new();
         push_rows("m", &steps, &|_| false, &mut rows);
         rows
+    }
+
+    #[test]
+    fn third_party_tool_names_stay_visible_as_tool_rows() {
+        let view = serde_json::json!({"parts": [
+            {"kind":"tool", "name":"example__show_choices", "id":"kept"},
+            {"kind":"tool", "name":"example__keel-ui__show_stats", "id":"legacy-lookalike"},
+            {"kind":"tool", "name":"mcp__keel-ui__show_stats", "id":"retired"}
+        ]});
+        let steps = doc_steps(&view);
+        assert!(matches!(steps.as_slice(), [DocStep::Tools(tools)]
+            if tools.len() == 2
+                && tools[0].name == "example__show_choices"
+                && tools[1].name == "example__keel-ui__show_stats"));
     }
 
     #[test]
