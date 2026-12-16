@@ -340,7 +340,7 @@ impl Chart {
     /// Generate an SVG representation of the chart for image export.
     pub fn to_svg(&self, t: &Tokens) -> String {
         const FONT: &str =
-            "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+            "'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
         let title = self.display_title();
         let (lo, hi, step) = self.axis();
         let width = 540.0_f32;

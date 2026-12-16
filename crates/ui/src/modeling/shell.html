@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="__KEEL_THEME__">
+<html lang="en" data-loading data-theme="__KEEL_THEME__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -88,6 +88,7 @@
     .tool-label { display: none; }
     .hint-bar { font-size: 10px; gap: 6px; }
   }
+  html[data-loading] #hint, html[data-loading] #scene-status { visibility: hidden; }
 </style>
 </head>
 <body>

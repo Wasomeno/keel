@@ -55,6 +55,10 @@ use std::time::{Duration, Instant};
 pub const HOVER_IN: Duration = Duration::from_millis(120);
 /// Hover tint fading out: a touch quicker than in.
 pub const HOVER_OUT: Duration = Duration::from_millis(100);
+/// Tactile nav icon & label hover motion on strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`).
+pub const NAV_HOVER_IN: Duration = Duration::from_millis(150);
+/// Asymmetric faster exit so sweeping across rows feels crisp and immediate.
+pub const NAV_HOVER_OUT: Duration = Duration::from_millis(105);
 
 /// An eased 0..1 value chasing a hover flag.
 #[derive(Clone, Copy)]
@@ -600,9 +604,551 @@ impl<E: IntoElement + Styled + 'static> Element for RevealOnHover<E> {
     }
 }
 
+/// A filled nav icon that stays pixel-locked at 1× scale (no raster shimmer or
+/// click snap) while smoothly easing luminance on `cubic-bezier(0.23, 1, 0.32, 1)`.
+pub struct HoverIcon {
+    id: ElementId,
+    group: SharedString,
+    icon: crate::icons::Icon,
+    size: Pixels,
+    rest_color: Hsla,
+    hover_color: Hsla,
+    active: bool,
+    instant: bool,
+}
+
+pub fn hover_nav_icon(
+    id: impl Into<ElementId>,
+    group: impl Into<SharedString>,
+    icon: crate::icons::Icon,
+    size: Pixels,
+    rest_color: Hsla,
+    hover_color: Hsla,
+    active: bool,
+) -> HoverIcon {
+    HoverIcon {
+        id: id.into(),
+        group: group.into(),
+        icon,
+        size,
+        rest_color,
+        hover_color,
+        active,
+        instant: in_list(),
+    }
+}
+
+impl IntoElement for HoverIcon {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for HoverIcon {
+    type RequestLayoutState = (AnyElement, Rc<RefCell<Option<Fade>>>);
+    type PrepaintState = Option<Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let initial = self.active;
+        let state =
+            window.with_element_state(id.unwrap(), |s: Option<Rc<RefCell<Option<Fade>>>>, _| {
+                let s = s.unwrap_or_else(|| {
+                    Rc::new(RefCell::new(Some(Fade::new_with(
+                        initial,
+                        NAV_HOVER_IN,
+                        NAV_HOVER_OUT,
+                        true,
+                    ))))
+                });
+                (s.clone(), s)
+            });
+        let (v, moving) = state
+            .borrow()
+            .map_or((if initial { 1. } else { 0. }, false), |f| {
+                f.value(Instant::now())
+            });
+        if moving && !self.instant {
+            window.request_animation_frame();
+        }
+        let color = self.rest_color.blend(self.hover_color.opacity(v));
+        let mut el = self.icon.el(self.size).text_color(color).into_any_element();
+        (el.request_layout(window, cx), (el, state))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        (el, _): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Hitbox> {
+        let group = PROBES.with(|p| p.borrow().get(&self.group).cloned());
+        el.prepaint(window, cx);
+        group
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        (el, state): &mut Self::RequestLayoutState,
+        group: &mut Option<Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let group = group.clone();
+        let hovered = group.as_ref().is_some_and(|g| g.is_hovered(window)) && !cx.has_active_drag();
+        let lit = self.active || hovered;
+        let now = Instant::now();
+        let reduced = self.instant || cx.reduce_motion();
+        let changed = {
+            let mut st = state.borrow_mut();
+            match st.as_mut() {
+                None => {
+                    *st = Some(Fade::new_with(lit, NAV_HOVER_IN, NAV_HOVER_OUT, true));
+                    lit
+                }
+                Some(f) => f.set(lit, now, reduced),
+            }
+        };
+        if changed && !self.instant {
+            window.request_animation_frame();
+        }
+        el.paint(window, cx);
+        if let Some(g) = group {
+            let view = window.current_view();
+            let instant = self.instant;
+            let state = state.clone();
+            let active = self.active;
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble {
+                    let next_hovered = g.is_hovered(window) && !cx.has_active_drag();
+                    if next_hovered != hovered {
+                        if instant {
+                            if let Some(f) = state.borrow_mut().as_mut() {
+                                f.set(active || next_hovered, Instant::now(), true);
+                            }
+                            window.refresh();
+                        } else {
+                            cx.notify(view);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct HoverNudgeState {
+    color: Option<Fade>,
+    nudge: Option<Fade>,
+}
+
+/// Smoothly eases text color (`active || hovered`) and a subtle horizontal
+/// micro-glide (`hovered && !active`) on `cubic-bezier(0.23, 1, 0.32, 1)`.
+/// Selecting a hovered row glides the nudge back smoothly with no 1-frame snap;
+/// under reduced motion color transitions remain while movement is disabled.
+pub struct HoverNudge<E> {
+    id: ElementId,
+    group: SharedString,
+    rest_color: Hsla,
+    hover_color: Hsla,
+    nudge_x: f32,
+    active: bool,
+    instant: bool,
+    el: Option<E>,
+}
+
+pub fn hover_nudge<E: IntoElement + Styled + 'static>(
+    id: impl Into<ElementId>,
+    group: impl Into<SharedString>,
+    rest_color: Hsla,
+    hover_color: Hsla,
+    nudge_x: f32,
+    active: bool,
+    el: E,
+) -> HoverNudge<E> {
+    HoverNudge {
+        id: id.into(),
+        group: group.into(),
+        rest_color,
+        hover_color,
+        nudge_x,
+        active,
+        instant: in_list(),
+        el: Some(el),
+    }
+}
+
+impl<E: IntoElement + Styled + 'static> IntoElement for HoverNudge<E> {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl<E: IntoElement + Styled + 'static> Element for HoverNudge<E> {
+    type RequestLayoutState = (AnyElement, Rc<RefCell<HoverNudgeState>>);
+    type PrepaintState = Option<Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let initial_lit = self.active;
+        let state = window.with_element_state(
+            id.unwrap(),
+            |s: Option<Rc<RefCell<HoverNudgeState>>>, _| {
+                let s = s.unwrap_or_else(|| {
+                    Rc::new(RefCell::new(HoverNudgeState {
+                        color: Some(Fade::new_with(
+                            initial_lit,
+                            NAV_HOVER_IN,
+                            NAV_HOVER_OUT,
+                            true,
+                        )),
+                        nudge: Some(Fade::new_with(false, NAV_HOVER_IN, NAV_HOVER_OUT, true)),
+                    }))
+                });
+                (s.clone(), s)
+            },
+        );
+        let now = Instant::now();
+        let (color_v, nudge_v, moving) = {
+            let st = state.borrow();
+            let (cv, cm) = st
+                .color
+                .map_or((if initial_lit { 1. } else { 0. }, false), |f| f.value(now));
+            let (nv, nm) = st.nudge.map_or((0., false), |f| f.value(now));
+            (cv, nv, cm || nm)
+        };
+        if moving && !self.instant {
+            window.request_animation_frame();
+        }
+        let color = self.rest_color.blend(self.hover_color.opacity(color_v));
+        let mut styled = self.el.take().expect("laid out once").text_color(color);
+        if !self.instant && !cx.reduce_motion() && self.nudge_x != 0. && nudge_v > 0.001 {
+            styled = styled.relative().left(zpx(self.nudge_x * nudge_v));
+        }
+        let mut el = styled.into_any_element();
+        (el.request_layout(window, cx), (el, state))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        (el, _): &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Hitbox> {
+        let group = PROBES.with(|p| p.borrow().get(&self.group).cloned());
+        el.prepaint(window, cx);
+        group
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        (el, state): &mut Self::RequestLayoutState,
+        group: &mut Option<Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let group = group.clone();
+        let hovered = group.as_ref().is_some_and(|g| g.is_hovered(window)) && !cx.has_active_drag();
+        let lit = self.active || hovered;
+        let nudged = hovered && !self.active;
+        let now = Instant::now();
+        let reduced = self.instant || cx.reduce_motion();
+        let changed = {
+            let mut st = state.borrow_mut();
+            let c_changed = match st.color.as_mut() {
+                None => {
+                    st.color = Some(Fade::new_with(lit, NAV_HOVER_IN, NAV_HOVER_OUT, true));
+                    lit
+                }
+                Some(f) => f.set(lit, now, reduced),
+            };
+            let n_changed = match st.nudge.as_mut() {
+                None => {
+                    st.nudge = Some(Fade::new_with(nudged, NAV_HOVER_IN, NAV_HOVER_OUT, true));
+                    nudged
+                }
+                Some(f) => f.set(nudged, now, reduced),
+            };
+            c_changed || n_changed
+        };
+        if changed && !self.instant {
+            window.request_animation_frame();
+        }
+        el.paint(window, cx);
+        if let Some(g) = group {
+            let view = window.current_view();
+            let instant = self.instant;
+            let state = state.clone();
+            let active = self.active;
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble {
+                    let next_hovered = g.is_hovered(window) && !cx.has_active_drag();
+                    if next_hovered != hovered {
+                        if instant {
+                            let mut st = state.borrow_mut();
+                            let now = Instant::now();
+                            if let Some(f) = st.color.as_mut() {
+                                f.set(active || next_hovered, now, true);
+                            }
+                            if let Some(f) = st.nudge.as_mut() {
+                                f.set(next_hovered && !active, now, true);
+                            }
+                            window.refresh();
+                        } else {
+                            cx.notify(view);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Exact analytical step for a critically damped spring (`ζ = 1`, zero bounce,
+/// velocity-preserving on mid-flight reversal, unconditionally stable for any `dt`).
+fn step_critically_damped(pos: f32, vel: f32, target: f32, dt: f32, omega: f32) -> (f32, f32) {
+    let d = pos - target;
+    let e = (-omega * dt).exp();
+    let next_pos = target + (d + (vel + omega * d) * dt) * e;
+    let next_vel = (vel - (vel + omega * d) * omega * dt) * e;
+    (next_pos, next_vel)
+}
+
+#[derive(Default)]
+pub struct TabUnderlineState {
+    x: f32,
+    vx: f32,
+    w: f32,
+    vw: f32,
+    active_tab: SharedString,
+    last_tick: Option<Instant>,
+    initialized: bool,
+}
+
+/// Sliding underline indicator for horizontal tab strips. Measures the active
+/// tab's live bounds from [`HoverFadeExt::hover_probe`] and glides both `left`
+/// and `width` on a critically damped spring (interruptible mid-flight, instant
+/// under Reduce Motion, zero idle frames once settled).
+///
+/// Must be mounted as the last child of a `relative()` tab container so every
+/// tab's probe has already recorded its bounds in `prepaint`.
+pub struct TabUnderline {
+    id: ElementId,
+    active_tab: SharedString,
+    color: Hsla,
+    style: Style,
+}
+
+pub fn tab_underline(
+    id: impl Into<ElementId>,
+    active_tab: impl Into<SharedString>,
+    color: impl Into<Hsla>,
+) -> TabUnderline {
+    TabUnderline {
+        id: id.into(),
+        active_tab: active_tab.into(),
+        color: color.into(),
+        style: layer_style(Pixels::ZERO, Pixels::ZERO),
+    }
+}
+
+impl IntoElement for TabUnderline {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for TabUnderline {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (window.request_layout(self.style.clone(), [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _: &mut (),
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<Hitbox> {
+        PROBES.with(|p| p.borrow().get(&self.active_tab).cloned())
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        tab_hitbox: &mut Option<Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(id) = id else { return };
+        let Some(tab_hb) = tab_hitbox.as_ref() else {
+            return;
+        };
+        let target_x = f32::from(tab_hb.bounds.origin.x - bounds.origin.x);
+        let target_w = f32::from(tab_hb.bounds.size.width);
+        let reduced = cx.reduce_motion();
+        let now = Instant::now();
+        // ω = 26 rad/s (~190 ms crisp settle, critically damped, zero bounce).
+        const OMEGA: f32 = 26.0;
+
+        let state = window.with_element_state(
+            id,
+            |s: Option<Rc<RefCell<TabUnderlineState>>>, _| {
+                let s = s.unwrap_or_default();
+                (s.clone(), s)
+            },
+        );
+
+        let (x, w, moving) = {
+            let mut st = state.borrow_mut();
+            let switched = st.active_tab != self.active_tab;
+            if !st.initialized || reduced {
+                st.x = target_x;
+                st.w = target_w;
+                st.vx = 0.;
+                st.vw = 0.;
+                st.active_tab = self.active_tab.clone();
+                st.last_tick = Some(now);
+                st.initialized = true;
+                (st.x, st.w, false)
+            } else {
+                let was_settled = st.vx.abs() < 1.0 && st.vw.abs() < 1.0;
+                let dt = if switched && was_settled {
+                    0.0
+                } else {
+                    st.last_tick
+                        .map_or(0.0, |prev| {
+                            now.saturating_duration_since(prev).as_secs_f32()
+                        })
+                        .clamp(0.0, 1. / 30.)
+                };
+                st.last_tick = Some(now);
+                if switched {
+                    st.active_tab = self.active_tab.clone();
+                }
+                let (nx, nvx) = step_critically_damped(st.x, st.vx, target_x, dt, OMEGA);
+                let (nw, nvw) = step_critically_damped(st.w, st.vw, target_w, dt, OMEGA);
+                let settled = (nx - target_x).abs() < 0.2
+                    && (nw - target_w).abs() < 0.2
+                    && nvx.abs() < 1.0
+                    && nvw.abs() < 1.0;
+                if settled {
+                    st.x = target_x;
+                    st.w = target_w;
+                    st.vx = 0.;
+                    st.vw = 0.;
+                    (st.x, st.w, false)
+                } else {
+                    st.x = nx;
+                    st.vx = nvx;
+                    st.w = nw;
+                    st.vw = nvw;
+                    (st.x, st.w, true)
+                }
+            }
+        };
+
+        let bar_h = zpx(2.);
+        let bar_bounds = Bounds {
+            origin: gpui::point(bounds.origin.x + gpui::px(x), bounds.bottom() - bar_h + gpui::px(1.)),
+            size: gpui::size(gpui::px(w.max(0.)), bar_h),
+        };
+        window.paint_quad(
+            gpui::fill(bar_bounds, self.color).corner_radii(Corners::all(gpui::px(1.))),
+        );
+        if moving {
+            window.request_animation_frame();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_underline_spring_settles_without_overshoot_and_retargets_smoothly() {
+        let mut x = 0.0_f32;
+        let mut v = 0.0_f32;
+        for _ in 0..30 {
+            let (nx, nv) = step_critically_damped(x, v, 100.0, 1.0 / 60.0, 26.0);
+            assert!(nx <= 100.01, "critically damped spring must not overshoot: {nx}");
+            x = nx;
+            v = nv;
+        }
+        assert!((x - 100.0).abs() < 0.2, "expected settled near 100, got {x}");
+
+        // Mid-flight reversal preserves velocity continuity (no snap).
+        let (mid_x, mid_v) = step_critically_damped(0.0, 0.0, 100.0, 0.04, 26.0);
+        assert!(mid_x > 20.0 && mid_v > 0.0);
+        let (rev_x, rev_v) = step_critically_damped(mid_x, mid_v, 0.0, 1.0 / 60.0, 26.0);
+        assert!(rev_v < mid_v, "velocity should smoothly decelerate toward reversal");
+        assert!((rev_x - mid_x).abs() < 30.0, "reversal must stay continuous");
+    }
 
     #[test]
     fn fade_eases_and_settles() {

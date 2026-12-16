@@ -1205,6 +1205,7 @@ pub(super) struct BrowserTab {
     preview_seq: u64,
     /// A local modeling canvas belongs to one chat, like its agent tab.
     pub(super) modeling_chat: Option<String>,
+    modeling_poster: Option<std::path::PathBuf>,
     _modeling: Option<gpui::Task<()>>,
     pub(super) native: Option<std::rc::Rc<crate::browser::NativePage>>,
     _events: Option<gpui::Task<()>>,
@@ -1238,6 +1239,7 @@ impl BrowserTab {
             preview: None,
             preview_seq: 0,
             modeling_chat: None,
+            modeling_poster: None,
             _modeling: None,
             native: None,
             _events: None,
@@ -1685,6 +1687,18 @@ impl KeelWindow {
         "no page is loaded in the browser pane; call browser_navigate first".into()
     }
 
+    // GPUI drains next-frame callbacks *before* drawing. Wait across that
+    // boundary once so a cold Chromium startup cannot swallow the first paint.
+    fn after_panel_paint(window: &mut Window) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, _| {
+                let _ = tx.send(());
+            });
+        });
+        rx
+    }
+
     /// Show the tab immediately. Prepare the self-contained page off-thread;
     /// only native browser creation and navigation require the UI thread.
     pub(super) fn browser_preview(
@@ -1720,17 +1734,7 @@ impl KeelWindow {
         let chat = self.current_chat.clone();
         self.open_right_tab(super::right_panel::RightTabKind::Browser(bid), window, cx);
 
-        // GPUI drains next-frame callbacks *before* drawing. Wait across that
-        // boundary once so a cold Chromium startup cannot swallow the first paint.
-        let painted = cold.then(|| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            window.on_next_frame(move |window, _| {
-                window.on_next_frame(move |_, _| {
-                    let _ = tx.send(());
-                });
-            });
-            rx
-        });
+        let painted = cold.then(|| Self::after_panel_paint(window));
         let t = self.browser_tokens(window);
         cx.spawn_in(window, async move |this, cx| {
             let file = path.clone();
@@ -2639,7 +2643,28 @@ impl KeelWindow {
                 .child(self.render_browser_empty(t, Some(error), cx))
                 .child(self.browser.control_hud.clone());
         }
+        // Reuse the transcript thumbnail while Chromium boots and decodes the GLB.
+        // Keep the viewport mounted beneath it so it gets the correct dimensions.
+        let poster = self.browser.tab().modeling_poster.clone().map(|path| {
+            div()
+                .absolute()
+                .inset_0()
+                .bg(c(t.floating))
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .child(
+                    gpui::img(crate::thumbs::source(path, 212., 212., false))
+                        .size(zpx(212.))
+                        .rounded(zpx(10.))
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+        });
         if self.browser.tab().page.url.is_none() {
+            if self.browser.tab().modeling_chat.is_some() {
+                return card.children(poster);
+            }
             return card
                 .child(self.render_browser_empty(t, None, cx))
                 .child(self.browser.control_hud.clone());
@@ -2696,7 +2721,9 @@ impl KeelWindow {
                 .when(block_input, |stage| {
                     stage.child(div().absolute().inset_0().occlude())
                 });
-            card.child(stage).child(self.browser.control_hud.clone())
+            card.child(stage)
+                .children(poster)
+                .child(self.browser.control_hud.clone())
         } else {
             card.child(self.browser.control_hud.clone())
         }

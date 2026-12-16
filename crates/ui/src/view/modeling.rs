@@ -191,6 +191,26 @@ impl KeelWindow {
         )
     }
 
+    pub(in crate::view) fn open_inline_model(
+        &mut self,
+        poster: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_launch(
+            crate::view::right_panel::LauncherAction::Modeling,
+            window,
+            cx,
+        );
+        let tab = self.browser.tab_mut();
+        if tab.native.is_none()
+            && tab.modeling_chat.is_some()
+            && tab.modeling_chat == self.current_chat
+        {
+            tab.modeling_poster = Some(poster);
+        }
+    }
+
     pub(in crate::view) fn open_modeling_canvas(
         &mut self,
         window: &mut Window,
@@ -223,20 +243,41 @@ impl KeelWindow {
         if existing.is_some() && self.browser.tabs[ix].native.is_some() {
             return;
         }
-        if !self.ensure_native_page(ix, window, cx) {
-            return;
-        }
-        let Some(page) = self.browser.tabs[ix].native.clone() else {
-            return;
-        };
-        let dark = crate::view::controls::is_dark(self.browser_tokens(window));
-        // Give the shell the current theme before Chromium paints its first frame.
-        let shell = SHELL.replace("__KEEL_THEME__", if dark { "dark" } else { "light" });
-        let url = NativePage::html_data_url(&shell);
-        page.load(&url);
-        self.browser.tabs[ix].loading(url);
-        self.pump_load(ix, window, cx);
+        let painted = Self::after_panel_paint(window);
         self.browser.tabs[ix]._modeling = Some(cx.spawn_in(window, async move |this, cx| {
+            // Browser creation is synchronous on macOS. Keep it out of the slide,
+            // including on slower displays, without adding a delay to reduced motion.
+            let mut frame = painted;
+            loop {
+                if frame.await.is_err() { return; }
+                let next = this.update_in(cx, |this, window, _| {
+                    this.right_panel_toggling().then(|| Self::after_panel_paint(window))
+                });
+                match next {
+                    Ok(Some(next)) => frame = next,
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            let started = this.update_in(cx, |this, window, cx| {
+                // Tabs can move or disappear while the drawer paints.
+                let ix = this.browser.tab_ix(id)?;
+                let tab = &this.browser.tabs[ix];
+                if tab.modeling_chat.as_deref() != Some(chat.as_str()) || tab.native.is_some() {
+                    return None;
+                }
+                cx.notify();
+                if !this.ensure_native_page(ix, window, cx) { return None; }
+                let page = this.browser.tabs[ix].native.clone()?;
+                let dark = crate::view::controls::is_dark(this.browser_tokens(window));
+                let shell = SHELL.replace("__KEEL_THEME__", if dark { "dark" } else { "light" });
+                let url = NativePage::html_data_url(&shell);
+                page.load(&url);
+                this.browser.tabs[ix].loading(url);
+                this.pump_load(ix, window, cx);
+                Some((page, dark))
+            });
+            let Ok(Some((page, dark))) = started else { return };
             let mut ready = false;
             for _ in 0..200 {
                 cx.background_executor().timer(Duration::from_millis(40)).await;
@@ -264,8 +305,14 @@ impl KeelWindow {
             let mut last_error = false;
             let mut last_activity = None;
             let mut shown_activity = None;
+            let mut loading = true;
+            let mut first_poll = true;
             loop {
-                cx.background_executor().timer(Duration::from_millis(300)).await;
+                // Probe immediately on startup. Throttle even when the tab is hidden.
+                if !first_poll {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                }
+                first_poll = false;
                 let current = this.update_in(cx, |this, window, _| {
                     let ix = this.browser.tab_ix(id)?;
                     let active = this.current_chat.as_deref() == Some(chat.as_str()) && this.is_browser_tab_showing(ix);
@@ -304,6 +351,16 @@ impl KeelWindow {
                         last_error = true;
                     }
                     Err(_) => {}
+                }
+                if loading {
+                    let _ = evaluate(&page, "document.documentElement.removeAttribute('data-loading')").await;
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if let Some(ix) = this.browser.tab_ix(id) {
+                            this.browser.tabs[ix].modeling_poster = None;
+                            cx.notify();
+                        }
+                    });
+                    loading = false;
                 }
             }
         }));

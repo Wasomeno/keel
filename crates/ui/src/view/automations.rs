@@ -1969,50 +1969,12 @@ impl KeelWindow {
         let total_schedules = self.automations.entries.len();
         let tab = self.automations.tab;
 
-        let seg_btn = |id: &'static str,
-                       label: String,
-                       badge: Option<usize>,
-                       active: bool,
-                       target: AutomationsTab| {
-            div()
-                .id(id)
-                .px(zpx(12.))
-                .h(zpx(28.))
-                .rounded(r_sm())
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .text_size(zpx(crate::style::BODY.size))
-                .font_weight(if active {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
-                .text_color(c(if active { t.text } else { t.text_muted }))
-                .when(active, |d| {
-                    d.bg(c(t.surface))
-                        .border_1()
-                        .border_color(c(t.border).opacity(0.6))
-                })
-                .when(!active, |d| d.hover_fade(c(t.hover), None))
-                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-                .child(label)
-                .when_some(badge.filter(|&n| n > 0), |d, n| {
-                    d.child(
-                        div()
-                            .px(zpx(6.))
-                            .py(zpx(1.))
-                            .rounded_full()
-                            .bg(c(t.accent).opacity(0.16))
-                            .text_size(zpx(crate::style::CAPTION.size))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.accent))
-                            .child(n.to_string()),
-                    )
-                })
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+        let make_tab = |id: &'static str,
+                        label: &'static str,
+                        count: Option<usize>,
+                        target: AutomationsTab| {
+            super::skills::view_tab(id, label, count, tab == target, t).on_click(cx.listener(
+                move |this, event: &ClickEvent, _, cx| {
                     if this.automations.tab != target {
                         this.automations.tab = target;
                         this.automations.tab_gen = this.automations.tab_gen.wrapping_add(1);
@@ -2020,115 +1982,72 @@ impl KeelWindow {
                             (!event.is_keyboard()).then(std::time::Instant::now);
                         cx.notify();
                     }
-                }))
+                },
+            ))
         };
 
-        let header = div()
-            .flex_none()
-            .pt(crate::view::main_route::workspace_header_top())
-            .px(crate::view::main_route::workspace_gutter())
-            .pb(zpx(16.))
-            .border_b_1()
-            .border_color(c(t.border).opacity(0.5))
+        let active_tab_id = match tab {
+            AutomationsTab::ReviewQueue => "auto-tab-queue",
+            AutomationsTab::Schedules => "auto-tab-schedules",
+        };
+        let tabs = super::skills::view_tabs(
+            "auto-tab-underline",
+            active_tab_id,
+            [
+                make_tab(
+                    "auto-tab-queue",
+                    "Runs",
+                    (unread_count > 0).then_some(unread_count),
+                    AutomationsTab::ReviewQueue,
+                ),
+                make_tab(
+                    "auto-tab-schedules",
+                    "Schedules",
+                    (total_schedules > 0).then_some(total_schedules),
+                    AutomationsTab::Schedules,
+                ),
+            ],
+            t,
+        );
+
+        let right_actions = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap_4()
+            .gap(zpx(8.))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(8.))
-                            .child(
-                                div()
-                                    .text_color(c(t.accent))
-                                    .child(Icon::Timer.el(zpx(18.))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(zpx(18.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(c(t.text))
-                                    .child("Automations"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(zpx(12.5))
-                            .text_color(c(t.text_muted))
-                            .child(match tab {
-                                AutomationsTab::ReviewQueue => {
-                                    "Finished automation runs to check, then keep or follow up."
-                                }
-                                AutomationsTab::Schedules => {
-                                    "Prompts that run on a schedule or on demand, with full access."
-                                }
-                            }),
-                    ),
+                icon_button("auto-refresh-btn", Icon::Reload, t).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.load_automations(cx);
+                    },
+                )),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(zpx(10.))
-                    .child(
-                        div()
-                            .p(zpx(3.))
-                            .rounded(r_md())
-                            .bg(c(t.floating))
-                            .border_1()
-                            .border_color(c(t.border).opacity(0.45))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(2.))
-                            .child(seg_btn(
-                                "auto-tab-queue",
-                                "Runs".into(),
-                                Some(unread_count),
-                                tab == AutomationsTab::ReviewQueue,
-                                AutomationsTab::ReviewQueue,
-                            ))
-                            .child(seg_btn(
-                                "auto-tab-schedules",
-                                "Schedules".into(),
-                                (total_schedules > 0).then_some(total_schedules),
-                                tab == AutomationsTab::Schedules,
-                                AutomationsTab::Schedules,
-                            )),
-                    )
-                    .child(
-                        icon_button("auto-refresh-btn", Icon::Reload, t).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.load_automations(cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        button("auto-new-btn", "", ButtonKind::Primary, true, t)
-                            .pl(zpx(8.))
-                            .pr(zpx(12.))
-                            .child(div().mr(zpx(6.)).child(Icon::Plus.el(zpx(14.))))
-                            .child("New Automation")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_new_automation_modal(None, window, cx);
-                            })),
-                    ),
-            );
+                button("auto-new-btn", "", ButtonKind::Primary, true, t)
+                    .pl(zpx(8.))
+                    .pr(zpx(12.))
+                    .child(div().mr(zpx(6.)).child(Icon::Plus.el(zpx(14.))))
+                    .child("New Automation")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.open_new_automation_modal(None, window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        let subtitle = match tab {
+            AutomationsTab::ReviewQueue => {
+                "Finished automation runs to check, then keep or follow up."
+            }
+            AutomationsTab::Schedules => {
+                "Prompts that run on a schedule or on demand, with full access."
+            }
+        };
+        let header = super::skills::page_header("Automations", subtitle, tabs, right_actions, t);
 
         let error_banner = self.automations.error.clone().map(|msg| {
             div()
                 .flex_none()
-                .mx(zpx(28.))
-                .mt(zpx(12.))
+                .w_full()
                 .px(zpx(12.))
                 .py(zpx(8.))
                 .rounded(r_md())
@@ -2168,8 +2087,7 @@ impl KeelWindow {
         let daemon_banner = show_daemon_banner.then(|| {
             div()
                 .flex_none()
-                .mx(zpx(28.))
-                .mt(zpx(12.))
+                .w_full()
                 .px(zpx(14.))
                 .py(zpx(9.))
                 .rounded(r_md())
@@ -2250,14 +2168,30 @@ impl KeelWindow {
 
         div()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(c(t.window))
             .flex()
             .flex_col()
-            .bg(c(t.window))
-            .child(header)
-            .children(daemon_banner)
-            .children(error_banner)
-            .child(div().flex_1().min_h_0().child(animated_body))
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(zpx(crate::view::main_route::WORKSPACE_MAX_WIDTH))
+                    .flex_1()
+                    .min_h_0()
+                    .px(crate::view::main_route::workspace_gutter())
+                    .pt(crate::view::main_route::workspace_header_top())
+                    .pb(zpx(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(16.))
+                    .child(header)
+                    .children(daemon_banner)
+                    .children(error_banner)
+                    .child(div().flex_1().min_h_0().w_full().child(animated_body)),
+            )
             .into_any_element()
     }
 
@@ -2390,8 +2324,8 @@ impl KeelWindow {
 
         let left_header = div()
             .flex_none()
-            .px(zpx(14.))
-            .py(zpx(10.))
+            .pr(zpx(14.))
+            .pb(zpx(10.))
             .border_b_1()
             .border_color(c(t.border).opacity(0.45))
             .flex()
@@ -2401,7 +2335,7 @@ impl KeelWindow {
             .child(
                 div()
                     .text_size(zpx(crate::style::SMALL.size))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(c(t.text_muted))
                     .child(if show_archived {
                         format!("All runs ({})", runs.len())
@@ -3016,8 +2950,7 @@ impl KeelWindow {
                 .track_scroll(&self.automations.list_scroll)
                 .size_full()
                 .overflow_y_scroll()
-                .px(zpx(28.))
-                .py(zpx(24.))
+                .py(zpx(4.))
                 .flex()
                 .flex_col()
                 .gap(zpx(20.))
@@ -3050,8 +2983,8 @@ impl KeelWindow {
                             let tpl_clone = tpl.clone();
                             let tpl_icon = match tpl.mode {
                                 AutomationExecutionMode::Worktree => Icon::Branch,
-                                _ if !tpl.needs_workspace => Icon::Sparkle,
-                                _ => Icon::Timer,
+                                _ if !tpl.needs_workspace => Icon::NavSkillsActive,
+                                _ => Icon::NavAutomationsActive,
                             };
                             div()
                                 .id(ElementId::Name(format!("auto-tpl-{}", tpl.id).into()))
@@ -3146,11 +3079,11 @@ impl KeelWindow {
             .track_scroll(&self.automations.list_scroll)
             .size_full()
             .overflow_y_scroll()
-            .px(zpx(28.))
-            .py(zpx(20.))
+            .pt(zpx(2.))
+            .pb(zpx(20.))
             .flex()
             .flex_col()
-            .gap(zpx(10.))
+            .gap(zpx(8.))
             .children(entries.into_iter().map(|entry| {
                 let cfg = entry.config.clone();
                 let is_running = running_id.as_deref() == Some(cfg.id.as_str())
@@ -3285,11 +3218,13 @@ impl KeelWindow {
 
                 div()
                     .id(ElementId::Name(format!("auto-card-{}", cfg.id).into()))
-                    .p(zpx(16.))
+                    .px(zpx(16.))
+                    .py(zpx(14.))
                     .rounded(r_lg())
-                    .bg(c(t.surface))
+                    .bg(c(t.surface).opacity(0.75))
                     .border_1()
                     .border_color(c(t.border).opacity(0.55))
+                    .hover(|s| s.border_color(c(t.border)))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -3301,7 +3236,7 @@ impl KeelWindow {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(zpx(6.))
+                            .gap(zpx(5.))
                             .child(
                                 div()
                                     .flex()
@@ -3310,8 +3245,9 @@ impl KeelWindow {
                                     .gap(zpx(8.))
                                     .child(
                                         div()
-                                            .text_size(zpx(14.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_size(zpx(14.))
+                                            .line_height(zpx(20.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(c(if cfg.enabled {
                                                 t.text
                                             } else {
@@ -3321,11 +3257,14 @@ impl KeelWindow {
                                     )
                                     .child(
                                         div()
-                                            .px(zpx(7.))
-                                            .py(zpx(2.))
-                                            .rounded(r_sm())
-                                            .bg(c(t.floating))
+                                            .px(zpx(8.))
+                                            .py(zpx(1.5))
+                                            .rounded_full()
+                                            .bg(c(t.hover))
+                                            .border_1()
+                                            .border_color(c(t.border).opacity(0.45))
                                             .text_size(zpx(crate::style::CAPTION.size))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(c(t.text_muted))
                                             .child(space_label),
                                     )

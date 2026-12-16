@@ -17,7 +17,7 @@ use gpui::{
 use keel_theme::Tokens;
 
 use super::KeelWindow;
-use crate::hover_fade::HoverFadeExt;
+use crate::hover_fade::{HoverFadeExt, hover_nav_icon, hover_nudge};
 use crate::icons::Icon;
 use crate::style::{HEADER_H, KeelStyled, NAV_ITEM_H, c, r_md, zpx};
 
@@ -68,10 +68,10 @@ impl SettingsTab {
 
     pub(super) fn icon(self) -> Icon {
         match self {
-            Self::General => Icon::Settings,
-            Self::Notifications => Icon::Volume2,
-            Self::Shortcuts => Icon::Keyboard,
-            Self::Accounts => Icon::Agent,
+            Self::General => Icon::NavSettingsActive,
+            Self::Notifications => Icon::SettingsNotifications,
+            Self::Shortcuts => Icon::SettingsShortcuts,
+            Self::Accounts => Icon::SettingsAccounts,
             Self::Memory => Icon::Brain,
             Self::Integrations => Icon::Globe,
         }
@@ -623,10 +623,10 @@ impl KeelWindow {
         let render_item = |tab: SettingsTab| {
             let is_active = tab == active;
             let show_dot = tab == SettingsTab::General && update_ready;
+            let tab_id = format!("settings-tab-{}", tab.label());
             div()
-                .id(ElementId::Name(
-                    format!("settings-tab-{}", tab.label()).into(),
-                ))
+                .id(ElementId::Name(tab_id.clone().into()))
+                .hover_probe(tab_id.clone())
                 .role(gpui::Role::Button)
                 .aria_label(tab.label())
                 .when(is_active, |d| {
@@ -642,9 +642,10 @@ impl KeelWindow {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(zpx(8.))
+                .gap(zpx(9.))
                 .cursor_pointer()
-                .hover_fade_when(!is_active, c(t.hover), None)
+                .hover_fade_when(!is_active, c(t.hover), Some(c(t.selected)))
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.select_settings_tab_motion(tab, !event.is_keyboard(), cx);
                 }))
@@ -653,20 +654,42 @@ impl KeelWindow {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(zpx(8.))
+                        .gap(zpx(9.))
                         .min_w_0()
-                        .child(tab.icon().el(zpx(14.)).text_color(c(t.text_muted)))
                         .child(
                             div()
-                                .t_body()
+                                .size(zpx(16.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(hover_nav_icon(
+                                    ElementId::Name(format!("{tab_id}-icon").into()),
+                                    tab_id.clone(),
+                                    tab.icon(),
+                                    zpx(15.5),
+                                    c(t.text_faint),
+                                    c(t.text),
+                                    is_active,
+                                )),
+                        )
+                        .child(hover_nudge(
+                            ElementId::Name(format!("{tab_id}-label").into()),
+                            tab_id,
+                            c(t.text_muted),
+                            c(t.text),
+                            0.,
+                            is_active,
+                            div()
+                                .text_size(zpx(13.5))
+                                .line_height(zpx(18.))
                                 .font_weight(if is_active {
                                     gpui::FontWeight::MEDIUM
                                 } else {
                                     gpui::FontWeight::NORMAL
                                 })
-                                .text_color(c(if is_active { t.text } else { t.text_muted }))
                                 .child(tab.label()),
-                        ),
+                        )),
                 )
                 .when(show_dot, |d| {
                     d.child(

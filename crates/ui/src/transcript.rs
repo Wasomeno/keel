@@ -15,6 +15,7 @@
 //! - Code block height is `lines * line_height`, independent of syntax highlight.
 //! - Paint-only syntax colors.
 
+mod rich;
 use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::HoverFadeExt;
 use crate::motion::reveal_on_hover_curved;
@@ -912,6 +913,7 @@ impl TranscriptState {
             TranscriptBlock::Subagent { .. } | TranscriptBlock::SubagentGroup { .. } => {
                 px(crate::trace_view::LINE_H)
             }
+            TranscriptBlock::Rich { spec, .. } => rich::height(spec, width),
             TranscriptBlock::Chart { chart, .. } => {
                 let head = 40.0;
                 let headline = if chart.headline.is_some() { 32.0 } else { 0.0 };
@@ -981,6 +983,9 @@ impl TranscriptState {
 /// What a row asks of the window: open a tool group, copy a code block.
 #[derive(Clone, Debug)]
 pub enum RowAction {
+    OpenModel {
+        poster: std::path::PathBuf,
+    },
     /// Open or close a folded row (tool group, thinking), by row id.
     Toggle {
         row_id: String,
@@ -7121,6 +7126,7 @@ fn render_row_body_inner(
         TranscriptBlock::Chart {
             chart, replaces, ..
         } => render_chart(item, chart, replaces, rc),
+        TranscriptBlock::Rich { spec, .. } => rich::render(item, spec, rc),
         TranscriptBlock::Choices { choices, .. } => render_choices(item, choices, rc),
         TranscriptBlock::Tests { run, .. } => render_tests(item, run, rc),
         TranscriptBlock::Document { document, .. } => render_document(item, document, rc),

@@ -20,7 +20,7 @@ use super::mcp_discover::{CatalogMcp, McpAdd};
 use super::settings::CustomFormTarget;
 use super::settings::accounts::{chip_split, one_line};
 use super::skills::{icon_tile, section_label, skill_list_card, status_dot};
-use crate::hover_fade::HoverFadeExt;
+use crate::hover_fade::{HoverFadeExt, hover_nav_icon, hover_nudge};
 use crate::icons::Icon;
 use crate::style::{KeelStyled, MONO, SANS, c, r_md, zpx};
 use installed_detail::{InstalledMcpTarget, installed_mcp_row_trigger};
@@ -41,7 +41,7 @@ struct BuiltinMcp {
 const BUILTIN_MCPS: &[BuiltinMcp] = &[
     BuiltinMcp {
         id: keel_proto::BROWSER_MCP_NAME,
-        icon: Icon::Globe,
+        icon: Icon::BuiltinBrowser,
         title: "Browser",
         summary: "Navigate, inspect, and interact with live pages in Keel’s browser.",
         tools: &keel_proto::BROWSER_TOOLS,
@@ -50,7 +50,7 @@ const BUILTIN_MCPS: &[BuiltinMcp] = &[
     },
     BuiltinMcp {
         id: keel_proto::DESIGN_BANK_MCP_NAME,
-        icon: Icon::LayoutTemplate,
+        icon: Icon::BuiltinDesignBank,
         title: "Design Bank",
         summary: "Find design references and inspect styles from a live page.",
         tools: &keel_proto::DESIGN_BANK_TOOLS,
@@ -59,7 +59,7 @@ const BUILTIN_MCPS: &[BuiltinMcp] = &[
     },
     BuiltinMcp {
         id: keel_proto::design_frames::MCP_NAME,
-        icon: Icon::PanelTopPen,
+        icon: Icon::BuiltinDesignFrames,
         title: "Design Frames",
         summary: "Create, edit, and preview native frames.",
         tools: &keel_proto::design_frames::TOOLS,
@@ -68,7 +68,7 @@ const BUILTIN_MCPS: &[BuiltinMcp] = &[
     },
     BuiltinMcp {
         id: keel_proto::modeling::MCP_NAME,
-        icon: Icon::LayoutTemplate,
+        icon: Icon::BuiltinModeling,
         title: "3D Modeling",
         summary: "Create, inspect, and export 3D models with Sculta.",
         tools: &keel_proto::modeling::TOOLS,
@@ -980,11 +980,11 @@ impl KeelWindow {
 
             let focus = self.installed_mcp_row_focus(&target, cx);
             let click_target = target.clone();
+            let row_id = format!("mcp-rail-builtin-{}", server.id);
             builtin_rows = builtin_rows.child(
                 div()
-                    .id(ElementId::Name(
-                        format!("mcp-rail-builtin-{}", server.id).into(),
-                    ))
+                    .id(ElementId::Name(row_id.clone().into()))
+                    .hover_probe(row_id.clone())
                     .track_focus(&focus)
                     .role(gpui::Role::Button)
                     .aria_label(format!("View details for {}", server.title))
@@ -998,7 +998,8 @@ impl KeelWindow {
                     .items_center()
                     .gap(zpx(9.))
                     .cursor_pointer()
-                    .hover_fade_when(!is_selected, c(t.hover), None)
+                    .hover_fade_when(!is_selected, c(t.hover), Some(c(t.selected)))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .child(
                         div()
                             .size(zpx(18.))
@@ -1006,13 +1007,23 @@ impl KeelWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(server.icon.el(zpx(14.)).text_color(c(if is_selected {
-                                t.text
-                            } else {
-                                t.text_muted
-                            }))),
+                            .child(hover_nav_icon(
+                                ElementId::Name(format!("{row_id}-icon").into()),
+                                row_id.clone(),
+                                server.icon,
+                                zpx(16.),
+                                c(t.text_faint),
+                                c(t.text),
+                                is_selected,
+                            )),
                     )
-                    .child(
+                    .child(hover_nudge(
+                        ElementId::Name(format!("{row_id}-label").into()),
+                        row_id,
+                        c(t.text_muted),
+                        c(t.text),
+                        0.,
+                        is_selected,
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1023,9 +1034,8 @@ impl KeelWindow {
                             } else {
                                 gpui::FontWeight::NORMAL
                             })
-                            .text_color(c(if is_selected { t.text } else { t.text_muted }))
                             .child(server.title),
-                    )
+                    ))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.select_installed_mcp(click_target.clone(), window, cx);
                     })),

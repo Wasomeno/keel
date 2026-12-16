@@ -2252,6 +2252,17 @@ impl KeelWindow {
                             }
                             // Opening a file needs the window (the browser pane);
                             // the click is still dispatching, so do it right after.
+                            if let RowAction::OpenModel { poster } = action {
+                                let weak = weak.clone();
+                                cx.defer(move |cx| {
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        weak.update(cx, |view, cx| {
+                                            view.open_inline_model(poster, window, cx)
+                                        })
+                                    });
+                                });
+                                return;
+                            }
                             if let RowAction::OpenFile { path } = action {
                                 let weak = weak.clone();
                                 cx.defer(move |cx| {
@@ -2444,6 +2455,7 @@ impl KeelWindow {
                                     );
                                 }
                                 RowAction::OpenDesignFrame { .. }
+                                | RowAction::OpenModel { .. }
                                 | RowAction::OpenFile { .. }
                                 | RowAction::OpenFileAt { .. }
                                 | RowAction::OpenFileDiff { .. }

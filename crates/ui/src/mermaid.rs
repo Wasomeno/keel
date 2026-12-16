@@ -94,6 +94,14 @@ thread_local! {
 pub(crate) static FONTS: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
     let mut db = resvg::usvg::fontdb::Database::new();
     db.load_system_fonts();
+    for bytes in [
+        include_bytes!("../assets/fonts/Geist-Regular.ttf").as_slice(),
+        include_bytes!("../assets/fonts/Geist-Medium.ttf").as_slice(),
+        include_bytes!("../assets/fonts/Geist-SemiBold.ttf").as_slice(),
+        include_bytes!("../assets/fonts/Geist-Bold.ttf").as_slice(),
+    ] {
+        db.load_font_data(bytes.to_vec());
+    }
     Arc::new(db)
 });
 
@@ -772,7 +780,7 @@ fn host_theme(t: &Tokens) -> HostTheme {
     let theme = HostTheme::new().with_appearance(app);
 
     let theme = theme
-        .try_with_font_family("-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif")
+        .try_with_font_family("'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif")
         .unwrap_or_else(|_| HostTheme::new().with_appearance(app));
     let mut theme = theme
         .try_with_font_size("13px")

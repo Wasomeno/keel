@@ -46,7 +46,7 @@ pub const DESIGN_BANK_TOOLS: [&str; 4] = [
 ];
 
 /// Tools the `keel-ui` MCP server advertises. A harness may prefix the name.
-pub const UI_TOOLS: [&str; 14] = [
+pub const UI_TOOLS: [&str; 19] = [
     "show_chart",
     "show_choices",
     "show_commands",
@@ -61,6 +61,11 @@ pub const UI_TOOLS: [&str; 14] = [
     "show_diagram",
     "show_tests",
     "show_plan",
+    "show_model",
+    "show_video",
+    "show_statistics",
+    "show_table",
+    "show_dashboard",
 ];
 
 /// Resolve the exact built-in UI namespace, including historical tool-name

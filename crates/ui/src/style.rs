@@ -32,31 +32,29 @@ pub fn with_alpha(token: u32, alpha: u8) -> u32 {
     (token & 0xFFFF_FF00) | u32::from(alpha)
 }
 
-pub const SANS: &str = ".SystemUIFont";
-/// SF Mono: registered at startup from Terminal.app (see `load_mono`), so
-/// code reads in the system's own monospace rather than Menlo.
-pub const MONO: &str = "SF Mono";
+/// Geist: bundled modern sans-serif UI typeface (see `load_fonts`).
+pub const SANS: &str = "Geist";
+/// Geist Mono: bundled sibling monospace for code blocks, branch tags, and inline pills.
+pub const MONO: &str = "Geist Mono";
 
-/// Register SF Mono from Terminal.app, where macOS ships it.
-// ponytail: macOS-only path; bundle a mono font if Keel ever runs elsewhere.
-pub fn load_mono(cx: &gpui::App) {
-    const DIR: &str = "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts";
-    let faces: Vec<std::borrow::Cow<'static, [u8]>> = [
-        "Regular",
-        "RegularItalic",
-        "Medium",
-        "MediumItalic",
-        "Semibold",
-        "SemiboldItalic",
-        "Bold",
-        "BoldItalic",
-    ]
-    .iter()
-    .filter_map(|w| std::fs::read(format!("{DIR}/SF-Mono-{w}.otf")).ok())
-    .map(std::borrow::Cow::Owned)
-    .collect();
-    if faces.is_empty() || cx.text_system().add_fonts(faces).is_err() {
-        eprintln!("keel: SF Mono not found in Terminal.app; code falls back to the system font");
+/// Register Keel's bundled typefaces (Geist + Geist Mono + hero headline) with GPUI.
+pub fn load_fonts(cx: &gpui::App) {
+    let faces: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+        // Empty-state hero headline (Cormorant Garamond SemiBold Italic).
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/hero-title.ttf")),
+        // UI chrome & transcript prose (Geist).
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Regular.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Medium.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist-SemiBold.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Bold.ttf")),
+        // Code blocks, inline pills, branch tags, and traces (Geist Mono).
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Medium.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-SemiBold.ttf")),
+        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Bold.ttf")),
+    ];
+    if let Err(err) = cx.text_system().add_fonts(faces) {
+        eprintln!("keel: failed to register bundled fonts: {err}");
     }
 }
 

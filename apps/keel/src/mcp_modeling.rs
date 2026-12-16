@@ -412,7 +412,19 @@ impl Host {
             (upstream, args)
         };
         let response = self.runtime.as_mut().unwrap().call(remote, call_args);
+        // Keep the exact render the agent reviewed for historical chat cards.
+        let mut response = response;
         if upstream == "preview" {
+            if let Ok(result) = &mut response
+                && result["isError"] != true
+                && let Some(content) = result["content"].as_array_mut()
+                && let Ok(hash) = file_sha256(&preview_png)
+            {
+                let path = self.board.join(format!("render-{hash}.png"));
+                if fs::rename(&preview_png, &path).is_ok() {
+                    content.push(json!({"type":"text","text":format!("For keel-ui__show_model use path {}",path.display())}));
+                }
+            }
             let _ = fs::remove_file(preview_png);
         }
         let mut result = match response {
@@ -674,6 +686,12 @@ mod tests {
                 .iter()
                 .any(|item| item["type"] == "image")
         );
+
+        let render=image["content"].as_array().unwrap().iter().find_map(|item|
+            item["text"].as_str()?.strip_prefix("For keel-ui__show_model use path ")
+        ).expect("model_preview must return a saved poster");
+        assert!(Path::new(render).is_file());
+        assert!(keel_engine::ui_call("show_model",&json!({"title":"Box","path":render})).unwrap().is_ok());
 
         let mut second = Host::new(&profile, chat, &workspace).unwrap();
         let inspected = second.invoke("model_inspect", json!({})).unwrap();

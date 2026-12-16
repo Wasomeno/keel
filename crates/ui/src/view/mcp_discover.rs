@@ -21,8 +21,8 @@ use super::settings::accounts::{chip_split, one_line};
 use super::skills::{
     TRENDING_CARD_H, back_button, centered_note, cmd_badge, compact_grid_3col, detail_nav_bar,
     empty_state, error_block, icon_tile, installed_badge, render_detail_header,
-    search_clear_button, search_pill, section_label, skill_list_row, tip_icon_button, view_tab,
-    view_tabs,
+    page_header, search_clear_button, search_pill, section_label, skill_list_row, tip_icon_button,
+    view_tab, view_tabs,
 };
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::{Icon, mcp_logo_path};
@@ -997,38 +997,36 @@ impl KeelWindow {
                 },
             ))
         };
-        let tabs = view_tabs(t)
-            .child(make_tab(
-                "mcp-tab-installed",
-                "Installed",
-                installed_count,
-                McpMode::Installed,
-            ))
-            .child(make_tab(
-                "mcp-tab-discover",
-                "Discover",
-                catalog_count,
-                McpMode::Discover,
-            ));
-        div()
-            .w_full()
-            .h(zpx(32.))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(zpx(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(zpx(16.))
-                    .child(div().t_title().text_color(c(t.text)).child("MCP"))
-                    .child(tabs),
-            )
-            .child(right_action)
+        let active_tab_id = match mode {
+            McpMode::Installed => "mcp-tab-installed",
+            McpMode::Discover => "mcp-tab-discover",
+        };
+        let tabs = view_tabs(
+            "mcp-tab-underline",
+            active_tab_id,
+            [
+                make_tab(
+                    "mcp-tab-installed",
+                    "Installed",
+                    installed_count,
+                    McpMode::Installed,
+                ),
+                make_tab(
+                    "mcp-tab-discover",
+                    "Discover",
+                    catalog_count,
+                    McpMode::Discover,
+                ),
+            ],
+            t,
+        );
+        page_header(
+            "MCP",
+            "Built-in tools and external Model Context Protocol servers.",
+            tabs,
+            right_action,
+            t,
+        )
     }
 
     /// A catalog row's or card's trailing control: Installed, the add's

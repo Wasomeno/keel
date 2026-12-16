@@ -27,7 +27,7 @@ pub enum Step {
         state: String,
         summary: String,
     },
-    /// A chart the engine's generative UI added (a `ui` part).
+    Rich { id: String, spec: std::sync::Arc<serde_json::Value> },
     Chart {
         id: String,
         chart: crate::chart::Chart,
@@ -97,6 +97,7 @@ pub enum DocStep {
         state: String,
         summary: String,
     },
+    Rich { id: String, spec: std::sync::Arc<serde_json::Value> },
     Chart {
         id: String,
         chart: crate::chart::Chart,
@@ -346,7 +347,9 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
             }
             "ui" => {
                 let spec = part.get("spec").unwrap_or(&serde_json::Value::Null);
-                if let Some(chart) = crate::chart::Chart::from_spec(spec) {
+                if matches!(spec["component"].as_str(), Some("model" | "video" | "statistics" | "table" | "dashboard")) {
+                    out.push(DocStep::Rich { id: s("id"), spec: std::sync::Arc::new(spec.clone()) });
+                } else if let Some(chart) = crate::chart::Chart::from_spec(spec) {
                     out.push(DocStep::Chart { id: s("id"), chart });
                 } else if let Some(choices) = crate::choices::Choices::from_spec(spec) {
                     out.push(DocStep::Choices {
@@ -439,6 +442,7 @@ fn kind(step: &Step) -> u8 {
         Step::Images { .. } => 16,
         Step::DesignFrame { .. } => 17,
         Step::ToolOutcomeSummary(_) => 18,
+        Step::Rich { .. } => 19,
     }
 }
 
@@ -451,7 +455,7 @@ fn text_count(steps: &[Step]) -> usize {
 /// ordinal. Live steps past the doc's (it lags the stream) stay at the end.
 pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Step> {
     // Old steps by kind, in order.
-    let mut by_kind: [std::collections::VecDeque<Step>; 19] = Default::default();
+    let mut by_kind: [std::collections::VecDeque<Step>; 20] = Default::default();
     for step in old {
         by_kind[kind(&step) as usize].push_back(step);
     }
@@ -494,6 +498,10 @@ pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Ste
                     state,
                     summary,
                 }
+            }
+            DocStep::Rich { id, spec } => {
+                by_kind[19].pop_front();
+                Step::Rich { id, spec }
             }
             DocStep::Chart { id, chart } => {
                 by_kind[4].pop_front();
@@ -610,7 +618,8 @@ impl Step {
     fn is_generated(&self) -> bool {
         matches!(
             self,
-            Step::Chart { .. }
+            Step::Rich { .. }
+                | Step::Chart { .. }
                 | Step::Choices { .. }
                 | Step::Tests { .. }
                 | Step::Mr { .. }
@@ -905,6 +914,10 @@ pub fn push_rows(
                     plan: plan.clone(),
                 });
             }
+            Step::Rich { id, spec } => out.push(TranscriptBlock::Rich {
+                id: format!("{message_id}#ui-{id}"),
+                spec: spec.clone(),
+            }),
             // Placed where its table was; one whose table isn't found goes last.
             Step::Chart { id, chart } => {
                 if !placed.contains(&id) {
@@ -1551,12 +1564,65 @@ mod tests {
         })
     }
 
+    #[test]
+    fn rich_cards_survive_doc_merge_and_keep_their_row_ids() {
+        for kind in ["model", "video", "statistics", "table", "dashboard"] {
+            let rows = rows_of(serde_json::json!([{"id":"card","kind":"ui","spec":{"component":kind}}]));
+            assert!(matches!(rows.as_slice(), [TranscriptBlock::Rich { id, spec }] if id == "m#ui-card" && spec["component"] == kind));
+        }
+    }
+
     fn rows_of(parts: serde_json::Value) -> Vec<TranscriptBlock> {
         let view = serde_json::json!({ "parts": parts });
         let steps = merge_doc("m", Vec::new(), doc_steps(&view));
         let mut rows = Vec::new();
         push_rows("m", &steps, &|_| false, &mut rows);
         rows
+    }
+
+    #[test]
+    fn retired_report_parts_preserve_reply_and_other_native_cards() {
+        use serde_json::json;
+
+        let prose = "One of three stations is ready. Inspection is pending.";
+        let fixture = json!({"component":"openui_report","blocks":[
+            {"type":"metric","label":"Ready","value":"1 of 3"}
+        ]});
+        for version in [None, Some(1), Some(2)] {
+            let mut retired = fixture.clone();
+            if let Some(version) = version {
+                retired["version"] = json!(version);
+            }
+            let view = json!({"role":"assistant","parts":[
+                {"kind":"text","body":prose},
+                {"kind":"ui","id":"openui_report","spec":retired},
+                {"kind":"ui","id":"counts","spec":{
+                    "component":"chart","labels":["North","South"],
+                    "series":[{"name":"Ready","values":[1,0]}]
+                }},
+                {"kind":"ui","id":"frame-tag-1","spec":{
+                    "component":"design_frame",
+                    "frame":{"id":17,"name":"Checkout","x":-25.5,"y":320}
+                }}
+            ]});
+            let doc = doc_steps(&view);
+            assert!(matches!(
+                doc.as_slice(),
+                [DocStep::Text(_), DocStep::Chart { .. }, DocStep::DesignFrame { .. }]
+            ));
+            let steps = parsed_steps(merge_doc("handoff", Vec::new(), doc));
+            let mut rows = Vec::new();
+            push_rows("handoff", &steps, &|_| false, &mut rows);
+            assert_eq!(crate::transcript::block_markdown(&rows[0]).as_deref(), Some(prose));
+            assert!(rows.iter().any(|row| matches!(
+                row, TranscriptBlock::Chart { id, .. } if id == "handoff#ui-counts"
+            )));
+            assert!(matches!(
+                rows.last(),
+                Some(TranscriptBlock::DesignFrames { tags, .. })
+                    if tags.len() == 1 && tags[0].reference().id == 17
+            ));
+        }
     }
 
     #[test]

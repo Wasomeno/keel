@@ -483,6 +483,7 @@ pub enum TranscriptBlock {
         state: String,
         summary: String,
     },
+    Rich { id: String, spec: std::sync::Arc<serde_json::Value> },
     /// A chart the engine's generative UI chose for the message.
     /// `replaces` is the table it stands in for, still what Copy copies.
     Chart {
@@ -568,6 +569,7 @@ impl TranscriptBlock {
             | Self::Files { id, .. }
             | Self::Subagent { id, .. }
             | Self::SubagentGroup { id, .. }
+            | Self::Rich { id, .. }
             | Self::Chart { id, .. }
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
@@ -603,6 +605,7 @@ impl TranscriptBlock {
             | Self::Files { id, .. }
             | Self::Subagent { id, .. }
             | Self::SubagentGroup { id, .. }
+            | Self::Rich { id, .. }
             | Self::Chart { id, .. }
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
@@ -692,6 +695,7 @@ impl TranscriptBlock {
                 expanded,
                 ..
             } => count + failed + stopped + usize::from(*running) * 2 + usize::from(*expanded) * 4 + 1,
+            Self::Rich { spec, .. } => spec["rows"].as_array().map_or(0, Vec::len) + spec["metrics"].as_array().map_or(0, Vec::len) + spec["sections"].as_array().map_or(0, Vec::len),
             Self::Chart { chart, .. } => chart.content_len(),
             Self::Choices { choices, .. } => choices.content_len(),
             Self::Tests { run, .. } => run.content_len(),

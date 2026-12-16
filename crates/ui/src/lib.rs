@@ -94,13 +94,8 @@ pub fn run(
     });
     app.run(move |cx: &mut App| {
         cx.set_global(frame_fonts);
-        // The new-chat headline's face (see `view::main_pane`).
-        let _ = cx
-            .text_system()
-            .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                "../assets/fonts/hero-title.ttf"
-            ))]);
-        style::load_mono(cx);
+        // Register Keel's bundled typefaces (Atelier Editorial + hero headline).
+        style::load_fonts(cx);
         cx.on_app_quit(move |cx| {
             if let Some(on_quit) = on_quit.take() {
                 on_quit();

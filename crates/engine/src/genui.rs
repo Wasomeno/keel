@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 
 use keel_proto::{UI_TOOLS, mcp::ui_tool_name};
 
+#[path = "genui_cards.rs"]
+mod cards;
+
 const MAX_ROWS: usize = 50;
 /// The MR card's spec. `offer_merge` shows the Merge button; the engine
 /// still checks the MR live before merging.
@@ -70,8 +73,9 @@ pub fn ui_tools() -> Value {
         show_diagram,
         show_tests,
         show_plan,
+        rich @ ..,
     ] = UI_TOOLS;
-    json!([
+    let mut tools = json!([
         {
             "name": show_chart,
             "description": "Show a native bar or line chart in place of a markdown table you wrote in this reply. Call it only when the table compares a measured quantity (sizes, times, counts, costs, scores) across items, or shows one quantity changing over a sequence. Do not call it for ids, codes, ranks, versions, or status. The numbers must be the table's numbers.",
@@ -314,7 +318,9 @@ pub fn ui_tools() -> Value {
                 "required": ["title", "summary", "steps", "footer"]
             }
         }
-    ])
+    ]);
+    tools.as_array_mut().unwrap().extend(cards::definitions(rich));
+    tools
 }
 
 /// The card spec a tool call prints. `None` for another tool. `Some(Err)`
@@ -324,6 +330,7 @@ pub fn ui_tools() -> Value {
 pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
     let tool = ui_tool_name(name)?;
     let spec = match tool {
+        "show_model" | "show_video" | "show_statistics" | "show_table" | "show_dashboard" => cards::spec(&tool[5..], args),
         "show_chart" => chart_spec(args),
         "show_choices" => choices_spec(args),
         "show_commands" => commands_spec(args),
@@ -343,7 +350,7 @@ pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
     // The spec stays the last JSON line: the engine reads the card from it.
     Some(spec.map(|spec| match tool {
         "show_steps" | "task_steps" | "show_compare" | "show_diagram" | "show_plan"
-        | "show_images" | "show_documents" => {
+        | "show_images" | "show_documents" | "show_model" | "show_video" | "show_statistics" | "show_table" | "show_dashboard" => {
             format!("Shown to the user as a card. Do not repeat it in your reply.\n{spec}")
         }
         _ => spec.to_string(),

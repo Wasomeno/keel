@@ -12,7 +12,9 @@ use super::controls::{
     ButtonKind, button, icon_button, open_browser_url, reveal_in_finder, toggle,
 };
 use super::{KeelWindow, settings::MemoryTab};
-use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
+use crate::hover_fade::{
+    HoverFadeExt, hover_nav_icon, hover_nudge, reveal_on_hover, tab_underline,
+};
 use crate::icons::Icon;
 use crate::style::{CONTROL_H, KeelStyled, MONO, ROW_MIN_H, c, r_lg, r_md, r_sm, zpx};
 
@@ -1109,12 +1111,19 @@ impl KeelWindow {
                 let title = builtin_skill_copy(skill)
                     .map(|(t, _)| t.to_string())
                     .unwrap_or_else(|| skill.name.clone());
-                let avatar = installed_skill_icon(skill, &creator, &repo, &avatars, 16.0, t);
+                let row_id = format!("skill-row-{path}");
+                let builtin_icon = builtin_skill_presentation(skill).map(|(_, icon)| icon);
+                let avatar = if builtin_icon.is_some() {
+                    None
+                } else {
+                    render_creator_avatar(&creator, &repo, &avatars, 16.0, t)
+                };
                 let weak_row = weak.clone();
                 let skill_for_click = skill.clone();
 
                 let row = div()
-                    .id(ElementId::Name(format!("skill-row-{path}").into()))
+                    .id(ElementId::Name(row_id.clone().into()))
+                    .hover_probe(row_id.clone())
                     .w_full()
                     .h(zpx(RAIL_ROW_H))
                     .px(zpx(10.))
@@ -1124,7 +1133,8 @@ impl KeelWindow {
                     .items_center()
                     .gap(zpx(9.))
                     .cursor_pointer()
-                    .hover_fade_when(!is_selected, c(t.hover), None)
+                    .hover_fade_when(!is_selected, c(t.hover), Some(c(t.selected)))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .when(!enabled && !is_selected, |d| d.opacity(0.58))
                     .child(
                         div()
@@ -1133,14 +1143,39 @@ impl KeelWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(avatar.unwrap_or_else(|| {
-                                Icon::Puzzle
-                                    .el(zpx(13.))
-                                    .text_color(c(t.text_muted))
+                            .child(if let Some(icon) = builtin_icon {
+                                hover_nav_icon(
+                                    ElementId::Name(format!("{row_id}-icon").into()),
+                                    row_id.clone(),
+                                    icon,
+                                    zpx(16.),
+                                    c(t.text_faint),
+                                    c(t.text),
+                                    is_selected,
+                                )
+                                .into_any_element()
+                            } else {
+                                avatar.unwrap_or_else(|| {
+                                    hover_nav_icon(
+                                        ElementId::Name(format!("{row_id}-icon").into()),
+                                        row_id.clone(),
+                                        Icon::NavSkillsActive,
+                                        zpx(15.),
+                                        c(t.text_faint),
+                                        c(t.text),
+                                        is_selected,
+                                    )
                                     .into_any_element()
-                            })),
+                                })
+                            }),
                     )
-                    .child(
+                    .child(hover_nudge(
+                        ElementId::Name(format!("{row_id}-label").into()),
+                        row_id,
+                        c(t.text_muted),
+                        c(t.text),
+                        0.,
+                        is_selected,
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1151,9 +1186,8 @@ impl KeelWindow {
                             } else {
                                 gpui::FontWeight::NORMAL
                             })
-                            .text_color(c(if is_selected { t.text } else { t.text_muted }))
                             .child(title),
-                    )
+                    ))
                     .when(has_error, |d| {
                         d.child(
                             div()
@@ -1494,44 +1528,37 @@ impl KeelWindow {
             ))
         };
 
-        let tabs = view_tabs(t)
-            .child(make_tab(
-                "skills-tab-installed",
-                "Installed",
-                installed_count,
-                SkillsViewMode::Installed,
-            ))
-            .child(make_tab(
-                "skills-tab-discover",
-                "Discover",
-                catalog_count,
-                SkillsViewMode::Discover,
-            ));
+        let active_tab_id = match mode {
+            SkillsViewMode::Installed => "skills-tab-installed",
+            SkillsViewMode::Discover => "skills-tab-discover",
+        };
+        let tabs = view_tabs(
+            "skills-tab-underline",
+            active_tab_id,
+            [
+                make_tab(
+                    "skills-tab-installed",
+                    "Installed",
+                    installed_count,
+                    SkillsViewMode::Installed,
+                ),
+                make_tab(
+                    "skills-tab-discover",
+                    "Discover",
+                    catalog_count,
+                    SkillsViewMode::Discover,
+                ),
+            ],
+            t,
+        );
 
-        div()
-            .w_full()
-            .h(zpx(32.))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(zpx(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(zpx(16.))
-                    .child(
-                        div()
-                            .t_title()
-                            .text_color(c(t.text))
-                            .child("Skills"),
-                    )
-                    .child(tabs),
-            )
-            .child(right_action)
+        page_header(
+            "Skills",
+            "Reusable instructions and workflows your agents can run.",
+            tabs,
+            right_action,
+            t,
+        )
     }
 
     fn render_discover_body(
@@ -3313,8 +3340,62 @@ fn catalog_author(skill: &CatalogSkillRow) -> String {
     }
 }
 
-/// One segment of a page's Installed / Discover switch, drawn like Settings'
-/// segmented control: the active one is a raised, hairline-bordered pill.
+/// Two-tier workspace page header: clear H1 title + quiet subtitle on top,
+/// full-width hairline underline tab bar beneath.
+pub(super) fn page_header(
+    title: &'static str,
+    subtitle: &'static str,
+    tabs: gpui::Div,
+    right_action: AnyElement,
+    t: Tokens,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(zpx(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(zpx(3.))
+                        .child(
+                            div()
+                                .text_size(zpx(22.))
+                                .line_height(zpx(28.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(zpx(13.))
+                                .line_height(zpx(18.))
+                                .text_color(c(t.text_muted))
+                                .child(subtitle),
+                        ),
+                )
+                .child(right_action),
+        )
+        .child(
+            div()
+                .w_full()
+                .pt(zpx(14.))
+                .border_b_1()
+                .border_color(c(t.border))
+                .child(tabs),
+        )
+}
+
+/// One tab of a workspace page's underline tab strip (`Installed` / `Discover`).
 pub(super) fn view_tab(
     id: &'static str,
     label: &'static str,
@@ -3322,60 +3403,75 @@ pub(super) fn view_tab(
     active: bool,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
-    let dark = super::controls::is_dark(t);
     div()
         .id(id)
-        .h(zpx(CONTROL_H - 4.))
-        .px(zpx(12.))
-        .rounded(r_sm())
-        .border_1()
-        .border_color(if active {
-            c(t.border)
-        } else {
-            gpui::transparent_black()
-        })
-        .when(active, |d| {
-            d.bg(c(if dark { t.selected } else { t.window }))
-        })
+        .hover_probe(id)
+        .relative()
+        .pb(zpx(10.))
+        .pt(zpx(2.))
+        .px(zpx(2.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(zpx(6.))
+        .gap(zpx(7.))
         .cursor_pointer()
-        .t_small()
-        .font_weight(if active {
-            gpui::FontWeight::MEDIUM
-        } else {
-            gpui::FontWeight::NORMAL
-        })
-        .text_color(c(if active { t.text } else { t.text_muted }))
-        .when(!active, |d| d.hover(|s| s.text_color(c(t.text))))
         .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-        .child(label)
+        .child(hover_nudge(
+            ElementId::Name(format!("{id}-label").into()),
+            id,
+            c(t.text_muted),
+            c(t.text),
+            0.,
+            active,
+            div()
+                .text_size(zpx(13.5))
+                .line_height(zpx(18.))
+                .font_weight(if active {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .child(label),
+        ))
         .when_some(count, |d, n| {
-            d.child(
+            d.child(hover_nudge(
+                ElementId::Name(format!("{id}-count").into()),
+                id,
+                c(t.text_faint),
+                c(t.text),
+                0.,
+                active,
                 div()
-                    .font_family(MONO)
-                    .t_caption()
-                    .text_color(c(if active { t.text_muted } else { t.text_faint }))
+                    .px(zpx(6.))
+                    .h(zpx(18.))
+                    .rounded_full()
+                    .bg(c(if active { t.selected } else { t.hover }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(zpx(11.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .child(n.to_string()),
-            )
+            ))
         })
 }
 
-/// The input-fill track the [`view_tab`] segments sit in.
-pub(super) fn view_tabs(t: Tokens) -> gpui::Div {
+/// The horizontal container the [`view_tab`] underline tabs sit in, with a
+/// critically damped sliding underline bar that tracks the active tab's live width.
+pub(super) fn view_tabs(
+    underline_id: &'static str,
+    active_tab_id: &'static str,
+    tabs: impl IntoIterator<Item = gpui::Stateful<gpui::Div>>,
+    t: Tokens,
+) -> gpui::Div {
     div()
-        .h(zpx(CONTROL_H))
-        .p(zpx(1.))
-        .rounded(r_md())
-        .bg(c(t.input))
-        .border_1()
-        .border_color(c(t.border))
+        .relative()
         .flex()
         .flex_row()
         .items_center()
-        .gap(zpx(2.))
+        .gap(zpx(20.))
+        .children(tabs)
+        .child(tab_underline(underline_id, active_tab_id, c(t.text)))
 }
 
 /// Height of the shared search pill. Locked: in a column, `flex_1` grows
@@ -4355,16 +4451,16 @@ fn builtin_skill_presentation(skill: &SkillRow) -> Option<(&'static str, Icon)> 
         return None;
     }
     Some(match skill.name.as_str() {
-        "keel-docx" => ("Word", Icon::FileText),
-        "keel-pdf-create" => ("PDF", Icon::FilePlus),
-        "keel-pdf-edit" => ("PDF", Icon::FilePen),
-        "keel-pdf-extract" => ("PDF", Icon::ScanText),
-        "keel-pptx-create" => ("PowerPoint", Icon::Presentation),
-        "keel-pptx-edit" => ("PowerPoint", Icon::PanelTopPen),
-        "keel-pptx-extract" => ("PowerPoint", Icon::ListTree),
-        "keel-document-design" => ("Document design", Icon::LayoutTemplate),
-        "keel-design-frames" => ("Design frames", Icon::AppWindow),
-        "keel-modeling" => ("3D modeling", Icon::LayoutTemplate),
+        "keel-docx" => ("Word", Icon::BuiltinWord),
+        "keel-pdf-create" => ("PDF", Icon::BuiltinPdfCreate),
+        "keel-pdf-edit" => ("PDF", Icon::BuiltinPdfEdit),
+        "keel-pdf-extract" => ("PDF", Icon::BuiltinPdfExtract),
+        "keel-pptx-create" => ("PowerPoint", Icon::BuiltinSlidesCreate),
+        "keel-pptx-edit" => ("PowerPoint", Icon::BuiltinSlidesEdit),
+        "keel-pptx-extract" => ("PowerPoint", Icon::BuiltinSlidesExtract),
+        "keel-document-design" => ("Document design", Icon::BuiltinDocDesign),
+        "keel-design-frames" => ("Design frames", Icon::BuiltinDesignFrames),
+        "keel-modeling" => ("3D modeling", Icon::BuiltinModeling),
         _ => ("Other", Icon::LogoKeel),
     })
 }
@@ -4930,7 +5026,7 @@ mod tests {
     fn builtin_skill_icons_require_builtin_scope() {
         assert_eq!(
             builtin_skill_presentation(&skill("keel-pdf-edit", "builtin")),
-            Some(("PDF", Icon::FilePen))
+            Some(("PDF", Icon::BuiltinPdfEdit))
         );
         assert_eq!(
             builtin_skill_presentation(&skill("keel-pdf-edit", "user")),
