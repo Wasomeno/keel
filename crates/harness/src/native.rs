@@ -19,7 +19,8 @@ use keel_core::store::{SessionLog, SessionMeta, new_id as new_session_id};
 use keel_core::{
     AGENT_TOOL_NAME, Harness as CoreHarness, HookConfig, ProjectInstructions, RunEvent, RunStop,
     SPAWN_TOOL_NAME, Session, SkillCatalog, SubagentCatalog, SubagentConfig, SubagentDefinition,
-    SubagentEvent, SubagentSource, SubagentStopper, ToolMode, WorkspaceIsolation,
+    SubagentEvent, SubagentSource, SubagentStopper, TimingPhase, TimingProbe, ToolMode,
+    WorkspaceIsolation,
     build_openai_codex_route, build_route,
 };
 use keel_llm_catalog::{AuthSpec, Catalog, CompatOverrides, LoadedCatalog, ModelSpec, Provider};
@@ -29,7 +30,8 @@ use keel_llm_route::{
     OPENAI_TOKEN_URL, SecretResolver, StoreResolver, default_http_client, login_device, login_pkce,
 };
 use keel_llm_types::{
-    CachePolicy, LlmError, LlmEvent, Message, Part, ProtocolId, ReasoningEffort, Role, ToolSpec,
+    CachePolicy, LlmError, LlmEvent, Message, Part, ProtocolId, ReasoningEffort, Role, StopReason,
+    ToolSpec,
 };
 use keel_mcp::{McpConfig, ServerConfig};
 use keel_proto::{
@@ -75,7 +77,6 @@ const BOT_CONVERSATION_PROMPT: &str =
 const DEFAULT_MAX_TURNS: usize = 48;
 const MEMORY_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_DIFF_SNAPSHOT_BYTES: u64 = 256 * 1024;
 
 /// Providers shown in Settings -> Accounts, ordered for display.
 const SETTINGS_PROVIDERS: [(&str, &str, &str, &str); 4] = [
@@ -516,6 +517,15 @@ impl Harness for KeelHarness {
         if let Some(err) = outcome.error {
             return Err(failed(err));
         }
+        if !matches!(
+            outcome.message.stop,
+            Some(StopReason::EndTurn | StopReason::StopSequence)
+        ) || outcome.message.has_tool_calls()
+        {
+            return Err(HarnessError::Failed(
+                "The model did not finish the text response.".into(),
+            ));
+        }
         Ok(outcome.text())
     }
 
@@ -562,7 +572,8 @@ impl Harness for KeelHarness {
             Workspace::open_unscoped(&spec.cwd).map_err(failed)?
         } else {
             Workspace::open(&spec.cwd).map_err(failed)?
-        };
+        }
+        .with_observed_diffs();
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let max_turns = self.max_turns;
@@ -619,6 +630,12 @@ async fn run_session(
     cancel: CancellationToken,
     event_tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
 ) -> Result<(), HarnessError> {
+    if cancel.is_cancelled() {
+        let _ = event_tx.send(Ok(AgentEvent::Done {
+            status: TurnStatus::Interrupted {},
+        }));
+        return Ok(());
+    }
     let data_dir = spec.data_dir.as_deref();
     if let Some(dir) = data_dir {
         crate::builtin_skills::ensure_builtin_skills(dir);
@@ -645,18 +662,6 @@ async fn run_session(
         }
     }
 
-    let mcp_registration = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            let _ = event_tx.send(Ok(AgentEvent::Done {
-                status: TurnStatus::Interrupted {},
-            }));
-            return Ok(());
-        }
-        registration = connect_keel_mcps(&mut registry, &spec) => registration,
-    };
-    let has_ui_tools = mcp_registration.has_ui;
-
     let mut session = Session::new(route, client).with_cache(cache_policy_from_env());
     if let Some(key) = grok_cache_key {
         session = session.with_prompt_cache_key(key);
@@ -679,7 +684,19 @@ async fn run_session(
         .map(KeelProfile::sessions_dir)
         .unwrap_or_else(|| std::env::temp_dir().join("keel-sessions"));
 
-    let mut resumed_session = try_resume_session(&sessions_dir, spec.resume.as_ref(), &mut session);
+    let mut resumed_session = try_resume_session(&sessions_dir, spec.resume.as_ref(), &mut session)?;
+    let mcp_registration = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = event_tx.send(Ok(AgentEvent::Done {
+                status: TurnStatus::Interrupted {},
+            }));
+            return Ok(());
+        }
+        registration = connect_keel_mcps(&mut registry, &spec) => registration,
+    };
+    let has_ui_tools = mcp_registration.has_ui;
+
     let has_stored_system = resumed_session
         .as_ref()
         .is_some_and(|opened| opened.has_stored_system);
@@ -709,6 +726,11 @@ async fn run_session(
             event_tx,
         )
         .await;
+    }
+
+    let timing = native_timing_probe();
+    if let Some(probe) = &timing {
+        session = session.with_timing_probe(probe.clone());
     }
 
     let mut grok_dynamic_context: Option<String> = None;
@@ -899,7 +921,8 @@ async fn run_session(
         .with_sandbox(env_flag("KEEL_SANDBOX"))
         .with_tool_mode(tool_mode)
         .with_script_output_events()
-        .with_native_tools(ui_native_tools);
+        .with_native_tools(ui_native_tools)
+        .with_bounded_list_read();
     harness = harness.with_subagents(subagent_config);
     *stopper.lock().unwrap_or_else(|p| p.into_inner()) = harness.subagent_stopper();
     if let Some(plan_prompt) =
@@ -911,23 +934,23 @@ async fn run_session(
 
     let full_model_id = format!("{}/{}", provider.id, model_spec.id);
     let context_window = model_spec.context_window;
-    let cwd_for_diffs = spec.cwd.clone();
 
     let mut next_prompt = Some(initial_prompt);
     let mut final_status: Option<TurnStatus> = None;
+    let mut tool_results = ToolResultCounts::default();
 
     while let Some(prompt) = next_prompt.take() {
         let mut translator = EventTranslator::new(
             event_tx.clone(),
             full_model_id.clone(),
             context_window,
-            cwd_for_diffs.clone(),
-            spec.allow_external_paths,
         )
         .with_protocol(model_spec.protocol);
         let outcome = harness
             .run(&prompt, |event| translator.on_event(event))
             .await;
+        translator.clear_model_retry();
+        tool_results.add(translator.tool_results);
         match outcome {
             Ok(outcome) => match outcome.stop {
                 RunStop::EndTurn => {
@@ -938,23 +961,13 @@ async fn run_session(
                         final_status = Some(TurnStatus::Completed {});
                     }
                 }
-                RunStop::MaxTurns
-                | RunStop::TaskTimeout
-                | RunStop::Stalled(_)
-                | RunStop::PrematureFinish(_) => {
-                    final_status = Some(TurnStatus::Completed {});
-                }
-                RunStop::Cancelled => {
-                    final_status = Some(TurnStatus::Interrupted {});
-                }
-                RunStop::Failed => {
-                    let msg = outcome
-                        .last
-                        .as_ref()
-                        .and_then(|m| m.error.clone())
-                        .or(outcome.stop_detail)
-                        .unwrap_or_else(|| "turn failed".to_string());
-                    final_status = Some(TurnStatus::Errored { message: msg });
+                stop => {
+                    let model_error = outcome.last.as_ref().and_then(|m| m.error.clone());
+                    final_status = Some(native_terminal_status(
+                        stop,
+                        outcome.stop_detail,
+                        model_error,
+                    ));
                 }
             },
             Err(err) => {
@@ -967,9 +980,38 @@ async fn run_session(
 
     router_task.abort();
     if let Some(status) = final_status {
-        let _ = event_tx.send(Ok(AgentEvent::Done { status }));
+        if let Some(event) = tool_results.summary() {
+            let _ = event_tx.send(Ok(event));
+        }
+        if event_tx.send(Ok(AgentEvent::Done { status })).is_ok()
+            && let Some(probe) = &timing
+        {
+            probe.record(TimingPhase::NativeTerminalQueued);
+        }
     }
     Ok(())
+}
+
+/// Enabled with `KEEL_LOG=info,keel_harness::timing=debug`. This is an
+/// ordinary local trace, not a chat event, and includes no chat/request data.
+fn native_timing_probe() -> Option<TimingProbe> {
+    if !tracing::enabled!(target: "keel_harness::timing", tracing::Level::DEBUG) {
+        return None;
+    }
+    static NEXT_TURN: AtomicU64 = AtomicU64::new(1);
+    let turn = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
+    let probe = TimingProbe::new(move |sample| {
+        tracing::debug!(
+            target: "keel_harness::timing",
+            turn,
+            request = sample.request,
+            phase = ?sample.phase,
+            elapsed_us = u64::try_from(sample.elapsed.as_micros()).unwrap_or(u64::MAX),
+            "model timing",
+        );
+    });
+    probe.record(TimingPhase::NativeProbeStarted);
+    Some(probe)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1167,18 +1209,16 @@ async fn run_bot_session(
 
     let full_model_id = format!("{}/{}", provider.id, model_spec.id);
     let context_window = model_spec.context_window;
-    let cwd_for_diffs = spec.cwd.clone();
 
     let mut next_prompt = Some(initial_prompt);
     let mut final_status: Option<TurnStatus> = None;
+    let mut tool_results = ToolResultCounts::default();
 
     while let Some(prompt) = next_prompt.take() {
         let mut translator = EventTranslator::new(
             event_tx.clone(),
             full_model_id.clone(),
             context_window,
-            cwd_for_diffs.clone(),
-            spec.allow_external_paths,
         )
         .with_protocol(model_spec.protocol);
         let outcome = bot_harness
@@ -1207,6 +1247,8 @@ async fn run_bot_session(
                 BotEvent::WakeInjected { .. } | BotEvent::Nap(NapEvent::Started { .. }) => {}
             })
             .await;
+        translator.clear_model_retry();
+        tool_results.add(translator.tool_results);
         match outcome {
             Ok(outcome) => match outcome.stop() {
                 RunStop::EndTurn => {
@@ -1217,24 +1259,13 @@ async fn run_bot_session(
                         final_status = Some(TurnStatus::Completed {});
                     }
                 }
-                RunStop::MaxTurns
-                | RunStop::TaskTimeout
-                | RunStop::Stalled(_)
-                | RunStop::PrematureFinish(_) => {
-                    final_status = Some(TurnStatus::Completed {});
-                }
-                RunStop::Cancelled => {
-                    final_status = Some(TurnStatus::Interrupted {});
-                }
-                RunStop::Failed => {
-                    let msg = outcome
-                        .run
-                        .last
-                        .as_ref()
-                        .and_then(|m| m.error.clone())
-                        .or(outcome.run.stop_detail)
-                        .unwrap_or_else(|| "turn failed".to_string());
-                    final_status = Some(TurnStatus::Errored { message: msg });
+                stop => {
+                    let model_error = outcome.run.last.as_ref().and_then(|m| m.error.clone());
+                    final_status = Some(native_terminal_status(
+                        stop,
+                        outcome.run.stop_detail,
+                        model_error,
+                    ));
                 }
             },
             Err(err) => {
@@ -1247,6 +1278,9 @@ async fn run_bot_session(
 
     router_task.abort();
     if let Some(status) = final_status {
+        if let Some(event) = tool_results.summary() {
+            let _ = event_tx.send(Ok(event));
+        }
         let _ = event_tx.send(Ok(AgentEvent::Done { status }));
     }
     drop(event_tx);
@@ -1338,6 +1372,9 @@ async fn control_router(
                     let prompt = match parse_subagent_permission_prefix(&req.summary) {
                         Some((agent_name, _)) => {
                             format!("Allow {}? ({agent_name} subagent)", req.tool)
+                        }
+                        None if req.tool == keel_tools::bounded_read::NAME => {
+                            format!("Allow this scope? {}", req.summary)
                         }
                         None => format!("Allow {}?", req.tool),
                     };
@@ -1431,6 +1468,8 @@ fn auto_permission(
             && (crate::plan_mode_allows(&req.tool) || base == "browser_open_pane"))
         || (crate::is_design_bank_tool(&req.tool) && crate::plan_mode_allows(&req.tool))
         || crate::is_readonly_design_frames_tool(&req.tool)
+        || matches!(crate::plan_mcp_name(&req.tool),
+            Some((keel_proto::modeling::MCP_NAME, "model_inspect" | "model_preview")))
     {
         return Some(PermissionDecision::Allow);
     }
@@ -1485,17 +1524,84 @@ fn path_inside_dir(root: &Path, raw: &str) -> bool {
     resolved == canon_root || resolved.starts_with(&canon_root)
 }
 
+/// EndTurn is the only clean terminal. Preserve the partial response and tool
+/// receipts, but don't turn provider cuts or harness budgets into completion.
+fn native_terminal_status(
+    stop: RunStop,
+    stop_detail: Option<String>,
+    model_error: Option<String>,
+) -> TurnStatus {
+    match stop {
+        RunStop::EndTurn => TurnStatus::Completed {},
+        RunStop::Cancelled => TurnStatus::Interrupted {},
+        other => TurnStatus::Errored {
+            message: stop_detail.or(model_error).unwrap_or_else(|| match other {
+                RunStop::MaxTurns => "The turn reached its model-round limit.".into(),
+                RunStop::TaskTimeout => "The turn reached its time limit.".into(),
+                RunStop::Stalled(_) => {
+                    "The turn stopped because it stopped making progress.".into()
+                }
+                RunStop::PrematureFinish(_) => {
+                    "The turn ended before its checks were satisfied.".into()
+                }
+                _ => "The model did not complete the turn.".into(),
+            }),
+        },
+    }
+}
+
+/// Counts terminal tool receipts, not task success or proof of side effects.
+#[derive(Default)]
+struct ToolResultCounts {
+    completed: u32,
+    failed: u32,
+    unknown: u32,
+    verification: crate::verification::Verification,
+}
+
+impl ToolResultCounts {
+    fn record(&mut self, is_error: bool, effect_unknown: bool) {
+        let count = if effect_unknown {
+            &mut self.unknown
+        } else if is_error {
+            &mut self.failed
+        } else {
+            &mut self.completed
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn add(&mut self, current: Self) {
+        self.completed = self.completed.saturating_add(current.completed);
+        self.failed = self.failed.saturating_add(current.failed);
+        self.unknown = self.unknown.saturating_add(current.unknown);
+        self.verification.add(current.verification);
+    }
+
+    fn summary(&self) -> Option<AgentEvent> {
+        (self.completed != 0
+            || self.failed != 0
+            || self.unknown != 0
+            || !self.verification.counts.is_empty())
+        .then_some(AgentEvent::ToolOutcomeSummary {
+            completed: self.completed,
+            failed: self.failed,
+            unknown: self.unknown,
+            verification: self.verification.counts,
+        })
+    }
+}
+
 struct EventTranslator {
     tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
     model_id: String,
     protocol: Option<ProtocolId>,
     context_window: u32,
-    cwd: PathBuf,
-    allow_external_paths: bool,
     turn_seq: u64,
+    model_retrying: bool,
     turn_usage: Option<keel_llm_types::Usage>,
     labels: LabelStream,
-    pending_diffs: HashMap<String, PendingDiff>,
+    tool_results: ToolResultCounts,
     pending_agent_calls: HashSet<String>,
     spawned_agent_calls: HashSet<String>,
     subagent_turns: HashMap<String, u32>,
@@ -1506,20 +1612,17 @@ impl EventTranslator {
         tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
         model_id: String,
         context_window: u32,
-        cwd: PathBuf,
-        allow_external_paths: bool,
     ) -> Self {
         Self {
             tx,
             model_id,
             protocol: None,
             context_window,
-            cwd,
-            allow_external_paths,
             turn_seq: 0,
+            model_retrying: false,
             turn_usage: None,
             labels: LabelStream::default(),
-            pending_diffs: HashMap::new(),
+            tool_results: ToolResultCounts::default(),
             pending_agent_calls: HashSet::new(),
             spawned_agent_calls: HashSet::new(),
             subagent_turns: HashMap::new(),
@@ -1539,16 +1642,24 @@ impl EventTranslator {
         format!("keel-msg-{}", self.turn_seq.max(1))
     }
 
+    fn clear_model_retry(&mut self) {
+        if std::mem::take(&mut self.model_retrying) {
+            self.emit(AgentEvent::ModelRetry { retry: None });
+        }
+    }
+
     fn on_event(&mut self, event: RunEvent<'_>) {
         match event {
             RunEvent::Model(llm) => match llm {
                 LlmEvent::Start { .. } => {
+                    self.clear_model_retry();
                     self.turn_seq += 1;
                     self.turn_usage = None;
                     self.labels = LabelStream::default();
                 }
                 LlmEvent::TextDelta { index, delta } => {
                     if !delta.is_empty() {
+                        self.clear_model_retry();
                         self.emit(AgentEvent::Text {
                             message_id: self.current_message_id(),
                             part_id: format!("text-{index}"),
@@ -1559,6 +1670,7 @@ impl EventTranslator {
                 }
                 LlmEvent::ReasoningDelta { index, delta } => {
                     if !delta.is_empty() {
+                        self.clear_model_retry();
                         self.emit(AgentEvent::Reasoning {
                             message_id: self.current_message_id(),
                             part_id: format!("think-{index}"),
@@ -1582,6 +1694,7 @@ impl EventTranslator {
                 _ => {}
             },
             RunEvent::TurnFinished { .. } => {
+                self.clear_model_retry();
                 if let Some(u) = self.turn_usage.take()
                     && u.total() > 0
                 {
@@ -1615,6 +1728,7 @@ impl EventTranslator {
                     return;
                 }
                 let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
+                self.tool_results.verification.started(call_id, name, &args);
                 let mut detail = crate::tool_detail_for(name, &args);
                 if detail.is_empty() && name == "apply_patch" {
                     detail = patch_first_path(args.get("patch").and_then(Value::as_str));
@@ -1625,7 +1739,6 @@ impl EventTranslator {
                 {
                     self.emit(ev);
                 }
-                self.record_pending_diff(call_id, name, &args);
                 self.emit(AgentEvent::ToolStarted {
                     tool_id: call_id.to_owned(),
                     name: name.to_owned(),
@@ -1640,11 +1753,20 @@ impl EventTranslator {
                 call_id,
                 name,
                 is_error,
+                effect_unknown,
+                summarizes_children,
+                observed_file_change,
                 preview,
                 output,
                 images,
                 duration_ms,
             } => {
+                if !summarizes_children {
+                    self.tool_results.record(is_error, effect_unknown);
+                    self.tool_results
+                        .verification
+                        .finished(call_id, name, output, is_error, effect_unknown);
+                }
                 if self.pending_agent_calls.remove(call_id) {
                     let spawned = self.spawned_agent_calls.remove(call_id);
                     // Only surface a raw tool error row if the `agent` tool failed
@@ -1662,12 +1784,13 @@ impl EventTranslator {
                         kind: crate::kind_from_name(name).map(str::to_string),
                     });
                 }
-                let diff = if !is_error {
-                    self.finish_pending_diff(call_id)
-                } else {
-                    self.pending_diffs.remove(call_id);
-                    None
-                };
+                let diff = observed_file_change
+                    .filter(|_| !is_error && !effect_unknown)
+                    .map(|change| ToolDiff {
+                        path: change.path.clone(),
+                        old_text: change.before.clone(),
+                        new_text: change.after.clone(),
+                    });
                 let all_images = if keel_proto::design_frames::is_frame_preview_tool(name) {
                     // The model still receives ImageAttachment via keel-core.
                     // Do not turn this private inspection into a screenshot file
@@ -1699,9 +1822,16 @@ impl EventTranslator {
                 });
             }
             RunEvent::Subagent(ev) => self.on_subagent_event(ev),
-            RunEvent::Retrying { .. }
-            | RunEvent::Progress { .. }
-            | RunEvent::VerifyRequested { .. } => {}
+            RunEvent::Retrying { attempt, after, .. } => {
+                self.model_retrying = true;
+                self.emit(AgentEvent::ModelRetry {
+                    retry: Some(keel_proto::event::ModelRetry {
+                        attempt,
+                        delay_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+                    }),
+                });
+            }
+            RunEvent::Progress { .. } | RunEvent::VerifyRequested { .. } => {}
         }
     }
 
@@ -1880,13 +2010,7 @@ impl EventTranslator {
                     worktree_branch: worktree_branch.clone(),
                     active_tool: Some(String::new()),
                 });
-                let status = match stop {
-                    RunStop::Cancelled => TurnStatus::Interrupted {},
-                    RunStop::Failed => TurnStatus::Errored {
-                        message: "subagent failed".to_string(),
-                    },
-                    _ => TurnStatus::Completed {},
-                };
+                let status = native_terminal_status(*stop, None, None);
                 self.emit(AgentEvent::SubagentDone {
                     subagent_id: id.clone(),
                     status,
@@ -1895,131 +2019,6 @@ impl EventTranslator {
         }
     }
 
-    fn record_pending_diff(&mut self, call_id: &str, name: &str, args: &Value) {
-        match name {
-            "edit" => {
-                let Some(path) = args.get("path").and_then(Value::as_str) else {
-                    return;
-                };
-                let old_text = args
-                    .get("old_string")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let new_text = args
-                    .get("new_string")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                self.pending_diffs.insert(
-                    call_id.to_owned(),
-                    PendingDiff::Edit {
-                        path: path.to_owned(),
-                        old_text,
-                        new_text,
-                    },
-                );
-            }
-            "write" => {
-                let Some(path) = args.get("path").and_then(Value::as_str) else {
-                    return;
-                };
-                let resolved = if self.allow_external_paths {
-                    keel_tools::workspace::expand_tilde(path)
-                } else {
-                    std::borrow::Cow::Borrowed(path)
-                };
-                let full_path = self.cwd.join(resolved.as_ref());
-                let old_text = read_bounded_text(&full_path);
-                let new_text = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                self.pending_diffs.insert(
-                    call_id.to_owned(),
-                    PendingDiff::Write {
-                        path: path.to_owned(),
-                        full_path,
-                        old_text,
-                        new_text,
-                    },
-                );
-            }
-            "apply_patch" => {
-                let Some(patch) = args.get("patch").and_then(Value::as_str) else {
-                    return;
-                };
-                let path = patch_first_path(Some(patch));
-                self.pending_diffs.insert(
-                    call_id.to_owned(),
-                    PendingDiff::Patch {
-                        path,
-                        patch: patch.to_owned(),
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
-
-    fn finish_pending_diff(&mut self, call_id: &str) -> Option<ToolDiff> {
-        match self.pending_diffs.remove(call_id)? {
-            PendingDiff::Edit {
-                path,
-                old_text,
-                new_text,
-            } => Some(ToolDiff {
-                path,
-                old_text: Some(old_text),
-                new_text,
-            }),
-            PendingDiff::Write {
-                path,
-                full_path,
-                old_text,
-                new_text,
-            } => {
-                let final_new = read_bounded_text(&full_path).unwrap_or(new_text);
-                Some(ToolDiff {
-                    path,
-                    old_text,
-                    new_text: final_new,
-                })
-            }
-            PendingDiff::Patch { path, patch } => Some(ToolDiff {
-                path,
-                old_text: None,
-                new_text: patch,
-            }),
-        }
-    }
-}
-
-enum PendingDiff {
-    Edit {
-        path: String,
-        old_text: String,
-        new_text: String,
-    },
-    Write {
-        path: String,
-        full_path: PathBuf,
-        old_text: Option<String>,
-        new_text: String,
-    },
-    Patch {
-        path: String,
-        patch: String,
-    },
-}
-
-fn read_bounded_text(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_DIFF_SNAPSHOT_BYTES {
-        return None;
-    }
-    fs::read_to_string(path).ok()
 }
 
 fn patch_first_path(patch: Option<&str>) -> String {
@@ -2254,16 +2253,28 @@ impl<T: Tool> Tool for LabelledTool<T> {
         self.0.allowed_in_plan_mode()
     }
 
+    fn bounded_read_compatible(&self) -> bool {
+        self.0.bounded_read_compatible()
+    }
+
     fn timeout(&self, limits: &keel_tools::ToolLimits) -> Option<Duration> {
         self.0.timeout(limits)
     }
 
-    fn execute<'a>(&'a self, mut arguments: Value, context: &'a ToolContext) -> ToolFuture<'a> {
-        if let Some(obj) = arguments.as_object_mut() {
-            obj.remove("label");
-        }
-        self.0.execute(arguments, context)
+    fn effect_arguments(&self, arguments: Value) -> Value {
+        self.0.effect_arguments(without_label(arguments))
     }
+
+    fn execute<'a>(&'a self, arguments: Value, context: &'a ToolContext) -> ToolFuture<'a> {
+        self.0.execute(without_label(arguments), context)
+    }
+}
+
+fn without_label(mut arguments: Value) -> Value {
+    if let Some(obj) = arguments.as_object_mut() {
+        obj.remove("label");
+    }
+    arguments
 }
 
 struct ReadToolOutput(PathBuf);
@@ -2459,6 +2470,33 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> M
                 },
             );
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let (Some(data_dir), Some(chat)) = (spec.data_dir.as_deref(), spec.chat_id.as_deref())
+        && keel_proto::modeling::board_dir(data_dir, chat).is_some()
+        && let Some(exe) = std::env::var_os("KEEL_BROWSER_MCP_EXE")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+        && let Some(command) = exe.to_str().filter(|command| is_keel_mcp_exe(command))
+    {
+        servers.insert(
+            keel_proto::modeling::MCP_NAME.to_string(),
+            ServerConfig {
+                command: command.to_owned(),
+                args: vec![
+                    "--data-dir".into(), data_dir.to_string_lossy().into_owned(),
+                    "mcp-modeling".into(), "--chat".into(), chat.into(),
+                    "--workspace".into(), spec.cwd.to_string_lossy().into_owned(),
+                ],
+                enabled: true,
+                env: Vec::new(),
+                parallel_safe: false,
+                startup_timeout_ms: 10_000,
+                url: None,
+                headers: BTreeMap::new(),
+                env_vars: BTreeMap::new(),
+            },
+        );
     }
     let path = mcp_servers_path();
     let user = path
@@ -3224,10 +3262,12 @@ fn try_resume_session(
     sessions_dir: &Path,
     resume: Option<&NativeSessionId>,
     session: &mut Session,
-) -> Option<ResumedSession> {
-    let NativeSessionId(raw) = resume?;
+) -> Result<Option<ResumedSession>, HarnessError> {
+    let Some(NativeSessionId(raw)) = resume else {
+        return Ok(None);
+    };
     if raw.trim().is_empty() {
-        return None;
+        return Ok(None);
     }
     let raw_path = Path::new(raw);
     let (dir, id) = if raw_path.is_file() || raw.ends_with(".jsonl") {
@@ -3254,21 +3294,23 @@ fn try_resume_session(
             if let Some(stored) = meta.system {
                 session.system = Some(stored);
             }
-            Some(ResumedSession {
+            Ok(Some(ResumedSession {
                 log,
                 id: meta.id,
                 has_stored_system,
                 tool_mode: meta.tool_mode,
-            })
+            }))
         }
         Err(err) => {
             tracing::warn!(
                 target: "keel_harness::native",
                 resume = %raw,
                 error = %err,
-                "could not resume session log; starting a fresh session"
+                "could not resume session log"
             );
-            None
+            Err(failed(
+                "Couldn't resume this session. Its saved history could not be opened. The prompt was not sent to the model.",
+            ))
         }
     }
 }
@@ -7978,6 +8020,9 @@ mod tests {
             }
         }
         let wrapped = LabelledTool(Echo);
+        let labelled = json!({"x":"ok", "label":"Testing"});
+        assert_eq!(Echo.effect_arguments(labelled.clone()), labelled);
+        assert_eq!(wrapped.effect_arguments(labelled), json!({"x":"ok"}));
         let spec = wrapped.spec();
         assert!(spec.input_schema["properties"].get("label").is_some());
         assert!(
@@ -9399,6 +9444,7 @@ mod tests {
 
         let mut resumed = Session::new(route, client);
         let opened = try_resume_session(dir.path(), Some(&NativeSessionId(id)), &mut resumed)
+            .expect("read session log")
             .expect("resumed session");
         assert!(opened.has_stored_system);
         assert_eq!(resumed.system.as_deref(), Some(pinned.as_str()));
@@ -9416,6 +9462,44 @@ mod tests {
         ));
         assert_eq!(last_known_memory(&resumed).as_deref(), Some("v2 memory"));
         assert!(!should_emit_memory_update(Some("v2 memory"), "v2 memory"));
+    }
+
+    #[test]
+    fn unrecoverable_session_does_not_silently_start_fresh() {
+        let dir = TmpDir::new("resume-corrupt");
+        let catalog = load_catalog().catalog;
+        let (provider, model) =
+            resolve_model(&catalog, &EnvResolver, None, "openai/gpt-4.1").unwrap();
+        let route = build_route(&provider, &model).unwrap();
+        let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+        let mut session = Session::new(route, client);
+        let state = SessionLog::create(
+            dir.path(),
+            &SessionMeta::new(
+                "resume-corrupt",
+                &provider.id,
+                &model.id,
+                model.protocol.as_str(),
+            ),
+        )
+        .unwrap();
+        let file = state.path().to_path_buf();
+        drop(state);
+        let corrupted = [fs::read(&file).unwrap(), b"{\n".to_vec()].concat();
+        fs::write(&file, &corrupted).unwrap();
+        let id = NativeSessionId("resume-corrupt".into());
+        let result = try_resume_session(dir.path(), Some(&id), &mut session);
+        let Err(error) = result else {
+            panic!("corrupt log must not open");
+        };
+        assert!(error.to_string().contains("Couldn't resume this session"));
+        assert!(session.history.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), corrupted);
+        assert!(
+            try_resume_session(dir.path(), None, &mut session)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -9439,7 +9523,9 @@ mod tests {
         drop(log);
         let id = NativeSessionId(id);
         let mut retry = Session::new(route.clone(), client.clone());
-        let opened = try_resume_session(dir.path(), Some(&id), &mut retry).unwrap();
+        let opened = try_resume_session(dir.path(), Some(&id), &mut retry)
+            .unwrap()
+            .unwrap();
         let mut retry = retry.with_sink(Arc::new(opened.log));
         let seed = Some("User: parent message");
         push_sidechat_context(&mut retry, seed);
@@ -9447,7 +9533,11 @@ mod tests {
         drop(retry);
 
         let mut resumed = Session::new(route, client);
-        try_resume_session(dir.path(), Some(&id), &mut resumed).unwrap();
+        assert!(
+            try_resume_session(dir.path(), Some(&id), &mut resumed)
+                .unwrap()
+                .is_some()
+        );
         push_sidechat_context(&mut resumed, seed);
         assert_eq!(resumed.history.len(), 1);
         assert!(
@@ -9507,8 +9597,6 @@ mod tests {
             tx,
             "grok/grok-4.20".into(),
             200_000,
-            PathBuf::from("/tmp"),
-            false,
         );
         tr.on_event(RunEvent::ToolStarted {
             call_id: "call-9",
@@ -9555,14 +9643,62 @@ mod tests {
     }
 
     #[test]
+    fn retry_progress_forwards_each_delay_and_clears_once_on_recovery() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tr =
+            EventTranslator::new(tx, "fixture".into(), 16_000);
+        // Both failures are prior to a stream starting. No raw provider detail
+        // should be in the native status frame.
+        for (attempt, delay_ms) in [(1, 350), (2, 900)] {
+            tr.on_event(RunEvent::Retrying {
+                attempt,
+                after: Duration::from_millis(delay_ms),
+                error: "private provider detail",
+            });
+            let event = rx.try_recv().unwrap().unwrap();
+            assert_eq!(
+                event,
+                AgentEvent::ModelRetry {
+                    retry: Some(keel_proto::event::ModelRetry { attempt, delay_ms }),
+                }
+            );
+            assert!(!serde_json::to_string(&event).unwrap().contains("private"));
+        }
+        let start = LlmEvent::Start { model: "fixture".into() };
+        tr.on_event(RunEvent::Model(&start));
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap(),
+            AgentEvent::ModelRetry { retry: None }
+        );
+        tr.on_event(RunEvent::Model(&start));
+        assert!(rx.try_recv().is_err());
+        tr.on_event(RunEvent::Retrying {
+            attempt: 1,
+            after: Duration::ZERO,
+            error: "private",
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap(),
+            AgentEvent::ModelRetry { retry: Some(_) }
+        ));
+        tr.on_event(RunEvent::TurnFinished {
+            turn: 2,
+            stop: keel_llm_types::StopReason::EndTurn,
+        });
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap(),
+            AgentEvent::ModelRetry { retry: None }
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn subagent_events_translate_without_duplicate_parent_tool_row() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut tr = EventTranslator::new(
             tx,
             "grok/grok-4.20".into(),
             200_000,
-            PathBuf::from("/tmp"),
-            false,
         );
         tr.on_event(RunEvent::ToolStarted {
             call_id: "call-1",
@@ -9624,6 +9760,9 @@ mod tests {
             call_id: "call-1",
             name: AGENT_TOOL_NAME,
             is_error: false,
+            effect_unknown: false,
+            summarizes_children: false,
+            observed_file_change: None,
             preview: "ok",
             output: "Found it.",
             images: &[],
@@ -9766,6 +9905,7 @@ mod tests {
             Some(&NativeSessionId("legacy-id".into())),
             &mut legacy_session,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(legacy_opened.tool_mode, None);
         assert_eq!(
@@ -9803,6 +9943,7 @@ mod tests {
             Some(&NativeSessionId(code_id)),
             &mut resumed_code,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(opened_code.tool_mode, Some(ToolMode::CodeV1));
         assert_eq!(
@@ -9816,18 +9957,117 @@ mod tests {
     }
 
     #[test]
-    fn event_translator_handles_script_labels_child_previews_and_diffs() {
-        let dir = TmpDir::new("tr-script");
-        fs::write(dir.path().join("edit.txt"), "before\n").unwrap();
-        fs::write(dir.path().join("write.txt"), "old content\n").unwrap();
+    fn only_normal_end_marks_native_turn_completed() {
+        assert_eq!(
+            native_terminal_status(RunStop::EndTurn, None, None),
+            TurnStatus::Completed {}
+        );
+        assert_eq!(
+            native_terminal_status(RunStop::Cancelled, None, None),
+            TurnStatus::Interrupted {}
+        );
+        for (stop, reason) in [
+            (RunStop::MaxTurns, "model-round limit"),
+            (RunStop::TaskTimeout, "time limit"),
+            (RunStop::Stalled(keel_core::StallSignal::NoProgress), "progress"),
+            (
+                RunStop::PrematureFinish(keel_core::PrematureReason::NoChanges),
+                "checks",
+            ),
+        ] {
+            let TurnStatus::Errored { message } = native_terminal_status(stop, None, None) else {
+                panic!("incomplete run was not flagged: {stop:?}");
+            };
+            assert!(message.contains(reason), "{message}");
+        }
+        assert_eq!(
+            native_terminal_status(
+                RunStop::Failed,
+                Some("The model reached its response length limit.".into()),
+                None,
+            ),
+            TurnStatus::Errored {
+                message: "The model reached its response length limit.".into(),
+            }
+        );
+    }
 
+    #[test]
+    fn tool_result_summary_uses_typed_outcomes_not_recap_or_preview_text() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut tr =
+            EventTranslator::new(tx, "fixture".into(), 16_000);
+        assert_eq!(tr.tool_results.summary(), None);
+        for (call_id, name, is_error, effect_unknown, summarizes_children, output) in [
+            ("ok", "edit", false, false, false, "Changed a fixture"),
+            (
+                "bad",
+                "edit",
+                true,
+                false,
+                false,
+                "Effect unknown. Untrusted text.",
+            ),
+            (
+                "lost",
+                "fixture__write",
+                true,
+                true,
+                false,
+                "reply disappeared",
+            ),
+            (
+                "wrap",
+                "script",
+                true,
+                true,
+                true,
+                "child result already counted",
+            ),
+        ] {
+            tr.on_event(RunEvent::ToolFinished {
+                call_id,
+                name,
+                is_error,
+                effect_unknown,
+                summarizes_children,
+                observed_file_change: None,
+                preview: output,
+                output,
+                images: &[],
+                duration_ms: None,
+            });
+        }
+        assert_eq!(
+            tr.tool_results.summary(),
+            Some(AgentEvent::ToolOutcomeSummary {
+                completed: 1,
+                failed: 1,
+                unknown: 1,
+                verification: Default::default(),
+            })
+        );
+        // Steered sub-runs accumulate only their distinct receipts; a
+        // no-results sub-run contributes nothing.
+        tr.tool_results.add(ToolResultCounts::default());
+        assert_eq!(
+            tr.tool_results.summary(),
+            Some(AgentEvent::ToolOutcomeSummary {
+                completed: 1,
+                failed: 1,
+                unknown: 1,
+                verification: Default::default(),
+            })
+        );
+    }
+
+    #[test]
+    fn event_translator_handles_script_labels_child_previews_and_diffs() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut tr = EventTranslator::new(
             tx,
             "openai/gpt-4.1".into(),
             128_000,
-            dir.path().to_path_buf(),
-            false,
         );
 
         tr.on_event(RunEvent::ToolStarted {
@@ -9846,6 +10086,9 @@ mod tests {
             call_id: "call_s1/script/1",
             name: "edit",
             is_error: false,
+            effect_unknown: false,
+            summarizes_children: false,
+            observed_file_change: None,
             preview: "result retained inside script",
             output: "",
             images: &[],
@@ -9857,11 +10100,18 @@ mod tests {
             summary: "write write.txt",
             arguments: r#"{"path":"write.txt","content":"new content\n"}"#,
         });
-        fs::write(dir.path().join("write.txt"), "new content\n").unwrap();
+        let observed = keel_tools::ObservedFileChange {
+            path: "write.txt".into(),
+            before: Some("observed previous".into()),
+            after: "observed final".into(),
+        };
         tr.on_event(RunEvent::ToolFinished {
             call_id: "call_s1/script/2",
             name: "write",
             is_error: false,
+            effect_unknown: false,
+            summarizes_children: false,
+            observed_file_change: Some(&observed),
             preview: "result retained inside script",
             output: "",
             images: &[],
@@ -9871,6 +10121,9 @@ mod tests {
             call_id: "call_s1",
             name: "script",
             is_error: false,
+            effect_unknown: false,
+            summarizes_children: true,
+            observed_file_change: None,
             preview: "done",
             output: "updated both",
             images: &[],
@@ -9898,14 +10151,11 @@ mod tests {
         )));
         assert!(events.iter().any(|e| matches!(
             e,
-            AgentEvent::ToolFinished { tool_id, summary, output_bytes, output_tail, diff: Some(diff), .. }
+            AgentEvent::ToolFinished { tool_id, summary, output_bytes, output_tail, diff: None, .. }
             if tool_id == "call_s1/script/1"
                 && summary == "result retained inside script"
                 && *output_bytes == 0
                 && output_tail.is_empty()
-                && diff.path == "edit.txt"
-                && diff.old_text.as_deref() == Some("before")
-                && diff.new_text == "after"
         )));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -9913,8 +10163,8 @@ mod tests {
             if tool_id == "call_s1/script/2"
                 && summary == "result retained inside script"
                 && diff.path == "write.txt"
-                && diff.old_text.as_deref() == Some("old content\n")
-                && diff.new_text == "new content\n"
+                && diff.old_text.as_deref() == Some("observed previous")
+                && diff.new_text == "observed final"
         )));
         assert!(events.iter().any(|e| matches!(
             e,
@@ -10114,8 +10364,6 @@ mod tests {
             tx,
             "openai/gpt-4.1".into(),
             128_000,
-            dir.path().to_path_buf(),
-            false,
         );
         let outcome = harness
             .run("Plan this change", |ev| translator.on_event(ev))
@@ -10145,6 +10393,13 @@ mod tests {
         assert!(advertised.contains(&"keel-ui__show_plan"), "{advertised:?}");
         assert!(!advertised.contains(&"read"), "{advertised:?}");
         assert!(!advertised.contains(&"write"), "{advertised:?}");
+
+        let first_req = reqs[0].to_string();
+        assert!(first_req.contains("answer directly in their requested format"));
+        assert!(first_req.contains("If the user asks for a plan"));
+        assert!(first_req.contains("Skip the live progress checklist"));
+        assert!(first_req.contains("protected controls that must stay unchanged"));
+        assert!(first_req.contains("do not run them or claim they passed"));
 
         let catalog_req = reqs[1].to_string();
         assert!(catalog_req.contains("keel-browser__browser_console"), "{catalog_req}");

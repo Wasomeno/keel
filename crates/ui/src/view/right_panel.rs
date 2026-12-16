@@ -44,6 +44,7 @@ const TAB_SEP_W: f32 = 5.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LauncherAction {
     DesignFrames,
+    Modeling,
     Changes,
     Browser,
     Terminal,
@@ -1194,6 +1195,9 @@ impl KeelWindow {
             .iter()
             .filter_map(|t| match t.kind {
                 RightTabKind::Browser(id) if self.right_tab_visible(t, chat) => {
+                    if self.browser.tab_ix(id).is_some_and(|ix| self.browser.tabs[ix].modeling_chat.is_some()) {
+                        return None;
+                    }
                     let is_agent = self
                         .browser
                         .tab_ix(id)
@@ -1276,6 +1280,10 @@ impl KeelWindow {
             LauncherAction::DesignFrames => {
                 self.right_panel.pending_terminal_launcher = None;
                 self.right_ensure_kind(RightTabKind::DesignFrames, true, true, Some(window), cx);
+            }
+            LauncherAction::Modeling => {
+                self.right_panel.pending_terminal_launcher = None;
+                self.open_modeling_canvas(window, cx);
             }
             LauncherAction::Changes => {
                 self.right_panel.pending_terminal_launcher = None;
@@ -1917,9 +1925,14 @@ impl KeelWindow {
                                 self.browser.tab_ix(*bid).map(|bix| &self.browser.tabs[bix])
                             {
                                 (
-                                    Some(Icon::Globe),
+                                    Some(if bt.modeling_chat.is_some() { Icon::LayoutTemplate } else { Icon::Globe }),
                                     bt.label().into(),
-                                    bt.agent_in_control(Instant::now()).then_some(t.info),
+                                    (bt.agent_in_control(Instant::now())
+                                        || bt
+                                            .modeling_chat
+                                            .as_deref()
+                                            .is_some_and(|chat| self.modeling_agent_active(chat)))
+                                        .then_some(t.info),
                                     None,
                                     bt.page.loading,
                                 )
@@ -2165,6 +2178,7 @@ impl KeelWindow {
             (LauncherAction::Browser, Icon::Globe, "Browser"),
             (LauncherAction::Terminal, Icon::Tool, "Terminal"),
             (LauncherAction::File, Icon::File, "File"),
+            (LauncherAction::Modeling, Icon::LayoutTemplate, "3D canvas"),
             (
                 LauncherAction::DesignFrames,
                 Icon::LayoutTemplate,

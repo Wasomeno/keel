@@ -211,14 +211,72 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_tool: Option<String>,
     },
+    /// Factual tool-result counts for the native run, separate from model prose.
+    /// A reported success is not independent proof of an external commit.
+    ToolOutcomeSummary {
+        completed: u32,
+        failed: u32,
+        unknown: u32,
+        #[serde(default, skip_serializing_if = "VerificationCounts::is_empty")]
+        verification: VerificationCounts,
+    },
     /// Tokens spent since the last `Usage` of this run, and how full the
     /// context is now. Drivers send it after each model call or turn.
     Usage {
         usage: TokenUsage,
     },
+    /// Native provider retry state. The engine forwards this only to live viewers.
+    ModelRetry {
+        retry: Option<ModelRetry>,
+    },
     Done {
         status: TurnStatus,
     },
+}
+
+/// A retry following a failed provider attempt in one model turn, not a new
+/// user turn. The delay is the scheduled backoff, not a client countdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRetry {
+    pub attempt: u32,
+    pub delay_ms: u64,
+}
+
+/// Bounded native tool-result counts persisted with one settled assistant turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutcomeCounts {
+    pub completed: u32,
+    pub failed: u32,
+    pub unknown: u32,
+    #[serde(default, skip_serializing_if = "VerificationCounts::is_empty")]
+    pub verification: VerificationCounts,
+}
+
+impl ToolOutcomeCounts {
+    pub fn is_empty(self) -> bool {
+        self.completed == 0
+            && self.failed == 0
+            && self.unknown == 0
+            && self.verification.is_empty()
+    }
+}
+
+/// Runner-reported results for recognized test commands in one native turn.
+/// These are command counts, not counts of individual tests or proof of scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationCounts {
+    pub passed: u32,
+    pub failed: u32,
+    pub zero: u32,
+    pub not_run: u32,
+    pub unknown: u32,
+    pub stale: u32,
+}
+
+impl VerificationCounts {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Token counts as the CLI reported them, normalized: `input` excludes

@@ -1487,7 +1487,7 @@ mod tests {
         // `None` is the Settings page and a scratch chat: no project folder.
         let got = list_skills_at(None, &agent, &root.join("home")).unwrap();
         let builtins: Vec<&SkillRow> = got.iter().filter(|row| row.scope == "builtin").collect();
-        assert_eq!(builtins.len(), keel_harness::DOCUMENT_SKILLS.len() + 1);
+        assert_eq!(builtins.len(), keel_harness::DOCUMENT_SKILLS.len() + 2);
         for row in builtins {
             assert!(row.enabled, "{}", row.name);
             assert!(!row.removable, "{}", row.name);
@@ -1498,6 +1498,7 @@ mod tests {
         assert!(names.contains(&"keel-docx"));
         assert!(names.contains(&"keel-document-design"));
         assert!(names.contains(&keel_harness::builtin_skills::DESIGN_FRAMES_SKILL_NAME));
+        assert!(names.contains(&keel_harness::builtin_skills::MODELING_SKILL_NAME));
         assert!(!names.contains(&"indonesian-natural"));
         assert!(names.contains(&"keel-pdf-create"));
         assert!(names.contains(&"keel-pptx-extract"));

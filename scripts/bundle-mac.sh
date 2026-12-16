@@ -16,6 +16,14 @@ APP=${KEEL_APP:-$HOME/Applications/Keel.app}
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+# Ship Sculta as a separate GPL-licensed executable, together with its
+# corresponding source and license. Keel reaches it through stdio MCP.
+mkdir -p "$APP/Contents/Resources/sculta/macos-aarch64" "$APP/Contents/Resources/sculta/macos-x86_64"
+cp assets/vendor/sculta/macos-aarch64/sculta-mcp "$APP/Contents/Resources/sculta/macos-aarch64/sculta-mcp"
+cp assets/vendor/sculta/macos-x86_64/sculta-mcp "$APP/Contents/Resources/sculta/macos-x86_64/sculta-mcp"
+cp assets/vendor/sculta/LICENSE assets/vendor/sculta/README.md assets/vendor/sculta/sculta-v0.4.7-source.tar.gz assets/vendor/sculta/sculta-v0.4.7-dependencies.tar.gz "$APP/Contents/Resources/sculta/"
+mkdir -p "$APP/Contents/Resources/licenses"
+cp crates/ui/src/modeling/THREE-LICENSE "$APP/Contents/Resources/licenses/three.txt"
 # A real copy, not a symlink: the bundle must own its executable for the
 # signature (and the running app must not change under a rebuild). Copy to
 # a temp name and rename, so a running Keel keeps its old file.
@@ -105,6 +113,9 @@ PLIST
 sign_bundle() {
   local identity=$1 app=$2 fw="$2/Contents/Frameworks"
   local cef="$fw/Chromium Embedded Framework.framework"
+  for engine in "$app"/Contents/Resources/sculta/*/sculta-mcp; do
+    [ -f "$engine" ] && codesign --force --options runtime --sign "$identity" "$engine"
+  done
   if [ -d "$cef" ]; then
     if [ -d "$cef/Libraries" ]; then
       find "$cef/Libraries" -type f -name '*.dylib' -print0 |

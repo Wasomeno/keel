@@ -2036,7 +2036,7 @@ impl KeelWindow {
             waiting_bots.iter().skip(1).cloned().collect();
         let loader = loader_row.map(|_| {
             let (since, seed) = self.loader_seed;
-            let verbs = self.loader_verbs;
+            let verbs = self.model_retries.verbs(self.loader_verbs);
             InlineLoader {
                 tokens: t,
                 verbs,
@@ -2168,7 +2168,7 @@ impl KeelWindow {
                     loader_row,
                     handoff_row,
                     loader_seed: self.loader_seed,
-                    loader_verbs_ptr: self.loader_verbs.as_ptr() as usize,
+                    loader_verbs_ptr: self.model_retries.verbs(self.loader_verbs).as_ptr() as usize,
                     loader_look: look,
                     loader_bot_id: loader
                         .as_ref()
@@ -4301,7 +4301,7 @@ impl KeelWindow {
         };
         let loader = InlineLoader {
             tokens: t,
-            verbs: self.loader_verbs,
+            verbs: self.model_retries.verbs(self.loader_verbs),
             since,
             seed,
             reduced,

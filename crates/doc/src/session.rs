@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use keel_proto::{Attachment, HarnessId, UserCommand};
+use keel_proto::{Attachment, HarnessId, ToolOutcomeCounts, UserCommand};
 use loro::{
     Container, ContainerID, ContainerTrait, ExportMode, Index, LoroDoc, LoroList, LoroMap,
     LoroText, Subscription, ToJson, ValueOrContainer, VersionVector,
@@ -166,6 +166,8 @@ pub enum PartView {
         id: String,
         spec: String,
     },
+    /// Native tool-result counts; never expanded into assistant prose.
+    ToolOutcomeSummary(ToolOutcomeCounts),
     /// The turn's plan, replaced whole on each update. One part per message.
     Plan {
         entries: Vec<PlanEntryView>,
@@ -762,6 +764,47 @@ impl SessionDoc {
             }
         };
         part.insert("spec", spec)?;
+        doc.commit();
+        Ok(())
+    }
+
+    /// Store a typed, native result summary, replacing an earlier receipt on
+    /// the same message rather than counting it again.
+    pub fn put_tool_outcome_summary(
+        &self,
+        message_id: &str,
+        counts: ToolOutcomeCounts,
+    ) -> Result<(), DocError> {
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let doc = &self.inner.doc;
+        let index = require_message(doc, message_id)?;
+        let parts = parts_of(doc, index)?;
+        let part = match (0..parts.len())
+            .filter_map(|ix| parts.get(ix).and_then(as_map))
+            .find(|part| map_str(part, "kind") == "tool_outcome_summary")
+        {
+            Some(part) => part,
+            None => {
+                let part = parts.push_container(LoroMap::new())?;
+                part.insert("kind", "tool_outcome_summary")?;
+                part
+            }
+        };
+        part.insert("completed", i64::from(counts.completed))?;
+        part.insert("failed", i64::from(counts.failed))?;
+        part.insert("unknown", i64::from(counts.unknown))?;
+        for (name, count) in [
+            ("tests_passed", counts.verification.passed),
+            ("tests_failed", counts.verification.failed),
+            ("tests_zero", counts.verification.zero),
+            ("tests_not_run", counts.verification.not_run),
+            ("tests_unknown", counts.verification.unknown),
+            ("tests_stale", counts.verification.stale),
+        ] {
+            part.insert(name, i64::from(count))?;
+        }
         doc.commit();
         Ok(())
     }
@@ -1528,6 +1571,29 @@ fn read_parts(parts: &LoroList) -> Vec<PartView> {
                 diff: map_str(&part, "diff"),
                 output_tail: map_str(&part, "output_tail"),
             })),
+            "tool_outcome_summary" => {
+                let count = |name| map_opt_i64(&part, name).and_then(|n| u32::try_from(n).ok());
+                if let (Some(completed), Some(failed), Some(unknown)) =
+                    (count("completed"), count("failed"), count("unknown"))
+                {
+                    let counts = ToolOutcomeCounts {
+                        completed,
+                        failed,
+                        unknown,
+                        verification: keel_proto::VerificationCounts {
+                            passed: count("tests_passed").unwrap_or_default(),
+                            failed: count("tests_failed").unwrap_or_default(),
+                            zero: count("tests_zero").unwrap_or_default(),
+                            not_run: count("tests_not_run").unwrap_or_default(),
+                            unknown: count("tests_unknown").unwrap_or_default(),
+                            stale: count("tests_stale").unwrap_or_default(),
+                        },
+                    };
+                    if !counts.is_empty() {
+                        out.push(PartView::ToolOutcomeSummary(counts));
+                    }
+                }
+            }
             "plan" => out.push(PartView::Plan {
                 entries: parse_plan_entries(&map_str(&part, "entries")),
             }),

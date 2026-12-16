@@ -19,6 +19,8 @@ pub const INDONESIAN_SKILL: &str = include_str!("../../../prompts/skills/indones
 pub const DESIGN_SKILLS_DIR: &str = "design";
 pub const DESIGN_FRAMES_SKILL_NAME: &str = "keel-design-frames";
 const DESIGN_FRAMES_SKILL: &str = include_str!("../../../prompts/skills/keel-design-frames/SKILL.md");
+pub const MODELING_SKILL_NAME: &str = "keel-modeling";
+const MODELING_SKILL: &str = include_str!("../../../prompts/skills/keel-modeling/SKILL.md");
 
 const KEEL_DOCX_SKILL: &str = include_str!("../../../prompts/skills/keel-docx/SKILL.md");
 const KEEL_DOCX_INSPECTOR: &str = include_str!("../../../prompts/skills/keel-docx/scripts/inspect.py");
@@ -106,10 +108,10 @@ const BUILTIN_GROUPS: &[BuiltinGroup] = &[
     BuiltinGroup {
         directory: Some(DESIGN_SKILLS_DIR),
         visible: true,
-        skills: &[BuiltinSkill {
-            name: DESIGN_FRAMES_SKILL_NAME,
-            source: DESIGN_FRAMES_SKILL,
-        }],
+        skills: &[
+            BuiltinSkill { name: DESIGN_FRAMES_SKILL_NAME, source: DESIGN_FRAMES_SKILL },
+            BuiltinSkill { name: MODELING_SKILL_NAME, source: MODELING_SKILL },
+        ],
     },
 ];
 

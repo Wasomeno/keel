@@ -62,6 +62,7 @@ struct Pane {
     tool_lines: HashMap<String, super::StepLine>,
     /// Loader verb family and its start/identity for verb rotation.
     loader_verbs: &'static [&'static str],
+    model_retries: super::model_retry::ModelRetries,
     loader_seed: (Instant, usize),
     /// A live delta crossed a reasoning/tool boundary.
     step_break: bool,
@@ -362,7 +363,11 @@ impl Pane {
                         live: true, label, ..
                     } = &mut summary
                 {
-                    if let Some(generated) = self.live_tool_labels.latest() {
+                    if let Some(generated) = self
+                        .model_retries
+                        .label()
+                        .or_else(|| self.live_tool_labels.latest())
+                    {
                         *label = generated.to_string();
                     }
                     let cleaned = keel_proto::trim_progress_label(label).to_string();
@@ -572,8 +577,19 @@ impl Pane {
                 }
             }
             SubscribeEvent::Live { agent_event } => self.apply_live(agent_event),
+            SubscribeEvent::ModelRetry { run_id, retry } => {
+                let before = self.model_retries.label();
+                self.model_retries.set(run_id, retry.is_some());
+                if self.model_retries.label() != before {
+                    self.note_live_step(
+                        self.model_retries.label().unwrap_or("Thinking"),
+                        Instant::now(),
+                    );
+                }
+            }
             SubscribeEvent::StreamClosed { reason } => {
                 self.stream = None;
+                self.model_retries.clear();
                 self.live_tool_labels = LiveToolLabels::default();
                 self.error = Some(reason);
             }
@@ -616,6 +632,7 @@ impl KeelWindow {
                     doc: keel_proto::DocKind::Session,
                     ..
                 } | SubscribeEvent::Live { .. }
+                    | SubscribeEvent::ModelRetry { .. }
             )
         {
             self.sidechats
@@ -642,6 +659,7 @@ impl KeelWindow {
                 .is_some_and(|chat| matches!(chat.status, ChatStatus::Idle | ChatStatus::Aborted))
         {
             pane.question = None;
+            pane.model_retries.clear();
             pane.live_tool_labels = LiveToolLabels::default();
         }
     }
@@ -751,6 +769,7 @@ impl KeelWindow {
                     live_tool_labels: LiveToolLabels::default(),
                     tool_lines: Default::default(),
                     loader_verbs: super::main_pane::THINKING_VERBS,
+                    model_retries: Default::default(),
                     loader_seed: (Instant::now(), Uuid::new_v4().as_u128() as usize),
                     step_break: false,
                     live_seq: 0,
@@ -1268,7 +1287,7 @@ impl KeelWindow {
         let pane = self.sidechats.panes.get_mut(id).unwrap();
         if running && !pane.was_running {
             pane.loader_seed = (Instant::now(), Uuid::new_v4().as_u128() as usize);
-            if pane.live_tool_labels.latest().is_none() {
+            if pane.live_tool_labels.latest().is_none() && pane.model_retries.label().is_none() {
                 pane.loader_verbs = super::main_pane::THINKING_VERBS;
                 pane.step_line = Some(super::next_step_line(None, "Thinking", Instant::now()));
             }
@@ -1283,7 +1302,7 @@ impl KeelWindow {
             .values()
             .any(|swap| swap.running(Instant::now()));
         let loader_seed = pane.loader_seed;
-        let loader_verbs = pane.loader_verbs;
+        let loader_verbs = pane.model_retries.verbs(pane.loader_verbs);
         let loader_label = pane.live_tool_labels.latest();
         let open_lines = pane.open_lines.clone();
         let toggles = Rc::new(pane.toggles.clone());

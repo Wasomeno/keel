@@ -26,6 +26,7 @@ mod mcp;
 mod mcp_discover;
 mod mention_inline;
 mod model_picker;
+mod model_retry;
 mod overlay_routing;
 mod projects;
 mod prompt_suggestion;
@@ -428,6 +429,7 @@ pub struct KeelWindow {
     /// What the loader says: verbs for the current phase, and when and with
     /// which seed this turn started (so verbs rotate, and differ per turn).
     loader_verbs: &'static [&'static str],
+    model_retries: model_retry::ModelRetries,
     loader_seed: (std::time::Instant, usize),
     /// The live trace line's wording, and the one it is fading from.
     step_line: Option<StepLine>,
@@ -1830,6 +1832,7 @@ impl KeelWindow {
             pending_composer_restore: None,
             awaiting_first_output: false,
             loader_verbs: &["Thinking"],
+            model_retries: Default::default(),
             loader_seed: (std::time::Instant::now(), 0),
             step_line: None,
             tool_lines: HashMap::new(),
@@ -2710,6 +2713,7 @@ impl KeelWindow {
         // Live wording belongs to the active chat, just like its step line.
         self.loader_verbs = &["Thinking"];
         self.loader_seed = (std::time::Instant::now(), 0);
+        self.model_retries.clear();
         self.step_line = None;
         self.tool_lines.clear();
         self.msg_order.clear();
@@ -3098,6 +3102,11 @@ impl KeelWindow {
                         .get(id)
                         .filter(|chat| !chat.tombstoned)
                         .map(|chat| chat.status);
+                    if self.current_chat.as_deref() == Some(id)
+                        && matches!(after, None | Some(ChatStatus::Idle | ChatStatus::Aborted))
+                    {
+                        self.clear_model_retries();
+                    }
                     if before == Some(ChatStatus::AwaitingInput)
                         && after != Some(ChatStatus::AwaitingInput)
                     {
@@ -3144,7 +3153,13 @@ impl KeelWindow {
                     return;
                 }
             }
-            SubscribeEvent::StreamClosed { .. } => return,
+            SubscribeEvent::StreamClosed { .. } => {
+                if self.chat_stream.as_deref() == Some(item.stream.as_str()) {
+                    self.clear_model_retries();
+                    cx.notify();
+                }
+                return;
+            }
             SubscribeEvent::TerminalOutput { .. } | SubscribeEvent::TerminalExit { .. } => {
                 self.on_terminal_event(item, cx);
                 return;
@@ -3161,7 +3176,7 @@ impl KeelWindow {
                 self.on_browser_cancel(request_id.clone(), chat.clone(), cx);
                 return;
             }
-            SubscribeEvent::Live { .. } => {}
+            SubscribeEvent::Live { .. } | SubscribeEvent::ModelRetry { .. } => {}
         }
         if self.chat_stream.as_deref() == Some(item.stream.as_str()) {
             self.apply_chat_event(item.event, cx);
@@ -3418,6 +3433,13 @@ impl KeelWindow {
                 self.doc_views.insert(id, view);
                 self.kick_motion(cx);
             }
+            SubscribeEvent::ModelRetry { run_id, retry } => {
+                let before = self.model_retries.label();
+                self.model_retries.set(run_id, retry.is_some());
+                if self.model_retries.label() != before {
+                    self.refresh_retry_step(cx);
+                }
+            }
             SubscribeEvent::Live { agent_event } => match agent_event {
                 // A subagent's words belong to its own transcript (the engine
                 // pushes that record); here they would land in the parent's reply.
@@ -3506,7 +3528,9 @@ impl KeelWindow {
                 }
                 AgentEvent::SubagentMeta { .. } => {}
                 // The registry row carries the totals; its diff redraws the meter.
-                AgentEvent::Usage { .. } => {}
+                AgentEvent::Usage { .. }
+                | AgentEvent::ModelRetry { .. }
+                | AgentEvent::ToolOutcomeSummary { .. } => {}
                 AgentEvent::Question {
                     id,
                     questions,
@@ -3822,6 +3846,9 @@ impl KeelWindow {
         {
             if let Some(step) = &self.dev_step {
                 *label = step.clone();
+            }
+            if let Some(retry) = self.model_retries.label() {
+                *label = retry.to_owned();
             }
             let cleaned = keel_proto::trim_progress_label(label).to_string();
             *label = cleaned.clone();
@@ -10483,6 +10510,29 @@ fn worked_summary_at(
 }
 
 impl KeelWindow {
+    fn clear_model_retries(&mut self) {
+        if self.model_retries.label().is_some() {
+            self.model_retries.clear();
+            // A live line may still be mounted during the existing exit animation.
+            self.note_live_step("Thinking", std::time::Instant::now());
+        }
+    }
+
+    fn refresh_retry_step(&mut self, cx: &mut Context<Self>) {
+        self.note_live_step(
+            self.model_retries.label().unwrap_or("Thinking"),
+            std::time::Instant::now(),
+        );
+        // A collapsed trace line may be replacing the inline loader. Refresh
+        // that title too, without inserting a new message or transcript part.
+        if let Some(last) = self.msg_order.last().cloned()
+            && self.messages.get(&last).is_some_and(|entry| entry.role == "assistant")
+        {
+            self.publish_rows(&last);
+        }
+        self.kick_motion(cx);
+    }
+
     fn note_live_step(&mut self, label: &str, now: std::time::Instant) {
         let label = keel_proto::trim_progress_label(label);
         let previous = self

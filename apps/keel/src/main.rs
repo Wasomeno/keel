@@ -19,6 +19,7 @@ mod daemon;
 mod log;
 mod mcp_browser;
 mod mcp_frames;
+mod mcp_modeling;
 mod mcp_ui;
 
 use std::path::{Path, PathBuf};
@@ -73,6 +74,14 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// Agent-driven 3D modeling for one chat (stdio MCP).
+    #[command(hide = true)]
+    McpModeling {
+        #[arg(long)]
+        chat: String,
+        #[arg(long)]
+        workspace: PathBuf,
+    },
     /// Stdio MCP for chat cards (injected into harnesses). The agent calls a
     /// tool; this prints the card spec. The engine stores it. No socket.
     McpUi,
@@ -119,6 +128,9 @@ fn run() -> i32 {
         }
         Some(Command::McpDesignFrames { socket }) => {
             mcp_browser::run(socket, mcp_browser::Surface::DesignFrames)
+        }
+        Some(Command::McpModeling { chat, workspace }) => {
+            mcp_modeling::run(&data_dir, &chat, &workspace)
         }
         Some(Command::McpUi) => mcp_ui::run(),
         None => headed(data_dir, port),

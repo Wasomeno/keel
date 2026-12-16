@@ -11,6 +11,8 @@
 
 #[path = "browser_agent.rs"]
 mod agent;
+#[path = "modeling.rs"]
+mod modeling;
 
 use crate::view::tooltip::TooltipExt;
 use std::time::{Duration, Instant};
@@ -1201,6 +1203,9 @@ pub(super) struct BrowserTab {
     preview: Option<std::path::PathBuf>,
     /// Ignore older file reads, even if the same card was clicked twice.
     preview_seq: u64,
+    /// A local modeling canvas belongs to one chat, like its agent tab.
+    pub(super) modeling_chat: Option<String>,
+    _modeling: Option<gpui::Task<()>>,
     pub(super) native: Option<std::rc::Rc<crate::browser::NativePage>>,
     _events: Option<gpui::Task<()>>,
     _pump: Option<gpui::Task<()>>,
@@ -1232,6 +1237,8 @@ impl BrowserTab {
             error: None,
             preview: None,
             preview_seq: 0,
+            modeling_chat: None,
+            _modeling: None,
             native: None,
             _events: None,
             _pump: None,
@@ -1271,6 +1278,7 @@ impl BrowserTab {
     /// True while this tab is still an unused empty placeholder.
     pub(super) fn is_empty_scratch(&self) -> bool {
         self.agent.is_none()
+            && self.modeling_chat.is_none()
             && self.page.url.is_none()
             && self.preview.is_none()
             && self.error.is_none()
@@ -1295,6 +1303,9 @@ impl BrowserTab {
 
     /// What its tab says: the page title, else the host, else "New Tab".
     pub(super) fn label(&self) -> String {
+        if self.modeling_chat.is_some() {
+            return "3D canvas".into();
+        }
         if !self.page.title.trim().is_empty() {
             return self.page.title.trim().to_string();
         }
@@ -1430,6 +1441,9 @@ impl BrowserPanel {
 
     /// Tabs the strip shows: the user's, and the open chat's agent tab.
     pub(super) fn visible_in_strip(&self, tab: &BrowserTab, chat: Option<&str>) -> bool {
+        if let Some(owner) = &tab.modeling_chat {
+            return Some(owner.as_str()) == chat;
+        }
         tab.agent
             .as_ref()
             .is_none_or(|a| a.chat.is_empty() || Some(a.chat.as_str()) == chat)
@@ -2338,6 +2352,9 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.browser.tab().modeling_chat.is_some() {
+            return self.render_browser_page(panel_width, t, window, cx).into_any_element();
+        }
         div()
             .flex_1()
             .min_h_0()
@@ -2593,7 +2610,12 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let now = Instant::now();
-        let agent_controlled = self.browser.tab().agent_in_control(now);
+        let tab = self.browser.tab();
+        let agent_controlled = tab.agent_in_control(now)
+            || tab
+                .modeling_chat
+                .as_deref()
+                .is_some_and(|chat| self.modeling_agent_active(chat));
         self.sync_browser_hud(t, cx);
         let card = div()
             .id("browser-page")

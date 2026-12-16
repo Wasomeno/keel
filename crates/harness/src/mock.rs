@@ -634,6 +634,7 @@ mod tests {
             "list",
             "web_search",
             "browser_snapshot",
+            "keel-browser__browser_snapshot",
         ];
         let harness =
             MockHarness::script(names.iter().map(|n| Step::Tool((*n).to_string())).collect());
@@ -672,6 +673,7 @@ mod tests {
                 "exec denied in plan mode",
                 "mcp__notes__memory_write denied in plan mode",
                 "browser_click denied in plan mode",
+                "browser_snapshot denied in plan mode",
             ]
         );
         assert_eq!(
@@ -681,7 +683,7 @@ mod tests {
                 "search ok",
                 "list ok",
                 "web_search ok",
-                "browser_snapshot ok",
+                "keel-browser__browser_snapshot ok",
             ]
         );
     }

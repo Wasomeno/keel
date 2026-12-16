@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::appearance::{Stroke, TextAlignment, TextWeight};
 use super::model::{Document, Id, Kind, Layout, Node, Rect, Resolved};
-use super::{DesignEditor, Fit};
+use super::{BoardStore, DesignEditor, Fit};
 
 pub(crate) use keel_proto::design_frames::FrameRef as DesignFrameTag;
 
@@ -118,6 +118,27 @@ struct Mutation {
     response: Value,
 }
 
+pub(crate) const FRAME_CHAT_NOT_VISIBLE: &str =
+    "Switch back to the originating chat in Keel before using Design Frames.";
+
+pub(crate) fn frame_chat_visible(origin: &str, active: Option<&str>, settings_open: bool) -> bool {
+    active == Some(origin) && !settings_open
+}
+
+/// The callback may resolve the active editor and touch its board. Run it only
+/// if the chat that originated the request still owns that editor.
+pub(crate) fn with_visible_frame_chat<T>(
+    origin: &str,
+    active: Option<&str>,
+    settings_open: bool,
+    callback: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if !frame_chat_visible(origin, active, settings_open) {
+        return Err(FRAME_CHAT_NOT_VISIBLE.into());
+    }
+    callback()
+}
+
 impl DesignEditor {
     pub(crate) fn run_design_agent(
         &mut self,
@@ -149,12 +170,13 @@ impl DesignEditor {
         if !unchanged_baseline {
             return Err("Save or resolve the chat's pending board changes before the agent makes another edit.".into());
         }
-        let staged = prepare_mutation(&self.document, mutation)?;
+        let staged = prepare_and_persist_mutation(
+            &self.document,
+            mutation,
+            self.board_store.as_ref(),
+            self.last_persisted.as_ref(),
+        )?;
         if staged.document != self.document {
-            self.board_store
-                .as_ref()
-                .ok_or("This chat's Design Frames storage is unavailable.")?
-                .save(&staged.document, self.last_persisted.as_ref())?;
             self.last_persisted = Some(staged.document.clone());
             let before = std::mem::replace(&mut self.document, staged.document);
             self.history.record(before);
@@ -423,6 +445,21 @@ fn layer_info(node: &Node, item: Resolved, parent: Rect) -> Value {
         result["gap"] = json!(node.gap);
     }
     result
+}
+
+fn prepare_and_persist_mutation(
+    document: &Document,
+    request: DesignAgentRequest,
+    store: Option<&BoardStore>,
+    expected: Option<&Document>,
+) -> Result<Mutation, String> {
+    let staged = prepare_mutation(document, request)?;
+    if staged.document != *document {
+        store
+            .ok_or("This chat's Design Frames storage is unavailable.")?
+            .save(&staged.document, expected)?;
+    }
+    Ok(staged)
 }
 
 fn prepare_mutation(document: &Document, request: DesignAgentRequest) -> Result<Mutation, String> {
@@ -1004,6 +1041,112 @@ mod tests {
         frame.id = 0;
         assert!(match_chat_frame_reference(&first.document, "first", &frame).is_some());
         assert!(match_chat_frame_reference(&other.document, "other", &frame).is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_design_edit_after_chat_switch_cannot_touch_either_board() {
+        use std::{cell::Cell, fs, path::PathBuf};
+        use tokio::sync::oneshot;
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("keel-frame-switch-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&scratch.0).unwrap();
+
+        let first_id = "fixture-first";
+        let second_id = "fixture-second";
+        let first = BoardStore::for_chat(&scratch.0, first_id).unwrap();
+        let second = BoardStore::for_chat(&scratch.0, second_id).unwrap();
+        let original = create_page(&Document::default());
+        let frame_id = original.response["frame"]["id"].as_u64().unwrap();
+
+        // Both boards have exactly the same stable ID, label and geometry. An
+        // edit sent to the wrong visible board would still be valid there.
+        for board in [&first, &second] {
+            board.save(&original.document, None).unwrap();
+            assert_eq!(
+                inspect_frame(&board.load().unwrap().unwrap(), frame_id, 0).unwrap()["frame"],
+                original.response["frame"]
+            );
+        }
+        let first_path = first.folder.join(super::super::DOC_FILE);
+        let second_path = second.folder.join(super::super::DOC_FILE);
+        let initial_bytes = fs::read(&first_path).unwrap();
+        assert_eq!(fs::read(&second_path).unwrap(), initial_bytes);
+
+        let active = Cell::new(Some(first_id));
+        let callbacks = Cell::new(0);
+        let apply = |origin, name| {
+            let visible = active.get();
+            with_visible_frame_chat(origin, visible, false, || {
+                callbacks.set(callbacks.get() + 1);
+                // Like the real callback, resolve the editor only after the
+                // visibility gate. The selected board cannot be chosen by ID/name.
+                let board = if visible == Some(first_id) {
+                    &first
+                } else {
+                    &second
+                };
+                let expected = board.load()?.unwrap();
+                prepare_and_persist_mutation(
+                    &expected,
+                    request(json!({
+                        "action": "edit_frame", "frame_id": frame_id, "patch": {"name": name}
+                    })),
+                    Some(board),
+                    Some(&expected),
+                )
+            })
+        };
+
+        // This fixture stages the post-claim boundary, not the GPUI window,
+        // approval UI or authenticated lease. Two barriers, no timing guesses.
+        let (pending_tx, pending_rx) = oneshot::channel();
+        let (claim_tx, claim_rx) = oneshot::channel();
+        let pending_edit = async {
+            assert!(frame_chat_visible(first_id, active.get(), false));
+            pending_tx.send(()).unwrap();
+            claim_rx.await.unwrap();
+            apply(first_id, "First approved rename")
+        };
+        let switch = async {
+            pending_rx.await.unwrap();
+            active.set(Some(second_id));
+            claim_tx.send(()).unwrap();
+        };
+        let (blocked, ()) = tokio::join!(pending_edit, switch);
+        assert!(matches!(blocked, Err(ref error) if error == FRAME_CHAT_NOT_VISIBLE));
+        assert_eq!(
+            callbacks.get(),
+            0,
+            "no editor or board access after switching"
+        );
+        assert_eq!(fs::read(&first_path).unwrap(), initial_bytes);
+        assert_eq!(fs::read(&second_path).unwrap(), initial_bytes);
+
+        // Fresh requests under the correct active chat can still edit. This
+        // proves both paths can mutate and rejects a vacuous always-deny gate.
+        apply(second_id, "Second rename").unwrap();
+        assert_eq!(
+            second.load().unwrap().unwrap().node(frame_id).unwrap().name,
+            "Second rename"
+        );
+        assert_eq!(fs::read(&first_path).unwrap(), initial_bytes);
+        let second_updated = fs::read(&second_path).unwrap();
+        active.set(Some(first_id));
+        apply(first_id, "First approved rename").unwrap();
+        assert_eq!(
+            first.load().unwrap().unwrap().node(frame_id).unwrap().name,
+            "First approved rename"
+        );
+        assert_eq!(fs::read(&second_path).unwrap(), second_updated);
+        assert_eq!(callbacks.get(), 2);
     }
 
     #[test]

@@ -173,12 +173,13 @@ impl KeelWindow {
         let (since, seed) = self.loader_seed;
         // Main replaces this line with its live trace header during work.
         // Use the same progress wording without duplicating the trace.
-        let label = self
-            .transcript
-            .has_live_turn_summary()
-            .then(|| self.step_line.as_ref().map(|line| line.shown.as_str()))
-            .flatten()
-            .filter(|label| !label.trim().is_empty());
+        let label = self.model_retries.label().or_else(|| {
+            self.transcript
+                .has_live_turn_summary()
+                .then(|| self.step_line.as_ref().map(|line| line.shown.as_str()))
+                .flatten()
+                .filter(|label| !label.trim().is_empty())
+        });
         let loader = InlineLoader {
             tokens: t,
             verbs: self.loader_verbs,

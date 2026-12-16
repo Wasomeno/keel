@@ -1,5 +1,6 @@
 //! One headless process, one mock turn, one in-process Keel harness turn
-//! backed by a local OpenAI-compatible SSE mock server.
+//! backed by a local OpenAI-compatible SSE mock server, then one interrupted
+//! native turn with two real file-write permission checks.
 
 use std::fs;
 use std::io::Read;
@@ -16,11 +17,41 @@ use tokio::net::TcpListener;
 use tokio::time::sleep;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+#[path = "headless_cases/approval_scope.rs"]
+mod approval_scope;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
+        let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "keel-headless-{}-{}-{sequence}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir(&root).expect("isolated scratch");
+        Self(root)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Running {
     child: Child,
     reaped: bool,
     out: Arc<Mutex<String>>,
     err: Arc<Mutex<String>>,
+    log_readers: Option<[thread::JoinHandle<()>; 2]>,
 }
 
 impl Running {
@@ -77,17 +108,21 @@ fn free_port() -> u16 {
     }
 }
 
-async fn start_mock_openai_sse_server() -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+async fn start_mock_openai_sse_server(
+    respond: impl Fn(usize) -> String + Send + Sync + 'static,
+) -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind mock llm");
     let port = listener.local_addr().expect("mock addr").port();
     let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let captured_ref = Arc::clone(&captured);
+    let respond = Arc::new(respond);
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let captured = Arc::clone(&captured_ref);
+            let respond = Arc::clone(&respond);
             tokio::spawn(async move {
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
@@ -116,16 +151,16 @@ async fn start_mock_openai_sse_server() -> (u16, Arc<Mutex<Vec<(String, String)>
                 if content_length > 0 {
                     let _ = reader.read_exact(&mut body).await;
                 }
-                captured.lock().expect("captured").push((
-                    req_line.trim().to_string(),
-                    String::from_utf8_lossy(&body).into_owned(),
-                ));
+                let request_number = {
+                    let mut captured = captured.lock().expect("captured");
+                    captured.push((
+                        req_line.trim().to_string(),
+                        String::from_utf8_lossy(&body).into_owned(),
+                    ));
+                    captured.len()
+                };
 
-                let sse = concat!(
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"fixture-ok\"},\"finish_reason\":null}]}\n\n",
-                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
-                    "data: [DONE]\n\n",
-                );
+                let sse = respond(request_number);
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
                     sse.len()
@@ -138,6 +173,40 @@ async fn start_mock_openai_sse_server() -> (u16, Arc<Mutex<Vec<(String, String)>
     });
 
     (port, captured)
+}
+
+fn write_tool_sse(id: &str, path: &str, content: &str) -> String {
+    tool_sse(id, "write", json!({"path": path, "content": content}))
+}
+
+fn tool_sse(id: &str, name: &str, arguments: Value) -> String {
+    let call = json!({
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0,
+            "id": id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": arguments.to_string()
+            }
+        }]}, "finish_reason": null}]
+    });
+    let end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]});
+    format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+}
+
+fn text_sse(text: &str) -> String {
+    let delta = json!({
+        "id": "headless-fixture", "model": "gpt-4.1",
+        "choices": [{"index": 0, "delta": {"role":"assistant", "content":text}, "finish_reason":null}]
+    });
+    let end = json!({
+        "id":"headless-fixture", "model":"gpt-4.1",
+        "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}
+    });
+    format!("data: {delta}\n\ndata: {end}\n\ndata: [DONE]\n\n")
 }
 
 fn hello(token: &str) -> String {
@@ -196,38 +265,30 @@ fn occurrences(blob: &str, needle: &str) -> usize {
     blob.matches(needle).count()
 }
 
-#[tokio::test]
-async fn headless_completes_a_mock_turn_and_a_keel_turn() {
-    let root = std::env::temp_dir().join(format!(
-        "keel-headless-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&root);
+async fn start_headless(root: &Path, llm_port: u16, tool_mode: &str) -> (Running, Rpc, Value) {
+    let home = root.join("home");
+    fs::create_dir_all(&home).expect("isolated home");
     fs::create_dir_all(root.join("work")).expect("work");
     let data = root.join("data");
     fs::create_dir_all(&data).expect("data");
 
-    let (llm_port, captured_llm) = start_mock_openai_sse_server().await;
     let port = free_port();
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_keel"));
     let mut child = Command::new(&exe)
         .arg("headless")
         .arg("-d")
         .arg(&data)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("KEEL_IPC_PORT", port.to_string())
         .env("KEEL_MOCK_HARNESS", "1")
+        .env("KEEL_TOOL_MODE", tool_mode)
         .env(
             "KEEL_OPENAI_BASE_URL",
             format!("http://127.0.0.1:{llm_port}/v1"),
         )
         .env("OPENAI_API_KEY", "sk-test-fixture")
-        .env_remove("KEEL_DEV_BEARER")
-        .env_remove("KEEL_DATA_DIR")
-        .env_remove("KEEL_BROWSER_MCP_EXE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -242,6 +303,7 @@ async fn headless_completes_a_mock_turn_and_a_keel_turn() {
         reaped: false,
         out,
         err,
+        log_readers: Some([out_thread, err_thread]),
     };
 
     let started = Instant::now();
@@ -311,6 +373,22 @@ async fn headless_completes_a_mock_turn_and_a_keel_turn() {
         }
         sleep(Duration::from_millis(50)).await;
     };
+    (running, rpc, listed)
+}
+
+#[tokio::test]
+async fn headless_completes_turns_and_cancels_a_pending_write() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let data = root.join("data");
+    let (llm_port, captured_llm) = start_mock_openai_sse_server(|request| match request {
+        1 => text_sse("fixture-ok"),
+        2 => write_tool_sse("commit-first", "committed.txt", "first survives"),
+        3 => write_tool_sse("pending-second", "pending.txt", "must not write"),
+        n => panic!("unexpected mock model request {n}"),
+    })
+    .await;
+    let (running, mut rpc, listed) = start_headless(root, llm_port, "direct").await;
     let harnesses = listed["result"]["harnesses"]
         .as_array()
         .unwrap_or_else(|| panic!("{listed}"));
@@ -440,15 +518,28 @@ async fn headless_completes_a_mock_turn_and_a_keel_turn() {
     let log_text = fs::read_to_string(&session_file).unwrap_or_default();
     assert!(log_text.contains("fixture-ok"), "{log_text}");
 
-    let reqs = captured_llm.lock().expect("reqs");
-    assert_eq!(reqs.len(), 1, "{reqs:?}");
-    assert!(
-        reqs[0].0.starts_with("POST /v1/chat/completions"),
-        "{reqs:?}"
-    );
-    assert!(reqs[0].1.contains("\"model\":\"gpt-4.1\""), "{}", reqs[0].1);
-    assert!(reqs[0].1.contains("hello"), "{}", reqs[0].1);
+    {
+        let reqs = captured_llm.lock().expect("reqs");
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert!(
+            reqs[0].0.starts_with("POST /v1/chat/completions"),
+            "{reqs:?}"
+        );
+        assert!(reqs[0].1.contains("\"model\":\"gpt-4.1\""), "{}", reqs[0].1);
+        assert!(reqs[0].1.contains("hello"), "{}", reqs[0].1);
+    }
 
+    verify_pending_write_cancellation(&mut rpc, &running, &keel_id, &work).await;
+    assert_eq!(captured_llm.lock().expect("reqs").len(), 3);
+
+    shutdown_headless(running).await;
+    assert!(
+        !work.join("pending.txt").exists(),
+        "late write before process exit"
+    );
+}
+
+async fn shutdown_headless(mut running: Running) {
     let _ = Command::new("kill")
         .args(["-INT", &running.child.id().to_string()])
         .status();
@@ -463,10 +554,148 @@ async fn headless_completes_a_mock_turn_and_a_keel_turn() {
         sleep(Duration::from_millis(50)).await;
     };
     running.reaped = true;
-    let _ = out_thread.join();
-    let _ = err_thread.join();
+    for reader in running.log_readers.take().expect("log readers") {
+        let _ = reader.join();
+    }
     assert!(status.success(), "{status}\n{}", running.logs());
-    let _ = fs::remove_dir_all(&root);
+}
+
+async fn verify_pending_write_cancellation(
+    rpc: &mut Rpc,
+    running: &Running,
+    chat_id: &str,
+    work: &Path,
+) {
+    let request = |id: &str, command: Value| {
+        json!({
+            "id": id,
+            "method": "queue_command",
+            "params": {"chat_id": chat_id, "command": command}
+        })
+        .to_string()
+    };
+    let mut event_cursor = rpc.frames.lock().expect("frames").len();
+    let queued = rpc
+        .request(
+            "cancel-send",
+            request(
+                "cancel-send",
+                json!({
+                    "type": "send",
+                    "command_id": "33333333-3333-4333-8333-333333333333",
+                    "message_id": "cancel-fixture",
+                    "text": "Write two harmless fixture files, one at a time."
+                }),
+            ),
+            &running.logs(),
+        )
+        .await;
+    assert_eq!(queued["result"]["status"], "processed", "{queued}");
+
+    let first = wait_agent_event(rpc, running, &mut event_cursor, |event| {
+        event["type"] == "question"
+    })
+    .await;
+    assert_write_question(&first, "committed.txt");
+    assert!(!work.join("committed.txt").exists());
+    let allowed = rpc
+        .request(
+            "cancel-allow",
+            request(
+                "cancel-allow",
+                json!({
+                    "type": "answer",
+                    "command_id": "44444444-4444-4444-8444-444444444444",
+                    "question_id": first["id"],
+                    "answers": [{
+                        "question_id": first["questions"][0]["id"],
+                        "kind": first["questions"][0]["kind"],
+                        "value": "yes"
+                    }]
+                }),
+            ),
+            &running.logs(),
+        )
+        .await;
+    assert_eq!(allowed["result"]["status"], "processed", "{allowed}");
+
+    // The second permission question is a deterministic boundary inside the
+    // same turn: the first write is committed, the second cannot yet execute.
+    let second = wait_agent_event(rpc, running, &mut event_cursor, |event| {
+        event["type"] == "question"
+    })
+    .await;
+    assert_write_question(&second, "pending.txt");
+    assert_ne!(first["questions"][0]["id"], second["questions"][0]["id"]);
+    let committed = work.join("committed.txt");
+    assert_eq!(
+        fs::read_to_string(&committed).expect("committed write"),
+        "first survives"
+    );
+    assert!(!work.join("pending.txt").exists());
+
+    let stopped = rpc
+        .request(
+            "cancel-stop",
+            request(
+                "cancel-stop",
+                json!({
+                    "type": "interrupt",
+                    "command_id": "55555555-5555-4555-8555-555555555555"
+                }),
+            ),
+            &running.logs(),
+        )
+        .await;
+    assert_eq!(stopped["result"]["status"], "processed", "{stopped}");
+    let done = wait_agent_event(rpc, running, &mut event_cursor, |event| {
+        event["type"] == "done"
+    })
+    .await;
+    assert_eq!(done["status"]["type"], "interrupted", "{done}");
+    assert!(!work.join("pending.txt").exists(), "cancelled write ran");
+    assert_eq!(
+        fs::read_to_string(committed).expect("committed write survived"),
+        "first survives"
+    );
+}
+
+fn assert_write_question(event: &Value, path: &str) {
+    let tool = &event["questions"][0]["tool"];
+    assert_eq!(tool["name"], "write", "{event}");
+    assert!(
+        tool["args"]
+            .as_array()
+            .is_some_and(|args| args.contains(&json!(["path", path]))),
+        "not a permission question for {path}: {event}"
+    );
+}
+
+async fn wait_agent_event(
+    rpc: &Rpc,
+    running: &Running,
+    cursor: &mut usize,
+    matches: impl Fn(&Value) -> bool,
+) -> Value {
+    let start = Instant::now();
+    loop {
+        {
+            let frames = rpc.frames.lock().expect("frames");
+            for frame in &frames[*cursor..] {
+                *cursor += 1;
+                if let Ok(wire) = serde_json::from_str::<Value>(frame) {
+                    let event = &wire["event"]["agent_event"];
+                    if matches(event) {
+                        return event.clone();
+                    }
+                }
+            }
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            panic!("missing agent event\n{}\n{}", running.logs(), rpc.blob());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 async fn wait_turn(rpc: &Rpc, delta: &str, done_before: usize, running: &Running) {

@@ -462,6 +462,8 @@ pub enum TranscriptBlock {
         expanded: bool,
         live: bool,
     },
+    /// Compact native tool-result evidence shown separately from the reply.
+    ToolOutcomeSummary { id: String, label: String },
     /// Header over subagents started together: "Running 3 subagents" while
     /// any runs, "3 subagents done" after. Its members follow as `Subagent`
     /// rows only while `expanded`.
@@ -559,6 +561,7 @@ impl TranscriptBlock {
             | Self::ToolGroup { id, .. }
             | Self::Plan { id, .. }
             | Self::TurnSummary { id, .. }
+            | Self::ToolOutcomeSummary { id, .. }
             | Self::Reasoning { id, .. }
             | Self::Images { id, .. }
             | Self::Shots { id, .. }
@@ -593,6 +596,7 @@ impl TranscriptBlock {
             | Self::ToolGroup { id, .. }
             | Self::Plan { id, .. }
             | Self::TurnSummary { id, .. }
+            | Self::ToolOutcomeSummary { id, .. }
             | Self::Reasoning { id, .. }
             | Self::Images { id, .. }
             | Self::Shots { id, .. }
@@ -673,6 +677,7 @@ impl TranscriptBlock {
             Self::TurnSummary {
                 label, expanded, ..
             } => label.len() + usize::from(*expanded),
+            Self::ToolOutcomeSummary { label, .. } => label.len(),
             Self::Subagent {
                 name,
                 summary,

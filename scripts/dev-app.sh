@@ -24,6 +24,14 @@ done
 [ "$NO_BUILD" -eq 1 ] || cargo build -p keel
 APP=target/KeelDebug.app
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+# The 3D engine is a separately licensed executable, with its corresponding
+# source and license beside it. Keep both Mac architectures in the bundle.
+mkdir -p "$APP/Contents/Resources/sculta/macos-aarch64" "$APP/Contents/Resources/sculta/macos-x86_64"
+cp assets/vendor/sculta/macos-aarch64/sculta-mcp "$APP/Contents/Resources/sculta/macos-aarch64/sculta-mcp"
+cp assets/vendor/sculta/macos-x86_64/sculta-mcp "$APP/Contents/Resources/sculta/macos-x86_64/sculta-mcp"
+cp assets/vendor/sculta/LICENSE assets/vendor/sculta/README.md assets/vendor/sculta/sculta-v0.4.7-source.tar.gz assets/vendor/sculta/sculta-v0.4.7-dependencies.tar.gz "$APP/Contents/Resources/sculta/"
+mkdir -p "$APP/Contents/Resources/licenses"
+cp crates/ui/src/modeling/THREE-LICENSE "$APP/Contents/Resources/licenses/three.txt"
 # The bundle must own its executable; a wrapper script that execs the debug
 # binary leaves the window outside the bundle. An APFS clone costs no disk.
 cp -c target/debug/keel "$APP/Contents/MacOS/.keel.new" 2>/dev/null || cp target/debug/keel "$APP/Contents/MacOS/.keel.new"

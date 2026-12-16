@@ -218,6 +218,7 @@ struct Live {
     /// `running` instead of going stale and dropping a band in the sidebar.
     seen_ms: i64,
     last_seq: u64,
+    model_retry: Option<keel_proto::event::ModelRetry>,
     interrupt_sent: bool,
     interrupt_at: Option<i64>,
     watchdog: bool,
@@ -234,6 +235,8 @@ struct Live {
     /// Native frame references are staged here, not mirrored or persisted until
     /// this exact run successfully completes.
     pending_frame_refs: frame_agent::PendingFrameRefs,
+    /// Native result counts settle with this run, not with the active window.
+    tool_outcome_summary: Option<keel_proto::ToolOutcomeCounts>,
     /// The human asked for bots this turn (an `@Bot` tag or "bring in a
     /// bot"). Only then does the agent see the bot roster, and only then do
     /// `@Name` mentions in its reply start bots.
@@ -1460,6 +1463,13 @@ impl Engine {
                     _ => {}
                 }
                 live.last_event_ms = now;
+                // Retry visibility is a live status only. Don't append it to
+                // the journal or release a tagged bot's buffered opening.
+                if let AgentEvent::ModelRetry { retry } = event {
+                    live.model_retry = retry;
+                    self.push_model_retry(state, &chat_id, &run_id, retry);
+                    return Vec::new();
+                }
                 if let Some(reply) = live.pending_bot_reply.as_mut()
                     && reply.hold(&event)
                 {
@@ -1587,6 +1597,28 @@ impl Engine {
             }
         };
         let _ = seq;
+        // The transcript gets typed result evidence only at the real Done
+        // boundary. Do not surface the raw event while final text is settling.
+        if let AgentEvent::ToolOutcomeSummary {
+            completed,
+            failed,
+            unknown,
+            verification,
+        } = event
+        {
+            let counts = keel_proto::ToolOutcomeCounts {
+                completed,
+                failed,
+                unknown,
+                verification,
+            };
+            if !counts.is_empty()
+                && let Some(live) = state.live_run_mut(chat_id, run_id)
+            {
+                live.tool_outcome_summary = Some(counts);
+            }
+            return Vec::new();
+        }
         // A tool's output tail is for the engine; viewers get the event without it.
         match &event {
             AgentEvent::ToolFinished { output_tail, .. } if !output_tail.is_empty() => {
@@ -1961,6 +1993,7 @@ impl Engine {
                 self.end_subagent(state, chat_id, &subagent_id, &status, now);
                 Vec::new()
             }
+            AgentEvent::ToolOutcomeSummary { .. } => Vec::new(),
             AgentEvent::Usage { usage } => {
                 let _ =
                     state
@@ -1971,6 +2004,7 @@ impl Engine {
                 self.push_registry_chat(state, chat_id);
                 Vec::new()
             }
+            AgentEvent::ModelRetry { .. } => Vec::new(), // Handled before persistence.
             AgentEvent::Done { status } => self.finish_turn(state, chat_id, run_id, status, now),
         }
     }
@@ -2362,12 +2396,16 @@ impl Engine {
                 )
             })
             .unwrap_or_default();
-        if matches!(status, TurnStatus::Interrupted {} | TurnStatus::Aborted {}) {
+        if !matches!(status, TurnStatus::Completed {}) {
             let messages = state
                 .live_run(chat_id, run_id)
                 .map(|live| live.turn_messages.clone())
                 .unwrap_or_default();
-            self.cancel_open_tools(state, chat_id, &messages, now);
+            // Errored turns can already have provisional tool-label rows
+            // even when the provider never confirmed a call. Settle only this
+            // run's message rows, not children of another parallel run.
+            let include_subagents = !matches!(status, TurnStatus::Errored { .. });
+            self.cancel_open_tools(state, chat_id, &messages, include_subagents, now);
         }
         if let Some(live) = state.live_run_mut(chat_id, run_id) {
             live.turn_messages.clear();
@@ -2412,10 +2450,31 @@ impl Engine {
         if completed && !stopped && !watchdog {
             self.publish_frame_references(state, chat_id, run_id, &turn_messages, now);
         }
+        if let Some(counts) = state
+            .live_run_mut(chat_id, run_id)
+            .and_then(|live| live.tool_outcome_summary.take())
+        {
+            let message_id = state
+                .store
+                .session(chat_id)
+                .and_then(|doc| frame_agent::final_prose_message(&doc.view().messages, &turn_messages))
+                .unwrap_or_else(|| self.assistant_message(state, chat_id, run_id, now));
+            if let Some(doc) = state.store.session(chat_id)
+                && doc.put_tool_outcome_summary(&message_id, counts).is_ok()
+            {
+                state.dirty = true;
+                self.push_message(state, chat_id, &message_id);
+            }
+        }
         self.inner.browser.finish_frame_run(chat_id, run_id);
         let (removed_run_id, carry) = state
             .remove_live_run(chat_id, run_id)
-            .map(|live| (live.run_id, live.carry))
+            .map(|live| {
+                if live.model_retry.is_some() {
+                    self.push_model_retry(state, chat_id, run_id, None);
+                }
+                (live.run_id, live.carry)
+            })
             .unwrap_or_default();
         if state.has_live(chat_id) {
             self.touch(state, chat_id, now);
@@ -2548,19 +2607,30 @@ impl Engine {
 
     /// Running tools of this turn become `cancelled`. Completed and errored
     /// turns leave them: a harness that stopped a tool says so itself.
-    fn cancel_open_tools(&self, state: &mut State, chat_id: &str, messages: &[String], now: i64) {
-        let subs: Vec<String> = state
-            .store
-            .session(chat_id)
-            .map(|doc| {
-                doc.view()
-                    .subagents
-                    .into_iter()
-                    .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
-                    .map(|sub| sub.id)
-                    .collect()
-            })
-            .unwrap_or_default();
+    fn cancel_open_tools(
+        &self,
+        state: &mut State,
+        chat_id: &str,
+        messages: &[String],
+        include_subagents: bool,
+        now: i64,
+    ) {
+        let subs: Vec<String> = if include_subagents {
+            state
+                .store
+                .session(chat_id)
+                .map(|doc| {
+                    doc.view()
+                        .subagents
+                        .into_iter()
+                        .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
+                        .map(|sub| sub.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some(doc) = state.store.session(chat_id) else {
             return;
         };
@@ -2646,7 +2716,7 @@ impl Engine {
             .live_run(chat_id, run_id)
             .map(|live| live.turn_messages.clone())
             .unwrap_or_default();
-        self.cancel_open_tools(state, chat_id, &messages, now);
+        self.cancel_open_tools(state, chat_id, &messages, true, now);
         let other_runs_active = state
             .live
             .get(chat_id)
@@ -2671,6 +2741,9 @@ impl Engine {
         let mut carry = Vec::new();
         self.inner.browser.finish_frame_run(chat_id, run_id);
         if let Some(mut live) = state.remove_live_run(chat_id, run_id) {
+            if live.model_retry.is_some() {
+                self.push_model_retry(state, chat_id, run_id, None);
+            }
             let event = AgentEvent::Done {
                 status: journal_status,
             };
@@ -3433,6 +3506,7 @@ impl Engine {
                 last_event_ms: now,
                 seen_ms: now,
                 last_seq: 1,
+                model_retry: None,
                 interrupt_sent: false,
                 interrupt_at: None,
                 watchdog: false,
@@ -3442,6 +3516,7 @@ impl Engine {
                 segments: Segments::default(),
                 turn_messages: Vec::new(),
                 pending_frame_refs: frame_agent::PendingFrameRefs::default(),
+                tool_outcome_summary: None,
                 bots_requested,
                 carry: Vec::new(),
                 asked: Vec::new(),
@@ -4182,6 +4257,41 @@ impl Engine {
             if let Ok(json) = serde_json::to_string(&item) {
                 sub.outbound.push(&json);
             }
+        }
+    }
+
+    fn push_model_retry(
+        &self,
+        state: &State,
+        chat_id: &str,
+        run_id: &str,
+        retry: Option<keel_proto::event::ModelRetry>,
+    ) {
+        for sub in state
+            .subs
+            .iter()
+            .filter(|sub| sub.chat.as_deref() == Some(chat_id))
+        {
+            self.send_model_retry(&sub.outbound, &sub.stream, run_id, retry);
+        }
+    }
+
+    fn send_model_retry(
+        &self,
+        outbound: &Outbound,
+        stream: &str,
+        run_id: &str,
+        retry: Option<keel_proto::event::ModelRetry>,
+    ) {
+        let item = RpcStreamItem {
+            stream: stream.to_owned(),
+            event: SubscribeEvent::ModelRetry {
+                run_id: run_id.to_owned(),
+                retry,
+            },
+        };
+        if let Ok(json) = serde_json::to_string(&item) {
+            outbound.push(&json);
         }
     }
 
@@ -5637,6 +5747,9 @@ impl Engine {
         }
         if let Some(runs) = state.live.get(&params.chat_id) {
             for live in runs {
+                if let Some(retry) = live.model_retry {
+                    self.send_model_retry(outbound, &stream, &live.run_id, Some(retry));
+                }
                 if live.asked.is_empty() {
                     continue;
                 }
@@ -9142,6 +9255,11 @@ fn part_json(part: &keel_doc::PartView) -> Option<Value> {
                 value["output_tail"] = serde_json::json!(row.output_tail);
             }
             value
+        }
+        keel_doc::PartView::ToolOutcomeSummary(counts) => {
+            let mut row = serde_json::to_value(counts).expect("typed outcome counts serialize");
+            row["kind"] = serde_json::json!("tool_outcome_summary");
+            row
         }
         keel_doc::PartView::Plan { entries } => serde_json::json!({
             "kind": "plan",

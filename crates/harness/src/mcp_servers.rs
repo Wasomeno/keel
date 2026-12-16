@@ -743,6 +743,11 @@ pub(crate) fn servers_prompt(notes: &[McpServerNote], code_mode: bool) -> Option
             "For substantial design or review work in native Design Frames, load the `keel-design-frames` skill. Do not use it for ordinary website code or a blank frame.\n",
         );
     }
+    if sorted.iter().any(|note| {
+        note.built_in && note.id == keel_proto::modeling::MCP_NAME && note.tools.is_some_and(|n| n > 0)
+    }) {
+        out.push_str("For 3D modeling, load the `keel-modeling` skill and use the built-in `keel-modeling` tools. The scene belongs to the current chat and persists across turns. Use `model_preview` for visual review and `model_export` to save requested files in the workspace.\n");
+    }
     out.push_str(
         "Use the connection status above for access questions. Describe capabilities only from current tool descriptions and schemas, never from names alone. Only claim a tool worked after a successful call.\n",
     );

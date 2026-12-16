@@ -1168,6 +1168,89 @@ fn obsolete_chat_streams_do_not_accumulate() {
 }
 
 #[tokio::test]
+async fn model_retry_is_live_only_scoped_to_the_run_and_cleared_on_termination() {
+    use keel_proto::event::ModelRetry;
+    use keel_proto::{RpcStreamItem, SubscribeEvent};
+
+    let tmp = Tmp::new("model-retry");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let project = tmp.path().join("work");
+    fs::create_dir(&project).unwrap();
+    let chat_id = engine
+        .create_chat(project.to_str().unwrap(), "mock", "mock")
+        .unwrap();
+
+    let subscribe = |id: &str| {
+        let (outbound, receiver) = Outbound::pair();
+        let reply = engine.rpc_subscribe_chat(id, &json!({"chat_id": chat_id}), &outbound);
+        assert!(reply.contains("\"stream\":"), "{reply}");
+        receiver
+    };
+    let mut early = subscribe("early");
+    engine
+        .queue_command(&chat_id, send("Compute in the fixture"))
+        .unwrap();
+    let run_id = engine.lock().live[&chat_id][0].run_id.clone();
+
+    let emit = |event: AgentEvent| {
+        engine.apply(super::RunEvent::Agent {
+            chat_id: chat_id.clone(),
+            run_id: run_id.clone(),
+            event,
+        });
+    };
+    let updates = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+        let mut records = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let item: RpcStreamItem = serde_json::from_str(&frame).unwrap();
+            if let SubscribeEvent::ModelRetry { run_id: id, retry } = item.event {
+                assert_eq!(id, run_id);
+                records.push(retry);
+            }
+        }
+        records
+    };
+
+    let retry1 = ModelRetry {
+        attempt: 1,
+        delay_ms: 350,
+    };
+    let retry2 = ModelRetry {
+        attempt: 2,
+        delay_ms: 900,
+    };
+    emit(AgentEvent::ModelRetry {
+        retry: Some(retry1),
+    });
+    emit(AgentEvent::ModelRetry {
+        retry: Some(retry2),
+    });
+    assert_eq!(updates(&mut early), [Some(retry1), Some(retry2)]);
+    let mut late = subscribe("late");
+    assert_eq!(updates(&mut late), [Some(retry2)]);
+    assert_eq!(engine.chat_status(&chat_id).as_deref(), Some("running"));
+
+    emit(AgentEvent::ModelRetry { retry: None });
+    assert_eq!(updates(&mut early), [None]);
+    assert_eq!(updates(&mut late), [None]);
+    emit(AgentEvent::ModelRetry {
+        retry: Some(retry1),
+    });
+    emit(AgentEvent::Done {
+        status: TurnStatus::Interrupted {},
+    });
+    assert_eq!(updates(&mut early), [Some(retry1), None]);
+    assert_eq!(updates(&mut late), [Some(retry1), None]);
+    assert!(updates(&mut subscribe("finished")).is_empty());
+
+    let path = super::journal::journal_path(&tmp.path().join("profile"), &chat_id, &run_id);
+    assert!(!fs::read_to_string(&path).unwrap().contains("model_retry"));
+    assert!(replay(&path).unwrap().terminal);
+}
+
+#[tokio::test]
 async fn subscribe_chat_replays_unanswered_questions() {
     let question = UserInputQuestion {
         id: "perm-1".to_string(),
@@ -6150,4 +6233,196 @@ async fn identical_layer_ids_in_two_chats_get_distinct_trusted_board_scopes() {
     }
     assert!(!frame_refs[0].1.belongs_to_chat(&frame_refs[1].0));
     assert!(!frame_refs[1].1.belongs_to_chat(&frame_refs[0].0));
+}
+
+#[tokio::test]
+async fn incomplete_turn_settles_only_its_provisional_tool_rows_and_drops_frame_links() {
+    let tmp = Tmp::new("incomplete-turn-scope");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = engine
+        .create_chat(tmp.path().to_str().unwrap(), "mock", "mock")
+        .unwrap();
+    let cut = local_frame_turn(&engine, &chat, 5_000);
+    let parallel = local_frame_turn(&engine, &chat, 5_001);
+    assert_ne!(cut, parallel);
+    for (run, id) in [(&cut, "unconfirmed"), (&parallel, "parallel")] {
+        engine_frame_event(
+            &engine,
+            &chat,
+            run,
+            AgentEvent::ToolLabel {
+                tool_id: id.into(),
+                label: "Reading a fixture".into(),
+                subagent: None,
+            },
+        );
+    }
+    let _pending = stage_frame_for_test(&engine, &chat, &cut, 41, "Unfinished frame");
+    engine_frame_event(
+        &engine,
+        &chat,
+        &cut,
+        AgentEvent::Text {
+            message_id: "partial".into(),
+            part_id: "text".into(),
+            delta: "Partial fixture evidence.".into(),
+            subagent: None,
+        },
+    );
+    engine_frame_event(
+        &engine,
+        &chat,
+        &cut,
+        AgentEvent::Done {
+            status: TurnStatus::Errored {
+                message: "The model reached its response length limit.".into(),
+            },
+        },
+    );
+    let snapshot = engine.ensure_session(&chat).unwrap().view();
+    let tool_rows: Vec<_> = snapshot
+        .messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .filter_map(|part| match part {
+            PartView::Tool(tool) => Some((tool.tool_id.as_str(), tool.state.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tool_rows.contains(&("unconfirmed", "cancelled")),
+        "{tool_rows:?}"
+    );
+    assert!(
+        tool_rows.contains(&("parallel", "running")),
+        "{tool_rows:?}"
+    );
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .all(|m| emitted_frame_ids(&m.parts).is_empty())
+    );
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .any(|m| m.text == "Partial fixture evidence.")
+    );
+}
+
+#[tokio::test]
+async fn tool_outcomes_attach_once_after_done_and_stay_in_the_originating_chat() {
+    use keel_proto::ToolOutcomeCounts;
+
+    let tmp = Tmp::new("native-tool-outcomes");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::silent());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let cwd = tmp.path().to_str().unwrap();
+    let a = engine.create_chat(cwd, "mock", "mock").unwrap();
+    let b = engine.create_chat(cwd, "mock", "mock").unwrap();
+    let a_run = local_frame_turn(&engine, &a, 5_000);
+    let b_run = local_frame_turn(&engine, &b, 5_000);
+    let (outbound, mut rx) = Outbound::pair();
+    engine.rpc_subscribe_chat("fixture", &json!({"chat_id": a}), &outbound);
+
+    let rows = |engine: &Engine, chat: &str| {
+        engine
+            .ensure_session(chat)
+            .unwrap()
+            .view()
+            .messages
+            .iter()
+            .flat_map(|message| {
+                message
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        PartView::ToolOutcomeSummary(counts) => {
+                            Some((message.text.clone(), *counts))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let counts = ToolOutcomeCounts {
+        completed: 2,
+        failed: 1,
+        unknown: 3,
+        verification: keel_proto::VerificationCounts {
+            zero: 1,
+            stale: 2,
+            ..Default::default()
+        },
+    };
+    let final_event = AgentEvent::Done {
+        status: TurnStatus::Completed {},
+    };
+    for message in ["a-opening", "a-recap"] {
+        engine_frame_event(
+            &engine,
+            &a,
+            &a_run,
+            AgentEvent::Text {
+                message_id: message.into(),
+                part_id: "text".into(),
+                delta: message.into(),
+                subagent: None,
+            },
+        );
+    }
+    for _ in 0..2 {
+        engine_frame_event(
+            &engine,
+            &a,
+            &a_run,
+            AgentEvent::ToolOutcomeSummary {
+                completed: counts.completed,
+                failed: counts.failed,
+                unknown: counts.unknown,
+                verification: counts.verification,
+            },
+        );
+    }
+    assert!(rows(&engine, &a).is_empty());
+    assert!(rows(&engine, &b).is_empty());
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .all(|wire| !wire.contains("tool_outcome_summary"))
+    );
+    engine_frame_event(&engine, &b, &b_run, final_event.clone());
+    assert!(
+        rows(&engine, &a).is_empty(),
+        "another chat's Done cannot publish A"
+    );
+    assert!(
+        rows(&engine, &b).is_empty(),
+        "a turn without a receipt gets no footer"
+    );
+    engine_frame_event(&engine, &a, &a_run, final_event.clone());
+    assert_eq!(rows(&engine, &a), [("a-recap".to_string(), counts)]);
+    let wire: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        wire.iter()
+            .position(|w| w.contains(r#""type":"done""#))
+            .unwrap()
+            < wire
+                .iter()
+                .position(|w| w.contains(r#""kind":"tool_outcome_summary""#))
+                .unwrap()
+    );
+
+    let next = local_frame_turn(&engine, &a, 5_000);
+    engine_frame_event(&engine, &a, &next, final_event);
+    assert_eq!(rows(&engine, &a), [("a-recap".to_string(), counts)]);
+    drop(engine);
+
+    let reopened = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    assert_eq!(rows(&reopened, &a), [("a-recap".to_string(), counts)]);
+    assert!(rows(&reopened, &b).is_empty());
 }

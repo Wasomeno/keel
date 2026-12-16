@@ -4364,6 +4364,7 @@ fn builtin_skill_presentation(skill: &SkillRow) -> Option<(&'static str, Icon)> 
         "keel-pptx-extract" => ("PowerPoint", Icon::ListTree),
         "keel-document-design" => ("Document design", Icon::LayoutTemplate),
         "keel-design-frames" => ("Design frames", Icon::AppWindow),
+        "keel-modeling" => ("3D modeling", Icon::LayoutTemplate),
         _ => ("Other", Icon::LogoKeel),
     })
 }
@@ -4410,6 +4411,10 @@ fn builtin_skill_copy(skill: &SkillRow) -> Option<(&'static str, &'static str)> 
         "keel-design-frames" => (
             "Design frames",
             "Create, edit, and preview native design frames on the board.",
+        ),
+        "keel-modeling" => (
+            "3D modeling",
+            "Create, inspect, and export 3D models in the chat’s canvas.",
         ),
         _ => return None,
     })

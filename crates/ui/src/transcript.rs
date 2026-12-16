@@ -121,6 +121,9 @@ impl TranscriptRowItem {
     /// running tools enter line by line (`trace_view`); finished tool groups
     /// (such as when expanding "Show works") glide open here.
     pub fn look(&self, now: std::time::Instant, reduced: bool) -> Option<crate::motion::RowLook> {
+        if matches!(self.block, TranscriptBlock::ToolOutcomeSummary { .. }) {
+            return None;
+        }
         if let Some(at) = self.leaving {
             return crate::motion::row_exit(now.saturating_duration_since(at), reduced);
         }
@@ -894,6 +897,7 @@ impl TranscriptState {
                 )
             }
             TranscriptBlock::TurnSummary { .. } => px(crate::trace_view::LINE_H),
+            TranscriptBlock::ToolOutcomeSummary { .. } => zpx(20.),
             TranscriptBlock::Images { .. } => px(THUMB_H + 8.0),
             TranscriptBlock::Shots { .. } => px(SHOT_SQ + 10.0),
             TranscriptBlock::Files { .. } => px(FILE_CHIP_H + 12.0),
@@ -6051,6 +6055,7 @@ fn flow(block: &TranscriptBlock) -> Flow {
         | TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
         | TranscriptBlock::TurnSummary { .. }
+        | TranscriptBlock::ToolOutcomeSummary { .. }
         | TranscriptBlock::Subagent { .. }
         | TranscriptBlock::SubagentGroup { .. } => Flow::Trace,
         TranscriptBlock::Interim(_) => Flow::Note,
@@ -7108,6 +7113,11 @@ fn render_row_body_inner(
             live,
             ..
         } => crate::trace_view::render_turn_summary(item, label, *failed, *expanded, *live, rc),
+        TranscriptBlock::ToolOutcomeSummary { label, .. } => div()
+            .min_w_0()
+            .t_small()
+            .text_color(c(t.text_muted))
+            .child(label.clone()),
         TranscriptBlock::Chart {
             chart, replaces, ..
         } => render_chart(item, chart, replaces, rc),

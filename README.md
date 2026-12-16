@@ -70,6 +70,7 @@ One local engine runs Keel’s native Rust agent, routes model and tool calls, s
 - **Structured Tool Call Rendering:** Full tool inputs and outputs are preserved in host-local run journals, while concise summaries are stored in the CRDT document to maintain lightweight document sizes.
 - **Interactive Question & Approval System:** First-class permission panels and interactive choices (`UserInputQuestion`) mapped directly from agent approval flows.
 - **[Keel Design](docs/keel-design.md)** lets agents retrieve indexed screenshots and style measurements through the built-in MCP, inspect live web pages, and save project references.
+- **3D Modeling:** A local per-chat 3D canvas and built-in MCP let agents create, inspect, preview, and export models using the bundled Sculta engine.
 - **Chromium Embedded Browser (CEF):** Integrated Chromium Embedded Framework viewport with dedicated helper processes (`keel-helper`) for live web previews and agent-driven browser automation via MCP.
 - **Native Diagrams & Terminal:** In-process Mermaid diagram rendering via `merman` and `resvg` (pure Rust, no Node.js runtime needed) and integrated terminal panels via `alacritty_terminal`.
 - **Flexible Deployment:** Run as a native macOS GUI application, in headless mode via CLI (`keel headless`), or as a background service (`launchd`).
@@ -200,4 +201,4 @@ not its value. API-key and custom endpoints do not get this header.
 
 ## License
 
-This project is licensed under the Apache License 2.0.
+Keel is licensed under the Apache License 2.0. The bundled Sculta executable is separately licensed under GPL-3.0-or-later; its license and corresponding source are included alongside it. The 3D viewer includes Three.js under the MIT License.

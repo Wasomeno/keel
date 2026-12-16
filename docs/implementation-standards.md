@@ -85,6 +85,7 @@ A **skill** is guidance loaded on demand. An **MCP server** exposes callable too
 | `keel-pptx-create`, `keel-pptx-edit`, `keel-pptx-extract` | Create presentations, Edit presentations, Extract from presentations |
 | `keel-document-design` | Document and deck design |
 | `keel-design-frames` | Design frames. Use for substantial native design or critique, not blank frames or ordinary web code. |
+| `keel-modeling` | Create, inspect, and export a chat's 3D scene. |
 | `indonesian-natural` | Agent-only language guidance, intentionally outside Installed and the slash menu. Preserve its ID. |
 
 For a new shipped skill, use one lowercase, hyphenated `keel-…` ID. Match the top-level `name` to the managed directory and registry entry. Write the activation condition in `description`. Keep invocation fields at the top level; use direct `metadata.author: Keel` and a nonempty YAML list of distinct string tags under `metadata.tags`. See the [PDF creation source](../prompts/skills/keel-pdf-create/SKILL.md) for a complete example.
@@ -93,13 +94,14 @@ Ship one source per skill. Bundle any referenced assets and scripts, register th
 
 ### MCP servers and tools
 
-The [MCP registry](../crates/proto/src/mcp.rs) and [frame protocol](../crates/proto/src/design_frames.rs) define four reserved namespaces with 37 advertised tool names, including one compatibility alias. [MCP → Installed](../crates/ui/src/view/mcp.rs) shows three built-ins. A row describes a capability; it does not guarantee a connection or permission in every chat.
+The [MCP registry](../crates/proto/src/mcp.rs) and [frame protocol](../crates/proto/src/design_frames.rs) define five reserved namespaces with 42 advertised tool names, including one compatibility alias. [MCP → Installed](../crates/ui/src/view/mcp.rs) shows four built-ins. A row describes a capability; it does not guarantee a connection or permission in every chat.
 
 | Wire ID | Installed label | Tool contract |
 | --- | --- | --- |
 | `keel-browser` | Browser | 13 `browser_*` tools. Requires a chat browser connection, not an already-open pane. |
 | `keel-design-bank` | Design Bank | 4 `design_*` tools. `design_search` and `design_view` read indexed or saved references. `design_inspect` samples the live browser tab. Use `design_save` only on request. [Reference workflow](keel-design.md) |
 | `keel-design-frames` | Design Frames | 6 `frame_*` tools on the active chat's board. Plan mode allows only list, inspect and preview. Create and edit change the board. `frame_reference` queues a clickable tag for the completed reply, not an image. [Frame workflow](design-frames-agent.md) |
+| `keel-modeling` | 3D Modeling | 5 `model_*` tools for the current chat's local 3D scene. Plan mode permits inspection and preview. Edits and exports follow the normal permission gate. |
 | `keel-ui` | Internal, not installed by the user | 14 names for native chat cards and task progress. Use `show_steps` with `kind: "task"` for progress or `kind: "guide"` for instructions. Preserve `task_steps` for compatibility. |
 
 **Adding or changing a tool:**
@@ -107,7 +109,7 @@ The [MCP registry](../crates/proto/src/mcp.rs) and [frame protocol](../crates/pr
 1. Register the server ID and bare snake_case tool name once. Keep the distinction between `design_search` (server tool), `keel-design-bank__design_search` (qualified call) and provider wrappers such as `mcp__…`. Continue accepting known compatibility spellings where supported. Never advertise an alias as a second capability.
 2. Update schema, handler, [routing and permissions](../crates/harness/src/lib.rs), [server hints](../crates/harness/src/mcp_servers.rs) and detail copy together. Test both allowed and denied calls. A similar tool name is not grounds to grant another server the same permissions. Never expose environment or header values in discovery copy.
 3. For internal cards, compare [the prompt](../prompts/cards.md) with [the schema and handler](../crates/engine/src/genui.rs). For example, `show_images` takes an array of local `paths`; `show_mr` needs the full GitLab merge request `url`.
-4. For user-added servers, call `valid_user_mcp_server_id`. Assigned IDs allow up to 28 lowercase ASCII letters, digits and single internal hyphens, excluding all four reserved IDs. The generated base is shorter to allow a conflict suffix. Display names have a separate 40-character limit.
+4. For user-added servers, call `valid_user_mcp_server_id`. Assigned IDs allow up to 28 lowercase ASCII letters, digits and single internal hyphens, excluding all five reserved IDs. The generated base is shorter to allow a conflict suffix. Display names have a separate 40-character limit.
 
 ## Verification
 

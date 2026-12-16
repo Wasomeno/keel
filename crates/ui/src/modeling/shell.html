@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en" data-theme="__KEEL_THEME__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src blob: data:;">
+<title>3D canvas</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  html {
+    color-scheme: light;
+    --background: #f2f3f5;
+    --center: #fafbfc;
+    --text: #252932;
+    --muted: #747c89;
+    --faint: #8f97a2;
+    --surface: rgba(255, 255, 255, .92);
+    --surface-hover: #f0f1f4;
+    --border: rgba(36, 42, 54, .12);
+    --focus: #7568d8;
+    --agent-accent: #1d68bd;
+    --shadow: 0 4px 14px rgba(32, 37, 48, .08);
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --background: #1e2025;
+    --center: #272a30;
+    --text: #e8e9ed;
+    --muted: #a0a5af;
+    --faint: #818791;
+    --surface: rgba(37, 39, 46, .92);
+    --surface-hover: #363941;
+    --border: rgba(235, 237, 245, .10);
+    --focus: #b2a6ff;
+    --agent-accent: #388bfd;
+    --shadow: 0 4px 16px rgba(0, 0, 0, .15);
+  }
+  body {
+    color: var(--text);
+    background: radial-gradient(ellipse at 50% 42%, var(--center), var(--background) 78%);
+    font: 12px -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  #canvas { position: absolute; inset: 0; }
+  #canvas canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+  #canvas canvas:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+  .chrome { position: absolute; top: 14px; left: 14px; right: 14px; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; pointer-events: none; }
+  .status, .toolbar, .popover {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow);
+  }
+  .status { display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 11px; border-radius: 8px; color: var(--muted); white-space: nowrap; }
+  .status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--faint); }
+  .status[data-state="ready"] .status-dot { background: #70b894; }
+  .actions { position: relative; pointer-events: auto; }
+  .toolbar { display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; }
+  button { font: inherit; color: var(--muted); cursor: pointer; }
+  .tool { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 28px; height: 28px; padding: 0 7px; border: 0; border-radius: 6px; background: transparent; white-space: nowrap; }
+  .tool:hover:not(:disabled), .tool[aria-expanded="true"] { color: var(--text); background: var(--surface-hover); }
+  .tool[aria-pressed="false"] { color: var(--faint); }
+  .tool:disabled { opacity: .42; cursor: default; }
+  .tool:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .tool-label { color: inherit; }
+  .divider { width: 1px; height: 15px; margin: 0 2px; background: var(--border); }
+  svg { flex: none; }
+  .popover { position: absolute; z-index: 2; top: calc(100% + 8px); right: 0; width: 216px; max-height: calc(100vh - 68px); overflow-y: auto; padding: 12px; border-radius: 10px; }
+  .popover-title { color: var(--text); font-weight: 600; margin: 0 0 10px; }
+  .help-row { display: flex; justify-content: space-between; gap: 16px; padding: 4px 0; color: var(--muted); }
+  .help-row span:last-child { color: var(--text); text-align: right; }
+  .help-rule { height: 1px; margin: 7px 0; background: var(--border); }
+  .help-caption { margin: 0 0 4px; color: var(--faint); font-size: 11px; }
+  #hint { position: absolute; top: 46%; left: 50%; width: min(260px, calc(100% - 40px)); transform: translate(-50%, -50%); text-align: center; color: var(--muted); pointer-events: none; line-height: 1.55; }
+  .empty-icon { display: grid; place-items: center; width: 44px; height: 44px; margin: 0 auto 14px; border: 1px solid var(--border); border-radius: 12px; color: var(--faint); background: var(--surface); }
+  #hint strong { display: block; margin-bottom: 4px; color: var(--text); font-size: 14px; font-weight: 600; }
+  [hidden] { display: none !important; }
+  .hint-bar { position: absolute; bottom: 16px; left: 16px; right: 16px; display: flex; justify-content: center; gap: 10px; color: var(--faint); font-size: 11px; pointer-events: none; }
+  .hint-bar .separator { opacity: .55; }
+  html[data-agent-active="true"] .hint-bar { visibility: hidden; }
+  .agent-indicator { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); box-shadow: var(--shadow); color: var(--text); font-weight: 500; white-space: nowrap; pointer-events: none; }
+  .agent-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--agent-accent); animation: agent-pulse 1.6s ease-in-out infinite; }
+  @keyframes agent-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+  html[data-reduced-motion="true"] .agent-dot { animation: none; }
+  @media (prefers-reduced-motion: reduce) { .agent-dot { animation: none; } }
+  @media (max-width: 360px) {
+    .chrome { top: 10px; left: 10px; right: 10px; }
+    .status { padding: 0 8px; }
+    .tool-label { display: none; }
+    .hint-bar { font-size: 10px; gap: 6px; }
+  }
+</style>
+</head>
+<body>
+<div id="canvas"></div>
+<div id="hint">
+  <div class="empty-icon" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2.8 8 4.6v9.2l-8 4.6-8-4.6V7.4l8-4.6Z"/><path d="m4.2 7.5 7.8 4.6 7.8-4.6M12 12.1v9"/></svg></div>
+  <strong id="empty-title">Start with an idea</strong>
+  <span id="empty-description">Ask Keel to create a 3D model in this chat.</span>
+</div>
+<div class="chrome">
+  <div class="status" id="scene-status" data-state="empty" role="status" aria-live="polite">
+    <span class="status-dot" aria-hidden="true"></span><span id="status">No model yet</span>
+  </div>
+  <div class="actions">
+    <div class="toolbar" role="group" aria-label="3D canvas controls">
+      <button class="tool" id="fit" type="button" aria-label="Fit model in view" title="Fit model in view" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>
+        <span class="tool-label">Fit</span>
+      </button>
+      <span class="divider" aria-hidden="true"></span>
+      <button class="tool" id="grid-toggle" type="button" aria-label="Show grid" aria-pressed="true" title="Hide grid">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9.3h16M4 14.7h16M9.3 4v16M14.7 4v16"/></svg>
+      </button>
+      <button class="tool" id="help-toggle" type="button" aria-label="Navigation help" aria-controls="navigation-help" aria-expanded="false" title="Navigation help">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M9.8 9a2.4 2.4 0 1 1 3.8 2c-1 .7-1.6 1-1.6 2.2M12 16.6h.01"/></svg>
+      </button>
+    </div>
+    <div class="popover" id="navigation-help" hidden>
+      <p class="popover-title">Navigate the canvas</p>
+      <div class="help-row"><span>Orbit</span><span>Drag</span></div>
+      <div class="help-row"><span>Zoom</span><span>Scroll</span></div>
+      <div class="help-row"><span>Pan</span><span>Right-drag</span></div>
+      <div class="help-rule"></div>
+      <p class="help-caption">Keyboard · focus the canvas</p>
+      <div class="help-row"><span>Orbit</span><span>Arrow keys</span></div>
+      <div class="help-row"><span>Zoom</span><span>+ / −</span></div>
+      <div class="help-row"><span>Fit model</span><span>Home</span></div>
+    </div>
+  </div>
+</div>
+<div class="hint-bar" aria-hidden="true"><span>Drag to orbit</span><span class="separator">·</span><span>Scroll to zoom</span></div>
+<div class="agent-indicator" id="agent-indicator" role="status" aria-live="polite" hidden><span class="agent-dot" aria-hidden="true"></span><span>Agent · Modeling</span></div>
+</body>
+</html>

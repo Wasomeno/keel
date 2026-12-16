@@ -34,7 +34,10 @@ use keel_theme::Tokens;
 
 use crate::icons::Icon;
 use crate::style::{KeelStyled, c, zpx};
-pub(crate) use agent::{DesignAgentRequest, DesignFrameTag};
+pub(crate) use agent::{
+    DesignAgentRequest, DesignFrameTag, FRAME_CHAT_NOT_VISIBLE, frame_chat_visible,
+    with_visible_frame_chat,
+};
 use appearance::{Appearance, ImageFit, Stroke};
 use canvas_tools::{CanvasTool, marquee_rect, past_drag_threshold};
 use model::{Document, History, Id, Kind, Layout, Rect as DocRect, Sizing};

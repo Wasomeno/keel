@@ -9,7 +9,10 @@ use keel_rpc::RpcClient;
 use serde_json::{Value, json};
 
 use super::KeelWindow;
-use crate::design_frames::{DesignAgentRequest, PreviewJob};
+use crate::design_frames::{
+    DesignAgentRequest, FRAME_CHAT_NOT_VISIBLE as NOT_VISIBLE, PreviewJob, frame_chat_visible,
+    with_visible_frame_chat,
+};
 
 struct Request {
     id: String,
@@ -28,8 +31,6 @@ enum NativeResult {
     Ready(Value),
     Preview(PreviewJob),
 }
-
-const NOT_VISIBLE: &str = "Switch back to the originating chat in Keel before using Design Frames.";
 
 impl KeelWindow {
     pub(super) fn on_design_frame_request(&self, event: SubscribeEvent, cx: &mut Context<Self>) {
@@ -59,7 +60,11 @@ impl KeelWindow {
     }
 
     fn frame_chat_visible(&self, chat: &str) -> bool {
-        self.current_chat.as_deref() == Some(chat) && !self.settings_surface.is_open()
+        frame_chat_visible(
+            chat,
+            self.current_chat.as_deref(),
+            self.settings_surface.is_open(),
+        )
     }
 
     fn run_frame_request(
@@ -120,20 +125,25 @@ impl KeelWindow {
             // No board access before this second check; never open a tab here.
             let result = this
                 .update_in(cx, |this, window, cx| {
-                    if !this.frame_chat_visible(&req.chat) {
-                        return Err(NOT_VISIBLE.to_string());
-                    }
-                    let editor = this.design_editor(window, cx).ok_or_else(|| NOT_VISIBLE.to_string())?;
-                    editor.update(cx, |editor, cx| match request {
-                        NativeRequest::Preview(args) => editor.preview_job(args, cx).map(NativeResult::Preview),
-                        NativeRequest::Editor(request) => editor.run_design_agent(request, window, cx)
-                            .map(|mut result| {
-                                if req.op == FrameOp::Reference {
-                                    result = json!({"frame":result["frame"],"width":result["width"],"height":result["height"]});
-                                }
-                                NativeResult::Ready(result)
-                            }),
-                    })
+                    let active = this.current_chat.clone();
+                    with_visible_frame_chat(
+                        &req.chat,
+                        active.as_deref(),
+                        this.settings_surface.is_open(),
+                        || {
+                            let editor = this.design_editor(window, cx).ok_or_else(|| NOT_VISIBLE.to_string())?;
+                            editor.update(cx, |editor, cx| match request {
+                                NativeRequest::Preview(args) => editor.preview_job(args, cx).map(NativeResult::Preview),
+                                NativeRequest::Editor(request) => editor.run_design_agent(request, window, cx)
+                                    .map(|mut result| {
+                                        if req.op == FrameOp::Reference {
+                                            result = json!({"frame":result["frame"],"width":result["width"],"height":result["height"]});
+                                        }
+                                        NativeResult::Ready(result)
+                                    }),
+                            })
+                        },
+                    )
                 })
                 .unwrap_or_else(|_| Err("Keel's editor was closed.".into()));
             let result = match result {

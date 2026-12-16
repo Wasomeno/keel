@@ -2,6 +2,8 @@
 
 Track three results separately: **first-draft design quality**, **repair quality**, and **workflow evidence** (real references/preview delivery, native scope, and final link). A good repair does not rescue a generic first draft. A good-looking frame does not prove model visibility, edit scope, or link behavior.
 
+Start with the [blind skill A/B pilot](design-frames-ab-pilot.md) for the pinned old/new skills, three fresh briefs, and reviewer workflow.
+
 ## Isolate the run
 
 - Use a disposable **local coding chat and profile** with an unused `KEEL_IPC_PORT`. Create the scratch chat, then before opening its board, place [the synthetic guard board](../scripts/tests/fixtures/design-frames-guard-board.json) at `<scratch-profile>/design-frames/chats/<chat-id-hex>/board.json`, where `chat-id-hex` is the lowercase hex of the exact chat ID's UTF-8 bytes, not the chat title. `<scratch-profile>/design-frames/board.json` is the legacy shared archive and is not a seed for new chats. Never read or modify the user's normal board for this eval, set broad approvals, or copy the user's account store. Use only an authorized evaluation provider/account for real model runs.

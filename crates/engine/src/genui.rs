@@ -156,7 +156,7 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": show_files,
-            "description": "Show the files this turn changed, when the reply is about those edits. Pass the paths you changed, relative to the working directory. Omit removed documents. The host fills status and line counts. A single HTML file gets a browser preview card.",
+            "description": "Show changed files when requested or when clickable paths or an HTML preview help the user. Skip a Files card that would only repeat a brief edit recap. It is not verification. Pass the paths you changed, relative to the working directory. Omit removed documents. The host fills status and line counts. A single HTML file gets a browser preview card.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -189,7 +189,7 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": show_steps,
-            "description": "Show a numbered step list. Use kind: 'task' (default) to show main task execution progress in the todo bar above the composer. Use kind: 'guide' to show how-to instructions in the chat reply. At most eight steps. current is the index of the step in progress; omit it when every step is done.",
+            "description": "Show a numbered step list. Use kind: 'task' (default) for distinct milestones worth tracking above the composer, not brief factual answers, decisions, or reports, even if several files are read. Use kind: 'guide' for how-to instructions in the chat reply. At most eight steps. current is the index of the step in progress; omit it when every step is done.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -202,7 +202,7 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": task_steps,
-            "description": "Compatibility alias for the live todo list. Use keel-ui__show_steps with kind: task for new calls.",
+            "description": "Compatibility alias for the live todo list. Only use for distinct milestones worth tracking, not brief factual answers or reports. Use keel-ui__show_steps with kind: task for new calls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -290,7 +290,7 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": show_plan,
-            "description": "Show one plan card and stop. Call it only in plan mode, after you have researched with read-only tools. Exactly one call. The card is the user's copy of the plan: do not also write the steps in your reply.",
+            "description": "Show the proposed steps for a requested plan or for changes that need approval. Call only in plan mode, after read-only research. Do not use this card for a factual answer or recommendation that needs no execution. In the steps, name every requested verification target, including protected controls that must stay unchanged; propose checks without claiming they passed. Call once and stop; do not repeat the card's steps in your reply.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1166,6 +1166,57 @@ mod tests {
                 .is_err()
         );
         assert!(keel_proto::is_ui_tool("mcp__keel-ui__show_callout"));
+    }
+
+    #[test]
+    fn files_tool_is_advertised_for_useful_navigation_not_redundant_recaps() {
+        let tools = ui_tools();
+        let files = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "show_files")
+            .unwrap();
+        let description = files["description"].as_str().unwrap();
+        assert!(description.contains("when requested"));
+        assert!(description.contains("clickable paths or an HTML preview"));
+        assert!(description.contains("only repeat a brief edit recap"));
+        assert!(description.contains("not verification"));
+        assert_eq!(files["inputSchema"]["required"], json!(["paths"]));
+    }
+
+    #[test]
+    fn progress_tools_are_advertised_for_milestones_not_quick_answers() {
+        let tools = ui_tools();
+        for name in ["show_steps", "task_steps"] {
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("distinct milestones worth tracking"));
+            assert!(description.contains("not brief factual answers"));
+        }
+    }
+
+    #[test]
+    fn plan_tool_is_advertised_for_proposed_work_not_factual_answers() {
+        let tools = ui_tools();
+        let plan = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "show_plan")
+            .unwrap();
+        let description = plan["description"].as_str().unwrap();
+        assert!(description.contains("requested plan or for changes that need approval"));
+        assert!(description.contains("Do not use this card for a factual answer"));
+        assert!(description.contains("every requested verification target"));
+        assert!(description.contains("protected controls that must stay unchanged"));
+        assert!(description.contains("propose checks without claiming they passed"));
+        assert!(description.contains("Call once and stop"));
     }
 
     #[test]

@@ -605,6 +605,11 @@ fn builtin_tool_description(name: &str) -> Option<&'static str> {
             "Queue a clickable link to an existing frame. It appears with the final reply after a successful run.",
         ),
         "frame_preview" => Some("Render a read-only PNG preview of a frame or a selected crop."),
+        "model_eval" => Some("Create or modify the current chat’s 3D scene."),
+        "model_inspect" => Some("Inspect scene parts, geometry, or modeling operations."),
+        "model_tx" => Some("Checkpoint, undo, roll back, or reset the 3D scene."),
+        "model_export" => Some("Export the model as GLB, STL, STEP, PNG, or another supported format."),
+        "model_preview" => Some("Render a read-only image of the current 3D scene."),
         _ => None,
     }
 }

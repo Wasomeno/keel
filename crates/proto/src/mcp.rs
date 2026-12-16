@@ -6,13 +6,15 @@ pub use crate::design_frames::MCP_NAME as DESIGN_FRAMES_MCP_NAME;
 pub const UI_MCP_NAME: &str = "keel-ui";
 pub const BROWSER_MCP_NAME: &str = "keel-browser";
 pub const DESIGN_BANK_MCP_NAME: &str = "keel-design-bank";
+pub const MODELING_MCP_NAME: &str = crate::modeling::MCP_NAME;
 
 /// Reserved tool namespaces, in the existing built-in presentation order.
-pub const BUILTIN_MCP_IDS: [&str; 4] = [
+pub const BUILTIN_MCP_IDS: [&str; 5] = [
     UI_MCP_NAME,
     BROWSER_MCP_NAME,
     DESIGN_BANK_MCP_NAME,
     DESIGN_FRAMES_MCP_NAME,
+    MODELING_MCP_NAME,
 ];
 
 /// All supported snapshot modes, including computed styles from the live tab.

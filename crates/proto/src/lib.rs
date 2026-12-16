@@ -8,6 +8,7 @@ pub mod dotify;
 pub mod effort;
 pub mod event;
 pub mod mcp;
+pub mod modeling;
 pub mod mr;
 pub mod projects;
 pub mod question;
@@ -20,7 +21,7 @@ pub use command::{Attachment, UserCommand};
 pub use effort::{RETIRED_POTETO, migrate_effort};
 pub use event::{
     AgentEvent, HarnessId, OUTPUT_TAIL, PermissionMode, PlanEntry, TokenUsage, ToolDiff,
-    TurnStatus, output_tail,
+    ToolOutcomeCounts, TurnStatus, VerificationCounts, output_tail,
 };
 pub use question::{
     Decision, OptionRole, QuestionKind, QuestionOption, RECEIPT_TOOL, Receipt, ToolAsk,

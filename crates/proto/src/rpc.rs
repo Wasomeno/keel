@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::event::AgentEvent;
+use crate::event::{AgentEvent, ModelRetry};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidechatSource {
@@ -90,6 +90,12 @@ pub enum SubscribeEvent {
     /// The agent event is the field `agent_event`, not a tuple payload.
     Live {
         agent_event: AgentEvent,
+    },
+    /// Ephemeral retry state, scoped to one run in this chat subscription.
+    /// A null retry clears that run; it does not affect other concurrent runs.
+    ModelRetry {
+        run_id: String,
+        retry: Option<ModelRetry>,
     },
     StreamClosed {
         reason: String,

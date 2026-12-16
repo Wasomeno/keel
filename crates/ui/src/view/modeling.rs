@@ -1,0 +1,419 @@
+//! The local 3D canvas is a locked-down CEF page. The renderer and each GLB
+//! travel over the same local DevTools channel used by presentation previews.
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gpui::{AppContext, Context, Window};
+use serde_json::{Value, json};
+
+use super::KeelWindow;
+use crate::browser::NativePage;
+use crate::view::right_panel::RightTabKind;
+
+const SHELL: &str = include_str!("../modeling/shell.html");
+const RENDERER: &str = include_str!("../modeling/viewer.min.js");
+const CHUNK: usize = 768 * 1024;
+const MAX_STATE: u64 = 8 * 1024 * 1024;
+
+/// Match the browser pane's short settle window between agent tool calls.
+fn modeling_tool_active(tool: &crate::markdown::ToolEntry, running: bool, now_ms: i64) -> bool {
+    let name = tool.name.strip_prefix("mcp__").unwrap_or(&tool.name);
+    let Some((server, name)) = name.rsplit_once("__") else {
+        return false;
+    };
+    if !matches!(server, "keel-modeling" | "keel_modeling")
+        || !keel_proto::modeling::TOOLS.contains(&name)
+    {
+        return false;
+    }
+    if matches!(tool.state.as_str(), "running" | "in_progress") {
+        return running;
+    }
+    if !matches!(tool.state.as_str(), "done" | "error" | "cancelled") {
+        return false;
+    }
+    let grace_ms = super::agent::AGENT_SETTLE_GRACE.as_millis() as i64;
+    tool.ended_ms
+        .is_some_and(|end| now_ms >= end && now_ms.saturating_sub(end) < grace_ms)
+}
+
+fn modeling_turn_active<'a>(
+    entries: impl Iterator<Item = &'a crate::view::MsgEntry>,
+    subagents: &std::collections::BTreeMap<String, Value>,
+    running: bool,
+    now_ms: i64,
+) -> bool {
+    entries
+        .take_while(|entry| entry.role != "user")
+        .filter(|entry| entry.role == "assistant")
+        .flat_map(|entry| &entry.steps)
+        .any(|step| match step {
+            crate::turn::Step::Tools(tools) => tools
+                .iter()
+                .any(|tool| modeling_tool_active(tool, running, now_ms)),
+            crate::turn::Step::Subagent { subagent_id, .. } => {
+                subagents.get(subagent_id).is_some_and(|record| {
+                    crate::turn::doc_steps(record)
+                        .iter()
+                        .any(|step| match step {
+                            crate::turn::DocStep::Tools(tools) => tools
+                                .iter()
+                                .any(|tool| modeling_tool_active(tool, running, now_ms)),
+                            _ => false,
+                        })
+                })
+            }
+            _ => false,
+        })
+}
+
+async fn evaluate(page: &NativePage, expression: &str) -> Result<Value, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    page.send_cdp(
+        "Runtime.evaluate",
+        json!({
+            "expression": expression, "awaitPromise": true, "returnByValue": true
+        }),
+        move |result| {
+            let _ = tx.send(result);
+        },
+    );
+    let mut result = rx
+        .await
+        .map_err(|_| "The 3D canvas stopped responding.")??;
+    if result.get("exceptionDetails").is_some() {
+        return Err("The 3D canvas could not display this model.".into());
+    }
+    Ok(result["result"]["value"].take())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn snapshot(
+    board: &Path,
+    previous: Option<Stamp>,
+) -> Result<Option<(Stamp, u64, Option<Vec<u8>>)>, String> {
+    let path = board.join(keel_proto::modeling::STATE_FILE);
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not read the 3D scene: {error}")),
+    };
+    let stamp = Stamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    if Some(stamp) == previous {
+        return Ok(None);
+    }
+    if metadata.len() > MAX_STATE {
+        return Err("The 3D scene history is too large.".into());
+    }
+    let mut state = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_STATE + 1).read_to_end(&mut state))
+        .map_err(|e| format!("Could not read the 3D scene: {e}"))?;
+    if state.len() as u64 > MAX_STATE {
+        return Err("The 3D scene history is too large.".into());
+    }
+    let state: Value =
+        serde_json::from_slice(&state).map_err(|_| "The saved 3D scene is invalid.")?;
+    let revision = state["revision"]
+        .as_u64()
+        .ok_or("The saved 3D scene has no revision.")?;
+    let bytes = match state.get("preview") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if *name == keel_proto::modeling::preview_name(revision) => {
+            let file = std::fs::File::open(board.join(name))
+                .map_err(|e| format!("Could not read the 3D preview: {e}"))?;
+            let mut bytes = Vec::new();
+            file.take(keel_proto::modeling::MAX_PREVIEW_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("Could not read the 3D preview: {e}"))?;
+            if bytes.len() as u64 > keel_proto::modeling::MAX_PREVIEW_BYTES {
+                return Err("The 3D preview is too large.".into());
+            }
+            Some(bytes)
+        }
+        _ => return Err("The saved 3D preview reference is invalid.".into()),
+    };
+    Ok(Some((stamp, revision, bytes)))
+}
+
+async fn show_snapshot(
+    page: &NativePage,
+    revision: u64,
+    bytes: Option<Vec<u8>>,
+) -> Result<(), String> {
+    let Some(bytes) = bytes else {
+        evaluate(page, &format!("window.keelModel.clear({revision})")).await?;
+        return Ok(());
+    };
+    evaluate(
+        page,
+        &format!("window.keelModel.begin({}, {revision})", bytes.len()),
+    )
+    .await?;
+    for chunk in bytes.chunks(CHUNK) {
+        evaluate(
+            page,
+            &format!("window.keelModel.append('{}')", STANDARD.encode(chunk)),
+        )
+        .await?;
+    }
+    evaluate(page, "window.keelModel.commit()").await?;
+    Ok(())
+}
+
+impl KeelWindow {
+    /// The current chat's latest turn can contain direct MCP calls and
+    /// subagent calls. Old turns must not light up a new, unrelated turn.
+    pub(in crate::view) fn modeling_agent_active(&self, chat: &str) -> bool {
+        if self.current_chat.as_deref() != Some(chat) {
+            return false;
+        }
+        let running = self.active_status() == Some(keel_proto::ChatStatus::Running);
+        let now_ms = crate::state::AppState::now_ms();
+        modeling_turn_active(
+            self.msg_order
+                .iter()
+                .rev()
+                .filter_map(|id| self.messages.get(id)),
+            &self.subagents,
+            running,
+            now_ms,
+        )
+    }
+
+    pub(in crate::view) fn open_modeling_canvas(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.current_chat.clone() else {
+            return;
+        };
+        let Some(board) = keel_proto::modeling::board_dir(&self.state.data_dir, &chat) else {
+            return;
+        };
+        let existing = self
+            .browser
+            .tabs
+            .iter()
+            .position(|tab| tab.modeling_chat.as_deref() == Some(chat.as_str()));
+        let ix = match existing {
+            Some(ix) => ix,
+            None => {
+                let id = self.acquire_user_browser_tab();
+                let Some(ix) = self.browser.tab_ix(id) else {
+                    return;
+                };
+                self.browser.tabs[ix].modeling_chat = Some(chat.clone());
+                ix
+            }
+        };
+        let id = self.browser.tabs[ix].id;
+        self.right_ensure_kind(RightTabKind::Browser(id), true, true, Some(window), cx);
+        if existing.is_some() && self.browser.tabs[ix].native.is_some() {
+            return;
+        }
+        if !self.ensure_native_page(ix, window, cx) {
+            return;
+        }
+        let Some(page) = self.browser.tabs[ix].native.clone() else {
+            return;
+        };
+        let dark = crate::view::controls::is_dark(self.browser_tokens(window));
+        // Give the shell the current theme before Chromium paints its first frame.
+        let shell = SHELL.replace("__KEEL_THEME__", if dark { "dark" } else { "light" });
+        let url = NativePage::html_data_url(&shell);
+        page.load(&url);
+        self.browser.tabs[ix].loading(url);
+        self.pump_load(ix, window, cx);
+        self.browser.tabs[ix]._modeling = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut ready = false;
+            for _ in 0..200 {
+                cx.background_executor().timer(Duration::from_millis(40)).await;
+                if evaluate(&page, "location.protocol === 'data:' && !!document.getElementById('canvas')").await.ok() == Some(Value::Bool(true)) {
+                    ready = true;
+                    break;
+                }
+            }
+            if ready {
+                page.lock_navigation();
+                ready = evaluate(&page, RENDERER).await.is_ok();
+            }
+            if !ready {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if let Some(ix) = this.browser.tab_ix(id) {
+                        this.browser.tabs[ix].error = Some("Couldn’t start the 3D canvas.".into());
+                        cx.notify();
+                    }
+                });
+                return;
+            }
+            let _ = evaluate(&page, &format!("window.keelModel.setTheme({dark})")).await;
+            let mut applied: Option<Stamp> = None;
+            let mut last_dark = dark;
+            let mut last_error = false;
+            let mut last_activity = None;
+            let mut shown_activity = None;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                let current = this.update_in(cx, |this, window, _| {
+                    let ix = this.browser.tab_ix(id)?;
+                    let active = this.current_chat.as_deref() == Some(chat.as_str()) && this.is_browser_tab_showing(ix);
+                    let tokens = this.browser_tokens(window);
+                    let dark = crate::view::controls::is_dark(tokens);
+                    let working = this.modeling_agent_active(&chat);
+                    Some((active, dark, working, this.reduced(), tokens.info))
+                });
+                let Ok(Some((active, current_dark, working, reduced, info))) = current else { break };
+                if last_activity != Some(working) {
+                    last_activity = Some(working);
+                    let _ = this.update_in(cx, |_, _, cx| cx.notify());
+                }
+                if !active { continue; }
+                if current_dark != last_dark {
+                    if evaluate(&page, &format!("window.keelModel.setTheme({current_dark})")).await.is_ok() {
+                        last_dark = current_dark;
+                    }
+                }
+                let activity = (working, reduced, info);
+                if shown_activity != Some(activity)
+                    && evaluate(&page, &format!("window.keelModel.setActivity({working}, {reduced}, '#{:06x}')", info >> 8)).await.is_ok()
+                {
+                    shown_activity = Some(activity);
+                }
+                let path: PathBuf = board.clone();
+                let loaded = cx.background_spawn(async move { snapshot(&path, applied) }).await;
+                match loaded {
+                    Ok(Some((stamp, revision, bytes))) => {
+                        last_error = false;
+                        if show_snapshot(&page, revision, bytes).await.is_ok() { applied = Some(stamp); }
+                    }
+                    Ok(None) => { last_error = false; }
+                    Err(error) if !last_error => {
+                        tracing::warn!(target: "keel_ui::modeling", %error, "3D preview refresh failed");
+                        last_error = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_indicator_tracks_only_current_modeling_tools_and_settles() {
+        let tool = |name: &str, state: &str, ended_ms| crate::markdown::ToolEntry {
+            name: name.into(),
+            state: state.into(),
+            ended_ms,
+            ..Default::default()
+        };
+        let active = tool("keel-modeling__model_eval", "running", None);
+        assert!(modeling_tool_active(&active, true, 10_000));
+        assert!(!modeling_tool_active(&active, false, 10_000));
+        let done = tool("mcp__keel_modeling__model_preview", "done", Some(10_000));
+        assert!(modeling_tool_active(&done, false, 12_999));
+        assert!(!modeling_tool_active(&done, false, 13_000));
+        assert!(!modeling_tool_active(&done, true, 9_999));
+        assert!(!modeling_tool_active(
+            &tool("other__model_eval", "running", None),
+            true,
+            10_000
+        ));
+        assert!(!modeling_tool_active(
+            &tool("keel-modeling__other", "running", None),
+            true,
+            10_000
+        ));
+        assert!(!modeling_tool_active(
+            &tool("keel-modeling__model_eval", "pending", None),
+            true,
+            10_000
+        ));
+    }
+
+    #[test]
+    fn agent_indicator_ignores_old_turns_and_includes_subagents() {
+        let entry = |role: &str, steps| crate::view::MsgEntry {
+            role: role.into(),
+            bot_id: None,
+            blocks: crate::markdown::MessageBlockState::new("test".into()),
+            steps,
+            images: Vec::new(),
+        };
+        let tool = crate::markdown::ToolEntry {
+            name: "keel-modeling__model_eval".into(),
+            state: "running".into(),
+            ..Default::default()
+        };
+        let old = entry("assistant", vec![crate::turn::Step::Tools(vec![tool])]);
+        let user = entry("user", Vec::new());
+        let unrelated = entry("assistant", Vec::new());
+        let mut subagents = std::collections::BTreeMap::new();
+        assert!(!modeling_turn_active(
+            [&unrelated, &user, &old].into_iter(),
+            &subagents,
+            true,
+            10_000
+        ));
+        subagents.insert(
+            "sub".into(),
+            json!({"parts":[{"kind":"tool","name":"keel-modeling__model_eval","state":"running"}]}),
+        );
+        let current = entry(
+            "assistant",
+            vec![crate::turn::Step::Subagent {
+                subagent_id: "sub".into(),
+                name: "agent".into(),
+                state: "running".into(),
+                summary: String::new(),
+            }],
+        );
+        assert!(modeling_turn_active(
+            [&current, &user, &old].into_iter(),
+            &subagents,
+            true,
+            10_000
+        ));
+        assert!(!modeling_turn_active(
+            [&current, &user, &old].into_iter(),
+            &subagents,
+            false,
+            10_000
+        ));
+    }
+
+    #[test]
+    fn snapshot_reads_only_the_current_revision_inside_its_board() {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let board =
+            std::env::temp_dir().join(format!("keel-model-view-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&board).unwrap();
+        std::fs::write(board.join("preview-3.glb"), b"glTF").unwrap();
+        let state = board.join(keel_proto::modeling::STATE_FILE);
+        std::fs::write(&state, r#"{"revision":3,"preview":"preview-3.glb"}"#).unwrap();
+        let (_, revision, bytes) = snapshot(&board, None).unwrap().unwrap();
+        assert_eq!(revision, 3);
+        assert_eq!(bytes.as_deref(), Some(b"glTF".as_slice()));
+        std::fs::write(&state, r#"{"revision":4,"preview":"../outside.glb"}"#).unwrap();
+        assert!(snapshot(&board, None).is_err());
+        std::fs::remove_dir_all(board).unwrap();
+    }
+}

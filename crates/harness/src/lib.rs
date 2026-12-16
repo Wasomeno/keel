@@ -8,6 +8,7 @@ pub mod keel;
 pub mod mcp_servers;
 mod mock;
 mod native;
+mod verification;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1150,6 +1151,9 @@ fn plan_mcp_name(name: &str) -> Option<(&'static str, &str)> {
         DESIGN_FRAMES_MCP_NAME | "keel_design_frames" => {
             (DESIGN_FRAMES_MCP_NAME, &keel_proto::design_frames::TOOLS)
         }
+        keel_proto::modeling::MCP_NAME | "keel_modeling" => {
+            (keel_proto::modeling::MCP_NAME, &keel_proto::modeling::TOOLS)
+        }
         UI_MCP_NAME | "keel_ui" => (UI_MCP_NAME, &keel_proto::UI_TOOLS),
         _ => return None,
     };
@@ -1188,6 +1192,7 @@ pub fn plan_mode_allows(name: &str) -> bool {
             DESIGN_BANK_MCP_NAME => matches!(tool, "design_search" | "design_view" | "design_inspect"),
             DESIGN_FRAMES_MCP_NAME => keel_proto::design_frames::FrameOp::from_tool(tool)
                 .is_some_and(keel_proto::design_frames::FrameOp::allowed_in_plan),
+            keel_proto::modeling::MCP_NAME => matches!(tool, "model_inspect" | "model_preview"),
             UI_MCP_NAME => true,
             _ => false,
         };
@@ -1953,6 +1958,16 @@ mod browser_mcp_tests {
 mod plan_mode_tests {
 
     #[test]
+    fn modeling_plan_mode_permissions_are_scoped_to_the_real_server() {
+        for name in ["keel-modeling__model_inspect", "mcp__keel_modeling__model_preview"] {
+            assert!(super::plan_mode_allows(name), "{name}");
+        }
+        for name in ["keel-modeling__model_eval", "keel-modeling__model_tx", "keel-modeling__model_export", "other__model_inspect", "model_preview"] {
+            assert!(!super::plan_mode_allows(name), "{name}");
+        }
+    }
+
+    #[test]
     fn plan_research_requires_the_host_or_the_real_namespace() {
         for name in [
             "read", "view_image", "skill", "show_plan", "keel-ui__show_choices",
@@ -1960,6 +1975,7 @@ mod plan_mode_tests {
             "keel-browser__browser_screenshot", "keel-browser__browser_console",
             "mcp__keel_design_bank__design_search", "keel-design-bank__design_view",
             "keel-design-bank__design_inspect", "keel-design-frames__frame_preview",
+            "keel-modeling__model_inspect", "mcp__keel_modeling__model_preview",
         ] {
             assert!(super::plan_mode_allows(name), "{name}");
         }
@@ -1971,6 +1987,8 @@ mod plan_mode_tests {
             "other__browser_snapshot", "other__design_search", "other__keel-browser__browser_snapshot",
             "other:read", "other/read", "keel-browser__design_search",
             "keel-design-bank__design_save", "keel-design-frames__frame_create",
+            "keel-modeling__model_eval", "keel-modeling__model_tx", "keel-modeling__model_export",
+            "other__model_inspect", "other__model_preview",
         ] {
             assert!(!super::plan_mode_allows(name), "{name}");
         }
@@ -1993,8 +2011,103 @@ mod plan_mode_tests {
         for write in ["edit", "write", "bash", "browser_click", "memory_write"] {
             assert!(!super::plan_mode_allows(write), "{write}");
         }
-        assert!(super::PLAN_MODE_PROMPT.contains("Research"));
-        assert!(super::PLAN_MODE_PROMPT.contains("exactly one plan card"));
-        assert!(super::PLAN_MODE_PROMPT.contains("stop"));
+    }
+
+    #[test]
+    fn plan_mode_guidance_separates_answers_from_proposed_work() {
+        let sections: Vec<_> = super::PLAN_MODE_PROMPT.split("\n\n").collect();
+        assert!(sections[0].contains("Do not edit files or take state-changing actions"));
+        let answer = sections
+            .iter()
+            .find(|section| section.starts_with("If the user asks for a fact"))
+            .unwrap();
+        assert!(answer.contains("answer directly in their requested format"));
+        assert!(answer.contains("evidence"));
+        assert!(answer.contains("could not verify"));
+        assert!(answer.contains("Skip the live progress checklist"));
+        assert!(answer.contains("even if it takes several reads"));
+        assert!(!answer.contains("exactly one plan card"));
+        let plan = sections
+            .iter()
+            .find(|section| section.starts_with("If the user asks for a plan"))
+            .unwrap();
+        assert!(plan.contains("every verification target the user requested"));
+        assert!(plan.contains("protected controls that must stay unchanged"));
+        assert!(plan.contains("do not run them or claim they passed"));
+        assert!(plan.contains("exactly one plan card"));
+        assert!(plan.contains("and stop"));
+    }
+
+    #[test]
+    fn edit_handoff_avoids_redundant_calls_only_after_required_verification() {
+        let guidance = super::UI_CARDS_PROMPT;
+        assert!(guidance.contains("run all checks the user requested"));
+        assert!(guidance.contains("including any requested readback"));
+        assert!(guidance.contains("limits on checks or tests"));
+        assert!(guidance.contains("When the tool results you can see already establish"));
+        assert!(guidance.contains("protected details the user asked about"));
+        assert!(guidance.contains("reread that repeats the same evidence"));
+        assert!(guidance.contains("A generic edit success or Files card does not prove"));
+        assert!(guidance.contains("missing, stale, partial, or uncertain"));
+        assert!(guidance.contains("Report failures and checks that did not run accurately"));
+        assert!(guidance.contains("when requested or when a clickable file list or HTML preview"));
+    }
+
+    #[test]
+    fn exact_file_reads_skip_discovery_without_expanding_scope() {
+        let guidance = super::UI_CARDS_PROMPT
+            .lines()
+            .find(|section| section.starts_with("When a read is needed"))
+            .unwrap();
+        assert!(guidance.contains("exact, unambiguous workspace path"));
+        assert!(guidance.contains("read that file directly using the appropriate permitted tool"));
+        assert!(guidance.contains("Do not first list, glob, or search to rediscover it"));
+        assert!(guidance.contains("Use narrow discovery if the path is uncertain"));
+    }
+
+    #[test]
+    fn byte_sensitive_edit_readback_requires_the_actual_edit_receipt() {
+        let guidance = super::UI_CARDS_PROMPT
+            .split("\n\n")
+            .find(|section| section.starts_with("For a deterministic byte-sensitive edit"))
+            .unwrap();
+        assert!(guidance.contains("already permitted readback"));
+        assert!(guidance.contains("one Code Mode script when available"));
+        assert!(guidance.contains("separate, sequential `tool(...)` calls"));
+        assert!(guidance.contains("not parallel `batch(...)` or one combined shell command"));
+        assert!(guidance.contains("only after a definite edit success"));
+        assert!(guidance.contains("returned status (`ok`/`is_error`)"));
+        assert!(guidance.contains("the actual exit status"));
+        assert!(guidance.contains("after failure, denial, a missing result, or an unknown effect"));
+        assert!(guidance.contains("Do not automatically retry the edit"));
+        assert!(guidance.contains("scope, approvals, and the user's check limits"));
+        assert!(guidance.contains("if any condition is not met, do not combine the calls"));
+    }
+
+    #[test]
+    fn requested_short_checker_gets_a_foreground_receipt() {
+        let guidance = super::UI_CARDS_PROMPT
+            .split("\n\n")
+            .find(|section| section.starts_with("For an explicitly requested short local check"))
+            .unwrap();
+        assert!(guidance.contains("exact command in foreground `bash`"));
+        assert!(guidance.contains("including in Code Mode"));
+        assert!(guidance.contains("Do not substitute `jobs`"));
+        assert!(guidance.contains("genuinely long tasks or explicit background requests"));
+        assert!(guidance.contains("requested run count, approval decisions, and limits"));
+        assert!(guidance.contains("actual exit status and output"));
+        assert!(guidance.contains("did not run if it never started"));
+        assert!(guidance.contains("outcome is unverified if there is no result"));
+        assert!(guidance.contains("Do not bypass a denial or repeat a check that may already have run"));
+    }
+
+    #[test]
+    fn ui_cards_guidance_keeps_progress_for_milestones_not_short_reads() {
+        let progress = super::UI_CARDS_PROMPT.split("\n\n").next().unwrap();
+        assert!(progress.contains("distinct milestones"));
+        assert!(progress.contains("implementing and verifying a change"));
+        assert!(progress.contains("Skip the checklist for a brief factual answer"));
+        assert!(progress.contains("does not by itself warrant a progress card"));
+        assert!(progress.contains("explicitly limits tool use to reads"));
     }
 }

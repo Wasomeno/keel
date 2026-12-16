@@ -80,6 +80,7 @@ pub enum Step {
         id: String,
         tag: crate::frame_tag::FrameTag,
     },
+    ToolOutcomeSummary(keel_proto::ToolOutcomeCounts),
     /// The agent's plan (a `plan` part); one per message, replaced whole.
     Plan(Vec<crate::trace::PlanItem>),
 }
@@ -145,6 +146,7 @@ pub enum DocStep {
         id: String,
         tag: crate::frame_tag::FrameTag,
     },
+    ToolOutcomeSummary(keel_proto::ToolOutcomeCounts),
     Plan(Vec<crate::trace::PlanItem>),
 }
 
@@ -330,6 +332,18 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
                 };
                 out.push(step)
             }
+            "tool_outcome_summary"
+                if view.get("role").and_then(|v| v.as_str()) == Some("assistant") =>
+            {
+                // A generative card, text, or tool output cannot produce this
+                // native part. Malformed or empty historical rows stay hidden.
+                if let Ok(counts) =
+                    serde_json::from_value::<keel_proto::ToolOutcomeCounts>(part.clone())
+                    && !counts.is_empty()
+                {
+                    out.push(DocStep::ToolOutcomeSummary(counts));
+                }
+            }
             "ui" => {
                 let spec = part.get("spec").unwrap_or(&serde_json::Value::Null);
                 if let Some(chart) = crate::chart::Chart::from_spec(spec) {
@@ -424,6 +438,7 @@ fn kind(step: &Step) -> u8 {
         Step::PlanCard { .. } => 15,
         Step::Images { .. } => 16,
         Step::DesignFrame { .. } => 17,
+        Step::ToolOutcomeSummary(_) => 18,
     }
 }
 
@@ -436,7 +451,7 @@ fn text_count(steps: &[Step]) -> usize {
 /// ordinal. Live steps past the doc's (it lags the stream) stay at the end.
 pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Step> {
     // Old steps by kind, in order.
-    let mut by_kind: [std::collections::VecDeque<Step>; 18] = Default::default();
+    let mut by_kind: [std::collections::VecDeque<Step>; 19] = Default::default();
     for step in old {
         by_kind[kind(&step) as usize].push_back(step);
     }
@@ -536,6 +551,10 @@ pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Ste
                 by_kind[17].pop_front();
                 Step::DesignFrame { id, tag }
             }
+            DocStep::ToolOutcomeSummary(counts) => {
+                by_kind[18].pop_front();
+                Step::ToolOutcomeSummary(counts)
+            }
         });
     }
     // Live-only text and thinking (tools, subagents and charts only ever come from the doc).
@@ -604,6 +623,7 @@ impl Step {
                 | Step::PlanCard { .. }
                 | Step::Images { .. }
                 | Step::DesignFrame { .. }
+                | Step::ToolOutcomeSummary(_)
         )
     }
 }
@@ -716,6 +736,7 @@ pub fn push_rows(
     let (mut reasoning_ix, mut tools_ix) = (0usize, 0usize);
     let mut placed: Vec<&String> = Vec::new();
     let mut frame_tags: Vec<crate::frame_tag::FrameTag> = Vec::new();
+    let mut tool_outcomes = None;
     let runs: Vec<&(String, crate::runnable::Run)> = steps
         .iter()
         .filter_map(|step| match step {
@@ -778,6 +799,7 @@ pub fn push_rows(
                 push_reply_shots(out, format!("{message_id}#ui-{id}"), paths.clone());
             }
             Step::DesignFrame { tag, .. } => tag.clone().push_into(&mut frame_tags),
+            Step::ToolOutcomeSummary(counts) => tool_outcomes = Some(*counts),
             Step::Subagent {
                 subagent_id,
                 name,
@@ -1009,6 +1031,67 @@ pub fn push_rows(
             tags: frame_tags,
         });
     }
+    if let Some(counts) = tool_outcomes {
+        if counts.completed != 0 || counts.failed != 0 || counts.unknown != 0 {
+            out.push(TranscriptBlock::ToolOutcomeSummary {
+                id: format!("{message_id}#tool-outcomes"),
+                label: tool_outcome_label(counts),
+            });
+        }
+        if !counts.verification.is_empty() {
+            out.push(TranscriptBlock::ToolOutcomeSummary {
+                id: format!("{message_id}#verification"),
+                label: verification_label(counts.verification),
+            });
+        }
+    }
+}
+
+fn tool_outcome_label(counts: keel_proto::ToolOutcomeCounts) -> String {
+    let mut pieces = Vec::new();
+    if counts.completed > 0 {
+        pieces.push(format!("{} reported success", counts.completed));
+    }
+    if counts.failed > 0 {
+        pieces.push(format!(
+            "{} reported {}",
+            counts.failed,
+            if counts.failed == 1 {
+                "an error"
+            } else {
+                "errors"
+            },
+        ));
+    }
+    if counts.unknown > 0 {
+        pieces.push(format!(
+            "{} {} unknown",
+            counts.unknown,
+            if counts.unknown == 1 {
+                "outcome"
+            } else {
+                "outcomes"
+            },
+        ));
+    }
+    format!("Tool results: {}", pieces.join(" · "))
+}
+
+fn verification_label(counts: keel_proto::VerificationCounts) -> String {
+    let outcomes = [
+        (counts.passed, "reported pass"),
+        (counts.failed, "reported failure"),
+        (counts.zero, "ran zero tests"),
+        (counts.not_run, "not run"),
+        (counts.unknown, "unconfirmed"),
+        (counts.stale, "before or during a write attempt"),
+    ];
+    let pieces: Vec<_> = outcomes
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
+    format!("Test commands: {}", pieces.join(" · "))
 }
 
 /// Turn plain, unambiguous text in the final reply into native frame links.
@@ -1474,6 +1557,96 @@ mod tests {
         let mut rows = Vec::new();
         push_rows("m", &steps, &|_| false, &mut rows);
         rows
+    }
+
+    #[test]
+    fn native_tool_outcomes_render_after_prose_without_changing_copy_text() {
+        use serde_json::json;
+
+        let confirmation = json!({
+            "kind": "tool_outcome_summary", "completed": 2, "failed": 1, "unknown": 2
+        });
+        let view = json!({
+            "role": "assistant",
+            "parts": [
+                confirmation,
+                {"kind": "text", "body": "Here is my recap."},
+                confirmation
+            ]
+        });
+        assert_eq!(view_text(&view).as_deref(), Some("Here is my recap."));
+        let mut steps = merge_doc("answer", Vec::new(), doc_steps(&view));
+        for step in &mut steps {
+            if let Step::Text(text) = step {
+                text.seal();
+            }
+        }
+        let mut rows = Vec::new();
+        push_rows("answer", &steps, &|_| false, &mut rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            crate::transcript::block_markdown(&rows[0]).as_deref(),
+            Some("Here is my recap.")
+        );
+        assert!(
+            matches!(rows.last(), Some(TranscriptBlock::ToolOutcomeSummary { id, label })
+            if id == "answer#tool-outcomes"
+                && label == "Tool results: 2 reported success · 1 reported an error · 2 outcomes unknown")
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, TranscriptBlock::ToolOutcomeSummary { .. }))
+                .count(),
+            1,
+        );
+        assert!(crate::transcript::block_markdown(rows.last().unwrap()).is_none());
+    }
+
+    #[test]
+    fn verification_counts_render_separately_from_the_recap_and_tool_totals() {
+        let view = serde_json::json!({
+            "role": "assistant",
+            "parts": [
+                {"kind": "text", "body": "Everything passed."},
+                {
+                    "kind": "tool_outcome_summary", "completed": 4, "failed": 2, "unknown": 0,
+                    "verification": {
+                        "passed": 1, "failed": 1, "zero": 1, "not_run": 1, "unknown": 0, "stale": 1
+                    }
+                }
+            ]
+        });
+        assert_eq!(view_text(&view).as_deref(), Some("Everything passed."));
+        let steps = merge_doc("answer", Vec::new(), doc_steps(&view));
+        let mut rows = Vec::new();
+        push_rows("answer", &steps, &|_| false, &mut rows);
+        assert!(matches!(
+            rows.last(),
+            Some(TranscriptBlock::ToolOutcomeSummary { id, label })
+                if id == "answer#verification"
+                && label == "Test commands: 1 reported pass · 1 reported failure · 1 ran zero tests · 1 not run · 1 before or during a write attempt"
+        ));
+        assert!(crate::transcript::block_markdown(rows.last().unwrap()).is_none());
+    }
+
+    #[test]
+    fn old_and_untrusted_parts_do_not_render_native_tool_outcomes() {
+        use serde_json::json;
+
+        for view in [
+            json!({"role":"assistant", "text":"No native receipt"}),
+            json!({"role":"assistant", "parts":[{"kind":"tool","name":"custom", "summary":"Tool results: 99 reported success"}]}),
+            json!({"role":"assistant", "parts":[{"kind":"ui", "spec":{"component":"tool_outcome_summary","completed":1,"failed":0,"unknown":0}}]}),
+            json!({"role":"assistant", "parts":[{"kind":"tool_outcome_summary","completed":0,"failed":0,"unknown":0}]}),
+            json!({"role":"assistant", "parts":[{"kind":"tool_outcome_summary","completed":-1,"failed":0,"unknown":1}]}),
+            json!({"role":"user", "parts":[{"kind":"tool_outcome_summary","completed":1,"failed":0,"unknown":0}]}),
+        ] {
+            assert!(
+                !doc_steps(&view)
+                    .iter()
+                    .any(|step| matches!(step, DocStep::ToolOutcomeSummary(_)))
+            );
+        }
     }
 
     #[test]

@@ -66,6 +66,15 @@ const BUILTIN_MCPS: &[BuiltinMcp] = &[
         availability: "Active desktop chat",
         availability_note: "Uses the current chat’s board. In Plan mode, the agent can list, inspect, and preview frames.",
     },
+    BuiltinMcp {
+        id: keel_proto::modeling::MCP_NAME,
+        icon: Icon::LayoutTemplate,
+        title: "3D Modeling",
+        summary: "Create, inspect, and export 3D models with Sculta.",
+        tools: &keel_proto::modeling::TOOLS,
+        availability: "macOS chat",
+        availability_note: "Uses a separate 3D scene for each chat. The modeling engine runs locally and works offline.",
+    },
 ];
 
 pub(super) const BUILTIN_MCP_COUNT: usize = BUILTIN_MCPS.len();
@@ -2132,7 +2141,7 @@ mod tests {
     fn builtin_catalog_lists_design_frames_once_with_the_native_tools() {
         use keel_proto::design_frames::{MCP_NAME, TOOLS};
 
-        assert_eq!(BUILTIN_MCP_COUNT, 3);
+        assert_eq!(BUILTIN_MCP_COUNT, 4);
         let mut matches = BUILTIN_MCPS.iter().filter(|server| server.id == MCP_NAME);
         let frames = matches.next().unwrap();
         assert!(matches.next().is_none());

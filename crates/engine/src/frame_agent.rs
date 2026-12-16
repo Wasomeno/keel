@@ -204,7 +204,7 @@ impl PendingFrameRefs {
     }
 }
 
-fn final_prose_message(
+pub(super) fn final_prose_message(
     messages: &[std::sync::Arc<keel_doc::MessageView>],
     turn: &[String],
 ) -> Option<String> {
