@@ -190,6 +190,7 @@ impl KeelWindow {
             "automation_status" => return self.dev_automation_status(window, cx).to_string(),
             #[cfg(debug_assertions)]
             "acp_models" => return self.dev_acp_models(arg, window, cx),
+            #[cfg(debug_assertions)]
             "picker_motion" => return self.model_picker_motion_report(),
             #[cfg(debug_assertions)]
             "audit_error_notice" => {
