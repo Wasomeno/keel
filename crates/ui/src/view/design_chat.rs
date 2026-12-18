@@ -1,5 +1,5 @@
-//! The ordinary chat dock, placed over its owning Design Frames canvas.
-pub(super) mod recent;
+//! The ordinary chat dock, placed over its owning Design Frames or 3D canvas.
+mod active_tools;
 
 use std::{
     cell::Cell,
@@ -21,37 +21,57 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct DesignChat {
-    pub(super) recent: recent::DesignChatRecent,
     pointer_enter: Option<(u64, Instant)>,
 }
 
 impl DesignChat {
     pub(super) fn mark_pointer_enter(&mut self, opening: bool, generation: u64) {
-        // An in-flight bubble shouldn't reappear when the dock is reopened.
-        self.recent.clear_outgoing();
         self.pointer_enter = opening.then(|| (generation, Instant::now()));
     }
 }
 
+fn is_chat_canvas(kind: &RightTabKind, chat: &str, modeling_chat: Option<&str>) -> bool {
+    match kind {
+        RightTabKind::DesignFrames => true,
+        RightTabKind::Browser(_) => modeling_chat == Some(chat),
+        _ => false,
+    }
+}
+
 impl KeelWindow {
+    /// Decide against the backing tab ID, not the browser's last viewport index.
+    pub(super) fn right_tab_hosts_chat(&self, kind: &RightTabKind) -> bool {
+        let Some(owner) = self.current_chat.as_deref().filter(|owner| {
+            self.state.active_tab.as_deref() == Some(*owner)
+                && self.state.chats.get(*owner).is_some_and(|chat| !chat.tombstoned)
+        }) else {
+            return false;
+        };
+        let modeling_chat = match kind {
+            RightTabKind::Browser(id) => self.browser.tab_ix(*id)
+                .and_then(|ix| self.browser.tabs.get(ix))
+                .and_then(|tab| tab.modeling_chat.as_deref()),
+            _ => None,
+        };
+        is_chat_canvas(kind, owner, modeling_chat)
+    }
+
     /// Select exactly one mount site for the ordinary composer and its dock.
-    pub(super) fn design_chat_full_view(&self) -> bool {
+    pub(super) fn floating_chat_full_view(&self) -> bool {
         self.right_panel_open()
             && self.right_panel.expanded
             && !self.right_panel_toggling()
-            && self.right_panel_active_kind() == Some(&RightTabKind::DesignFrames)
-            && self.current_chat.as_deref().is_some_and(|owner| {
-                self.state.active_tab.as_deref() == Some(owner)
-                    && self
-                        .state
-                        .chats
-                        .get(owner)
-                        .is_some_and(|chat| !chat.tombstoned)
-            })
+            && self.right_panel_active_kind().is_some_and(|kind| self.right_tab_hosts_chat(kind))
     }
 
-    pub(super) fn design_chat_focused(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.design_chat_full_view() && self.composer.read(cx).focus_handle(cx).is_focused(window)
+    /// The design editor alone supplies frame mentions and board focus.
+    pub(super) fn design_chat_full_view(&self) -> bool {
+        self.right_panel_active_kind() == Some(&RightTabKind::DesignFrames)
+            && self.floating_chat_full_view()
+    }
+
+    pub(super) fn floating_chat_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.floating_chat_full_view() && self.composer.read(cx).focus_handle(cx).is_focused(window)
     }
 
     pub(super) fn render_design_chat(
@@ -127,10 +147,11 @@ impl KeelWindow {
                 }))
         });
 
-        let recent = self.render_design_chat_recent(t, window);
-        let divider = recent.is_some().then(|| {
+        // The standard composer below already mounts the shared active todo tray.
+        let active_tools = self.render_design_chat_active_tools(t);
+        let divider = active_tools.is_some().then(|| {
             div()
-                .id("design-chat-recent-divider")
+                .id("design-chat-active-tools-divider")
                 .w_full()
                 .h(gpui::px(1.))
                 .flex_none()
@@ -150,7 +171,7 @@ impl KeelWindow {
                 .rounded(zpx(18.))
                 .occlude()
                 .opacity(entrance.map_or(1., |(opacity, _)| opacity))
-                .children(recent)
+                .children(active_tools)
                 .children(divider)
                 .children(review_plan)
                 .child(controls)
@@ -171,7 +192,7 @@ pub(super) struct DesignChatLayers {
 /// ordinary window bounds.
 pub(super) fn float_over_canvas(
     layers: DesignChatLayers,
-    anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    anchor: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
 ) -> AnyElement {
     let DesignChatLayers {
         mut card,
@@ -179,7 +200,12 @@ pub(super) fn float_over_canvas(
     } = layers;
     gpui::canvas(
         move |bounds, window, cx| {
-            let canvas = anchor.get()?.intersect(&bounds);
+            // The modeling viewport already fills its body. Design Frames
+            // supplies an explicit drawing area excluding its properties UI.
+            let canvas = match &anchor {
+                Some(anchor) => anchor.get()?.intersect(&bounds),
+                None => bounds,
+            };
             let inset = zpx(14.);
             let available = available_card_size(canvas.size, inset, zpx(560.))?;
             let measured = card.layout_as_root(
@@ -239,17 +265,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_composer_is_centered_in_the_canvas_and_latest_chats_grow_up() {
+    fn floating_composer_only_belongs_to_a_chat_canvas() {
+        assert!(is_chat_canvas(&RightTabKind::DesignFrames, "a", None));
+        assert!(is_chat_canvas(&RightTabKind::Browser(7), "a", Some("a")));
+        assert!(!is_chat_canvas(&RightTabKind::Browser(7), "a", Some("b")));
+        assert!(!is_chat_canvas(&RightTabKind::Browser(7), "a", None));
+        assert!(!is_chat_canvas(&RightTabKind::Launcher, "a", Some("a")));
+    }
+
+    #[test]
+    fn ordinary_composer_is_centered_in_the_canvas_and_activity_grows_up() {
         let canvas = Bounds::new(point(zpx(204.), zpx(75.)), size(zpx(590.), zpx(650.)));
         let inset = zpx(14.);
         let plain = size(zpx(560.), zpx(92.));
-        let with_recent = size(plain.width, zpx(179.));
+        let with_activity = size(plain.width, zpx(179.));
         let a = card_origin(canvas, plain, inset);
-        let b = card_origin(canvas, with_recent, inset);
+        let b = card_origin(canvas, with_activity, inset);
         assert_eq!(a.x, canvas.left() + zpx(15.));
         assert_eq!(a.x, b.x);
         assert_eq!(a.y + plain.height, canvas.bottom() - inset);
-        assert_eq!(a.y + plain.height, b.y + with_recent.height);
+        assert_eq!(a.y + plain.height, b.y + with_activity.height);
     }
 
     #[test]

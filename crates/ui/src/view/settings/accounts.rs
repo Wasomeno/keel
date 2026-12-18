@@ -5,7 +5,7 @@ use gpui::{AnyElement, ClickEvent, Context, ElementId, IntoElement, div, prelude
 use keel_theme::Tokens;
 
 use super::super::KeelWindow;
-use super::controls::{ButtonKind, button, card_group_header, icon_button, settings_card};
+use super::controls::{ButtonKind, button, card_group_header, icon_button, labeled_toggle, settings_card, setting_row_info};
 use super::{
     Account, ApiKeyEditState, CustomCheck, CustomFormTarget, CustomProtocolUi, HarnessStatus,
     SavedEndpoint, SignInUi, parse_context_windows,
@@ -15,6 +15,7 @@ use crate::style::{KeelStyled, MONO, c, r_md, zpx};
 
 /// Caption under the "Model providers" label.
 const PROVIDERS_CAPTION: &str = "Sign-in opens in your browser. Credentials stay local to Keel.";
+const EXTERNAL_CAPTION: &str = "Install and sign in outside Keel, then refresh. Tool settings apply from the next turn in Keel only.";
 /// Caption under the "Custom endpoints" label.
 const CUSTOM_CAPTION: &str = "OpenAI- or Anthropic-compatible servers. Keys stay on this Mac.";
 /// Model chips shown after a check before "+N more".
@@ -152,6 +153,38 @@ impl KeelWindow {
         .detach();
     }
 
+    fn refresh_external_agents(&mut self, cx: &mut Context<Self>) {
+        if self.external_agents_refreshing {
+            return;
+        }
+        let Some(client) = self.client.clone() else { return; };
+        self.external_agents_refreshing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = client.call(
+                "harness_status",
+                serde_json::json!({ "check_sign_in": false }),
+            ).await;
+            let _ = this.update(cx, |this, cx| {
+                this.external_agents_refreshing = false;
+                this.provider_usage.invalidate("acp_factory");
+                this.provider_usage.invalidate("acp_claude");
+                match result {
+                    Ok(v) if v["harnesses"].is_array() => {
+                        let statuses = this.harness_status.get_or_insert_with(Vec::new);
+                        statuses.retain(|row| !row.external);
+                        statuses.extend(v["harnesses"].as_array().into_iter().flatten()
+                            .map(HarnessStatus::parse).filter(|row| row.external));
+                        this.load_harnesses(cx);
+                    }
+                    Ok(_) => this.report("Couldn't check external agents", "Invalid response"),
+                    Err(err) => this.report("Couldn't check external agents", err),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn start_sign_in(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -247,6 +280,7 @@ impl KeelWindow {
     }
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        self.provider_usage.invalidate("openai");
         self.models.clear();
         self.models_ready_at.clear();
         self.models_error.clear();
@@ -993,23 +1027,24 @@ impl KeelWindow {
     pub(in crate::view) fn agent_unavailable(&self) -> bool {
         self.harness_status
             .as_ref()
-            .is_some_and(|rows| rows.first().is_some_and(|row| !row.installed))
+            .and_then(|rows| rows.iter().find(|row| row.id == "keel"))
+            .is_some_and(|row| !row.installed)
     }
 
     pub(super) fn render_accounts_tab(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
+        let external_section = self.render_external_agents(t, cx);
         let Some(h) = self
             .harness_status
-            .clone()
-            .unwrap_or_default()
-            .into_iter()
-            .next()
+            .as_ref()
+            .and_then(|rows| rows.iter().find(|row| row.id == "keel"))
+            .cloned()
         else {
-            return div().flex().flex_col().child(card_group_header(
-                "Model providers",
-                Some(PROVIDERS_CAPTION),
-                None,
-                t,
-            ));
+            return div()
+                .flex()
+                .flex_col()
+                .gap(zpx(24.))
+                .child(card_group_header("Model providers", Some(PROVIDERS_CAPTION), None, t))
+                .children(external_section);
         };
 
         if !h.installed {
@@ -1043,7 +1078,8 @@ impl KeelWindow {
                             ),
                     ],
                     t,
-                ));
+                ))
+                .children(external_section);
         }
 
         let rows: Vec<gpui::Div> = h
@@ -1071,9 +1107,106 @@ impl KeelWindow {
                     ))
                     .child(settings_card(rows, t)),
             )
+            .children(external_section)
             .when(h.accounts.is_some(), |d| {
                 d.child(self.render_custom_section(t, cx))
             })
+    }
+
+    fn agent_tool_settings(&self, id: &str, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
+        use keel_proto::settings::AgentTools;
+        let mut prefs = self.state.ui_settings.agent_tools.get(id).copied().unwrap_or_default();
+        let mut panel = div().flex().flex_col().mt(zpx(8.));
+        let options: [(&str, Option<&str>, fn(&mut AgentTools) -> &mut bool); 8] = [
+            ("Keel built-in tools", Some("The agent controls approvals for tools it uses."), |p| &mut p.builtins),
+            ("Keel UI", Some("Show interactive cards and previews in chat."), |p| &mut p.ui),
+            ("Browser", None, |p| &mut p.browser),
+            ("3D Modeling", None, |p| &mut p.modeling),
+            ("Design Bank", None, |p| &mut p.design_bank),
+            ("Design Frames", None, |p| &mut p.design_frames),
+            ("Keel built-in skills", Some("Read Keel’s bundled instructions on demand."), |p| &mut p.skills),
+            ("Share installed MCP servers", Some("Allow this agent to use enabled servers with your connected accounts."), |p| &mut p.user_servers),
+        ];
+        for (index, (label, hint, field)) in options.into_iter().enumerate() {
+            let nested = (1..=5).contains(&index);
+            if nested && !prefs.builtins { continue; }
+            let agent = id.to_owned();
+            let control = labeled_toggle(
+                format!("agent-tools-{id}-{index}"), label, *field(&mut prefs), t,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let settings = &mut this.state.ui_settings;
+                    let value = field(settings.agent_tools.entry(agent.clone()).or_default());
+                    *value = !*value;
+                    if let Err(err) = settings.write_to(&this.state.data_dir.join("ui-settings.json")) {
+                        let value = field(settings.agent_tools.entry(agent.clone()).or_default());
+                        *value = !*value;
+                        this.report("Couldn’t save agent tools", err.to_string());
+                    }
+                    cx.notify();
+                }),
+            );
+            panel = panel.child(setting_row_info(t, label, hint, control.into_any_element())
+                .when(nested, |row| row.ml(zpx(20.))));
+        }
+        panel
+    }
+
+    fn render_external_agents(&mut self, t: Tokens, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let agents: Vec<_> = self.harness_status.as_ref()?.iter()
+            .filter(|row| row.external).cloned().collect();
+        let rows: Vec<_> = agents.iter()
+            .filter_map(|row| {
+                let (name, install_url) = crate::composer::external_agent_setup(&row.id)?;
+                let caption = if row.installed {
+                    "Detected on this Mac"
+                } else {
+                    "Not installed"
+                };
+                let action = if row.installed {
+                    let id = row.id.clone();
+                    let open = self.expanded_agent_tools.as_ref() == Some(&id);
+                    button(format!("agent-tools-{id}"), if open { "Done" } else { "Tools" },
+                        ButtonKind::Ghost, true, t)
+                        .aria_label(format!("Configure {name} tools"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded_agent_tools = (!open).then(|| id.clone());
+                            cx.notify();
+                        })).into_any_element()
+                } else {
+                    button(
+                        format!("install-{}", row.id),
+                        "Install",
+                        ButtonKind::Ghost,
+                        true,
+                        t,
+                    )
+                    .aria_label(format!("Install {name}: open setup instructions"))
+                    .on_click(move |_, _, cx| cx.open_url(install_url))
+                    .into_any_element()
+                };
+                let limits = if row.installed { self.usage_panel(&row.id, false, t, cx) } else { None };
+                Some(div().flex().flex_col().py(zpx(10.)).child(custom_row_header(
+                    Icon::harness(&row.id), name.to_owned(), caption.to_owned(), action, t,
+                )).children(limits)
+                    .when(row.installed && self.expanded_agent_tools.as_ref() == Some(&row.id), |d| {
+                        d.child(self.agent_tool_settings(&row.id, t, cx))
+                    }))
+            }).collect();
+        if rows.is_empty() { return None; }
+        let enabled = !self.external_agents_refreshing && self.client.is_some();
+        let refresh = button(
+            "external-agents-refresh",
+            if self.external_agents_refreshing { "Checking…" } else { "Refresh" },
+            ButtonKind::Ghost,
+            enabled,
+            t,
+        )
+        .aria_label("Refresh external agent availability")
+        .on_click(cx.listener(|this, _, _, cx| this.refresh_external_agents(cx)))
+        .into_any_element();
+        Some(div().flex().flex_col()
+             .child(card_group_header("External agents", Some(EXTERNAL_CAPTION), Some(refresh), t))
+             .child(settings_card(rows, t)))
     }
 
     /// "Custom endpoints": one compact row per saved endpoint, then the new
@@ -1537,7 +1670,6 @@ impl KeelWindow {
                         .py(zpx(2.))
                         .rounded(r_md())
                         .bg(c(t.hover))
-                        .font_family(MONO)
                         .t_caption()
                         .text_color(c(t.text_muted))
                         .child(text)
@@ -1664,7 +1796,7 @@ impl KeelWindow {
     }
 
     fn render_account_row(
-        &self,
+        &mut self,
         _ix: usize,
         account: Account,
         t: Tokens,
@@ -2207,11 +2339,17 @@ impl KeelWindow {
                 .into_any_element()
         });
 
+        let limits = if account.signed_in && account.detail == "oauth" {
+            self.usage_panel(&account.id, false, t, cx)
+        } else {
+            None
+        };
         div()
             .flex()
             .flex_col()
             .py(zpx(10.))
             .child(header)
+            .children(limits)
             .children(editor)
             .children(closing_editor)
     }

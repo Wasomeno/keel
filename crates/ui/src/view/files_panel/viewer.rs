@@ -582,6 +582,7 @@ impl KeelWindow {
                     born,
                     enter: None,
                     leaving: None,
+                    activity_paint: None,
                 })
                 .collect();
             match &mut self.files.viewer.md {

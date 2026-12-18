@@ -30,7 +30,7 @@ use super::{
 use crate::icons::Icon;
 use crate::motion::{ease_out, ease_out_strong};
 use crate::state::AppState;
-use crate::style::{KeelStyled, MONO, c, zpx};
+use crate::style::{KeelStyled, c, zpx};
 
 const HOME_ROW_H: f32 = 54.;
 /// Chats listed under an unfolded project. The rest stay on the project home.
@@ -1634,7 +1634,6 @@ impl KeelWindow {
                             .border_1()
                             .border_color(c(t.border))
                             .bg(c(t.input))
-                            .font_family(MONO)
                             .t_small()
                             .child(div().flex_none().text_color(c(t.text_faint)).child("@"))
                             .child(div().flex_1().min_w_0().child(row.alias.clone())),
@@ -2153,7 +2152,7 @@ impl KeelWindow {
                                     .flex_none()
                                     .px_1()
                                     .t_caption()
-                                    .font_family(crate::style::MONO)
+                                    .tabular_figures()
                                     .text_color(c(t.text_faint))
                                     .child(total.to_string()),
                             )
@@ -2639,7 +2638,7 @@ impl KeelWindow {
                 .child(
                     div()
                         .t_caption()
-                        .font_family(MONO)
+                        .tabular_figures()
                         .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(c(t.text_faint))
                         .child(count.to_string()),
@@ -2792,11 +2791,7 @@ impl KeelWindow {
                                     .child(f.note.clone()),
                             )
                         })
-                        .child(
-                            faint(display_path(&f.path), t)
-                                .font_family(MONO)
-                                .t_caption(),
-                        ),
+                        .child(faint(display_path(&f.path), t).t_caption()),
                 )
         });
         let list_h = HOME_ROW_H * n as f32;

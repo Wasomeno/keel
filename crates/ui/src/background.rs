@@ -1,30 +1,58 @@
-//! Settings → Background and the custom alert sound: files you pick are
-//! copied into the data dir, so moving or deleting the original breaks
-//! nothing. Pictures are scaled down on import.
+//! Bundled chat backgrounds, custom alert sounds and bot avatars.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use keel_proto::{DEFAULT_SOUND, SoundChoice};
+use keel_theme::Tokens;
 
-/// Longest edge kept for an imported background, in pixels.
-pub const MAX_EDGE: u32 = 2560;
+pub const MIDNIGHT: &str = "chat-midnight.jpeg";
+pub const SILK: &str = "chat-silk.jpeg";
+pub const COLUMNS: &str = "chat-columns.jpeg";
+pub const IVORY: &str = "chat-ivory.jpeg";
+pub const GRAPHITE: &str = "chat-graphite.jpeg";
+
+/// Older settings can contain imported filenames. Never resolve those on disk.
+pub fn bank_choice(saved: Option<&str>) -> Option<&'static str> {
+    match saved? {
+        MIDNIGHT => Some(MIDNIGHT),
+        SILK => Some(SILK),
+        IVORY => Some(IVORY),
+        GRAPHITE => Some(GRAPHITE),
+        COLUMNS | "chat-columns.png" => Some(COLUMNS),
+        _ => None,
+    }
+}
+
+pub fn chat_asset(tokens: Tokens, saved: Option<&str>) -> &'static str {
+    bank_choice(saved).unwrap_or(if tokens == Tokens::dark() {
+        GRAPHITE
+    } else {
+        IVORY
+    })
+}
+
+pub fn chat_asset_bytes(path: &str) -> Option<&'static [u8]> {
+    match path {
+        MIDNIGHT => Some(include_bytes!("../assets/chat-midnight.jpeg")),
+        SILK => Some(include_bytes!("../assets/chat-silk.jpeg")),
+        COLUMNS => Some(include_bytes!("../assets/chat-columns.jpeg")),
+        IVORY => Some(include_bytes!("../assets/chat-ivory.jpeg")),
+        GRAPHITE => Some(include_bytes!("../assets/chat-graphite.jpeg")),
+        _ => None,
+    }
+}
+
 /// Longest edge kept for a static custom bot avatar, in pixels.
 pub const BOT_AVATAR_MAX_EDGE: u32 = 512;
 /// Maximum file size accepted for an animated GIF bot avatar (16 MiB).
 pub const BOT_AVATAR_MAX_GIF_BYTES: usize = 16 * 1024 * 1024;
-/// Picture types the chooser offers.
-pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "heic", "heif", "webp"];
 /// Picture and animated GIF types accepted for bot avatars.
 pub const BOT_AVATAR_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"];
 /// Sound types the chooser offers (NSSound plays them all).
 pub const SOUND_EXTENSIONS: &[&str] = &["aiff", "aif", "wav", "mp3", "m4a", "caf"];
 const SYSTEM_SOUNDS: &str = "/System/Library/Sounds";
-
-pub fn backgrounds_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("backgrounds")
-}
 
 pub fn sounds_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("sounds")
@@ -53,20 +81,6 @@ fn stamp() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis())
-}
-
-/// Copies `src` into `backgrounds/`, scaled to at most [`MAX_EDGE`], and
-/// returns the new file name (for `UiSettings::background`). Earlier
-/// imports are removed. HEIC goes through macOS `sips`.
-pub fn import_background(data_dir: &Path, src: &Path) -> io::Result<String> {
-    let ext = extension(src);
-    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        return Err(invalid(format!("not a supported picture: .{ext}")));
-    }
-    let dir = backgrounds_dir(data_dir);
-    let name = import_static_image(src, &ext, &dir, "bg", MAX_EDGE)?;
-    remove_others(&dir, &name);
-    Ok(name)
 }
 
 /// Imports a custom image or animated GIF for `bot_id` into
@@ -174,21 +188,6 @@ fn import_static_image(
             .map_err(|e| invalid(e.to_string()))?;
         Ok(name)
     }
-}
-
-/// The imported background on disk, if it is still there.
-pub fn background_path(data_dir: &Path, name: Option<&str>) -> Option<PathBuf> {
-    let name = name?;
-    // A bare file name only: never a path out of the folder.
-    if name.contains('/') || name.contains("..") {
-        return None;
-    }
-    Some(backgrounds_dir(data_dir).join(name)).filter(|p| p.is_file())
-}
-
-/// Back to the built-in picture: the imported files go.
-pub fn reset_background(data_dir: &Path) {
-    let _ = fs::remove_dir_all(backgrounds_dir(data_dir));
 }
 
 fn remove_others(dir: &Path, keep: &str) {
@@ -320,51 +319,30 @@ mod tests {
     }
 
     #[test]
-    fn import_scales_down_copies_and_replaces_the_previous_one() {
-        let dir = tmp("import");
-        let src = dir.join("big.png");
-        image::RgbImage::from_pixel(4000, 2000, image::Rgb([10, 120, 110]))
-            .save(&src)
-            .unwrap();
-        let first = import_background(&dir, &src).unwrap();
-        assert!(first.ends_with(".jpg"), "{first}");
-        let path = background_path(&dir, Some(&first)).expect("imported");
-        let (w, h) = image::image_dimensions(&path).unwrap();
-        assert_eq!((w, h), (MAX_EDGE, MAX_EDGE / 2));
-        // The original can go; the copy stays.
-        fs::remove_file(&src).unwrap();
-        assert!(background_path(&dir, Some(&first)).is_some());
-        // A second import replaces the first; a small one keeps its size and alpha.
-        std::thread::sleep(std::time::Duration::from_millis(3));
-        let small = dir.join("small.png");
-        image::RgbaImage::from_pixel(64, 32, image::Rgba([1, 2, 3, 128]))
-            .save(&small)
-            .unwrap();
-        let second = import_background(&dir, &small).unwrap();
-        assert!(second.ends_with(".png"));
-        assert_eq!(
-            image::image_dimensions(background_path(&dir, Some(&second)).unwrap()).unwrap(),
-            (64, 32)
-        );
-        assert!(background_path(&dir, Some(&first)).is_none());
-        // Reset: back to the built-in picture.
-        reset_background(&dir);
-        assert!(background_path(&dir, Some(&second)).is_none());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn import_rejects_other_files_and_paths_stay_inside() {
-        let dir = tmp("reject");
-        let text = dir.join("notes.txt");
-        fs::write(&text, "hi").unwrap();
-        assert!(import_background(&dir, &text).is_err());
-        let fake = dir.join("fake.png");
-        fs::write(&fake, "not a png").unwrap();
-        assert!(import_background(&dir, &fake).is_err());
-        assert!(background_path(&dir, Some("../ui-settings.json")).is_none());
-        assert!(background_path(&dir, None).is_none());
-        let _ = fs::remove_dir_all(&dir);
+    fn chat_backgrounds_only_resolve_bundled_images() {
+        for saved in [
+            None,
+            Some("bg-1.jpg"),
+            Some("../hero.png"),
+            Some("/tmp/other.jpeg"),
+        ] {
+            assert_eq!(chat_asset(Tokens::light(), saved), IVORY);
+            assert_eq!(chat_asset(Tokens::dark(), saved), GRAPHITE);
+        }
+        assert_eq!(bank_choice(Some("chat-columns.png")), Some(COLUMNS));
+        assert!(chat_asset_bytes("hero.jpg").is_none());
+        assert_ne!(chat_asset_bytes(IVORY), chat_asset_bytes(GRAPHITE));
+        for asset in [IVORY, GRAPHITE, COLUMNS, SILK, MIDNIGHT] {
+            assert_eq!(chat_asset(Tokens::light(), Some(asset)), asset);
+            assert_eq!(chat_asset(Tokens::dark(), Some(asset)), asset);
+            let image = image::load_from_memory(chat_asset_bytes(asset).unwrap()).unwrap();
+            let expected = match asset {
+                MIDNIGHT => (1337, 751),
+                COLUMNS | SILK => (2560, 1440),
+                _ => (2720, 1530),
+            };
+            assert_eq!((image.width(), image.height()), expected);
+        }
     }
 
     #[test]

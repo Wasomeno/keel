@@ -10,5 +10,6 @@ mod store;
 pub use error::StoreError;
 pub use layout::{Layout, ThemeChoice, UiSettings};
 pub use store::{
-    DocsStore, NativeSession, REGISTRY_DOC_ID, SIDECAR_DIFF, SIDECAR_TAIL, session_doc_id,
+    AcpBinding, DocsStore, NativeSession, REGISTRY_DOC_ID, SIDECAR_DIFF, SIDECAR_TAIL,
+    session_doc_id,
 };

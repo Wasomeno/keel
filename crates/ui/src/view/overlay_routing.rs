@@ -584,6 +584,10 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.summary_hover.dismiss() {
+            cx.notify();
+            return true;
+        }
         if self.dismiss_dotify_from_key(window, cx) {
             return true;
         }

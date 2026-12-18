@@ -22,6 +22,35 @@ pub struct HarnessPrefs {
     pub permission: String,
 }
 
+/// Local, per-adapter sharing choices. Never written to a vendor profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentTools {
+    pub builtins: bool,
+    pub ui: bool,
+    pub browser: bool,
+    pub modeling: bool,
+    pub design_bank: bool,
+    pub design_frames: bool,
+    pub skills: bool,
+    pub user_servers: bool,
+}
+
+impl Default for AgentTools {
+    fn default() -> Self {
+        Self {
+            builtins: true,
+            ui: true,
+            browser: true,
+            modeling: true,
+            design_bank: true,
+            design_frames: true,
+            skills: true,
+            user_servers: false,
+        }
+    }
+}
+
 /// `ui-settings.json`. Absent `theme` follows the system appearance.
 /// Absent `reduced_motion` follows the OS setting.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -46,6 +75,8 @@ pub struct UiSettings {
     /// What was last picked per harness id, for a new chat on that harness.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harness_prefs: BTreeMap<String, HarnessPrefs>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_tools: BTreeMap<String, AgentTools>,
     /// The model menu's "Recent": the last few model ids picked per
     /// harness id, newest first.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -57,15 +88,18 @@ pub struct UiSettings {
     /// Settings → Notifications. Absent (older files) is every default.
     #[serde(default, skip_serializing_if = "NotifySettings::is_default")]
     pub notifications: NotifySettings,
-    /// Settings → Background: a picture imported into the data dir, by file
-    /// name under `backgrounds/`. Absent is the built-in landscape.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Use a separate key from the legacy `background` so upgrades start on Auto.
+    /// Absent follows the resolved theme.
+    #[serde(
+        rename = "bundled_background",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub background: Option<String>,
     /// How much the background is darkened, 0 (none) to [`MAX_BACKGROUND_DIM`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_dim: Option<f32>,
-    /// Settings → Background → Chat glow: the picture's faint, blurred glow
-    /// at the foot of a chat, under the composer. On unless turned off.
+    /// Legacy chat glow preference retained for older clients.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chat_glow_off: bool,
     /// Settings → Connections → Dotify: remind me when Keel has been busy
@@ -237,6 +271,22 @@ mod tests {
         assert!(
             !written.contains("notifications") && !written.contains("background"),
             "{written}"
+        );
+    }
+
+    #[test]
+    fn background_starts_on_auto_and_remembers_new_picks() {
+        assert_eq!(UiSettings::default().background, None);
+        let old = r#"{"background":"chat-silk.jpeg","background_dim":0.4}"#;
+        let mut settings: UiSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.background, None);
+        assert_eq!(settings.background_dim, Some(0.4));
+
+        settings.background = Some("chat-silk.jpeg".into());
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UiSettings>(&saved).unwrap(),
+            settings
         );
     }
 

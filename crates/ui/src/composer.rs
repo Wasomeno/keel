@@ -197,12 +197,34 @@ impl QuestionPanelState {
     }
 }
 
+/// Install help is a fixed allowlist, not a URL supplied by an agent.
+pub(crate) fn external_agent_setup(id: &str) -> Option<(&'static str, &'static str)> {
+    match id {
+        "acp_factory" => Some((
+            "Factory Droid",
+            "https://docs.factory.com/droid-cli/quickstart",
+        )),
+        "acp_antigravity" => Some((
+            "Google Antigravity",
+            "https://antigravity.google/docs/cli/acp/#quick-start",
+        )),
+        "acp_claude" => Some((
+            "Claude Code",
+            "https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables",
+        )),
+        _ => None,
+    }
+}
+
 /// Harness option for the harness picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessOption {
     pub id: String,
     pub display_name: String,
     pub installed: bool,
+    pub external: bool,
+    pub supports_plan: bool,
+    pub supports_model_selection: bool,
     /// Modes this harness honours; one entry hides the permission chip.
     pub permission_modes: Vec<keel_proto::PermissionMode>,
 }
@@ -213,7 +235,13 @@ impl HarnessOption {
         rows.iter()
             .filter_map(|v| {
                 let id = v.get("id")?.as_str()?.to_string();
+                let external = external_agent_setup(&id).is_some()
+                    || v["external"].as_bool().unwrap_or_default();
                 Some(Self {
+                    external,
+                    supports_plan: !external && v["supports_plan"].as_bool().unwrap_or(true),
+                    supports_model_selection: !external
+                        && v["supports_model_selection"].as_bool().unwrap_or(true),
                     display_name: v
                         .get("display_name")
                         .and_then(|d| d.as_str())
@@ -233,9 +261,11 @@ impl HarnessOption {
             .collect()
     }
 
-    /// Default harness: the first installed one (Keel; the engine lists no other).
+    /// External agents must be selected explicitly.
     pub fn default_id(list: &[Self]) -> Option<String> {
-        list.iter().find(|h| h.installed).map(|h| h.id.clone())
+        list.iter()
+            .find(|h| h.installed && !h.external)
+            .map(|h| h.id.clone())
     }
 }
 
@@ -348,6 +378,55 @@ impl ModelList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_agents_are_explicit_and_do_not_use_native_controls() {
+        let rows = HarnessOption::parse_list(
+            serde_json::json!([
+                { "id": "acp_factory", "installed": true },
+                {
+                    "id": "acp_antigravity", "external": true, "installed": true,
+                    "permission_modes": ["ask", "full_access"],
+                    "supports_plan": true, "supports_model_selection": true
+                },
+                { "id": "acp_claude", "external": true, "installed": false },
+                { "id": "keel", "installed": true }
+            ])
+            .as_array()
+            .unwrap(),
+        );
+        for row in &rows[..3] {
+            assert!(row.external);
+            assert!(!row.supports_plan && !row.supports_model_selection);
+        }
+        assert_eq!(
+            rows[1].permission_modes,
+            [keel_proto::PermissionMode::Ask, keel_proto::PermissionMode::FullAccess]
+        );
+        assert!(!rows[2].installed);
+        assert!(!rows[3].external);
+        assert!(rows[3].supports_plan && rows[3].supports_model_selection);
+        assert_eq!(HarnessOption::default_id(&rows[..3]), None);
+        assert_eq!(HarnessOption::default_id(&rows).as_deref(), Some("keel"));
+    }
+
+    #[test]
+    fn external_install_help_only_opens_known_official_setup_pages() {
+        assert_eq!(
+            external_agent_setup("acp_factory").map(|(_, url)| url),
+            Some("https://docs.factory.com/droid-cli/quickstart")
+        );
+        assert_eq!(
+            external_agent_setup("acp_antigravity").map(|(_, url)| url),
+            Some("https://antigravity.google/docs/cli/acp/#quick-start")
+        );
+        assert_eq!(
+            external_agent_setup("acp_claude").map(|(_, url)| url),
+            Some("https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables")
+        );
+        assert_eq!(external_agent_setup("acp_unknown"), None);
+        assert_eq!(external_agent_setup("keel"), None);
+    }
 
     #[test]
     fn saved_poteto_effort_coerces_to_a_real_level() {

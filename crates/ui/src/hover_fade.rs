@@ -32,6 +32,11 @@ thread_local! {
     static LIST_SCOPE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Last painted row origin, independent of where the pointer entered it.
+pub(crate) fn probe_top(group: &SharedString) -> Option<Pixels> {
+    PROBES.with(|p| p.borrow().get(group).map(|hit| hit.bounds.origin.y))
+}
+
 /// Marks hover fades constructed inside `f` as list-scoped (instant hover, no
 /// animation frames or list-view notifications).
 pub fn in_list_scope<R>(f: impl FnOnce() -> R) -> R {

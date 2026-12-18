@@ -217,6 +217,7 @@ pub(super) struct AutomationDraft {
     pub(super) missed_policy: MissedPolicy,
     pub(super) execution_mode: AutomationExecutionMode,
     pub(super) memory: bool,
+    pub(super) teammate_id: Option<String>,
     pub(super) saving: bool,
     pub(super) error: Option<String>,
     pub(super) preview_key: String,
@@ -860,6 +861,7 @@ impl KeelWindow {
             missed_policy: MissedPolicy::RunOnce,
             execution_mode: mode,
             memory: true,
+            teammate_id: None,
             saving: false,
             error: None,
             preview_key: String::new(),
@@ -935,6 +937,7 @@ impl KeelWindow {
             missed_policy: cfg.schedule.missed_policy,
             execution_mode: scope_mode(cfg.execution.mode),
             memory: cfg.execution.memory,
+            teammate_id: cfg.teammate_id.clone(),
             saving: false,
             error: None,
             preview_key: String::new(),
@@ -1799,6 +1802,7 @@ impl KeelWindow {
             prompt,
             skills: Vec::new(),
             harness: String::new(),
+            teammate_id: draft.teammate_id.clone(),
             model: String::new(),
             reasoning: String::new(),
             schedule: AutomationSchedule {
@@ -1814,7 +1818,11 @@ impl KeelWindow {
             },
             execution: AutomationExecution {
                 mode: scope_mode(draft.execution_mode),
-                permission: AUTOMATION_PERMISSION.to_string(),
+                permission: if draft.teammate_id.is_some() {
+                    "ask".to_owned()
+                } else {
+                    AUTOMATION_PERMISSION.to_string()
+                },
                 memory: draft.memory,
                 ..Default::default()
             },
@@ -2219,6 +2227,7 @@ impl KeelWindow {
                     born,
                     enter: None,
                     leaving: None,
+                    activity_paint: None,
                 })
                 .collect();
         let dark = matches!(
@@ -2707,7 +2716,6 @@ impl KeelWindow {
                             .flex_row()
                             .items_center()
                             .gap(zpx(4.))
-                            .font_family(MONO)
                             .text_size(zpx(11.5))
                             .child(Icon::Branch.el(zpx(11.)))
                             .child(br)
@@ -3459,6 +3467,13 @@ impl KeelWindow {
         let missed_policy = draft.missed_policy;
         let execution_mode = draft.execution_mode;
         let memory = draft.memory;
+        let owner = draft.teammate_id.clone();
+        let mut owners = vec![(None, "Main agent".to_owned())];
+        owners.extend(self.bots.store.bots.iter().filter(|bot| !bot.builtin)
+            .map(|bot| (Some(bot.id.clone()), bot.name.clone())));
+        if !owners.iter().any(|(id, _)| *id == owner) {
+            owners.push((owner.clone(), "Unavailable teammate".to_owned()));
+        }
         let selected_space_id = draft.space_id.clone();
         let saving = draft.saving;
         let error = draft.error.clone();
@@ -3799,7 +3814,6 @@ impl KeelWindow {
                                                     .child(
                                                         div()
                                                             .truncate()
-                                                            .font_family(MONO)
                                                             .text_size(zpx(10.5))
                                                             .text_color(c(t.text_faint))
                                                             .child(spath.clone()),
@@ -4254,6 +4268,29 @@ impl KeelWindow {
                                 )
                             })
                     })
+                    .when(owners.len() > 1, |d| d.child(
+                        div().flex().flex_col().gap(zpx(5.))
+                            .child(div().text_size(zpx(crate::style::SMALL.size))
+                                .text_color(c(t.text_muted)).child("Run as"))
+                            .child(div().flex().flex_wrap().gap(zpx(5.)).children(
+                                owners.into_iter().enumerate().map(|(index, (id, label))| {
+                                    let selected = id == owner;
+                                    div().id(("auto-owner", index)).cursor_pointer()
+                                        .rounded(crate::style::r_md()).px(zpx(9.)).py(zpx(5.))
+                                        .text_size(zpx(12.5))
+                                        .text_color(c(if selected { t.text } else { t.text_muted }))
+                                        .when(selected, |d| d.bg(c(t.selected)))
+                                        .when(!selected, |d| d.hover_fade(c(t.hover), None))
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                            if let Some(draft) = this.automations.draft.as_mut() {
+                                                draft.teammate_id = id.clone();
+                                            }
+                                            cx.notify();
+                                        }))
+                                })
+                            ))
+                    ))
                     .child({
                         let is_exec_open = open_select == Some(AutomationSelect::ExecutionMode);
                         let is_exec_closing =
@@ -4422,8 +4459,13 @@ impl KeelWindow {
                                     .text_size(zpx(11.5))
                                     .text_color(c(t.text_faint))
                                     .child(format!(
-                                        "{} Full access: it never stops to ask for approval.",
-                                        execution_mode.description()
+                                        "{} {}",
+                                        execution_mode.description(),
+                                        if owner.is_some() {
+                                            "Uses teammate memory and asks for approval when needed."
+                                        } else {
+                                            "Full access. Runs without asking for approval."
+                                        }
                                     )),
                             )
                             .child(
@@ -4645,7 +4687,6 @@ impl KeelWindow {
                         d.child(
                             div()
                                 .truncate()
-                                .font_family(MONO)
                                 .text_size(zpx(crate::style::CAPTION.size))
                                 .text_color(c(t.text_faint))
                                 .child(path),

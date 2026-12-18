@@ -529,7 +529,7 @@ fn grid(
                         .when(i == 0, |e| e.font_weight(FontWeight::MEDIUM))
                         .when(i != 0, |e| e.text_color(crate::style::ink(t, 0.80)))
                         .when(numeric[i], |e| {
-                            e.justify_end().font_family(MONO).text_size(zpx(11.5))
+                            e.justify_end().tabular_figures().text_size(zpx(11.5))
                         })
                         .when(r[i].is_null(), |e| e.text_color(c(t.text_faint)));
                     let label = div().min_w_0().truncate().child(value.clone());

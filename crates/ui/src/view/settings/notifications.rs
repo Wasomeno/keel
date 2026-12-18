@@ -628,7 +628,16 @@ impl KeelWindow {
                     .flex()
                     .flex_col()
                     .child(card_group_header("Sound", None, None, t))
-                    .child(settings_card(sound_rows, t)),
+                    .child(settings_card(sound_rows, t))
+                    .when_some(self.import_error.clone(), |d, error| {
+                        d.child(
+                            div()
+                                .pt(zpx(8.))
+                                .t_small()
+                                .text_color(c(t.danger))
+                                .child(error),
+                        )
+                    }),
             )
     }
 }

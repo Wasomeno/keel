@@ -92,7 +92,6 @@ fn key_chip(label: impl IntoElement, bg: Hsla, fg: Hsla) -> gpui::Div {
         .items_center()
         .justify_center()
         .bg(bg)
-        .font_family(MONO)
         .text_size(zpx(10.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -505,7 +504,6 @@ impl KeelWindow {
                     .children(tag.map(|tag| {
                         div()
                             .flex_none()
-                            .font_family(MONO)
                             .text_size(zpx(crate::style::CAPTION.size))
                             .text_color(ink(t, 0.45))
                             .child(tag)
@@ -545,7 +543,6 @@ impl KeelWindow {
                 |d, key| {
                     d.child(
                         div()
-                            .font_family(MONO)
                             .text_size(zpx(crate::style::CAPTION.size))
                             .text_color(ink(t, 0.34))
                             .child(key),
@@ -650,7 +647,17 @@ impl KeelWindow {
                 });
             rows.push(block.into_any_element());
         }
-        let buttons = approval::permission_buttons(q);
+        let mut buttons = approval::permission_buttons(q);
+        if self.selected_harness_is_external() {
+            for button in &mut buttons {
+                if button.role == keel_proto::OptionRole::AllowOnce {
+                    button.label = "Allow once".into();
+                }
+                if !panel.keyboard {
+                    button.key = None;
+                }
+            }
+        }
         let mut actions = div().flex().flex_row().items_center().gap(zpx(8.));
         for (ix, button) in buttons.iter().enumerate() {
             let picked = chosen == Some(ix);

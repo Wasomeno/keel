@@ -746,7 +746,7 @@ pub(crate) fn servers_prompt(notes: &[McpServerNote], code_mode: bool) -> Option
     if sorted.iter().any(|note| {
         note.built_in && note.id == keel_proto::modeling::MCP_NAME && note.tools.is_some_and(|n| n > 0)
     }) {
-        out.push_str("For 3D modeling, load the `keel-modeling` skill and use the built-in `keel-modeling` tools. The scene belongs to the current chat and persists across turns. Use `model_preview` for visual review and `model_export` to save requested files in the workspace.\n");
+        out.push_str("For 3D modeling, load the `keel-modeling` skill and use the built-in `keel-modeling` tools. The scene belongs to the current chat and persists across turns. Canvas updates do not provide visual feedback to you. Inspect `model_preview` images after blockout and after the final edit. Correct visible issues and preview again. If images are unavailable, disclose that and verify geometry with `model_inspect`. Use `model_environment` for lighting and scenery. Use `model_animate` for requested rigid motion and review timed previews. Use `model_export` for requested workspace files.\n");
     }
     out.push_str(
         "Use the connection status above for access questions. Describe capabilities only from current tool descriptions and schemas, never from names alone. Only claim a tool worked after a successful call.\n",

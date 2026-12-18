@@ -18,6 +18,11 @@ pub mod subagent;
 pub mod view;
 
 pub use command::{Attachment, UserCommand};
+/// Largest original image Keel accepts from the composer (decimal MB).
+pub const MAX_ATTACHMENT_SOURCE_BYTES: u64 = 100_000_000;
+/// Per-image payload before base64 (10 images = at most 20 MB of base64).
+pub const MAX_ATTACHMENT_VISION_BYTES: u64 = 1_500_000;
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 pub use effort::{RETIRED_POTETO, migrate_effort};
 pub use event::{
     AgentEvent, HarnessId, OUTPUT_TAIL, PermissionMode, PlanEntry, TokenUsage, ToolDiff,

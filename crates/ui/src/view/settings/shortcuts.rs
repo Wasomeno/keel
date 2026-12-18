@@ -15,7 +15,7 @@ use super::{SettingsTab, ShortcutRecordingState};
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
 use crate::keys::{self, CandidateOutcome, ShortcutCategory, ShortcutSpec};
-use crate::style::{CONTROL_H, INPUT_H, KeelStyled, MONO, ROW_MIN_H, c, r_md, r_sm, zpx};
+use crate::style::{CONTROL_H, INPUT_H, KeelStyled, ROW_MIN_H, c, r_md, r_sm, zpx};
 
 fn keycap_shadow(t: Tokens) -> Vec<gpui::BoxShadow> {
     vec![gpui::BoxShadow {
@@ -50,7 +50,6 @@ fn keycap(label: String, t: Tokens) -> gpui::Div {
         .flex()
         .items_center()
         .justify_center()
-        .font_family(MONO)
         .t_caption()
         .text_color(c(t.text))
         .child(label)

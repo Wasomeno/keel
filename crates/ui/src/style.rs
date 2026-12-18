@@ -11,6 +11,18 @@ pub fn c(rgba_value: u32) -> Hsla {
     rgba(rgba_value).into()
 }
 
+/// Paint a regular outgoing message over Light paper without changing its layout.
+pub fn user_message_bubble<S: Styled>(d: S, t: Tokens, dark_fill: u32) -> S {
+    let Some((fill, edge)) = t.light_user_bubble() else {
+        return d.bg(c(dark_fill));
+    };
+    d.bg(c(fill)).shadow(vec![
+        gpui::BoxShadow::new(px(0.), px(0.), c(edge))
+            .spread_radius(px(1.))
+            .inset(),
+    ])
+}
+
 /// An accessible foreground for a customizable, opaque accent swatch.
 pub fn on_custom_accent(accent: u32) -> Hsla {
     const LIGHT: u32 = 0xFFFFFFFF;
@@ -34,7 +46,7 @@ pub fn with_alpha(token: u32, alpha: u8) -> u32 {
 
 /// Geist: bundled modern sans-serif UI typeface (see `load_fonts`).
 pub const SANS: &str = "Geist";
-/// Geist Mono: bundled sibling monospace for code blocks, branch tags, and inline pills.
+/// Geist Mono: reserved for literal code, terminal output, and technical inputs.
 pub const MONO: &str = "Geist Mono";
 
 /// Register Keel's bundled typefaces (Geist + Geist Mono + hero headline) with GPUI.
@@ -47,7 +59,7 @@ pub fn load_fonts(cx: &gpui::App) {
         std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Medium.ttf")),
         std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist-SemiBold.ttf")),
         std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Geist-Bold.ttf")),
-        // Code blocks, inline pills, branch tags, and traces (Geist Mono).
+        // Literal code, command output and diffs (Geist Mono).
         std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
         std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Medium.ttf")),
         std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-SemiBold.ttf")),
@@ -247,6 +259,14 @@ pub trait KeelStyled: Styled + Sized {
         self.text_size(zpx(step.size))
             .line_height(zpx(step.line))
             .font_weight(step.weight)
+    }
+    /// Align changing counts without making their surrounding UI text monospace.
+    fn tabular_figures(self) -> Self {
+        static FEATURES: std::sync::LazyLock<gpui::FontFeatures> =
+            std::sync::LazyLock::new(|| {
+                gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+            });
+        self.font_features(FEATURES.clone())
     }
     fn t_caption(self) -> Self {
         self.type_step(CAPTION)

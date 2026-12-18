@@ -3,6 +3,7 @@
 //! `run` returns a `'static` stream. The engine keeps [`ControlMsg`]'s sender.
 //! The task that owns the run owns `controls.inbound`.
 
+mod acp;
 pub mod builtin_skills;
 pub mod keel;
 pub mod mcp_servers;
@@ -21,11 +22,29 @@ use futures::Stream;
 use keel_proto::{HarnessId, PermissionMode, UserInputAnswer};
 use tokio::sync::mpsc;
 
+pub use acp::{
+    ACP_AGENT_DEFAULT, AcpHarness, AcpModelOptions, AcpOption, AcpProvider, AcpSession,
+    AcpSessionReport,
+};
 pub use builtin_skills::{DOCUMENT_SKILLS, document_skills_root, ensure_builtin_skills};
 pub use keel::{KeelProfile, PROJECT_AGENT_DIR, agent_dir, set_agent_dir};
 pub use mcp_servers::{McpServer, McpTransport};
 pub use mock::{MockHarness, Step};
+pub use native::usage::provider_usage;
 pub use native::{KeelHarness, LABEL_DESC, MEMORY_PREAMBLE, MEMORY_PROTO, MEMORY_UNAVAILABLE};
+
+/// Most recent durable notes for the local teammate details view, newest first.
+pub fn recent_bot_notes(dir: &std::path::Path) -> Result<Vec<String>, keel_optmem::OptMemError> {
+    if !dir.join("LOG.txt").is_file() {
+        return Ok(Vec::new());
+    }
+    let store = keel_optmem::OptMemStore::open_existing(dir, Default::default())?;
+    let end = store.log_len()?;
+    Ok(store.log_slice(end.saturating_sub(30), end)?
+        .into_iter().rev().map(|entry| entry.format_line()).collect())
+}
+
+pub type AcpCardReport = Arc<dyn Fn(&serde_json::Value) -> Result<(), String> + Send + Sync>;
 
 /// Reports a CLI session id and, when the CLI has one, its session file.
 pub type SessionReport = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
@@ -238,40 +257,39 @@ pub struct AttachmentFile {
 }
 
 impl AttachmentFile {
-    /// Base64 of the file, for protocols that inline images.
+    /// Bounded even if the on-disk file is changed after attach or is an
+    /// oversized legacy image. Reattaching it produces a safe vision preview.
     pub fn base64(&self) -> std::io::Result<String> {
+        use std::io::{Error, ErrorKind, Read};
         use base64::Engine;
-        Ok(base64::engine::general_purpose::STANDARD.encode(std::fs::read(&self.path)?))
-    }
-}
-
-/// Read each image for inlining. Files that cannot be read are returned
-/// separately so the prompt can name their paths instead.
-pub fn inline_images(
-    files: &[AttachmentFile],
-) -> (Vec<(&AttachmentFile, String)>, Vec<&AttachmentFile>) {
-    let mut inline = Vec::new();
-    let mut unread = Vec::new();
-    for file in files {
-        match file.base64() {
-            Ok(data) => inline.push((file, data)),
-            Err(_) => unread.push(file),
+        let file = std::fs::File::open(&self.path)?;
+        let meta = file.metadata()?;
+        let limit = keel_proto::MAX_ATTACHMENT_VISION_BYTES;
+        if !meta.is_file() || meta.len() > limit {
+            return Err(Error::new(ErrorKind::InvalidData, "attachment is not a bounded image; attach it again"));
         }
+        let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > limit {
+            return Err(Error::new(ErrorKind::InvalidData, "attachment is empty or too large; attach it again"));
+        }
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
-    (inline, unread)
 }
 
-/// Text that tells the agent where attached files are, for any image the
-/// protocol could not carry inline. Empty when every image went inline.
-pub fn attachment_note(files: &[&AttachmentFile]) -> String {
-    if files.is_empty() {
-        return String::new();
+/// No path-only substitution: either every image reaches the vision route or
+/// the turn reports why it could not be sent, before a model request begins.
+pub fn inline_images(files: &[AttachmentFile], supports_images: bool) -> Result<Vec<(&AttachmentFile, String)>, HarnessError> {
+    if !files.is_empty() && !supports_images {
+        return Err(HarnessError::Failed("This model does not accept images. Choose a vision model.".into()));
     }
-    let mut note = String::from("\n\nAttached images:");
-    for file in files {
-        note.push_str(&format!("\n- {} ({})", file.path.display(), file.name));
+    if files.len() > keel_proto::MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(HarnessError::Failed("Too many images. Attach at most 10 per message.".into()));
     }
-    note
+    files.iter().map(|file| {
+        let data=file.base64().map_err(|_|HarnessError::Failed(format!("Could not send image ‘{}’. Attach it again.", file.name)))?;
+        Ok((file, data))
+    }).collect()
 }
 
 /// Id the CLI uses for its own session file.
@@ -317,19 +335,23 @@ pub struct SessionSpec {
     pub chat_context: Option<String>,
     /// Immutable parent transcript excerpt, seeded in each new sidechat history.
     pub sidechat_context: Option<String>,
-    /// Created bots this participant can address with `@Name` in a shared
+    /// Teammates this participant can address with `@Name` in a shared
     /// chat. Rendered as an out-of-band roster; never shown in the transcript.
     pub available_bots: Option<String>,
-    /// Created bots registered as parallel-callable teammates via the `agent`
+    /// Teammates available for parallel calls via the `agent`
     /// tool (replacing generic built-in subagents).
     pub team_bots: Vec<TeamBotSpec>,
-    /// Out-of-band instruction injected when the user addressed multiple bots
+    /// Out-of-band instruction injected when the user addressed multiple teammates
     /// in one message so the coordinator dispatches them in parallel.
     pub team_dispatch: Option<String>,
     /// Images on the Send, resolved to files on this device.
     pub attachments: Vec<AttachmentFile>,
     /// The engine stores the CLI session file. Drivers that have none ignore it.
     pub report_session: Option<SessionReport>,
+    /// Commit the external conversation binding before ACP may send or continue a prompt.
+    pub report_acp_session: Option<AcpSessionReport>,
+    /// Receives validated output directly from the host's Keel UI server.
+    pub report_acp_card: Option<AcpCardReport>,
     /// Report token usage events (including idle cache warming).
     pub report_usage: Option<Arc<dyn Fn(keel_proto::TokenUsage) + Send + Sync>>,
     /// Keel's data folder. Session files and per-run extensions (chat cards,
@@ -361,16 +383,16 @@ pub struct SessionSpec {
     /// True when the chat runs in Keel's isolated per-chat scratch directory
     /// rather than a user project folder.
     pub scratch: bool,
-    /// True for Bot 1:1 DMs so file, search, and shell tools can access explicit
+    /// True for teammate DMs so file, search, and shell tools can access explicit
     /// external paths while defaulting relative paths to the scratch `cwd`.
     pub allow_external_paths: bool,
-    /// Persistent bot identity and isolated OptMem directory when this chat is a bot DM.
+    /// Persistent teammate identity and isolated OptMem directory for a teammate DM.
     pub bot: Option<BotSessionSpec>,
     /// True only for Dr. Keelee, exposing `create_bot`, `list_bots`, `update_bot`, and `delete_bot`.
     pub bot_creator: bool,
 }
 
-/// Identity and isolated OptMem path for a bot DM session.
+/// Identity and isolated OptMem path for a teammate DM session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BotSessionSpec {
     pub id: String,
@@ -381,7 +403,7 @@ pub struct BotSessionSpec {
     pub memory_dir: PathBuf,
 }
 
-/// One created bot exposed to a chat as a parallel-callable teammate via the
+/// A teammate available to a chat for parallel calls via the
 /// `agent` tool, replacing generic built-in subagents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TeamBotSpec {
@@ -397,7 +419,7 @@ pub struct TeamBotSpec {
 impl TeamBotSpec {
     /// Effective system prompt combining identity, role, instructions, and anti-jobs.
     pub fn effective_system_prompt(&self) -> String {
-        let mut out = format!("You are {}, a specialized Keel bot.", self.name.trim());
+        let mut out = format!("You are {}, a specialized Keel teammate.", self.name.trim());
         if !self.tagline.trim().is_empty() {
             out.push_str(&format!("\nRole: {}", self.tagline.trim()));
         }
@@ -1218,7 +1240,7 @@ pub const PLAN_MODE_PROMPT: &str = include_str!("../../../prompts/plan-mode.md")
 /// Told to the agent only when the chat runs in a no-project scratch folder.
 pub const SCRATCH_PROMPT: &str = include_str!("../../../prompts/scratch.md").trim_ascii_end();
 
-/// Told to a Bot 1:1 DM so it keeps relative paths in scratch while having full
+/// Told to a teammate DM so it keeps relative paths in scratch while having full
 /// access to explicit paths mentioned by the user.
 pub const BOT_DM_PROMPT: &str = include_str!("../../../prompts/bot-dm.md").trim_ascii_end();
 
@@ -1500,6 +1522,32 @@ pub trait Harness: Send + Sync {
 
     async fn models(&self) -> Result<Vec<Model>, HarnessError>;
     async fn reasoning_levels(&self, model: &ModelId) -> Result<Vec<ReasoningLevel>, HarnessError>;
+
+    /// Explicit ACP catalog request in a disposable empty workspace. Never
+    /// sends a prompt; a selected model gets its own reasoning choices.
+    async fn acp_model_options(
+        &self,
+        _cwd: &std::path::Path,
+        _model: Option<&ModelId>,
+    ) -> Result<AcpModelOptions, HarnessError> {
+        Err(HarnessError::Failed("This agent does not expose an ACP model picker".into()))
+    }
+
+
+    /// Warm one ACP provider with its base catalog and exact per-model effort
+    /// observations, using a disposable empty workspace and no prompt. A
+    /// missing model-specific entry means unknown, not that effort is absent.
+    async fn acp_warm_model_options(
+        &self,
+        cwd: &std::path::Path,
+        _preferred: &[ModelId],
+        publish: &(dyn for<'a> Fn(Option<String>, &'a AcpModelOptions) + Send + Sync),
+        _take_priority: &(dyn Fn() -> Option<ModelId> + Send + Sync),
+    ) -> Result<Vec<(Option<String>, AcpModelOptions)>, HarnessError> {
+        let options = self.acp_model_options(cwd, None).await?;
+        publish(None, &options);
+        Ok(vec![(None, options)])
+    }
 
     /// All models with their reasoning levels and optional context windows in
     /// one pass. Drivers that resolve models from a catalog should override

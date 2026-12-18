@@ -507,6 +507,8 @@ mod tests {
             team_dispatch: None,
             attachments: Vec::new(),
             report_session: None,
+            report_acp_session: None,
+            report_acp_card: None,
             data_dir: None,
             browser_sock: None,
             browser_chat: None,

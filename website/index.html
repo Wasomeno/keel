@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Keel — Your AI workspace, right on your Mac</title>
   <meta name="description" content="Connect your AI accounts, see clear visual answers, create custom bots with Dr. Keelee, and browse side by side — all privately on your Mac." />
-  <link rel="icon" href="assets/favicon-small.svg" type="image/svg+xml" />
+  <link rel="icon" href="assets/keel-slipstream.svg" type="image/svg+xml" />
   <link rel="alternate icon" href="assets/favicon.ico" />
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" />
 
@@ -35,7 +35,7 @@
   <header class="nav-header" id="top">
     <div class="container nav-inner">
       <a href="#top" class="brand" aria-label="Keel home">
-        <img src="assets/favicon-small.svg" alt="" width="28" height="28" class="brand-icon" />
+        <img src="assets/keel-slipstream.svg" alt="" width="28" height="28" class="brand-icon" />
         <span class="brand-name">Keel</span>
       </a>
 
@@ -196,7 +196,7 @@
                       <!-- Scene 2: Dr. Keelee Bot DM -->
                       <div class="kw-transcript" data-scene-panel="bots" aria-hidden="true">
                         <div class="kw-bot-dm-header">
-                          <canvas data-creature="hero-dr" data-creator="true" data-color="mint" data-attire="doctor" data-eyes="specs" data-hair="einstein" data-mustache="einstein" data-scale="0.98" width="76" height="76" class="kw-mini-creature"></canvas>
+                          <canvas data-portrait="hero-dr" width="320" height="320" aria-hidden="true" class="kw-mini-portrait"></canvas>
                           <div>
                             <div class="kw-bot-dm-name">Dr. Keelee <span class="kw-bot-tag">Bot Creator</span></div>
                             <div class="kw-bot-dm-sub">Tell me what job you need done, and I'll create a focused bot for you.</div>
@@ -208,7 +208,7 @@
                         <div class="kw-assistant">
                           <p class="kw-prose">Done. Meet <strong>Brief</strong> — pinned to your Bots list with a clear scope and strict boundaries.</p>
                           <div class="kw-created-bot-card">
-                            <canvas data-creature="hero-brief" data-creator="false" data-color="sky" data-attire="sweater" data-eyes="wide" data-hair="tuft" data-mustache="none" data-scale="0.96" width="66" height="66" class="kw-mini-creature"></canvas>
+                            <canvas data-portrait="hero-brief" width="320" height="320" aria-hidden="true" class="kw-mini-portrait"></canvas>
                             <div class="kw-cb-info">
                               <div class="kw-cb-top"><strong>Brief</strong><span>Created &amp; ready</span></div>
                               <div class="kw-cb-desc">One job: extract 3 clear next steps · Never writes long summaries</div>
@@ -414,8 +414,7 @@
             <div class="hub-core">
               <div class="hub-pulse-ring" aria-hidden="true"></div>
               <div class="hub-core-ring">
-                <img src="assets/app-icon.svg" alt="Keel app icon" width="58" height="58" class="hub-icon-light" />
-                <img src="assets/app-icon-alt.svg" alt="Keel app icon" width="58" height="58" class="hub-icon-dark" />
+                <img src="assets/keel-slipstream.svg" alt="Keel app icon" width="58" height="58" />
               </div>
               <div class="hub-core-label">Keel on Mac</div>
               <div class="hub-core-sub">One desktop workspace</div>
@@ -634,70 +633,62 @@
             <div class="bflow-step"><span class="bflow-num">3</span><span>Customize its look</span></div>
           </div>
 
-          <div class="creatures-stage">
-            <div class="creature-tile">
-              <canvas data-creature="dr-keelee" data-creator="true" data-color="mint" data-attire="doctor" data-eyes="specs" data-hair="einstein" data-mustache="einstein" data-scale="0.98" width="144" height="144" class="creature-canvas"></canvas>
-              <div class="creature-name">Dr. Keelee</div>
-              <div class="creature-role">Built-in bot creator</div>
-              <div class="creature-note">Designs new bots with one job &amp; clear rules</div>
+          <div class="portraits-stage">
+            <div class="portrait-tile">
+              <canvas data-portrait="dr-keelee" width="320" height="320" aria-hidden="true" class="portrait-canvas"></canvas>
+              <div class="portrait-name">Dr. Keelee</div>
+              <div class="portrait-role">Built-in bot creator</div>
+              <div class="portrait-note">Designs new bots with one job &amp; clear rules</div>
             </div>
 
-            <div class="creature-tile creature-tile-focus">
+            <div class="portrait-tile portrait-tile-focus">
               <span class="custom-pill">Customize below ↓</span>
-              <canvas id="studioCreature" data-creature="scout" data-creator="false" data-color="sage" data-attire="hoodie" data-eyes="wide" data-hair="beanie" data-mustache="none" data-scale="1.0" width="152" height="152" class="creature-canvas"></canvas>
-              <div class="creature-name">Scout</div>
-              <div class="creature-role">Research bot</div>
-              <div class="creature-note">Finds answers &amp; checks sources fast</div>
+              <canvas data-portrait="scout" width="320" height="320" aria-hidden="true" class="portrait-canvas"></canvas>
+              <div class="portrait-name">Scout</div>
+              <div class="portrait-role">Research bot</div>
+              <div class="portrait-note">Finds answers &amp; checks sources fast</div>
             </div>
 
-            <div class="creature-tile">
-              <canvas data-creature="editor" data-creator="false" data-color="coral" data-attire="suit" data-eyes="shades" data-hair="spiky" data-mustache="handlebar" data-scale="0.98" width="144" height="144" class="creature-canvas"></canvas>
-              <div class="creature-name">Editor</div>
-              <div class="creature-role">Plain-English bot</div>
-              <div class="creature-note">Rewrites drafts clearly without jargon</div>
+            <div class="portrait-tile">
+              <canvas data-portrait="editor" width="320" height="320" aria-hidden="true" class="portrait-canvas"></canvas>
+              <div class="portrait-name">Editor</div>
+              <div class="portrait-role">Plain-English bot</div>
+              <div class="portrait-note">Rewrites drafts clearly without jargon</div>
             </div>
           </div>
 
           <div class="customizer-bar">
             <div class="cust-group">
-              <span class="cust-lbl">Color</span>
-              <div class="swatch-picker" id="colorSwatches" aria-label="Choose bot color">
-                <button class="swatch" type="button" data-val="clay" style="background:#D39D7A" title="Clay" aria-label="Clay"></button>
-                <button class="swatch" type="button" data-val="coral" style="background:#CC6044" title="Coral" aria-label="Coral"></button>
-                <button class="swatch" type="button" data-val="amber" style="background:#D29C36" title="Amber" aria-label="Amber"></button>
-                <button class="swatch is-active" type="button" data-val="sage" style="background:#3E9E74" title="Sage" aria-label="Sage"></button>
-                <button class="swatch" type="button" data-val="sky" style="background:#4B6DD4" title="Sky" aria-label="Sky"></button>
-                <button class="swatch" type="button" data-val="plum" style="background:#9262C4" title="Plum" aria-label="Plum"></button>
+              <span class="cust-lbl">Tone</span>
+              <div class="pill-picker" data-part="tone" role="group" aria-label="Tone">
+                <button class="mini-opt is-active" type="button" aria-pressed="true" data-val="Beige">Beige</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Porcelain">Porcelain</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Umber">Umber</button>
               </div>
             </div>
-
             <div class="cust-group">
-              <span class="cust-lbl">Outfit</span>
-              <div class="pill-picker" id="attirePicker">
-                <button class="mini-opt is-active" type="button" data-val="hoodie">Hoodie</button>
-                <button class="mini-opt" type="button" data-val="sweater">Sweater</button>
-                <button class="mini-opt" type="button" data-val="cape">Cape</button>
-                <button class="mini-opt" type="button" data-val="overalls">Overalls</button>
+              <span class="cust-lbl">Collar</span>
+              <div class="pill-picker" data-part="collar" role="group" aria-label="Collar">
+                <button class="mini-opt is-active" type="button" aria-pressed="true" data-val="Crew">Crew</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Point">Point</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Lapel">Lapel</button>
               </div>
             </div>
-
             <div class="cust-group">
               <span class="cust-lbl">Hair</span>
-              <div class="pill-picker" id="hairPicker">
-                <button class="mini-opt is-active" type="button" data-val="beanie">Beanie</button>
-                <button class="mini-opt" type="button" data-val="tuft">Sprout</button>
-                <button class="mini-opt" type="button" data-val="mohawk">Mohawk</button>
-                <button class="mini-opt" type="button" data-val="none">None</button>
+              <div class="pill-picker" data-part="hair" role="group" aria-label="Hair">
+                <button class="mini-opt is-active" type="button" aria-pressed="true" data-val="Sweep">Sweep</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Bob">Bob</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Crop">Crop</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Coils">Coils</button>
               </div>
             </div>
-
             <div class="cust-group">
               <span class="cust-lbl">Eyes</span>
-              <div class="pill-picker" id="eyesPicker">
-                <button class="mini-opt is-active" type="button" data-val="wide">Curious</button>
-                <button class="mini-opt" type="button" data-val="specs">Specs</button>
-                <button class="mini-opt" type="button" data-val="shades">Shades</button>
-                <button class="mini-opt" type="button" data-val="wink">Wink</button>
+              <div class="pill-picker" data-part="eyes" role="group" aria-label="Eyes">
+                <button class="mini-opt is-active" type="button" aria-pressed="true" data-val="Open">Open</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Focused">Focused</button>
+                <button class="mini-opt" type="button" aria-pressed="false" data-val="Relaxed">Relaxed</button>
               </div>
             </div>
           </div>
@@ -814,7 +805,7 @@
               <div class="ram-bars">
                 <div class="ram-row ram-row-keel">
                   <div class="ram-label">
-                    <img src="assets/favicon-small.svg" alt="" width="18" height="18" />
+                    <img src="assets/keel-slipstream.svg" alt="" width="18" height="18" />
                     <strong>Keel</strong>
                   </div>
                   <div class="ram-track">
@@ -911,7 +902,7 @@
           <div class="priv-card priv-card-keel" data-reveal data-delay="140">
             <div class="priv-card-head">
               <span class="priv-title priv-title-keel">
-                <img src="assets/favicon-small.svg" alt="" width="20" height="20" />
+                <img src="assets/keel-slipstream.svg" alt="" width="20" height="20" />
                 <span>Keel</span>
               </span>
               <span class="priv-pill priv-pill-ok">100% on your Mac</span>
@@ -1011,8 +1002,7 @@
       <div class="container">
         <div class="install-card" data-reveal>
           <div class="install-icon-wrap">
-            <img src="assets/app-icon.svg" alt="Keel" width="54" height="54" class="hub-icon-light" />
-            <img src="assets/app-icon-alt.svg" alt="Keel" width="54" height="54" class="hub-icon-dark" />
+            <img src="assets/keel-slipstream.svg" alt="Keel" width="54" height="54" />
           </div>
 
           <h2 class="section-title">Go try Keel.</h2>
@@ -1036,7 +1026,7 @@
       <div class="footer-bar">
         <div class="footer-left">
           <a href="#top" class="footer-brand-link">
-            <img src="assets/favicon-small.svg" alt="" width="22" height="22" />
+            <img src="assets/keel-slipstream.svg" alt="" width="22" height="22" />
             <span class="footer-brand">Keel</span>
           </a>
           <span class="footer-sep" aria-hidden="true">·</span>
@@ -1052,7 +1042,7 @@
     </div>
   </footer>
 
-  <script src="creatures.js"></script>
+  <script src="portraits.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

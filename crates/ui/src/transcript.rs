@@ -15,6 +15,7 @@
 //! - Code block height is `lines * line_height`, independent of syntax highlight.
 //! - Paint-only syntax colors.
 
+mod inline_turn_error;
 mod rich;
 use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::HoverFadeExt;
@@ -88,6 +89,26 @@ impl HeightMemo {
     }
 }
 
+/// A paint-only transition on the owning turn; never serialized.
+#[derive(Debug, Clone)]
+pub(crate) enum ActivityPaint {
+    Entered(std::time::Instant),
+    Settling { label: String, at: std::time::Instant },
+    Reply(std::time::Instant),
+}
+
+impl ActivityPaint {
+    fn at(&self) -> std::time::Instant {
+        match self {
+            Self::Entered(at) | Self::Reply(at) | Self::Settling { at, .. } => *at,
+        }
+    }
+
+    pub(crate) fn fraction(&self, rc_now: std::time::Instant, reduced: bool) -> Option<f32> {
+        crate::motion::activity_progress(rc_now.saturating_duration_since(self.at()), reduced)
+    }
+}
+
 /// One row item in the virtualized transcript list.
 #[derive(Debug, Clone)]
 pub struct TranscriptRowItem {
@@ -104,6 +125,7 @@ pub struct TranscriptRowItem {
     /// Removed or replaced while live: drawn fading and collapsing for
     /// [`crate::motion::ROW_EXIT`], then reaped. Upserts skip it.
     pub leaving: Option<std::time::Instant>,
+    pub(crate) activity_paint: Option<ActivityPaint>,
 }
 
 impl TranscriptRowItem {
@@ -115,6 +137,7 @@ impl TranscriptRowItem {
             born: std::time::Instant::now(),
             enter: None,
             leaving: None,
+            activity_paint: None,
         }
     }
 
@@ -153,6 +176,13 @@ fn is_folded_prose(block: &TranscriptBlock) -> bool {
     )
 }
 
+/// Keep the activity header and newly published answer out of the generic
+/// stagger, which starts with an invisible zero-height row.
+fn uses_row_entrance(block: &TranscriptBlock, immediate_reply: bool) -> bool {
+    !matches!(block, TranscriptBlock::TurnSummary { live: true, .. })
+        && !(immediate_reply && crate::view::is_trace_text(block))
+}
+
 impl TranscriptRowItem {
     pub fn row_id(&self) -> &str {
         self.block.id()
@@ -160,6 +190,15 @@ impl TranscriptRowItem {
 
     pub fn content_len(&self) -> usize {
         self.block.content_len()
+    }
+
+    fn reply_opacity(&self, now: std::time::Instant, reduced: bool) -> f32 {
+        match &self.activity_paint {
+            Some(motion @ ActivityPaint::Reply(_)) => motion
+                .fraction(now, reduced)
+                .map_or(1., |p| 0.90 + 0.10 * p),
+            _ => 1.,
+        }
     }
 }
 
@@ -207,7 +246,8 @@ impl RowMotion {
     ) -> bool {
         self.traces_active(items, now_ms)
             || Self::any(&self.transitions, items, |r| {
-                (r.enter.is_some() || r.leaving.is_some()) && r.look(now, false).is_some()
+                ((r.enter.is_some() || r.leaving.is_some()) && r.look(now, false).is_some())
+                    || r.activity_paint.as_ref().is_some_and(|motion| motion.fraction(now, false).is_some())
             })
     }
 }
@@ -251,6 +291,11 @@ pub struct TranscriptState {
     glide_active: std::rc::Rc<std::cell::Cell<bool>>,
     /// True once a row entrance/exit stamp is set; cleared when `reap` sees no moving rows.
     has_motion: bool,
+}
+
+pub(crate) struct DisclosureAnchor {
+    row_id: String,
+    offset: Pixels,
 }
 
 pub fn tool_group_height(
@@ -430,6 +475,48 @@ impl TranscriptState {
             self.list_state.set_follow_mode(FollowMode::Tail);
         } else {
             self.list_state.set_follow_mode(FollowMode::Normal);
+        }
+    }
+
+    /// An explicit inline disclosure is an inspection gesture, not a request
+    /// to follow the end. Keep the visible row and offset through remeasure.
+    pub(crate) fn hold_inline_disclosure(&mut self) -> Option<DisclosureAnchor> {
+        let top = self.list_state.logical_scroll_top();
+        let scroll = self.list_state.scroll_px_offset_for_scrollbar();
+        self.glide = None;
+        self.glide_active.set(false);
+        if self.stick_to_bottom || self.list_state.is_following_tail() {
+            self.set_stick(false);
+        }
+        let top = if top.item_ix >= self.items.len() && !self.items.is_empty() {
+            // A pending end sentinel has no row ID. Resolve against the old
+            // measured scrollbar before growth, not the new tail.
+            let old_max = self.list_state.max_offset_for_scrollbar().y;
+            self.list_state.set_offset_from_scrollbar(gpui::point(
+                px(0.), scroll.y.max(-old_max).min(px(0.)),
+            ));
+            self.list_state.logical_scroll_top()
+        } else {
+            top
+        };
+        self.items.get(top.item_ix).map(|row| DisclosureAnchor {
+            row_id: row.row_id().to_owned(),
+            offset: top.offset_in_item,
+        })
+    }
+
+    pub(crate) fn restore_inline_disclosure(&self, anchor: DisclosureAnchor) {
+        let Some(ix) = self.items.iter().position(|row| {
+            row.leaving.is_none() && row.row_id() == anchor.row_id
+        }) else {
+            return;
+        };
+        let top = self.list_state.logical_scroll_top();
+        if top.item_ix != ix || top.offset_in_item != anchor.offset {
+            self.list_state.scroll_to(gpui::ListOffset {
+                item_ix: ix,
+                offset_in_item: anchor.offset,
+            });
         }
     }
 
@@ -617,9 +704,42 @@ impl TranscriptState {
         blocks: Vec<TranscriptBlock>,
         later: &[String],
     ) {
+        self.upsert_message_before_with_reply_motion(message_id, role, blocks, later, false);
+    }
+
+    pub fn upsert_message_before_with_reply_motion(
+        &mut self,
+        message_id: &str,
+        role: &str,
+        blocks: Vec<TranscriptBlock>,
+        later: &[String],
+        immediate_reply: bool,
+    ) {
         let now = std::time::Instant::now();
         let live = self.live_motion(now);
         let start = self.items.iter().position(|r| r.message_id == message_id);
+        let prior = start.map_or(&[][..], |start| &self.items[start..]);
+        let mut prior = prior.iter().take_while(|row| row.message_id == message_id);
+        let existing_reply = prior.clone().any(|row| {
+            row.leaving.is_none() && crate::view::is_trace_text(&row.block)
+        });
+        let transferring = prior.any(|row| {
+            row.leaving.is_none()
+                && matches!(row.block, TranscriptBlock::TurnSummary { live: true, .. })
+                && blocks.iter().any(|b| {
+                    b.id() == row.row_id() && matches!(b, TranscriptBlock::TurnSummary { live: false, .. })
+                })
+        });
+        let fade_new_reply = immediate_reply && !existing_reply && (live || transferring);
+        let paint_on_insert = |block: &TranscriptBlock| {
+            if matches!(block, TranscriptBlock::TurnSummary { live: true, .. }) {
+                Some(ActivityPaint::Entered(now))
+            } else if fade_new_reply && crate::view::is_trace_text(block) {
+                Some(ActivityPaint::Reply(now))
+            } else {
+                None
+            }
+        };
         let Some(start) = start else {
             if blocks.is_empty() {
                 return;
@@ -633,8 +753,10 @@ impl TranscriptState {
             let rows: Vec<_> = blocks
                 .into_iter()
                 .map(|block| {
+                    let animate = live && uses_row_entrance(&block, immediate_reply);
                     let mut row = TranscriptRowItem::new(message_id, role, block);
-                    row.enter = self.stamp_enter(live, now);
+                    row.activity_paint = paint_on_insert(&row.block);
+                    row.enter = self.stamp_enter(animate, now);
                     row
                 })
                 .collect();
@@ -675,10 +797,25 @@ impl TranscriptState {
                 }
                 if ix < end && self.items[ix].row_id() == block.id() {
                     let old = &self.items[ix];
-                    if old.block != block || old.role != role {
+                    let clear_entrance =
+                        old.enter.is_some() && !uses_row_entrance(&block, immediate_reply);
+                    if old.block != block || old.role != role || clear_entrance {
                         let mut row = old.clone();
+                        if let (
+                            TranscriptBlock::TurnSummary { live: true, label, .. },
+                            TranscriptBlock::TurnSummary { live: false, .. },
+                        ) = (&old.block, &block) {
+                            row.activity_paint = Some(ActivityPaint::Settling { label: label.clone(), at: now });
+                        } else if matches!(old.block, TranscriptBlock::TurnSummary { live: false, .. })
+                            && matches!(block, TranscriptBlock::TurnSummary { live: true, .. })
+                        {
+                            row.activity_paint = Some(ActivityPaint::Entered(now));
+                        }
                         row.block = block;
                         row.role = role.to_string();
+                        if clear_entrance {
+                            row.enter = None;
+                        }
                         std::rc::Rc::make_mut(&mut self.items)[ix] = row;
                         self.bump_items();
                         self.last_measured_row = Some(self.items[ix].row_id().to_string());
@@ -697,8 +834,10 @@ impl TranscriptState {
                     }
                     continue;
                 }
+                let animate = live && uses_row_entrance(&block, immediate_reply);
                 let mut row = TranscriptRowItem::new(message_id, role, block);
-                row.enter = self.stamp_enter(live, now);
+                row.activity_paint = paint_on_insert(&row.block);
+                row.enter = self.stamp_enter(animate, now);
                 std::rc::Rc::make_mut(&mut self.items).insert(ix, row);
                 self.bump_items();
                 self.list_state.splice(ix..ix, 1);
@@ -1023,11 +1162,11 @@ pub enum RowAction {
     StopSubagent {
         subagent_id: String,
     },
-    /// Open the Bot Customizer modal for a bot (e.g. from a "Bot Hatched" card).
+    /// Edit a teammate’s appearance, including from a "Teammate added" card.
     CustomizeBot {
         bot_id: String,
     },
-    /// Jump straight to a bot's 1:1 DM thread.
+    /// Jump straight to a teammate’s 1:1 DM thread.
     OpenBot {
         bot_id: String,
     },
@@ -1255,7 +1394,7 @@ pub struct RowContext {
     /// Bots that wrote assistant messages in a shared chat, by message id.
     /// Unlike [`Self::bot_theme`], this styles only those rows.
     pub bot_messages: std::rc::Rc<std::collections::HashMap<String, BotChatTheme>>,
-    /// The profile's bots, for drawing `@Name` in prose as the same creature
+    /// The profile's bots, for drawing `@Name` in prose as the same portrait
     /// chip the composer uses. Empty in panels that never render a transcript.
     pub mention_bots: std::rc::Rc<Vec<Bot>>,
     /// Resolved custom avatar file paths keyed by bot id.
@@ -1328,7 +1467,6 @@ fn render_mermaid(
     content: &str,
     rc: &RowContext,
     inside_bubble: bool,
-    on_accent: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let t = rc.tokens;
     let row_id = item.row_id().to_string();
@@ -1348,16 +1486,8 @@ fn render_mermaid(
         .my_2()
         .rounded(crate::style::r_lg())
         .border_1()
-        .border_color(if on_accent {
-            c(t.text_on_accent).opacity(0.22)
-        } else {
-            c(t.border)
-        })
-        .bg(if on_accent {
-            c(t.text_on_accent).opacity(0.12)
-        } else {
-            c(t.floating)
-        })
+        .border_color(c(t.border))
+        .bg(c(t.floating))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1407,7 +1537,6 @@ fn render_diagram(
     diagram: &crate::diagram::Diagram,
     rc: &RowContext,
     inside_bubble: bool,
-    on_accent: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let t = rc.tokens;
     let diagram = diagram.clone();
@@ -1420,17 +1549,9 @@ fn render_diagram(
         .w_full()
         .my_2()
         .rounded(crate::style::r_lg())
-        .bg(if on_accent {
-            c(t.text_on_accent).opacity(0.12)
-        } else {
-            c(t.floating)
-        })
+        .bg(c(t.floating))
         .border_1()
-        .border_color(if on_accent {
-            c(t.text_on_accent).opacity(0.22)
-        } else {
-            c(t.border)
-        })
+        .border_color(c(t.border))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1995,7 +2116,7 @@ fn render_choices(
             .items_center()
             .justify_center()
             .rounded_full()
-            .font_family(MONO)
+            .tabular_figures()
             .text_size(zpx(11.))
             .when(recommended, |d| {
                 d.bg(c(t.accent)).text_color(c(t.text_on_accent))
@@ -2294,7 +2415,6 @@ fn render_mr_card(
             .border_1()
             .border_color(c(t.border).opacity(0.6))
             .bg(c(t.surface).opacity(0.75))
-            .font_family(MONO)
             .text_size(zpx(11.5))
             .line_height(zpx(14.))
             .text_color(c(t.text_muted))
@@ -2494,7 +2614,6 @@ fn render_mr_card(
         .child(
             div()
                 .flex_none()
-                .font_family(MONO)
                 .text_size(zpx(11.5))
                 .text_color(c(t.text_faint))
                 .child(card.mr.label()),
@@ -2847,7 +2966,7 @@ impl Render for MrDetailsTip {
                     .pb(zpx(6.))
                     .border_b_1()
                     .border_color(c(t.border).opacity(0.55))
-                    .font_family(MONO)
+                    .font_family(crate::style::SANS)
                     .text_size(zpx(11.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(c(t.text_muted))
@@ -2980,7 +3099,7 @@ fn render_steps(
             .items_center()
             .justify_center()
             .rounded_full()
-            .font_family(MONO)
+            .tabular_figures()
             .text_size(zpx(11.))
             .when(state == "now", |d| {
                 d.bg(c(t.accent)).text_color(c(t.text_on_accent))
@@ -3552,7 +3671,6 @@ fn render_file_changes(
                     .rounded(crate::style::r_sm())
                     .bg(c(tone).opacity(0.15))
                     .text_color(c(tone))
-                    .font_family(MONO)
                     .text_size(zpx(10.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(badge),
@@ -3683,7 +3801,6 @@ fn render_file_changes(
                     .rounded(crate::style::r_sm())
                     .bg(c(tone).opacity(0.15))
                     .text_color(c(tone))
-                    .font_family(MONO)
                     .text_size(zpx(10.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(badge),
@@ -6285,31 +6402,6 @@ fn mermaid_inline_layout(content: &str, col: f32, fit_tight: bool) -> (String, (
     (source, size, s)
 }
 
-/// Token remap so typography, tables, and code chrome stay readable on an
-/// accent user bubble in both light and dark themes. Surfaces are ink mixed
-/// over the bot accent, which reads as a translucent on-accent wash.
-fn accent_bubble_tokens(t: Tokens, accent: u32) -> Tokens {
-    let ink = t.text_on_accent;
-    let wash = |a: f32| crate::code_block::mix(ink, accent, a);
-    Tokens {
-        surface: wash(0.12),
-        floating: wash(0.12),
-        input: wash(0.12),
-        code: wash(0.12),
-        hover: wash(0.10),
-        selected: wash(0.16),
-        border: wash(0.22),
-        text: ink,
-        text_muted: wash(0.75),
-        text_faint: wash(0.55),
-        accent: ink,
-        accent_hover: wash(0.90),
-        focus: wash(0.45),
-        selection: wash(0.22),
-        ..t
-    }
-}
-
 /// Slack in a prose row's pre-layout height: the gap above it plus the row's
 /// own padding. Tracks the paragraph rhythm so an entrance isn't short.
 const PROSE_HEIGHT_FUDGE: f32 = 19.;
@@ -6406,6 +6498,7 @@ pub fn render_row(
     );
     let row = render_row_body_with_head(item, rc, bot_head)
         .pt(zpx(gap))
+        .opacity(item.reply_opacity(rc.now, reduced))
         .when(
             is_main_agent_reply(item, rc)
                 && (block_has_markdown(&item.block) || bubble_image(&item.block).is_some()),
@@ -6540,9 +6633,23 @@ pub(crate) fn render_chat_message_blocks(
     blocks: Vec<TranscriptBlock>,
     rc: &RowContext,
 ) -> Vec<AnyElement> {
+    render_chat_message_blocks_with_activity(message_id, role, blocks, rc, &[])
+}
+
+pub(crate) fn render_chat_message_blocks_with_activity(
+    message_id: &str,
+    role: &str,
+    blocks: Vec<TranscriptBlock>,
+    rc: &RowContext,
+    marks: &[(String, ActivityPaint)],
+) -> Vec<AnyElement> {
     let rows: Vec<TranscriptRowItem> = blocks
         .into_iter()
-        .map(|block| TranscriptRowItem::new(message_id, role, block))
+        .map(|block| {
+            let mut row = TranscriptRowItem::new(message_id, role, block);
+            row.activity_paint = marks.iter().find(|(id, _)| id == row.row_id()).map(|(_, mark)| mark.clone());
+            row
+        })
         .collect();
     let mut prev_visible: Option<&TranscriptRowItem> = None;
     rows.iter()
@@ -6562,6 +6669,7 @@ pub(crate) fn render_chat_message_blocks(
             };
             render_row_body(item, &item_rc)
                 .pt(zpx(gap))
+                .opacity(item.reply_opacity(rc.now, rc.reduced))
                 .into_any_element()
         })
         .collect()
@@ -6588,6 +6696,102 @@ fn generated_warning_body<'a>(role: &str, content: &'a str) -> (&'a str, usize) 
         return (body, MARKER.len());
     }
     (content, 0)
+}
+
+
+fn render_inline_turn_error(
+    item: &TranscriptRowItem,
+    reason: &str,
+    rc: &RowContext,
+) -> gpui::Stateful<gpui::Div> {
+    let t = rc.tokens;
+    let (reason, _) = generated_warning_body(&item.role, reason);
+    let notice = inline_turn_error::notice(reason);
+    div()
+        .id(ElementId::Name(format!("row-{}", item.row_id()).into()))
+        .w_full()
+        .px_4()
+        .pb(zpx(2.))
+        .child(
+            div()
+                .w_full()
+                .max_w(zpx(rc.prose_max_w.min(460.)))
+                .min_w_0()
+                .px(zpx(10.))
+                .py(zpx(7.))
+                .flex()
+                .items_start()
+                .gap(zpx(8.))
+                .rounded(crate::style::r_md())
+                .border_1()
+                .border_color(c(t.warning).opacity(0.24))
+                .bg(c(t.warning).opacity(0.045))
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(zpx(2.))
+                        .text_color(c(t.warning))
+                        .child(Icon::Alert.el(zpx(14.))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(zpx(2.))
+                        .child(
+                            div()
+                                .text_size(zpx(13.))
+                                .line_height(zpx(18.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(notice.title),
+                        )
+                        .when_some(notice.hint, |d, hint| {
+                            d.child(
+                                div()
+                                    .text_size(zpx(12.))
+                                    .line_height(zpx(16.))
+                                    .text_color(c(t.text_muted))
+                                    .child(hint),
+                            )
+                        }),
+                )
+                .when_some(notice.details, |d, content| {
+                    let on_action = rc.on_action.clone();
+                    d.child(
+                        div()
+                            .id("inline-turn-error-details")
+                            .flex_none()
+                            .px_1p5()
+                            .min_h(zpx(20.))
+                            .flex()
+                            .items_center()
+                            .rounded(crate::style::r_md())
+                            .text_size(zpx(12.))
+                            .text_color(c(t.text_muted))
+                            .cursor_pointer()
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.bg(c(t.selected)).text_color(c(t.text)))
+                            .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
+                            .aria_label("Show technical error details")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                on_action(
+                                    RowAction::OpenFullOutput {
+                                        title: Some("Error details".into()),
+                                        content: content.clone(),
+                                        error: false,
+                                    },
+                                    cx,
+                                );
+                            })
+                            .child("Details"),
+                    )
+                }),
+        )
 }
 
 fn render_row_body_inner(
@@ -6707,25 +6911,10 @@ fn render_row_body_inner(
                     ),
             );
     }
+    if role_is_error && let TranscriptBlock::Paragraph { content, .. } = &item.block {
+        return render_inline_turn_error(item, content, rc);
+    }
     // Body text a touch dimmer than headings and bold, so they lead.
-    // On an accent user bubble, text colour is set on the wrapper; children
-    // use remapped tokens (see `paint_rc`) instead of a per-paragraph override.
-    let on_accent = inside_bubble && role_is_user && rc.bot_theme.is_some();
-    let paint_tokens = if on_accent {
-        accent_bubble_tokens(
-            t,
-            rc.bot_theme.as_ref().unwrap().appearance.color.accent_rgba(),
-        )
-    } else {
-        t
-    };
-    let t = paint_tokens;
-    let paint_rc_store = on_accent.then(|| {
-        let mut cloned = rc.clone();
-        cloned.tokens = t;
-        cloned
-    });
-    let paint_rc = paint_rc_store.as_ref().unwrap_or(rc);
     let prose = |d: gpui::Div| {
         d.w_full()
             .max_w(zpx(rc.prose_max_w))
@@ -6733,8 +6922,6 @@ fn render_row_body_inner(
             .line_height(TranscriptState::prose_line_height())
             .text_color(if rc.muted {
                 c(t.text_muted)
-            } else if on_accent {
-                c(t.text)
             } else {
                 c(t.text).opacity(0.88)
             })
@@ -6751,11 +6938,7 @@ fn render_row_body_inner(
                     if matches!(block, TranscriptBlock::Quote { .. })
                         && let Some((author, preview)) = reply.take()
                     {
-                        let ink = c(if rc.bot_theme.is_some() {
-                            t.text_on_accent
-                        } else {
-                            t.text_muted
-                        });
+                        let ink = c(t.text_muted);
                         return div()
                             .min_w_0()
                             .flex()
@@ -6799,16 +6982,16 @@ fn render_row_body_inner(
             ..
         } => {
             if let Some(diagram) = crate::diagram::parse(language.as_deref(), content) {
-                return render_diagram(item, language, content, &diagram, rc, inside_bubble, on_accent);
+                return render_diagram(item, language, content, &diagram, rc, inside_bubble);
             }
             let is_mermaid_lang = matches!(
                 language.as_deref().map(str::trim),
                 Some("mermaid" | "diagram")
             );
             if is_mermaid_lang && *closed && crate::mermaid::renders(content, &rc.tokens) {
-                return render_mermaid(item, language, content, rc, inside_bubble, on_accent);
+                return render_mermaid(item, language, content, rc, inside_bubble);
             }
-            let mut props = fence_props(item, language, content, spans, *closed, run.is_some(), paint_rc, on_accent);
+            let mut props = fence_props(item, language, content, spans, *closed, run.is_some(), rc);
             let streaming_mermaid = is_mermaid_lang && !*closed;
             if is_mermaid_lang && *closed && !crate::mermaid::renders(content, &rc.tokens) {
                 props.variant = crate::code_block::CodeVariant::Destructive;
@@ -6922,7 +7105,7 @@ fn render_row_body_inner(
                     content,
                     spans,
                     0,
-                    paint_rc,
+                    rc,
                 ))
         }
         // Unwrapped at the top of this fn.
@@ -7020,7 +7203,7 @@ fn render_row_body_inner(
             header,
             rows,
             ..
-        } => render_table(item, align, header, rows, paint_rc, inside_bubble),
+        } => render_table(item, align, header, rows, rc, inside_bubble),
         TranscriptBlock::List { items, .. } => prose(div())
             .flex()
             .flex_col()
@@ -7066,7 +7249,7 @@ fn render_row_body_inner(
                                 &it.text,
                                 &it.spans,
                                 ix as u64,
-                                paint_rc,
+                                rc,
                             )),
                     )
             })),
@@ -7078,7 +7261,7 @@ fn render_row_body_inner(
         TranscriptBlock::ToolGroup {
             tools, overrides, ..
         } => {
-            if let Some(card) = render_hatched_bot_card(item, tools, rc) {
+            if let Some(card) = render_created_bot_card(item, tools, rc) {
                 return card;
             }
             crate::trace_view::render_tool_group(item, tools, overrides, rc)
@@ -7214,12 +7397,12 @@ fn render_row_body_inner(
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(crate::creature::render_bot_avatar(
+                    .child(crate::teammate_avatar::render_bot_avatar(
                         &bot.id,
                         bot.appearance,
                         bot.avatar_path.as_deref(),
                         bot.is_creator,
-                        crate::creature::BotMood::Still,
+                        crate::teammate_avatar::BotMood::Still,
                         16.,
                         rc.clock_epoch,
                         t,
@@ -7257,17 +7440,18 @@ fn render_row_body_inner(
                 .items_end()
                 .child(
                     bubble_actions(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .px_3p5()
-                            .py_2()
-                            .rounded(zpx(16.))
-                            .rounded_br(zpx(4.))
-                            .bg(accent)
-                            .text_color(c(t.text_on_accent))
-                            .shadow(crate::style::elevation_control(t))
-                            .child(with_bot_head(content_elem.into_any_element())),
+                        crate::style::user_message_bubble(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .px_3p5()
+                                .py_2()
+                                .rounded(zpx(16.))
+                                .rounded_br(zpx(4.)),
+                            t,
+                            t.surface,
+                        )
+                        .child(with_bot_head(content_elem.into_any_element())),
                         item,
                         rc,
                     ),
@@ -7302,7 +7486,11 @@ fn render_row_body_inner(
                             .rounded_bl(zpx(4.))
                             .bg(c(t.surface))
                             .border_1()
-                            .border_color(accent.opacity(0.22))
+                            .border_color(if rc.bot_theme.is_none() {
+                                accent.opacity(0.22)
+                            } else {
+                                c(t.border)
+                            })
                             .child(with_bot_head(content_elem.into_any_element())),
                         item,
                         rc,
@@ -7310,7 +7498,7 @@ fn render_row_body_inner(
                 );
         }
         if !role_is_error && is_trace_row {
-            // Align hatched cards and any remaining bot-DM attachments flush with bot bubbles.
+            // Align creation cards and any remaining bot-DM attachments flush with bot bubbles.
             return row
                 .w_full()
                 .px_4()
@@ -7328,12 +7516,15 @@ fn render_row_body_inner(
 
     let content = div()
         .when(role_is_user, |s| {
-            s.min_w_0()
-                .overflow_hidden()
-                .px_3()
-                .py_2()
-                .rounded(crate::style::r_lg())
-                .bg(c(t.surface))
+            crate::style::user_message_bubble(
+                s.min_w_0()
+                    .overflow_hidden()
+                    .px_3()
+                    .py_2()
+                    .rounded(crate::style::r_lg()),
+                t,
+                t.surface,
+            )
         })
         .when(!role_is_user, |s| s.w_full())
         .when(role_is_error, |s| {
@@ -7363,7 +7554,7 @@ fn render_row_body_inner(
 
 /// In Bot DMs and for `@Bot` replies in shared chats, hide coding-agent thinking/tool/trace
 /// rows so the chat stays clean like a messaging app (still keeping completed `create_bot`
-/// Hatched cards visible!).
+/// creation cards visible!).
 pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
     match block {
         TranscriptBlock::TurnSummary { .. }
@@ -7399,22 +7590,22 @@ fn is_hidden_bot_trace_parts(
     role != "user" && (has_bot_theme || is_bot_msg) && is_bot_hidden_trace_block(block)
 }
 
-/// Interactive "Bot Hatched" card rendered in Dr. Keelee's chat whenever `create_bot` completes.
-fn render_hatched_bot_card(
+/// Interactive "Teammate added" card shown in Dr. Keelee’s chat after `create_bot` completes.
+fn render_created_bot_card(
     item: &TranscriptRowItem,
     tools: &[ToolEntry],
     rc: &RowContext,
 ) -> Option<gpui::Stateful<gpui::Div>> {
-    let hatched = tools
+    let creation = tools
         .iter()
         .find(|t| t.name == "create_bot" && t.state == "done")?;
-    let output = hatched.output_tail.trim();
+    let output = creation.output_tail.trim();
     if output.is_empty() {
         return None;
     }
     let parsed: serde_json::Value = serde_json::from_str(output).ok()?;
     let bot_id = parsed["bot_id"].as_str()?.to_string();
-    let name = parsed["name"].as_str().unwrap_or("New Bot").to_string();
+    let name = parsed["name"].as_str().unwrap_or("New teammate").to_string();
     let tagline = parsed["tagline"].as_str().unwrap_or("").to_string();
     let anti_jobs: Vec<String> = parsed["anti_jobs"]
         .as_array()
@@ -7430,7 +7621,10 @@ fn render_hatched_bot_card(
     let bot_entry = rc.mention_bots.iter().find(|b| b.id == bot_id);
     let appearance = bot_entry
         .map(|b| b.appearance)
-        .unwrap_or_else(keel_proto::bots::BotAppearance::naked_default);
+        .unwrap_or_else(|| keel_proto::bots::BotAppearance {
+            portrait: serde_json::from_value(parsed["portrait"].clone()).unwrap_or_default(),
+            ..Default::default()
+        });
     let avatar_path = rc.bot_avatars.get(&bot_id).map(std::path::PathBuf::as_path);
     let accent = c(appearance.color.accent_rgba());
     let (on_cust, on_open) = (rc.on_action.clone(), rc.on_action.clone());
@@ -7462,12 +7656,12 @@ fn render_hatched_bot_card(
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(crate::creature::render_bot_avatar(
+                            .child(crate::teammate_avatar::render_bot_avatar(
                                 &bot_id,
                                 appearance,
                                 avatar_path,
                                 false,
-                                crate::creature::BotMood::Idle,
+                                crate::teammate_avatar::BotMood::Idle,
                                 64.,
                                 rc.clock_epoch,
                                 t,
@@ -7502,7 +7696,7 @@ fn render_hatched_bot_card(
                                                     .t_caption()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(accent)
-                                                    .child("Hatched"),
+                                                    .child("Teammate added"),
                                             ),
                                     )
                                     .when(!tagline.is_empty(), |d| {
@@ -7540,7 +7734,7 @@ fn render_hatched_bot_card(
                             .gap_2()
                             .child(
                                 div()
-                                    .id(ElementId::Name(format!("hatched-cust-{bot_id}").into()))
+                                    .id(ElementId::Name(format!("created-cust-{bot_id}").into()))
                                     .h(zpx(28.))
                                     .px_3()
                                     .rounded(crate::style::r_md())
@@ -7568,7 +7762,7 @@ fn render_hatched_bot_card(
                             )
                             .child(
                                 div()
-                                    .id(ElementId::Name(format!("hatched-open-{bot_id}").into()))
+                                    .id(ElementId::Name(format!("created-open-{bot_id}").into()))
                                     .h(zpx(28.))
                                     .px_3()
                                     .rounded(crate::style::r_md())
@@ -8393,7 +8587,7 @@ const MARKER_PAD_X: f32 = 3.5;
 /// [`MARKER_PAD_X`], so the period sits just outside the badge, not over the fill.
 const MARKER_PUNCT_PULL: f32 = 2.0;
 
-/// Square mono `[n]` marker shared by inline badges and the sources list.
+/// Square `[n]` marker shared by inline badges and the sources list.
 /// Callers add hover, click, and the inline superscript offset.
 fn citation_marker(
     id: impl Into<ElementId>,
@@ -8410,7 +8604,7 @@ fn citation_marker(
         .justify_center()
         .rounded(crate::style::r_sm())
         .border_1()
-        .font_family(MONO)
+        .tabular_figures()
         .text_size(zpx(9.5))
         .line_height(zpx(12.))
         .font_weight(gpui::FontWeight::NORMAL)
@@ -8420,7 +8614,7 @@ fn citation_marker(
         .child(label.into())
 }
 
-/// Superscript-sized mono marker. Callers add the hover and click.
+/// Superscript-sized marker. Callers add the hover and click.
 fn marker_chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -8593,6 +8787,26 @@ fn attach_punctuation(
     );
 }
 
+/// GitHub-style line references in prose. Tree entries remain literal filenames.
+fn file_line_anchor(path: &str) -> Option<(&str, u32)> {
+    let (base, anchor) = path.rsplit_once("#L")?;
+    if base.is_empty() || base.contains(['#', '?']) || base.contains("://") {
+        return None;
+    }
+    let number = |s: &str| {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok().filter(|n| *n > 0)
+    };
+    let (start, end) = anchor.split_once("-L").map_or((anchor, None), |(a, b)| (a, Some(b)));
+    let line = number(start)?;
+    if let Some(end) = end && number(end)? < line {
+        return None;
+    }
+    Some((base, line))
+}
+
 pub(crate) fn looks_like_file_path(s: &str, is_code: bool) -> Option<String> {
     const EXTENSIONS: &[&str] = &[
         "go",
@@ -8671,6 +8885,9 @@ pub(crate) fn looks_like_file_path(s: &str, is_code: bool) -> Option<String> {
     let s = s.trim();
     if s.is_empty() || s.contains("://") || s.starts_with("http") {
         return None;
+    }
+    if let Some((base, _)) = file_line_anchor(s) {
+        return looks_like_file_path(base, is_code).map(|_| s.to_string());
     }
     // Web endpoints, query params, route parameters, or fragments are not files
     if s.contains('?') || s.contains('#') || s.contains('{') || s.contains('}') {
@@ -8804,10 +9021,11 @@ fn file_inline_chip(
     on_action: OnRowAction,
     runs: &FlowRuns,
 ) -> gpui::Stateful<gpui::Div> {
+    let display_path = path.to_string();
+    let (path, line) = file_line_anchor(path).map_or((path, None), |(p, n)| (p, Some(n)));
     let file_kind = crate::files::FileKind::of(std::path::Path::new(path));
     let is_image = matches!(file_kind, FileKind::Image | FileKind::Svg);
     let icon = file_kind.icon();
-    let display_path = path.to_string();
     let click_path = path.to_string();
     let tip_title = if is_image {
         std::path::Path::new(path)
@@ -8858,7 +9076,7 @@ fn file_inline_chip(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis_middle()
-                .font_family(crate::style::MONO)
+                .font_family(crate::style::SANS)
                 .text_size(zpx(11.5))
                 .line_height(zpx(16.))
                 .font_weight(gpui::FontWeight::MEDIUM)
@@ -8880,6 +9098,8 @@ fn file_inline_chip(
                 RowAction::OpenImage {
                     path: click_path.clone(),
                 }
+            } else if line.is_some() {
+                RowAction::OpenFileAt { path: click_path.clone(), line }
             } else {
                 RowAction::OpenFile {
                     path: click_path.clone(),
@@ -8970,7 +9190,7 @@ fn needs_inline_chips_with(
     false
 }
 
-/// A typed `@Name` as an inline pill: the bot's mini creature and its name in
+/// A typed `@Name` as an inline pill: the bot's mini portrait and its name in
 /// the bot's accent. The name is a flow run, so Cmd-C keeps the mention in the
 /// sentence; the avatar is decoration and is not copied.
 fn bot_mention_chip(
@@ -8995,7 +9215,7 @@ fn bot_mention_chip(
     .into_any_element()
 }
 
-/// The pill itself: tinted by the bot's accent, its mini creature (or custom
+/// The pill itself: tinted by the bot's accent, its mini portrait (or custom
 /// avatar) first, then `name`. The transcript fills `name` with a selectable
 /// flow run; the composer's inline mention passes plain text, so a mention
 /// looks the same typed as it does sent.
@@ -9025,12 +9245,12 @@ pub(crate) fn bot_chip(
         .bg(accent.opacity(0.10))
         .border_1()
         .border_color(accent.opacity(0.28))
-        .child(crate::creature::render_bot_avatar(
+        .child(crate::teammate_avatar::render_bot_avatar(
             &bot.id,
             bot.appearance,
             avatar_path,
             bot.is_creator(),
-            crate::creature::BotMood::Still,
+            crate::teammate_avatar::BotMood::Still,
             15.,
             clock_epoch,
             t,
@@ -10667,7 +10887,7 @@ mod tests {
             system_prompt: String::new(),
             anti_jobs: Vec::new(),
             chat_id: None,
-            appearance: keel_proto::bots::BotAppearance::naked_default(),
+            appearance: keel_proto::bots::BotAppearance::default(),
             avatar: None,
             created_at: 0,
         }
@@ -11620,6 +11840,17 @@ mod tests {
     }
 
     #[test]
+    fn file_line_anchors_keep_the_label_and_target_the_editor() {
+        assert_eq!(file_line_anchor("index.html#L6"), Some(("index.html", 6)));
+        assert_eq!(file_line_anchor("src/a.rs#L7-L12"), Some(("src/a.rs", 7)));
+        assert_eq!(looks_like_file_path("index.html#L6", true).as_deref(), Some("index.html#L6"));
+        for invalid in ["#L2", "main.rs#L0", "main.rs#L3-L1", "a.rs#L+9", "a.rs#L4294967296",
+            "a.rs#section", "https://example.com/a.rs#L7", "/api/a.rs#L7"] {
+            assert_eq!(looks_like_file_path(invalid, true), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn looks_like_file_path_identifies_relative_and_typed_files() {
         assert_eq!(
             looks_like_file_path("interface/http/handler/auth_handler.go", false).as_deref(),
@@ -11916,6 +12147,44 @@ mod tests {
     }
 
     #[test]
+    fn live_status_handoff_publishes_answer_at_rest_and_preserves_the_status_row() {
+        let mut t = TranscriptState::new(false);
+        t.opened_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        t.animate_new = true;
+        let summary = |live| TranscriptBlock::TurnSummary {
+            id: "a1#worked".into(),
+            label: if live { "Reading" } else { "1 step completed" }.into(),
+            failed: false,
+            expanded: false,
+            live,
+        };
+        t.upsert_message_before_with_reply_motion(
+            "a1", "assistant", vec![summary(true)], &[], true,
+        );
+        assert!(t.items[0].enter.is_none());
+        let born = t.items[0].born;
+        t.upsert_message_before_with_reply_motion(
+            "a1", "assistant", vec![summary(false), para("a1#answer", "Done.")], &[], true,
+        );
+        assert_eq!(t.items.len(), 2);
+        assert_eq!(t.items[0].born, born);
+        assert!(t.items[1].enter.is_none());
+        assert!(t.items[1].look(std::time::Instant::now(), false).is_none());
+        assert!(matches!(t.items[0].activity_paint, Some(ActivityPaint::Settling { .. })));
+        assert!(matches!(t.items[1].activity_paint, Some(ActivityPaint::Reply(_))));
+        let paint_at = t.items[1].activity_paint.as_ref().unwrap().at();
+        assert!(t.items[1].reply_opacity(paint_at, false) >= 0.90);
+        assert_eq!(t.items[1].reply_opacity(paint_at, true), 1.);
+        t.upsert_message_before_with_reply_motion(
+            "a1", "assistant", vec![summary(false), para("a1#answer", "Done. Another token.")], &[], true,
+        );
+        assert_eq!(t.items[1].activity_paint.as_ref().unwrap().at(), paint_at);
+        let code = TranscriptBlock::Rule { id: "standalone".into() };
+        assert!(uses_row_entrance(&code, false));
+        assert!(!uses_row_entrance(&code, true));
+    }
+
+    #[test]
     fn user_points_and_live_summary_caches_reuse_until_mutated() {
         let mut t = TranscriptState::new(false);
         t.upsert_message("u1", "user", vec![para("u1#0", "hello world")]);
@@ -11986,7 +12255,6 @@ fn fence_props(
     closed: bool,
     runnable: bool,
     rc: &RowContext,
-    on_accent: bool,
 ) -> crate::code_block::CodeBlockProps {
     let row = item.row_id();
     let more = rc
@@ -12005,9 +12273,5 @@ fn fence_props(
     props.toggled_at = rc.toggles.get(&format!("{row}~more")).map(|(_, at)| *at);
     props.reduced = rc.reduced;
     props.runnable = runnable;
-    props.on_accent = on_accent;
-    if on_accent {
-        props.spans = None;
-    }
     props
 }

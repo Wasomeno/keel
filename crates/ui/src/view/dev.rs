@@ -181,11 +181,16 @@ impl KeelWindow {
         let answer = match cmd {
             "state" => return self.dev_state(cx),
             #[cfg(debug_assertions)]
+            "audit_paste" => return self.audit_paste(arg,cx),
+            #[cfg(debug_assertions)]
             "motion" => return self.dev_motion(arg, cx),
             #[cfg(debug_assertions)]
             "dismiss_lease" => return self.dev_dismiss_lease(arg, window, cx),
             #[cfg(debug_assertions)]
             "automation_status" => return self.dev_automation_status(window, cx).to_string(),
+            #[cfg(debug_assertions)]
+            "acp_models" => return self.dev_acp_models(arg, window, cx),
+            "picker_motion" => return self.model_picker_motion_report(),
             #[cfg(debug_assertions)]
             "audit_error_notice" => {
                 if self.status_message.is_some() {
@@ -194,6 +199,19 @@ impl KeelWindow {
                 self.stage_notice("QA notice: overlay layering check".into());
                 cx.notify();
                 return "ok".into();
+            }
+            #[cfg(debug_assertions)]
+            "audit_inline_error" => {
+                let reason = match arg {
+                    "rate_limit" => "rate_limit: The usage limit has been reached (http 429)",
+                    "unknown" => "Unexpected provider response from QA fixture",
+                    _ => return "usage: audit_inline_error rate_limit|unknown".into(),
+                };
+                let id = format!("error-qa-{}", uuid::Uuid::new_v4());
+                let entry = self.message_entry(&id, "error");
+                entry.blocks.set_text(&format!("⚠ {reason}"));
+                self.publish_rows(&id);
+                "ok"
             }
             c if c.starts_with("files_") => {
                 // Through the redraw below, so a screenshot shows the change.
@@ -601,6 +619,11 @@ impl KeelWindow {
                     "launcher" => self.right_new_tab(window, cx),
                     "design_frames" => self.right_launch(
                         super::right_panel::LauncherAction::DesignFrames,
+                        window,
+                        cx,
+                    ),
+                    "modeling" => self.right_launch(
+                        super::right_panel::LauncherAction::Modeling,
                         window,
                         cx,
                     ),
@@ -1322,6 +1345,7 @@ impl KeelWindow {
             born: std::time::Instant::now(),
             enter: None,
             leaving: None,
+            activity_paint: None,
         };
         self.dev_plan_lock = true;
         self.transcript.set_rows(vec![item]);
@@ -1375,6 +1399,22 @@ impl KeelWindow {
             id: "task_steps".into(),
             steps,
         }];
+        if arg == "activity" {
+            // In-memory only. The Design Frames activity header must show
+            // the live calls but never the completed call next to them.
+            let tool = |id: &str, state: &str, label: &str| crate::markdown::ToolEntry {
+                tool_id: id.into(),
+                name: "read".into(),
+                state: state.into(),
+                label: label.into(),
+                ..crate::markdown::ToolEntry::default()
+            };
+            entry.steps.push(crate::turn::Step::Tools(vec![
+                tool("draft-layout", "running", "Inspecting frame layout"),
+                tool("load-reference", "pending", "Reading design reference"),
+                tool("finished-tool", "done", "Finished tool (must not show)"),
+            ]));
+        }
         self.kick_motion(cx);
         cx.notify();
         "ok"

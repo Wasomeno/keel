@@ -35,6 +35,7 @@ Edit the sources under `skills/<id>/SKILL.md`, not the managed copies. Put suppo
 
 - `documents/<name>/SKILL.md` for the document skills.
 - `design/keel-design-frames/SKILL.md` for native frame design. Connected Design Frames tools add a short routing hint, not the full skill body.
+- `design/keel-modeling/SKILL.md` for the 3D canvas. Its ten [modeling references](skills/keel-modeling/references/) ship under `design/keel-modeling/references/` and load on demand through the skill.
 - `indonesian-natural/SKILL.md` for on-demand agent use, outside the two user-facing catalogs.
 
 Skills → Installed and the composer's `/` menu list the document and design skills with scope `builtin`. Project skills take precedence on a name match. Use `/keel-design-frames` to load the design skill explicitly.
@@ -46,6 +47,6 @@ The DOCX skill also bundles `skills/keel-docx/scripts/inspect.py` as `keel-docx/
 From the repository root, run the Python check independently of Cargo. For harness tests, follow the [build policy](../AGENTS.md): use the [shared test alias](../.cargo/config.toml) and target, measure `du -sk target` before and after, and stop for approval if the 8 GiB limit would be exceeded. The alias does not select `keel-harness` by default, so add it for this filter.
 
 ```sh
-cargo t -p keel-harness document_skills
+cargo t -p keel-harness builtin_skills
 python3 -B -m unittest discover -s scripts/tests -p 'test_docx_inspect.py'
 ```

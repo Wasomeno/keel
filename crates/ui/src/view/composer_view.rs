@@ -1,5 +1,6 @@
 //! Composer dock: text area, picker chips, primary Send / Queue / Stop.
 
+mod mention_menu;
 mod suggestion_flow;
 
 use crate::view::tooltip::TooltipExt;
@@ -14,6 +15,55 @@ use crate::composer::{PrimaryButtonAction, compute_button_action};
 use crate::icons::Icon;
 use crate::style::{KeelStyled, c};
 use suggestion_flow::{SuggestionBadge, SuggestionFlow};
+
+// Preparing and ready images occupy the identical tile without a layout jump.
+fn image_tile(t: Tokens) -> gpui::Div {
+    div().relative().flex_none().size(zpx(56.))
+        .rounded(crate::style::r_md()).overflow_hidden()
+        .border_1().border_color(c(t.border))
+}
+
+fn image_loading_face(
+    t: Tokens,
+    preview: Option<std::sync::Arc<gpui::RenderImage>>,
+    reduced: bool,
+    announce: bool,
+    started: std::time::Instant,
+) -> gpui::Div {
+    use gpui::AnimationExt as _;
+    let spinner = Icon::Spinner.el(zpx(16.));
+    // Match the loader phase through the handoff, even as its overlay
+    // acquires the one-shot fade wrapper.
+    let spinner = if reduced {
+        spinner.into_any_element()
+    } else if announce {
+        spinner
+            .with_animation("attach-spinner", gpui::Animation::new(crate::motion::SPIN).repeat(), move |icon, _| {
+                let phase = (started.elapsed().as_secs_f32() / crate::motion::SPIN.as_secs_f32()).fract();
+                icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(phase)))
+            })
+            .into_any_element()
+    } else {
+        let phase = (started.elapsed().as_secs_f32() / crate::motion::SPIN.as_secs_f32()).fract();
+        spinner.with_transformation(gpui::Transformation::rotate(gpui::percentage(phase))).into_any_element()
+    };
+    div().absolute().inset_0()
+        .bg(gpui::linear_gradient(
+            142.,
+            gpui::linear_color_stop(c(mix_rgba(t.surface, t.text, 0.18)), 0.),
+            gpui::linear_color_stop(c(mix_rgba(t.surface, t.text, 0.04)), 1.),
+        ))
+        .children(preview.map(|preview| {
+            gpui::img(preview).absolute().inset_0().size_full().object_fit(gpui::ObjectFit::Cover)
+        }))
+        .child(
+            div().id("image-preparation-status")
+                .when(announce, |status| status.role(gpui::Role::Status).aria_label("Preparing image"))
+                .absolute().inset_0().flex().items_center().justify_center()
+                .bg(gpui::rgba(0x16161645)).text_color(gpui::rgb(0xFFFFFF))
+                .child(spinner),
+        )
+}
 
 /// Send button disc and icon ink: the same dark disc whether or not it can
 /// send; disabled only dims the whole button. Swaps at once (it follows
@@ -135,6 +185,11 @@ impl KeelWindow {
     }
 
     pub(super) fn set_picker(&mut self, picker: Option<Picker>, cx: &mut Context<Self>) {
+        if picker == Some(Picker::Model) && self.current_chat.is_some()
+            && !self.selected_harness_supports_models() && !self.can_open_external_models()
+        {
+            return;
+        }
         let was = self.picker_chevrons();
         self.projects.close_scope();
         // Opening a picker leaves the create sheet behind, except when the
@@ -144,13 +199,22 @@ impl KeelWindow {
             self.projects.close_sheet();
         }
         self.show_permission_menu = false;
-        if picker == Some(Picker::Model) && self.composer_picker != picker {
+        let opening_model = picker == Some(Picker::Model) && self.composer_picker != picker;
+        if opening_model {
             self.model_menu_opened();
         }
         self.composer_picker = picker;
         match picker {
-            Some(Picker::Model) if !self.selected_harness.is_empty() => {
-                self.ensure_models(self.selected_harness.clone(), cx);
+            Some(Picker::Model) => {
+                if self.current_chat.is_none() || !self.selected_harness_is_external() {
+                    let native = self.model_menu_native_harness();
+                    if !native.is_empty() {
+                        self.ensure_models(native, cx);
+                    }
+                }
+                if opening_model {
+                    self.open_current_external_models(cx);
+                }
             }
             Some(Picker::Branch) => self.load_branches(cx),
             Some(Picker::Repo) => self.load_issue_repos(cx),
@@ -182,12 +246,7 @@ impl KeelWindow {
         if picker.searchable() && self.open_picker() == Some(picker) {
             self.picker_query.clear();
             self.picker_filter_task = None;
-            let placeholder = match picker {
-                Picker::Model if !self.selected_harness.is_empty() => {
-                    format!("Search {} models", self.harness_label())
-                }
-                _ => picker.search_placeholder().to_string(),
-            };
+            let placeholder = picker.search_placeholder().to_string();
             self.picker_filter.update(cx, |s, cx| {
                 s.set_value("", window, cx);
                 s.set_placeholder(placeholder, window, cx);
@@ -353,6 +412,12 @@ impl KeelWindow {
                 .is_some_and(|list| list.models.is_empty())
     }
 
+    fn can_choose_external_agent_here(&self) -> bool {
+        self.current_chat.is_none() && self.harnesses.iter().any(|h| {
+            h.external && h.installed && crate::composer::external_agent_setup(&h.id).is_some()
+        })
+    }
+
     pub(super) fn open_model_accounts(&mut self, cx: &mut Context<Self>) {
         self.set_picker(None, cx);
         self.open_settings(cx);
@@ -367,26 +432,49 @@ impl KeelWindow {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> (gpui::Div, Option<AnyElement>) {
-        let open = self.open_picker() == Some(Picker::Model);
-        let menu = self
-            .menu_phase(Picker::Model.menu_id(), open, cx)
-            .map(|leaving| self.render_picker_menu(Picker::Model, leaving, true, t, cx));
+        let external = self.selected_harness_is_external();
+        let missing = self.selected_harness_missing();
+        let interactive = self.current_chat.is_none()
+            || self.selected_harness_supports_models() || self.can_open_external_models() || missing;
+        let open = interactive && self.open_picker() == Some(Picker::Model);
+        let menu = self.model_menu_presence(open, window).map(|leaving| {
+            self.render_picker_menu(Picker::Model, leaving.then_some(0), true, t, cx)
+        });
         let (roll_id, effort_roll_id) = if id == "bot-model-picker-btn" {
             ("bot-model-chip-roll", "bot-effort-chip-roll")
         } else {
             ("model-chip-roll", "effort-chip-roll")
         };
         let setup = self.model_setup_needed();
-        let label = if setup {
+        let offer_agent = setup && self.can_choose_external_agent_here();
+        let label = if external {
+            let label = self.external_model_label();
+            let color = c(if missing { t.warning } else { t.text });
+            div()
+                .flex()
+                .items_center()
+                .gap(zpx(4.))
+                .min_w_0()
+                .when_some(cap, |d, cap| d.max_w(px(cap)))
+                .text_color(color)
+                .child(Icon::harness(&self.selected_harness).el(zpx(13.)).text_color(color))
+                .child(div().min_w_0().truncate().child(label))
+                .into_any_element()
+        } else if setup {
             div()
                 .whitespace_nowrap()
-                .child("Connect provider")
+                .child(if offer_agent { "Choose agent" } else { "Connect provider" })
                 .into_any_element()
         } else {
             self.model_roll_label(roll_id, window, cap, t)
         };
-        let effort = (!setup && self.model_has_effort(&self.selected_model))
-            .then(|| self.effort_roll_label(effort_roll_id, window, t));
+        let effort = if external {
+            self.external_effort_label()
+        } else {
+            (!setup && self.model_has_effort(&self.selected_model))
+                .then(|| effort_label(&self.selected_effort))
+        }
+        .map(|label| self.effort_roll_label(effort_roll_id, label, window, t));
         let bounds = self.model_chip_bounds.clone();
         let chip = div()
             .relative()
@@ -400,16 +488,25 @@ impl KeelWindow {
                 div()
                     .id(id)
                     .h(zpx(26.))
-                    .px_1p5()
+                    .px(zpx(7.))
                     .flex()
                     .items_center()
                     .gap(zpx(4.))
                     .rounded(crate::style::r_md())
                     .t_small()
-                    .cursor_pointer()
-                    .when(open, |d| d.bg(c(t.selected)))
-                    .hover_fade(c(t.hover), None)
-                    .active(|d| d.bg(c(t.selected)))
+                    .when(interactive, |d| {
+                        d.cursor_pointer()
+                            .when(open, |d| d.bg(c(t.selected)))
+                            .hover_fade(c(t.hover), None)
+                            .active(|d| d.bg(c(t.selected)))
+                    })
+                    .when((external || offer_agent) && interactive, |d| {
+                        d.role(gpui::Role::Button)
+                            .aria_label(if missing { "Set up external agent" } else { "Choose model" })
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.shadow(super::controls::settings_focus_outline(t)))
+                    })
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -417,16 +514,25 @@ impl KeelWindow {
                             .child(label),
                     )
                     .when_some(effort, |d, effort| {
-                        d.child(div().text_color(c(t.text_faint)).child("·"))
-                            .child(effort)
+                        d.child(
+                            div()
+                                .flex_none()
+                                .size(zpx(2.5))
+                                .mx(zpx(1.5))
+                                .rounded_full()
+                                .bg(c(t.text_faint).opacity(0.55)),
+                        )
+                        .child(effort)
                     })
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if this.model_setup_needed() {
+                    .when(interactive, |d| d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if (this.model_setup_needed() && !this.can_choose_external_agent_here())
+                            || (this.current_chat.is_some() && this.selected_harness_missing())
+                        {
                             this.open_model_accounts(cx);
                         } else {
                             this.open_picker_with_search(Picker::Model, window, cx);
                         }
-                    })),
+                    }))),
             );
         (chip, menu)
     }
@@ -693,7 +799,7 @@ impl KeelWindow {
         hero: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let floating = !hero && self.design_chat_full_view();
+        let floating = !hero && self.floating_chat_full_view();
         if hero {
             self.ensure_branches(cx);
         } else {
@@ -716,12 +822,13 @@ impl KeelWindow {
         };
         let _fit_p = self.composer_fit_progress(window);
 
-        let attach = icon_chip("attach-btn", Icon::Paperclip, t).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
+        let agent_missing = self.selected_harness_missing();
+        let attach = icon_chip("attach-btn", Icon::Paperclip, t).on_click(
+            cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.set_picker(None, cx);
                 this.pick_images(cx);
-            },
-        ));
+            }),
+        );
 
         let model_cap = (!hero && fit.compact >= 2).then(|| f32::from(zpx(88.)));
         let (model_effort, model_menu) =
@@ -788,7 +895,8 @@ impl KeelWindow {
         // Round, light-on-dark send; a square for stop.
         let primary = {
             let enabled =
-                self.attaching == 0 && (action == PrimaryButtonAction::Stop || has_content);
+                self.attaching == 0
+                    && (action == PrimaryButtonAction::Stop || (!agent_missing && has_content));
             let icon = if action == PrimaryButtonAction::Stop {
                 Icon::Stop
             } else {
@@ -1199,6 +1307,11 @@ impl KeelWindow {
                             .child(panel)
                             .children(tab)
                             .children(subagents_pill)
+                            .when(agent_missing, |d| {
+                                d.child(div().id("composer-external-agent-missing").role(gpui::Role::Status).t_small()
+                                    .pt(zpx(6.)).text_color(c(t.text_muted))
+                                    .child("Agent not detected. Install it in Settings → Accounts, then refresh."))
+                            })
                             .children(self.render_create_error(t, cx)),
                     ),
             )
@@ -1306,20 +1419,12 @@ impl KeelWindow {
         } else {
             format!("{count} subagents")
         };
-        let len = label.chars().count();
-        let half = crate::trace_view::glyph_half_width(len);
         let shimmering = !reduced && self.running_subagent_count() > 0;
         let base = c(if shimmering { t.text_muted } else { t.text });
-        let center = if shimmering {
+        if shimmering {
             self.kick_motion(cx);
-            let clock_ms = now
-                .saturating_duration_since(self.clock_epoch)
-                .as_secs_f32()
-                * 1000.;
-            crate::trace_view::glyph_center(clock_ms, 0., half)
-        } else {
-            None
-        };
+        }
+        let elapsed = now.saturating_duration_since(self.loader_seed.0);
 
         let pill = div()
             .id("composer-subagents-pill")
@@ -1345,14 +1450,8 @@ impl KeelWindow {
             .t_small()
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(base)
-            .child(crate::trace_view::shimmer_text(
-                label,
-                0,
-                len,
-                center,
-                half,
-                base,
-                c(t.text),
+            .child(crate::trace_view::live_activity_word(
+                &label, elapsed, base, c(t.text), !shimmering,
             ));
 
         let bubble = div()
@@ -1504,8 +1603,17 @@ impl KeelWindow {
     /// replays the rows' cascade; closed leaves a snapshot fading out.
     fn mention_menu_frame(&mut self, t: Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let last = self.mention_shown.take();
-        let now = self.mention.clone();
-        let animate_exit = !self.reduced() && !self.menus_cut_now;
+        let query = self.mention.clone();
+        let matches = query
+            .as_ref()
+            .map(|mention| self.mention_matches_for(mention, cx))
+            .unwrap_or_default();
+        let now = query.filter(|mention| mention_menu::show_popup(mention.slash, matches.len()));
+        // A query with no results isn't a dismissal of the input. Keep it
+        // eligible for async matches, but hide the previous popup immediately.
+        let no_results = self.mention.as_ref().is_some_and(|mention| !mention.slash)
+            && now.is_none();
+        let animate_exit = !self.reduced() && !self.menus_cut_now && !no_results;
         if !animate_exit {
             self.mention_leaving = None;
         }
@@ -1535,11 +1643,12 @@ impl KeelWindow {
         }
         self.mention_shown = now.clone();
         match now {
-            Some(m) => Some(self.render_mention_menu(m, None, t, cx)),
-            None => self
-                .mention_leaving
-                .clone()
-                .map(|(n, m)| self.render_mention_menu(m, Some(n), t, cx)),
+            Some(m) => Some(self.render_mention_menu(m, matches, None, t, cx)),
+            None => self.mention_leaving.clone().and_then(|(n, m)| {
+                let matches = self.mention_matches_for(&m, cx);
+                mention_menu::show_popup(m.slash, matches.len())
+                    .then(|| self.render_mention_menu(m, matches, Some(n), t, cx))
+            }),
         }
     }
 
@@ -1551,16 +1660,15 @@ impl KeelWindow {
     fn render_mention_menu(
         &mut self,
         mention: super::Mention,
+        matches: Vec<super::MentionItem>,
         leaving: Option<u64>,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let reduced = self.reduced();
         let root = self.mention_root();
-        let in_project = self
-            .projects
-            .mention_label(self.current_chat.as_deref(), root.as_deref())
-            .is_some();
+        let project_label = self.projects.mention_label(self.current_chat.as_deref(), root.as_deref());
+        let in_project = project_label.is_some();
         let loading = if in_project {
             self.projects.mention_loading(
                 self.current_chat.as_deref(),
@@ -1573,10 +1681,10 @@ impl KeelWindow {
                 .is_some_and(|r| !self.folder_paths.contains_key(r))
         };
         let has_files = in_project || root.is_some();
-        let matches = self.mention_matches_for(&mention, cx);
         let row = |id: String, active: bool| {
             div()
                 .id(gpui::ElementId::Name(id.into()))
+                .flex_none()
                 .h(zpx(28.))
                 .px_2()
                 .flex()
@@ -1616,55 +1724,45 @@ impl KeelWindow {
             match item {
                 super::MentionItem::Bot(bot) => {
                     let avatar_path = self.bot_avatar_path(&bot);
-                    let mut row = row(format!("mention-bot-{}", bot.id), active)
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(zpx(18.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(crate::creature::render_bot_avatar(
-                                    &bot.id,
-                                    bot.appearance,
-                                    avatar_path.as_deref(),
-                                    bot.is_creator(),
-                                    crate::creature::BotMood::Idle,
-                                    18.,
-                                    self.clock_epoch,
-                                    t,
-                                    reduced,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(c(t.text))
-                                .child(bot.name.clone()),
-                        );
-                    if let Some(model) = self.bot_model_label(&bot) {
-                        row = row.child(
-                            div()
-                                .flex_none()
-                                .px_1()
-                                .rounded(zpx(4.))
-                                .bg(c(t.surface))
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .child(model),
-                        );
-                    }
-                    bot_rows.push(cascade_in(
-                        row.child(faint(bot.tagline.clone())).on_click(accept),
-                    ))
+                    let model = self.bot_model_label(&bot);
+                    let has_detail = !bot.tagline.trim().is_empty();
+                    let option = row(format!("mention-bot-{}", bot.id), active)
+                        .h(zpx(if has_detail { 42. } else { 32. }))
+                        .when(leaving.is_none(), |r| {
+                            r.role(gpui::Role::ListBoxOption)
+                                .aria_selected(active)
+                                .aria_label(mention_menu::bot_label(&bot.name, &bot.tagline, model.as_deref()))
+                        })
+                        .child(div().flex_none().size(zpx(20.)).flex().items_center().justify_center()
+                            .child(crate::teammate_avatar::render_bot_avatar(
+                                &bot.id, bot.appearance, avatar_path.as_deref(), bot.is_creator(),
+                                crate::teammate_avatar::BotMood::Idle, 20., self.clock_epoch, t, reduced,
+                            )))
+                        .child(div().flex_1().min_w_0().flex().flex_col().justify_center()
+                            .child(div().flex().items_center().gap_2().w_full()
+                                .child(div().flex_1().min_w_0().truncate().t_body()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(c(t.text)).child(bot.name))
+                                .children(model.map(|name|
+                                    div().max_w(zpx(112.)).min_w_0().truncate()
+                                        .t_caption().text_color(c(t.text_faint)).child(name)
+                                )))
+                            .when(has_detail, |col| col.child(
+                                div().min_w_0().truncate().t_small().text_color(c(t.text_muted))
+                                    .child(bot.tagline)
+                            )))
+                        .on_click(accept);
+                    bot_rows.push(cascade_in(option));
                 }
                 super::MentionItem::Frame(frame) => {
                     frame_rows.push(cascade_in(
                         row(format!("mention-frame-{}", frame.id), active)
+                            .when(leaving.is_none(), |r| r.role(gpui::Role::ListBoxOption)
+                                .aria_selected(active).aria_label(format!("Frame, {}, {}", frame.name, frame.id)))
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_color(c(t.info))
+                                    .text_color(c(t.text_muted))
                                     .child(Icon::LayoutTemplate.el(zpx(13.))),
                             )
                             .child(
@@ -1675,7 +1773,8 @@ impl KeelWindow {
                                     .text_color(c(t.text))
                                     .child(frame.name),
                             )
-                            .child(faint(format!("#{}", frame.id)))
+                            .child(div().min_w_0().max_w(zpx(100.)).truncate().t_caption()
+                                .text_color(c(t.text_faint)).child(format!("#{}", frame.id)))
                             .on_click(accept),
                     ));
                 }
@@ -1711,28 +1810,16 @@ impl KeelWindow {
                 }
                 super::MentionItem::Issue(issue) => issue_rows.push(cascade_in(
                     row(format!("mention-issue-{}", issue.iid), active)
+                        .when(leaving.is_none(), |r| r.role(gpui::Role::ListBoxOption)
+                            .aria_selected(active).aria_label(format!("Issue {}, {}", issue.iid, issue.title)))
                         .child(
                             div()
                                 .flex_none()
-                                .text_color(c(t.success))
+                                .text_color(c(t.text_muted))
                                 .child(Icon::Issue.el(zpx(13.))),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .t_small()
-                                .text_color(c(t.text_faint))
-                                .child(format!("#{}", issue.iid)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_color(c(t.text))
-                                .child(issue.title),
-                        )
+                        .child(div().flex_1().min_w_0().truncate().text_color(c(t.text)).child(issue.title))
+                        .child(div().flex_none().t_caption().text_color(c(t.text_faint)).child(format!("#{}", issue.iid)))
                         .on_click(accept),
                 )),
                 super::MentionItem::Path(path) => {
@@ -1744,18 +1831,21 @@ impl KeelWindow {
                     };
                     file_rows.push(cascade_in(
                         row(format!("mention-{path}"), active)
+                            .when(leaving.is_none(), |r| r.role(gpui::Role::ListBoxOption)
+                                .aria_selected(active).aria_label(format!("{}, {}", if folder { "Folder" } else { "File" }, path)))
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_color(c(if folder { t.accent } else { t.text_faint }))
+                                    .text_color(c(t.text_muted))
                                     .child(Icon::for_path(&path).el(zpx(13.))),
                             )
-                            .child(div().flex_none().text_color(c(t.text)).child(if folder {
+                            .child(div().flex_1().min_w_0().truncate().text_color(c(t.text)).child(if folder {
                                 format!("{name}/")
                             } else {
                                 name
                             }))
-                            .child(faint(dir))
+                            .when(!dir.is_empty(), |r| r.child(div().min_w_0().max_w(zpx(152.)).truncate()
+                                .t_caption().text_color(c(t.text_faint)).child(dir)))
                             .on_click(accept),
                     ));
                 }
@@ -1790,49 +1880,34 @@ impl KeelWindow {
             items.extend(command_rows);
             420.
         } else {
-            // Bots first: `@` hands the turn to a created bot.
-            let created_bots = self.bots.store.bots.iter().any(|bot| !bot.builtin);
-            if created_bots {
-                items.push(menu_label("Bots", t).into_any_element());
-                if bot_rows.is_empty() {
-                    items.push(menu_label("No matching bots", t).into_any_element());
+            // Match the keyboard's flattened order; headings are never options.
+            // Only populated groups are shown.
+            let mut groups = Vec::new();
+            let mut group = |label: String, rows: Vec<AnyElement>| {
+                if rows.is_empty() {
+                    return;
                 }
-                items.extend(bot_rows);
-                items.push(menu_separator(t).into_any_element());
-            }
-            // Issues next, only with a repo picked; files as always below.
+                if !groups.is_empty() {
+                    groups.push(div().flex_none().h(zpx(5.)).into_any_element());
+                }
+                groups.push(menu_label(label, t).into_any_element());
+                groups.extend(rows);
+            };
+            group("Teammates".into(), bot_rows);
             if let Some((_, project)) = &self.issue_repo {
-                items.push(menu_label(format!("Issues · {}", project.name), t).into_any_element());
                 if self.repo_issues.is_none() {
-                    items.extend(skeleton_rows("mention-issue-skel", 2, t, reduced));
-                } else if issue_rows.is_empty() {
-                    items.push(menu_label("No matching open issues", t).into_any_element());
+                    issue_rows.extend(skeleton_rows("mention-issue-skel", 2, t, reduced));
                 }
-                items.extend(issue_rows);
-                items.push(menu_separator(t).into_any_element());
+                group(format!("Issues · {}", project.name), issue_rows);
             }
-            let file_label = self
-                .projects
-                .mention_label(self.current_chat.as_deref(), root.as_deref())
-                .unwrap_or_else(|| {
-                    if root.is_none() {
-                        "Pick a folder to reference its files".into()
-                    } else {
-                        "Reference a file".into()
-                    }
-                });
-            items.push(menu_label(file_label, t).into_any_element());
             if has_files && loading {
-                items.extend(skeleton_rows("mention-file-skel", 4, t, reduced));
-            } else if has_files && file_rows.is_empty() {
-                items.push(menu_label("No matches", t).into_any_element());
+                file_rows.extend(skeleton_rows("mention-file-skel", 2, t, reduced));
             }
-            items.extend(file_rows);
-            if !frame_rows.is_empty() {
-                items.push(menu_separator(t).into_any_element());
-                items.push(menu_label("Frames on this board", t).into_any_element());
-                items.extend(frame_rows);
-            }
+            group(project_label.unwrap_or_else(|| "Files and folders".into()), file_rows);
+            group("Frames on this board".into(), frame_rows);
+            items.push(div().id("mention-options")
+                .when(leaving.is_none(), |r| r.role(gpui::Role::ListBox).aria_label("Mention suggestions"))
+                .flex_none().w_full().flex().flex_col().children(groups).into_any_element());
             380.
         };
         let dismiss = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
@@ -1930,11 +2005,6 @@ impl KeelWindow {
             }
         });
         let branch_label = self.branch_chip_label(branch_label, window);
-        let repo = self
-            .issue_repo
-            .as_ref()
-            .map(|(_, p)| p.name.clone())
-            .unwrap_or_else(|| "Issue repo".into());
         let divider = || div().w(zpx(1.)).h(zpx(14.)).flex_none().bg(c(t.border));
         target_tab_slot(
             target_tab(t)
@@ -1955,17 +2025,6 @@ impl KeelWindow {
                     Some(Icon::Branch),
                     branch_label,
                     BRANCH_LABEL_MAX,
-                    open,
-                    t,
-                    cx,
-                ))
-                .child(divider())
-                .child(self.picker_chip(
-                    Picker::Repo,
-                    "repo-picker-btn",
-                    Some(Icon::GitLab),
-                    repo.into_any_element(),
-                    160.,
                     open,
                     t,
                     cx,
@@ -2006,12 +2065,12 @@ impl KeelWindow {
                 i.title.clone(),
             ),
             super::MentionItem::Bot(bot) => (
-                crate::creature::render_bot_avatar(
+                crate::teammate_avatar::render_bot_avatar(
                     &bot.id,
                     bot.appearance,
                     self.bot_avatar_path(bot).as_deref(),
                     bot.is_creator(),
-                    crate::creature::BotMood::Idle,
+                    crate::teammate_avatar::BotMood::Idle,
                     16.,
                     self.clock_epoch,
                     t,
@@ -2153,119 +2212,117 @@ impl KeelWindow {
         use gpui::AnimationExt as _;
         let reduced = self.reduced();
         let closing = self.pending_images.is_empty() && self.attaching == 0;
-        // Shown in place: what's attached, plus any thumbnail folding away
-        // (`Some(exit number)`) back where it sat.
-        let mut images: Vec<_> = if closing {
-            &self.images_leaving
-        } else {
-            &self.pending_images
+        enum Tile<'a> {
+            Ready(&'a super::PendingImage, Option<u64>),
+            Preparing(uuid::Uuid, std::time::Instant, Option<std::sync::Arc<gpui::RenderImage>>),
         }
-        .iter()
-        .map(|i| (i, None))
-        .collect();
+        let mut tiles: Vec<_> = if closing {&self.images_leaving} else {&self.pending_images}
+            .iter()
+            .map(|image| Tile::Ready(image, None))
+            .collect();
         if !closing {
+            tiles.extend(self.preparing_image_tiles().into_iter().map(|(id, at, px)| Tile::Preparing(id, at, px)));
+            tiles.sort_unstable_by_key(|tile| match tile {
+                Tile::Ready(image, _) => (image.visual.queued_at, image.visual.id),
+                Tile::Preparing(id, at, _) => (*at, *id),
+            });
             for (ix, image, n) in &self.images_folding {
-                images.insert((*ix).min(images.len()), (image, Some(*n)));
+                tiles.insert((*ix).min(tiles.len()), Tile::Ready(image, Some(*n)));
             }
         }
-        if closing && (images.is_empty() || reduced) {
+        if closing && (tiles.is_empty() || reduced) {
             return None;
         }
-        let row = div()
-            .px_1()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_1p5()
-            .children(images.into_iter().map(|(image, exit)| {
-                let id = image.attachment.id.clone();
-                let path = image.path.clone();
-                let group = format!("pending-{}", &id[..12]);
-                let tile = div()
+
+        let row = div().px_1().flex().flex_row().flex_wrap().gap_1p5()
+            .children(tiles.into_iter().map(|tile| {
+                let key = match &tile {
+                    Tile::Ready(image, _) => image.visual.id,
+                    Tile::Preparing(id, _, _) => *id,
+                };
+                let group = format!("composer-image-{key}");
+                let slot = image_tile(t)
                     .id(gpui::ElementId::Name(group.clone().into()))
                     .hover_probe(group.clone())
-                    .group(group.clone())
-                    .relative()
-                    .size(zpx(56.))
-                    .rounded(crate::style::r_md())
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(c(t.border))
-                    .cursor_pointer()
-                    .when(exit.is_none(), |d| {
-                        d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_lightbox(super::Lightbox::single_image(path.clone()), cx)
-                        }))
-                    })
-                    .child(
-                        gpui::img(image.path.clone())
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover),
-                    )
-                    .child(reveal_on_hover(
-                        "remove-reveal",
-                        group.clone(),
-                        0.,
-                        1.,
-                        div()
-                            .id(gpui::ElementId::Name(format!("remove-{group}").into()))
-                            .absolute()
-                            .top(zpx(3.))
-                            .right(zpx(3.))
-                            .size(zpx(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(gpui::rgba(0x000000A6))
-                            .text_color(gpui::rgb(0xFFFFFF))
-                            .cursor_pointer()
-                            .child(Icon::Close.sized(crate::icons::IconSize::Xs))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                // Not also the tile's open.
-                                cx.stop_propagation();
-                                this.remove_image(&id, cx)
-                            })),
-                    ));
-                match exit {
-                    None => tile.into_any_element(),
-                    // Gone from sight in the first half; the space closes over
-                    // the whole run, taking the gap after it too.
-                    Some(n) => div()
-                        .flex_none()
-                        .overflow_hidden()
-                        .child(tile)
-                        .with_animation(
-                            ("image-out", n as usize),
-                            gpui::Animation::new(crate::motion::SLOW)
-                                .with_easing(crate::motion::ease_out),
-                            move |el, d| {
-                                el.opacity((1. - d * 1.8).max(0.))
-                                    .w(zpx(56. * (1. - d)))
-                                    .mr(zpx(-6. * d))
-                            },
-                        )
+                    .group(group.clone());
+                let corner = || div()
+                    .id("image-tile-action")
+                    .role(gpui::Role::Button)
+                    .absolute().top(zpx(3.)).right(zpx(3.)).size(zpx(18.))
+                    .flex().items_center().justify_center().rounded_full()
+                    .bg(gpui::rgba(0x000000A6)).text_color(gpui::rgb(0xFFFFFF))
+                    .cursor_pointer().child(Icon::Close.sized(crate::icons::IconSize::Xs));
+                match tile {
+                    Tile::Preparing(id, started, preview) => slot
+                        .child(image_loading_face(t, preview, reduced, true, started))
+                        .child(reveal_on_hover("image-action-reveal", group.clone(), 0., 1.,
+                            corner().aria_label("Cancel image preparation")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_image_job(id, cx);
+                                })),
+                        ))
                         .into_any_element(),
+                    Tile::Ready(image, exit) => {
+                        let id = image.attachment.id.clone();
+                        let path = image.path.clone();
+                        let sharp = if let Some(sharp) = &image.visual.sharp {
+                            gpui::img(sharp.clone())
+                        } else {
+                            gpui::img(path.clone())
+                        };
+                        let reveal = image.visual.reveal.as_ref().filter(|reveal| {
+                            !reduced && !closing && exit.is_none()
+                                && reveal.started.elapsed() < super::composer_images::IMAGE_TILE_REVEAL
+                        });
+                        let tile = slot.cursor_pointer()
+                            .when(exit.is_none(), |d| {
+                                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.open_lightbox(super::Lightbox::single_image(path.clone()), cx)
+                                }))
+                            })
+                            .child(sharp.size_full().object_fit(gpui::ObjectFit::Cover))
+                            .children(reveal.map(|reveal| {
+                                // The decoded sprite is already underneath, so there is no
+                                // flash or timed delay waiting on an asynchronous IMG asset.
+                                let started = reveal.started;
+                                let duration = super::composer_images::IMAGE_TILE_REVEAL;
+                                image_loading_face(t, reveal.preview.clone(), false, false, image.visual.queued_at)
+                                    .with_animation(
+                                        "image-ready-handoff",
+                                        gpui::Animation::new(duration.saturating_sub(started.elapsed())),
+                                        move |el, _| {
+                                            let phase = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
+                                            el.opacity(1. - crate::motion::ease_out(phase))
+                                        },
+                                    )
+                            }))
+                            .child(reveal_on_hover("image-action-reveal", group.clone(), 0., 1.,
+                                corner().aria_label("Remove image")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_image(&id, cx)
+                                    })),
+                            ));
+                        if let Some(n) = exit {
+                            // Gone from sight first, then fold its unchanged tile away.
+                            div().flex_none().overflow_hidden().child(tile)
+                                .with_animation(
+                                    ("image-out", n as usize),
+                                    gpui::Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease_out),
+                                    move |el, d| {
+                                        el.opacity((1. - d * 1.8).max(0.))
+                                            .w(zpx(56. * (1. - d)))
+                                            .mr(zpx(-6. * d))
+                                    },
+                                )
+                                .into_any_element()
+                        } else {
+                            tile.into_any_element()
+                        }
+                    }
                 }
-            }))
-            .when(self.attaching > 0, |d| {
-                d.child(
-                    div()
-                        .size(zpx(56.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(crate::style::r_md())
-                        .border_1()
-                        .border_color(c(t.border))
-                        .text_color(c(t.text_faint))
-                        .child(crate::motion::spin(
-                            Icon::Spinner.el(zpx(16.)),
-                            "attach-spinner",
-                            reduced,
-                        )),
-                )
-            });
+            }));
         let sized = move |el, p| reveal_row(el, p, 56. + 4., hero);
         let row = if reduced {
             row.pt_1().into_any_element()
@@ -2342,10 +2399,16 @@ impl KeelWindow {
                 .into_any_element()
         };
         let shrink = if picker == Picker::Branch { 2. } else { 1. };
+        let chip_bounds = self.picker_chip_bounds[picker.slot()].clone();
         div()
             .relative()
             .min_w_0()
             .flex_shrink(shrink)
+            .child(
+                gpui::canvas(move |b, _, _| chip_bounds.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
             .children(menu)
             .child(
                 chip(id, t, is_open)
@@ -2555,22 +2618,25 @@ impl KeelWindow {
         let current = self.effective_permission();
         let planning = self.plan_on();
         let mut items = vec![menu_label("Permissions", t).into_any_element()];
-        items.push(
-            menu_item("permission-plan", t, true, planning)
-                .child(Icon::ListChecks.el(zpx(PERMISSION_ICON)))
-                .child(div().flex_1().child("Plan"))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(c(t.text_faint))
-                        .child("Research, then one plan"),
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.select_plan(cx);
-                    this.close_permission_menu(cx);
-                }))
-                .into_any_element(),
-        );
+        let external = self.selected_harness_is_external();
+        if self.selected_harness_supports_plan() {
+            items.push(
+                menu_item("permission-plan", t, true, planning)
+                    .child(Icon::ListChecks.el(zpx(PERMISSION_ICON)))
+                    .child(div().flex_1().child("Plan"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(c(t.text_faint))
+                            .child("Research, then one plan"),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.select_plan(cx);
+                        this.close_permission_menu(cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         items.extend(self.permission_modes().to_vec().into_iter().map(|mode| {
             menu_item(
                 format!("permission-{}", mode.as_str()),
@@ -2584,7 +2650,11 @@ impl KeelWindow {
                 div()
                     .flex_none()
                     .text_color(c(t.text_faint))
-                    .child(permission_detail(mode)),
+                    .child(match (external, mode) {
+                        (true, PermissionMode::Ask) => "Review agent requests",
+                        (true, PermissionMode::FullAccess) => "Approve agent requests",
+                        _ => permission_detail(mode),
+                    }),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select_permission(mode, cx);
@@ -2643,11 +2713,8 @@ impl KeelWindow {
         t: Tokens,
     ) -> AnyElement {
         let current = self.model_chip_parts();
-        let prefix_w = current.0.as_deref().map_or(0., |p| {
-            measure_label(window, p, gpui::FontWeight::NORMAL)
-                + measure_label(window, "/", gpui::FontWeight::NORMAL)
-                + f32::from(zpx(8.))
-        });
+        // Logo (13 px) + gap (6 px).
+        let prefix_w = current.0.as_deref().map_or(0., |_| f32::from(zpx(13. + 6.)));
         let target = prefix_w + measure_label(window, &current.1, gpui::FontWeight::MEDIUM);
         let target = cap.map(|cap| target.min(cap)).unwrap_or(target);
         let prev = (self.model_prev_provider.clone(), self.model_prev.clone());
@@ -2658,27 +2725,15 @@ impl KeelWindow {
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(zpx(6.))
                 .overflow_hidden()
                 .when_some(prov, |d, p| {
-                    d.child(
-                        div()
-                            .flex_initial()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .font_weight(gpui::FontWeight::NORMAL)
-                            .text_color(c(t.text_muted))
-                            .child(p),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(zpx(4.))
-                            .font_weight(gpui::FontWeight::NORMAL)
-                            .text_color(c(t.text_faint))
-                            .child("/"),
-                    )
+                    d.child(super::model_picker::provider_mark(
+                        &p,
+                        13.,
+                        c(t.text_muted),
+                        t,
+                    ))
                 })
                 .child(
                     div()
@@ -2756,10 +2811,10 @@ impl KeelWindow {
     fn effort_roll_label(
         &mut self,
         id: &'static str,
+        current: String,
         window: &gpui::Window,
         t: Tokens,
     ) -> AnyElement {
-        let current = effort_label(&self.selected_effort);
         let target = measure_label(window, &current, gpui::FontWeight::NORMAL);
         let prev = self.effort_prev.clone();
         let (roll, up) = (self.effort_roll, self.effort_roll_up);
@@ -3106,49 +3161,6 @@ impl KeelWindow {
                 320.
             }
             Picker::Model => {
-                let locked = self.current_chat.is_some();
-                // Keel is the one harness, so the section only shows if the
-                // engine ever lists more (the test mock).
-                let choose = self.harnesses.len() > 1;
-                if choose {
-                    items.push(
-                        menu_label(
-                            if locked {
-                                "Harness · fixed for this chat"
-                            } else {
-                                "Harness · new chats"
-                            },
-                            t,
-                        )
-                        .into_any_element(),
-                    );
-                }
-                for h in self.harnesses.clone().into_iter().filter(|_| choose) {
-                    let id = h.id.clone();
-                    let label = if h.installed {
-                        h.display_name.clone()
-                    } else {
-                        format!("{} (not installed)", h.display_name)
-                    };
-                    let pickable = h.installed && !locked;
-                    let mut row = menu_item(
-                        format!("harness-{}", h.id),
-                        t,
-                        pickable,
-                        h.id == self.selected_harness,
-                    )
-                    .child(Icon::harness(&h.id).el(zpx(MENU_LOGO)))
-                    .child(label);
-                    if pickable {
-                        row = row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.select_harness(id.clone(), cx)
-                        }));
-                    }
-                    items.push(row.into_any_element());
-                }
-                if choose {
-                    items.push(menu_separator(t).into_any_element());
-                }
                 let (all, width) = self.render_model_menu(std::mem::take(&mut items), t, cx);
                 items = all;
                 width
@@ -3244,8 +3256,7 @@ impl KeelWindow {
             this.set_picker(None, cx);
         });
         if picker == Picker::Model {
-            // Keep the popover's anchor pinned for its open + exit lifetime so
-            // picking a different model or effort never shifts the open modal.
+            // Pin the horizontal anchor across model and effort changes.
             if self.model_menu.anchor_at.is_none() {
                 self.model_menu.anchor_at = self
                     .model_chip_bounds
@@ -3253,7 +3264,13 @@ impl KeelWindow {
                     .map(|b| gpui::point(b.left().round(), (b.top() - zpx(5.)).round()));
             }
             let (anchor, at) = match self.model_menu.anchor_at {
-                Some(at) => (gpui::Anchor::BottomLeft, Some(at)),
+                Some(mut at) => {
+                    // Preserve horizontal alignment while tracking a moving composer.
+                    if let Some(bounds) = self.model_chip_bounds.get() {
+                        at.y = (bounds.top() - zpx(5.)).round();
+                    }
+                    (gpui::Anchor::BottomLeft, Some(at))
+                }
                 None => (
                     if up {
                         gpui::Anchor::BottomLeft
@@ -3267,30 +3284,35 @@ impl KeelWindow {
                 id,
                 t,
                 width,
+                self.model_menu.has_usage,
                 anchor,
                 at,
                 up,
-                leaving,
-                self.reduced(),
+                leaving.is_some(),
+                self.model_menu.presence.look_at(std::time::Instant::now()),
                 dismiss,
                 items,
             );
         }
-        // The hero tab rides the panel's top edge, so its chips' menus open
-        // from the tab's top corner, above it and clear of the chips. The tab
-        // sits `TAB_HEIGHT - 1` above the panel, 18 px in from its left.
-        let at = self
-            .hero_panel
-            .get()
-            .map(|b| gpui::point(b.left() + zpx(18.), b.top() - zpx(TAB_HEIGHT - 1.)));
+        // Anchor each picker directly to its own trigger chip (like the model
+        // chip) so Folder opens above Folder and Branch opens above Branch,
+        // clear of `target_tab`'s top edge (`mb_1` adds 4 px above `at.y`).
+        let at = self.picker_chip_bounds[picker.slot()].get().map(|b| {
+            let y = if up {
+                (b.top() - zpx(4.)).round()
+            } else {
+                (b.bottom() + zpx(4.)).round()
+            };
+            gpui::point(b.left().round(), y)
+        });
         let anchor = if up {
             gpui::Anchor::BottomLeft
         } else {
             gpui::Anchor::TopLeft
         };
-        // Fit the menu to the room above the tab: a taller one would snap
-        // back down and cover the chips it belongs to.
-        let max_h = at.map_or(360., |p| (f32::from(p.y) - 8.).clamp(160., 360.));
+        // Fit the menu to the room above the chip: a taller one would snap
+        // back down and cover the trigger it belongs to.
+        let max_h = at.map_or(360., |p| (f32::from(p.y) - 12.).clamp(160., 360.));
         super::floating_menu_positioned_with_max_h(
             id,
             t,
@@ -3855,7 +3877,7 @@ impl KeelWindow {
         // Mid-drop from the hero the panel is squeezed by the drop's widening:
         // decide from the slot it lands in instead, so the layout neither
         // flips nor glides during the handoff.
-        let dropping = !self.design_chat_full_view() && self.hero_exiting();
+        let dropping = !self.floating_chat_full_view() && self.hero_exiting();
         let (slot, max) = (self.composer_slot.get(), self.composer_max.get());
         let panel = if dropping && slot > 0. && max > 0. {
             max.min(slot - z(32.))
@@ -3933,18 +3955,12 @@ fn icon_chip(id: &'static str, icon: Icon, t: Tokens) -> gpui::Stateful<gpui::Di
 /// Harness logos sit 1 px under the text beside them (menu rows are `t_body`,
 /// 13 px), centered on it. The logo SVGs are padded to one optical size, so a
 /// solid mark doesn't read bigger than line art.
-const MENU_LOGO: f32 = 12.;
 
 impl KeelWindow {
     /// Plan mode, beside the access and model controls. Off until this chat
     /// has a saved value. A new chat uses the hero's unsaved toggle.
     fn plan_on(&self) -> bool {
-        if let Some(id) = &self.current_chat
-            && let Some(chat) = self.state.chats.get(id)
-        {
-            return chat.plan_mode;
-        }
-        self.plan_mode_draft
+        self.plan_on_value()
     }
 }
 

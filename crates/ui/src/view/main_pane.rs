@@ -258,7 +258,7 @@ impl Render for KeelWindow {
             .then(|| self.render_timer_corners(t, HEADER_HEIGHT, cx))
             .flatten();
 
-        let floating_design_chat = self.design_chat_full_view();
+        let floating_chat = self.floating_chat_full_view();
         let question_dock = self.prepare_question_dock(show_question, exiting, window);
         let card_moving = question_dock.moving;
         let sliding = self.sidebar_anim.is_some_and(|(at, _)| {
@@ -300,6 +300,8 @@ impl Render for KeelWindow {
         }
         let (probe, probe_end) = probe.unzip();
 
+        // Both title states use the same solid ink for the resolved theme.
+        let hero_ink = c(t.text);
         let root = div();
         self.bind_actions(root, cx)
             .child(gpui_base::TextSelectionLayer)
@@ -345,18 +347,12 @@ impl Render for KeelWindow {
                     .min_w_0()
                     .h_full()
                     .bg(c(t.window))
-                    .when(
-                        hero || exiting
-                            || (route.uses_message_dock()
-                                && self.current_chat.is_some()
-                                && !self.state.ui_settings.chat_glow_off),
-                        |d| {
-                            let u = if reduced || hero { 0. } else { hero_t };
-                            d.child(self.render_hero_backdrop(t, u, window))
-                        },
-                    )
+                    .when(hero || exiting, |d| {
+                        let u = if hero { 0. } else { hero_t };
+                        d.child(self.render_hero_backdrop(t, u, window))
+                    })
                     .when(exiting, |d| {
-                        d.children(self.render_hero_title_exit(hero_gen, reduced))
+                        d.children(self.render_hero_title_exit(hero_gen, reduced, hero_ink))
                     })
                     .child(
                         div()
@@ -391,7 +387,7 @@ impl Render for KeelWindow {
                                     let composer = self
                                         .render_composer(t, window, true, cx)
                                         .into_any_element();
-                                    d.child(self.render_hero_center(composer, hero_gen, reduced))
+                                    d.child(self.render_hero_center(composer, hero_gen, reduced, hero_ink))
                                         .child(
                                             self.render_header(t, window, true, false, false, cx),
                                         )
@@ -401,7 +397,7 @@ impl Render for KeelWindow {
                                     // Wait until the chat subscription + initial snapshot have
                                     // hydrated (`chat_stream.is_some()`) so switching to a bot
                                     // with history never flashes `render_bot_welcome`, while a
-                                    // genuinely empty bot (like a newly hatched or cleared bot)
+                                    // genuinely empty bot (like a newly created or cleared bot)
                                     // immediately shows its welcome stage once hydrated.
                                     let hydrated = self.chat_stream.is_some()
                                         && !self.parse_in_flight
@@ -426,7 +422,7 @@ impl Render for KeelWindow {
                                             self.transcript
                                                 .items
                                                 .is_empty()
-                                                .then(|| self.render_thinking(t))
+                                                .then(|| self.render_thinking(t, window))
                                                 .flatten(),
                                         )
                                         .child(self.render_bot_header(bot, t, window, cx))
@@ -440,14 +436,14 @@ impl Render for KeelWindow {
                                         self.transcript
                                             .items
                                             .is_empty()
-                                            .then(|| self.render_thinking(t))
+                                            .then(|| self.render_thinking(t, window))
                                             .flatten(),
                                     )
                                     .child(self.render_header(t, window, false, exiting, false, cx))
                                 }
                             })
                             .children(page_timer)
-                            .when(!floating_design_chat && route.uses_message_dock(), |d| {
+                            .when(!floating_chat && route.uses_message_dock(), |d| {
                                 self.sync_chat_timeline(t, cx);
                                 let composer = (!question_dock.show_card || question_dock.moving)
                                     .then(|| {
@@ -486,7 +482,7 @@ impl Render for KeelWindow {
             .children(self.render_right_panel(
                 t,
                 t == keel_theme::Tokens::dark(),
-                floating_design_chat.then_some(show_question),
+                floating_chat.then_some(show_question),
                 window,
                 cx,
             ))
@@ -807,12 +803,158 @@ impl KeelWindow {
     }
 }
 
-const HERO_TITLE: &str = "What you will be working on?";
+/// New-session headline words split into groups for their staggered entrance.
+const HERO_LEAD_WORDS: &[&str] = &["What", "you", "will", "be"];
+const HERO_FOCAL_WORDS: &[&str] = &["working", "on?"];
 
-/// The headline's type: Cormorant Garamond SemiBold Italic (bundled, OFL;
-/// set large, it runs small; SemiBold so its hairlines hold over bright parts
-/// of the picture), in a warm ivory; words wrap centered on narrow panes.
-fn hero_title_text() -> gpui::Div {
+#[derive(Clone, Copy)]
+enum HeroStyle {
+    Lead,
+    Focal,
+}
+
+/// A single display word shaped with OpenType kerning and optical tracking.
+struct HeroWord {
+    text: &'static str,
+    style: HeroStyle,
+    ink: gpui::Hsla,
+}
+
+impl HeroWord {
+    fn spec(&self) -> (&'static str, f32, f32, f32, gpui::FontWeight, f32, gpui::Hsla) {
+        let (weight, tracking) = match self.style {
+            HeroStyle::Lead => (gpui::FontWeight::NORMAL, -0.038),
+            HeroStyle::Focal => (gpui::FontWeight::MEDIUM, -0.044),
+        };
+        (SANS, 40., 48., 37., weight, tracking, self.ink)
+    }
+}
+
+impl gpui::IntoElement for HeroWord {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for HeroWord {
+    type RequestLayoutState = (
+        gpui::ShapedLine,
+        gpui::Pixels,
+        gpui::Pixels,
+        gpui::Pixels,
+        gpui::Hsla,
+    );
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let (family, size_px, line_h_px, baseline_px, weight, tracking_em, color) = self.spec();
+        let font_size = zpx(size_px);
+        let line_height = zpx(line_h_px);
+        let baseline = zpx(baseline_px);
+        let tracking = font_size * tracking_em;
+        let run = gpui::TextRun {
+            len: self.text.len(),
+            font: gpui::Font {
+                weight,
+                ..gpui::font(family)
+            },
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(self.text.into(), font_size, &[run], None);
+        let glyph_count: usize = shaped.runs.iter().map(|r| r.glyphs.len()).sum();
+        let tracked_w =
+            (shaped.width + tracking * glyph_count.saturating_sub(1) as f32).max(px(0.));
+        let mut style = gpui::Style::default();
+        style.size.width = tracked_w.into();
+        style.size.height = line_height.into();
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, (shaped, font_size, baseline, tracking, color))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        (shaped, font_size, baseline, tracking, color): &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut gpui::App,
+    ) {
+        let baseline_y = bounds.origin.y + *baseline;
+        let mut k = 0usize;
+        for run in &shaped.runs {
+            for glyph in &run.glyphs {
+                let origin = gpui::point(
+                    bounds.origin.x + glyph.position.x + *tracking * k as f32,
+                    baseline_y + glyph.position.y,
+                );
+                let _ = window.paint_glyph(origin, run.font_id, glyph.id, *font_size, *color);
+                k += 1;
+            }
+        }
+    }
+}
+
+fn hero_title_word(text: &'static str, style: HeroStyle, ink: gpui::Hsla) -> gpui::Div {
+    div().relative().flex_none().child(HeroWord { text, style, ink })
+}
+
+fn hero_focal_group(words: impl IntoIterator<Item = gpui::AnyElement>) -> gpui::Div {
+    div()
+        .relative()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_x(zpx(9.))
+                .children(words),
+        )
+        // Preserve the measured title geometry without painting an underline.
+        .child(div().h(px(1.)).mt(zpx(-4.)))
+}
+
+/// Sleek centered single-line Geist display sentence.
+fn hero_title_row(
+    lead: impl IntoIterator<Item = gpui::AnyElement>,
+    focal: gpui::AnyElement,
+) -> gpui::Div {
     div()
         .relative()
         .w_full()
@@ -820,23 +962,15 @@ fn hero_title_text() -> gpui::Div {
         .flex()
         .flex_wrap()
         .justify_center()
-        .gap_x(zpx(12.))
-        .font_family("Cormorant Garamond")
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .italic()
-        .text_size(zpx(54.))
-        .line_height(zpx(60.))
-        .text_color(gpui::rgba(0xF3EEE4FF))
+        .items_center()
+        .gap_x(zpx(9.))
+        .children(lead)
+        .child(focal)
 }
 
 /// Space under the newest message, on top of the input slot's own 16 px.
 /// Generous tail room so the Latest pill and composer dock never occlude diagram cards or actions.
 pub(super) const TAIL_ROOM: f32 = 120.;
-/// How much of the picture the chat glow shows at the pane's foot, and how
-/// far up the pane it rises (fractions).
-const CHAT_GLOW: f32 = 0.08;
-const CHAT_GLOW_HEIGHT: f32 = 0.45;
-
 /// The longest a switched-to chat stays hidden waiting for its history.
 const CHAT_REVEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// A history load shorter than this shows no skeleton.
@@ -1093,38 +1227,7 @@ impl KeelWindow {
         )
     }
 
-    /// Your own picture wins: Settings → Background, else hero.jpg / .png /
-    /// .webp dropped in the data dir. None: the built-in one.
-    pub(super) fn hero_image_path(&self) -> Option<std::path::PathBuf> {
-        let mut cached = self.hero_path.borrow_mut();
-        if let Some((at, path)) = cached.as_ref()
-            && at.elapsed() < HERO_PATH_TTL
-        {
-            return path.clone();
-        }
-        let chosen = crate::background::background_path(
-            &self.state.data_dir,
-            self.state.ui_settings.background.as_deref(),
-        );
-        let path = chosen.or_else(|| {
-            ["png", "jpg", "jpeg", "webp"]
-                .iter()
-                .map(|ext| self.state.data_dir.join(format!("hero.{ext}")))
-                .find(|path| path.is_file())
-        });
-        *cached = Some((std::time::Instant::now(), path.clone()));
-        path
-    }
-
-    /// The landscape behind the pane. On the hero it covers the pane and
-    /// eases into the window color toward the bottom. In a chat the same
-    /// picture is a faint glow at the foot.
-    ///
-    /// Leaving the hero does not swap layers. The picture stays put and the
-    /// window color closes over it, heaviest at the top, until only the foot
-    /// still shows. Two layers (the picture fading out, then a glow fading
-    /// in) left a frame of solid window between them, which read as a seam.
-    ///
+    /// Fade the new-chat picture fully into the theme window color on exit.
     /// The picture is laid out window-wide and pinned to the pane's right
     /// edge, so a sidebar toggle only uncovers or covers its left part.
     fn render_hero_backdrop(&self, t: Tokens, u: f32, window: &Window) -> gpui::AnyElement {
@@ -1136,18 +1239,13 @@ impl KeelWindow {
             .background_dim
             .unwrap_or(0.)
             .clamp(0., keel_proto::MAX_BACKGROUND_DIM);
-        let path = self.hero_image_path();
+        let built_in = crate::background::chat_asset(t, self.state.ui_settings.background.as_deref());
         div()
             .absolute()
             .inset_0()
             .overflow_hidden()
             .child({
-                let image = path
-                    .as_ref()
-                    .map_or_else(
-                        || gpui::img(crate::icons::HERO_IMAGE),
-                        |p| gpui::img(p.clone()),
-                    )
+                let image = gpui::img(built_in)
                     .size_full()
                     .object_fit(gpui::ObjectFit::Cover);
                 // Static: no drift, so nothing redraws while the pane sits idle.
@@ -1162,21 +1260,10 @@ impl KeelWindow {
                         d.child(div().absolute().inset_0().bg(gpui::hsla(0., 0., 0., dim)))
                     })
             })
-            .child(
-                gpui::canvas(
-                    move |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        paint_backdrop_veil(
-                            bounds,
-                            window,
-                            window_color,
-                            crate::motion::glide_curve(u),
-                        )
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .when(u > 0., |d| {
+                let wash = window_color.opacity(crate::motion::glide_curve(u));
+                d.child(div().absolute().inset_0().bg(wash))
+            })
             .into_any_element()
     }
 
@@ -1322,7 +1409,7 @@ impl KeelWindow {
                 div()
                     .t_body()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .font_family(crate::style::MONO)
+                    .tabular_figures()
                     .child(format!("{percent}%")),
             )
             .when_some(
@@ -1493,7 +1580,7 @@ impl KeelWindow {
                     .border_1()
                     .border_color(c(t.focus))
                     .text_size(zpx(13.5))
-                    .font_weight(gpui::FontWeight::BOLD)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(self.chat_title_input.clone())
                     .into_any_element(),
             );
@@ -1560,7 +1647,7 @@ impl KeelWindow {
             .font_weight(if is_placeholder {
                 gpui::FontWeight::MEDIUM
             } else {
-                gpui::FontWeight::BOLD
+                gpui::FontWeight::SEMIBOLD
             })
             .text_color(c(if is_placeholder { t.text_muted } else { t.text }))
             .keel_tooltip(move |_, cx| cx.new(|_| super::tooltip::Tip::new(tip.clone(), t)).into())
@@ -1676,6 +1763,7 @@ impl KeelWindow {
         composer: gpui::AnyElement,
         n: u64,
         reduced: bool,
+        ink: gpui::Hsla,
     ) -> impl IntoElement {
         div()
             .flex_1()
@@ -1683,7 +1771,7 @@ impl KeelWindow {
             .flex()
             .flex_col()
             .justify_center()
-            .child(self.render_hero_title(n, reduced))
+            .child(self.render_hero_title(n, reduced, ink))
             .child(crate::motion::travel(
                 div().w_full().child(composer),
                 ("hero-center-in", n),
@@ -1692,55 +1780,78 @@ impl KeelWindow {
             ))
     }
 
-    /// The hero's headline. Words rise in one after another (rare screen:
-    /// the delight budget); reduced motion keeps only the fade.
-    fn render_hero_title(&self, n: u64, reduced: bool) -> impl IntoElement {
+    /// The hero's headline: slender Geist words glide smoothly into place.
+    fn render_hero_title(&self, n: u64, reduced: bool, ink: gpui::Hsla) -> impl IntoElement {
         use gpui::AnimationExt as _;
         let bounds = self.hero_title.clone();
-        let words = HERO_TITLE.split(' ').enumerate().map(move |(i, word)| {
-            let label = div().relative().child(word);
+        let animate_part = move |el: gpui::Div, idx: usize, delay: f32, length: f32, travel: f32| {
             if reduced {
-                return label.into_any_element();
+                return el.into_any_element();
             }
-            let (delay, length) = (i as f32 * 45., 520.);
             let total = std::time::Duration::from_millis((delay + length) as u64);
-            label
-                .with_animation(
-                    ("hero-title-word", n * 16 + i as u64),
-                    gpui::Animation::new(total).with_easing(move |t| {
-                        crate::motion::ease_out_strong(
-                            ((t * (delay + length) - delay) / length).clamp(0., 1.),
-                        )
-                    }),
-                    move |el, d| el.opacity(d).top(zpx(14. * (1. - d))),
-                )
-                .into_any_element()
+            el.with_animation(
+                ("hero-title-word", n * 16 + idx as u64),
+                gpui::Animation::new(total).with_easing(move |t| {
+                    crate::motion::ease_out_strong(
+                        ((t * (delay + length) - delay) / length).clamp(0., 1.),
+                    )
+                }),
+                move |el, d| el.opacity(d).top(zpx(travel * (1. - d))),
+            )
+            .into_any_element()
+        };
+        let lead = HERO_LEAD_WORDS.iter().enumerate().map(|(i, &word)| {
+            animate_part(
+                hero_title_word(word, HeroStyle::Lead, ink),
+                i,
+                i as f32 * 32.,
+                480.,
+                11.,
+            )
         });
-        hero_title_text()
+        let focal_words = HERO_FOCAL_WORDS
+            .iter()
+            .map(|&word| hero_title_word(word, HeroStyle::Focal, ink).into_any_element());
+        let focal = animate_part(
+            hero_focal_group(focal_words),
+            HERO_LEAD_WORDS.len(),
+            HERO_LEAD_WORDS.len() as f32 * 32.,
+            520.,
+            12.,
+        );
+        hero_title_row(lead, focal)
             .mb(zpx(26.))
             .child(
                 gpui::canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
                     .absolute()
                     .inset_0(),
             )
-            .children(words)
     }
 
     /// The headline leaving with the hero: fades and lifts away from the
     /// composer's drop, quicker than it came in.
-    fn render_hero_title_exit(&self, n: u64, reduced: bool) -> Option<gpui::AnyElement> {
+    fn render_hero_title_exit(&self, n: u64, reduced: bool, ink: gpui::Hsla) -> Option<gpui::AnyElement> {
         use gpui::AnimationExt as _;
         if reduced {
             return None;
         }
         let at = self.hero_title.get()?;
+        let lead = HERO_LEAD_WORDS
+            .iter()
+            .map(|&w| hero_title_word(w, HeroStyle::Lead, ink).into_any_element());
+        let focal = hero_focal_group(
+            HERO_FOCAL_WORDS
+                .iter()
+                .map(|&w| hero_title_word(w, HeroStyle::Focal, ink).into_any_element()),
+        )
+        .into_any_element();
         Some(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
                 .top(at.top())
-                .child(hero_title_text().children(HERO_TITLE.split(' ').map(|w| div().child(w))))
+                .child(hero_title_row(lead, focal))
                 .with_animation(
                     ("hero-title-out", n),
                     gpui::Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease_out),
@@ -1765,7 +1876,7 @@ impl KeelWindow {
                 underline: None,
                 strikethrough: None,
             };
-            let size = crate::style::zpx(crate::style::SMALL.size);
+            let size = crate::style::zpx(crate::trace_view::ACTIVITY_TITLE.size);
             f32::from(
                 window
                     .text_system()
@@ -1863,6 +1974,20 @@ impl KeelWindow {
             .map(|bot| self.bot_chat_theme(&bot));
         let is_bot_turn = running_bot.is_some();
         let trace_status = !is_bot_dm && !is_bot_turn && self.transcript.has_live_turn_summary();
+        let visible_reply = !is_bot_dm
+            && !is_bot_turn
+            && !self.awaiting_first_output
+            && self
+                .transcript
+                .items
+                .iter()
+                .rev()
+                .take_while(|item| item.role != "user")
+                .any(|item| {
+                    item.role == "assistant"
+                        && item.leaving.is_none()
+                        && super::is_trace_text(&item.block)
+                });
         let dm_reply = is_bot_dm
             .then(|| first_bot_dm_reply_after_work(&self.transcript.items))
             .flatten();
@@ -1890,12 +2015,12 @@ impl KeelWindow {
             && if is_bot_turn {
                 bot_waiting_for_reply
             } else {
-                !trace_status
+                !trace_status && !visible_reply
             })
         .then(|| self.transcript.items.len().checked_sub(1))
         .flatten();
-        // The loader fades and rises in when a run starts (not when it hops
-        // to a new last row), and fades out collapsing when the run ends.
+        // Ordinary activity has a fixed footprint and yields to real reply
+        // text immediately. Typing indicator handoff keeps its own transition.
         let loader_now = std::time::Instant::now();
         let dm_only_loader = is_bot_dm && running && bot_waiting_for_reply;
         if dm_only_loader {
@@ -1923,7 +2048,7 @@ impl KeelWindow {
             // while the old status fades out below it.
             self.loader_exit = None;
         }
-        if loader_row.is_none() && !trace_status && !reduced {
+        if loader_row.is_none() && !trace_status && !reduced && self.loader_bot.is_some() {
             if let Some(ix) = self.loader_row {
                 self.loader_exit = Some((ix, loader_now));
             }
@@ -1970,35 +2095,32 @@ impl KeelWindow {
             self.loader_exit = None;
         }
         if loader_row.is_some() || dm_only_loader {
-            let previous = self.loader_bot.take();
             self.loader_bot = running_bot.map(|bot| {
-                let line = is_bot_dm.then(|| {
-                    let label = self.bot_loader_label();
-                    let previous = previous
-                        .and_then(|(old, line)| (old.id == bot.id).then_some(line).flatten());
-                    let mut line = super::next_step_line(
-                        if reduced { None } else { previous },
-                        label,
-                        loader_now,
-                    );
-                    measure_bot_loader_line(&mut line, window);
-                    line
-                });
-                (bot, line)
+                if is_bot_dm {
+                    BotLoader::Direct(bot.id)
+                } else {
+                    BotLoader::Shared(bot)
+                }
             });
         } else if exit.is_none() && !self.bot_loader_presence.mounted(loader_now) {
             self.loader_bot = None;
         }
-        let dm_look = self
-            .loader_bot
-            .as_ref()
-            .is_some_and(|(_, label)| label.is_some());
+        let dm_look = matches!(self.loader_bot, Some(BotLoader::Direct(_)));
         let look = match (loader_row, exit) {
             _ if dm_look && self.bot_loader_presence.animating(loader_now) => Some(
                 bot_loader_look(self.bot_loader_presence.look_at(loader_now).opacity),
             ),
             (None, Some(_)) if dm_look => Some(bot_loader_look(0.)),
             _ if dm_look => None,
+            (Some(_), _) if self.loader_bot.is_none() => self.loader_at.and_then(|at| {
+                let elapsed = loader_now.saturating_duration_since(at);
+                let fade = std::time::Duration::from_millis(120);
+                (!reduced && elapsed < fade).then(|| crate::motion::RowLook {
+                    opacity: 0.85 + 0.15 * crate::motion::ease_out(elapsed.as_secs_f32() / 0.12),
+                    dy: 0.,
+                    height: 1.,
+                })
+            }),
             (Some(_), _) => self
                 .loader_at
                 .and_then(|at| crate::motion::row_enter(at, loader_now, reduced)),
@@ -2048,6 +2170,19 @@ impl KeelWindow {
                 extra_bots: extra_loader_bots.clone(),
             }
         });
+        let waiting_label = loader.as_ref().filter(|loader| loader.bot.is_none()).map(|loader| {
+            loader.current_verb(None)
+        });
+        let activity_anchor = self.transcript.items.last().map(|item| item.row_id());
+        if activity_anchor.is_some() {
+            self.empty_activity_tail = Default::default();
+        }
+        let ordinary_exit = self.activity_tail.update(
+            waiting_label, loader_now, reduced, trace_status || visible_reply, activity_anchor,
+        );
+        if ordinary_exit.is_some() {
+            window.request_animation_frame();
+        }
         let timer = self.render_timer_corners(t, HEADER_HEIGHT, cx);
         // The pill's glide to the end runs before layout. Frames are asked
         // for only while it is moving.
@@ -2172,7 +2307,10 @@ impl KeelWindow {
                     loader_look: look,
                     loader_bot_id: loader
                         .as_ref()
-                        .and_then(|l| l.bot.as_ref().map(|(b, _)| b.id.clone())),
+                        .and_then(|l| l.bot.as_ref().map(|bot| match bot {
+                            BotLoader::Direct(id) => id.clone(),
+                            BotLoader::Shared(theme) => theme.id.clone(),
+                        })),
                     loader_extra_bot_ids: loader
                         .as_ref()
                         .map(|l| l.extra_bots.iter().map(|b| b.id.clone()).collect())
@@ -2183,7 +2321,7 @@ impl KeelWindow {
                     plain_thinking,
                 };
                 let frame_now = std::time::Instant::now();
-                let transcript_animating = look.is_some() || loader_row.is_some();
+                let transcript_animating = look.is_some() || loader_row.is_some() || ordinary_exit.is_some();
                 let needs_sync = transcript_animating
                     || self.transcript_sync_key.as_ref() != Some(&sync_key)
                     || self.transcript_list.read(cx).props.is_none();
@@ -2603,13 +2741,14 @@ impl KeelWindow {
                             loader_row,
                             loader,
                             handoff_row,
+                            ordinary_exit,
                         });
                         cx.notify();
                     });
                 }
                 d.flex().flex_row().overflow_hidden().child(
                     // Full-height list so scrolled rows travel under the overlaid
-                    // header; row 0 carries `HEADER_HEIGHT + pt_6` top padding.
+                    // header. The first row reserves the corresponding header height and gap.
                     div()
                         .relative()
                         .top(zpx(reveal_dy))
@@ -3166,7 +3305,7 @@ impl KeelWindow {
                     div()
                         .flex_none()
                         .text_size(zpx(11.5))
-                        .font_family(crate::style::MONO)
+                        .tabular_figures()
                         .text_color(crate::style::c(t.text_muted))
                         .child(format!("{} / {}", current_ix + 1, total)),
                 )
@@ -4286,18 +4425,29 @@ impl KeelWindow {
 
     /// The turn's loader, standalone: only used while a running chat has no
     /// rows yet. Otherwise it renders inline as the turn's last line.
-    pub(super) fn render_thinking(&self, t: Tokens) -> Option<impl IntoElement> {
+    pub(super) fn render_thinking(&mut self, t: Tokens, window: &mut Window) -> Option<impl IntoElement> {
         let now = std::time::Instant::now();
         let dm = self.active_bot().is_some();
         let running = self.active_status() == Some(ChatStatus::Running) || self.dev_live;
-        if (dm && !self.bot_loader_presence.mounted(now)) || (!dm && !running) {
+        if dm && !self.bot_loader_presence.mounted(now) {
             return None;
+        }
+        if !dm && !running {
+            let reduced = self.reduced();
+            let exit = self.empty_activity_tail.update(None, now, reduced, false, None)?;
+            window.request_animation_frame();
+            let paint = exit.paint(t, now, self.clock_epoch, reduced)?;
+            return Some(
+                div()
+                    .flex_none().pb(px(self.dock_h.get())).flex().justify_center()
+                    .child(div().w_full().max_w(self.column_max()).px_4().mt(zpx(14.)).child(paint)),
+            );
         }
         let bot = if dm {
             self.loader_bot.clone()
         } else {
             self.active_run_bot()
-                .map(|bot| (self.bot_chat_theme(bot), None))
+                .map(|bot| BotLoader::Shared(self.bot_chat_theme(bot)))
         };
         let is_bot = bot.is_some();
         let (since, seed) = self.loader_seed;
@@ -4321,6 +4471,9 @@ impl KeelWindow {
             bot,
             extra_bots,
         };
+        if !is_bot {
+            self.empty_activity_tail.update(Some(loader.current_verb(None)), now, reduced, false, None);
+        }
         let body = loader.render(self.clock_epoch);
         let body = if is_bot && !dm {
             crate::motion::appear(
@@ -4344,15 +4497,6 @@ impl KeelWindow {
                 .justify_center()
                 .child(div().w_full().max_w(self.column_max()).child(body)),
         )
-    }
-
-    fn bot_loader_label(&self) -> &str {
-        // Same live wording as the regular chat's folded activity line.
-        let label = self
-            .dev_step
-            .as_deref()
-            .or_else(|| self.step_line.as_ref().map(|line| line.shown.as_str()));
-        bot_bubble_label(label)
     }
 
     /// The error toast: top center under the header. Drops in, leaves on
@@ -4560,6 +4704,12 @@ impl QueueCard {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum BotLoader {
+    Direct(String),
+    Shared(crate::transcript::BotChatTheme),
+}
+
 /// The running turn's loader line: a verb for what the agent is doing,
 /// rotating every `VERB_SECS`, and the elapsed time.
 #[derive(Clone)]
@@ -4571,46 +4721,9 @@ pub(super) struct InlineLoader {
     pub(super) reduced: bool,
     /// Mid entrance or exit (timestamp-driven); `None` at rest.
     pub(super) look: Option<crate::motion::RowLook>,
-    /// DM bots have a progress label. Shared-chat @mentions keep the compact typing indicator.
-    pub(super) bot: Option<(crate::transcript::BotChatTheme, Option<super::StepLine>)>,
+    pub(super) bot: Option<BotLoader>,
     /// Additional shared-chat bots waiting to reply in parallel (`@Scout @Folio`).
     pub(super) extra_bots: Vec<crate::transcript::BotChatTheme>,
-}
-
-fn measure_bot_loader_line(line: &mut super::StepLine, window: &mut Window) {
-    let measure = |text: &str| {
-        let run = gpui::TextRun {
-            len: text.len(),
-            font: gpui::font(SANS),
-            color: gpui::black(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        f32::from(
-            window
-                .text_system()
-                .shape_line(
-                    text.to_owned().into(),
-                    zpx(crate::creature::BOT_LOADER_TEXT_SIZE),
-                    &[run],
-                    None,
-                )
-                .width,
-        )
-    };
-    let width = *line.shown_w.get_or_insert_with(|| measure(&line.shown));
-    if let Some(swap) = &mut line.from {
-        swap.from_w.get_or_insert_with(|| measure(&swap.from));
-        swap.to_w = Some(width);
-    }
-}
-
-fn bot_bubble_label(label: Option<&str>) -> &str {
-    match label.map(keel_proto::trim_progress_label) {
-        None | Some("" | "Thinking") => "....",
-        Some(label) => label,
-    }
 }
 
 fn first_bot_dm_reply_after_work(items: &[crate::transcript::TranscriptRowItem]) -> Option<usize> {
@@ -4641,8 +4754,7 @@ fn first_bot_dm_reply_after_work(items: &[crate::transcript::TranscriptRowItem])
 }
 
 fn bot_loader_look(progress: f32) -> crate::motion::RowLook {
-    // Make room before drawing the character. In reverse it fades before
-    // the row folds, so the list's clip never cuts through its silhouette.
+    // Reserve the full row before revealing the dots. Fade them out before folding it.
     const SPACE: f32 = 0.36;
     let opacity = ((progress - SPACE) / (1. - SPACE)).clamp(0., 1.);
     crate::motion::RowLook {
@@ -4653,8 +4765,11 @@ fn bot_loader_look(progress: f32) -> crate::motion::RowLook {
 }
 
 impl InlineLoader {
-    pub(super) fn animates_label(&self) -> bool {
-        !self.reduced && self.bot.as_ref().is_some_and(|(_, label)| label.is_some())
+    pub(super) fn current_verb<'a>(&self, label: Option<&'a str>) -> &'a str {
+        label.unwrap_or_else(|| {
+            self.verbs[(self.seed + (self.since.elapsed().as_secs() / VERB_SECS) as usize)
+                % self.verbs.len()]
+        })
     }
 
     pub(super) fn render(self, clock_epoch: std::time::Instant) -> gpui::AnyElement {
@@ -4684,68 +4799,35 @@ impl InlineLoader {
         transcript_insets: bool,
     ) -> gpui::AnyElement {
         let t = self.tokens;
-        if let Some((bot, label)) = self.bot {
-            if let Some(label) = label {
-                let now = std::time::Instant::now();
-                let content = crate::creature::bot_loader_text(
-                    &label.shown,
-                    if self.reduced {
-                        None
-                    } else {
-                        label.from.as_ref()
-                    },
-                    label.shown_w,
-                    now,
-                    clock_epoch,
-                    t,
-                    self.reduced,
-                );
-                return crate::creature::render_bot_dm_loader(
-                    &bot,
-                    content,
-                    clock_epoch,
-                    t,
-                    self.reduced,
-                    self.look,
-                );
-            }
-            let first = crate::creature::render_bot_typing_loader(
-                &bot.id,
-                bot.appearance,
-                bot.avatar_path.as_deref(),
-                bot.is_creator,
-                clock_epoch,
-                t,
-                self.reduced,
-                self.look,
-            );
+        if let Some(bot) = self.bot {
+            let typing = |sender: Option<&crate::transcript::BotChatTheme>| {
+                crate::teammate_avatar::render_bot_typing_loader(
+                    sender, clock_epoch, t, self.reduced, self.look,
+                )
+            };
+            let BotLoader::Shared(sender) = bot else {
+                return typing(None);
+            };
+            let first = typing(Some(&sender));
             if self.extra_bots.is_empty() {
                 return first;
             }
-            let mut stack = div().w_full().flex().flex_col().gap_2().child(first);
-            for extra in self.extra_bots {
-                stack = stack.child(crate::creature::render_bot_typing_loader(
-                    &extra.id,
-                    extra.appearance,
-                    extra.avatar_path.as_deref(),
-                    extra.is_creator,
-                    clock_epoch,
-                    t,
-                    self.reduced,
-                    self.look,
-                ));
-            }
-            return stack.into_any_element();
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(first)
+                .children(self.extra_bots.iter().map(|bot| typing(Some(bot))))
+                .into_any_element();
         }
-        // The grid's animation re-renders every frame, so the verb and timer tick on their own.
-        let verb = label.unwrap_or_else(|| {
-            self.verbs[(self.seed + (self.since.elapsed().as_secs() / VERB_SECS) as usize)
-                % self.verbs.len()]
-        });
+        // Waiting and fallback activity use the same relay phase as the trace.
+        let verb = self.current_verb(label);
         // `px_4`: the transcript rows' inset (`render_row`), so the grid's
         // left edge is the assistant text's left edge.
         let look = self.look.unwrap_or(crate::motion::RowLook {
-            opacity: 1.,
+            opacity: crate::motion::activity_progress(self.since.elapsed(), self.reduced)
+                .map_or(1., |p| 0.85 + 0.15 * p),
             dy: 0.,
             height: 1.,
         });
@@ -4757,13 +4839,13 @@ impl InlineLoader {
             .when(transcript_insets, |d| d.mt(zpx(14. * look.height)).px_4())
             .child(
                 crate::trace_view::live_status_chrome(
-                    div()
-                        .whitespace_nowrap()
-                        .child(verb.to_string())
-                        .into_any_element(),
+                    verb,
                     None,
                     t,
                     self.reduced,
+                    clock_epoch,
+                    self.since,
+                    "inline-relay",
                 )
                 .relative()
                 .top(zpx(look.dy))
@@ -4772,65 +4854,6 @@ impl InlineLoader {
             .into_any_element()
     }
 }
-
-/// The window color over the pane picture. `u` is 0 on the hero (clean landscape
-/// with no veil) and smoothly closes the solid window color down over the picture
-/// as the user enters a chat, ending with the subtle [`CHAT_GLOW`] foot glow.
-/// gpui gradients take two stops, so the curve is short bands with edges
-/// snapped to a device pixel. The settled chat's foot glow stays; the blur
-/// that used to sit under it was zui-only and has no gpui-fast equivalent
-/// (see docs/gpui-fast-migration.md).
-fn paint_backdrop_veil(
-    bounds: gpui::Bounds<gpui::Pixels>,
-    window: &mut Window,
-    window_color: gpui::Hsla,
-    u: f32,
-) {
-    if u <= 0. {
-        return;
-    }
-    let cover = |y: f32| {
-        let glow_line = 1. - CHAT_GLOW_HEIGHT;
-        let chat = if y <= glow_line {
-            1.
-        } else {
-            let t = ((y - glow_line) / CHAT_GLOW_HEIGHT).clamp(0., 1.);
-            1. - CHAT_GLOW * t
-        };
-        chat * u
-    };
-    let scale = window.scale_factor();
-    let (top, height) = (f32::from(bounds.origin.y), f32::from(bounds.size.height));
-    let edge = |y: f32| px((((top + height * y) * scale).round()) / scale);
-    for i in 0..FADE_BANDS {
-        let (a, b) = (
-            i as f32 / FADE_BANDS as f32,
-            (i + 1) as f32 / FADE_BANDS as f32,
-        );
-        let band = gpui::Bounds::from_corners(
-            gpui::point(bounds.origin.x, edge(a)),
-            gpui::point(bounds.right(), edge(b)),
-        );
-        let stop = |y: f32| gpui::Hsla {
-            a: window_color.a * cover(y),
-            ..window_color
-        };
-        window.paint_quad(gpui::fill(
-            band,
-            gpui::linear_gradient(
-                180.,
-                gpui::linear_color_stop(stop(a), 0.),
-                gpui::linear_color_stop(stop(b), 1.),
-            ),
-        ));
-    }
-}
-
-/// Linear pieces of the hero's eased fade into the window.
-const FADE_BANDS: usize = 14;
-
-/// How long a `hero_image_path` lookup is reused.
-const HERO_PATH_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A subagent status's color and label, shared by the indicator row, the
 /// side panel, and the session header.
@@ -4886,7 +4909,7 @@ fn render_breadcrumb_chevron(t: Tokens) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_bubble_label, bot_loader_look, first_bot_dm_reply_after_work, tool_verbs};
+    use super::{bot_loader_look, first_bot_dm_reply_after_work, tool_verbs};
 
     #[test]
     fn image_toolbar_tracks_the_fitted_bottom_edge() {
@@ -4930,6 +4953,7 @@ mod tests {
                 born,
                 enter: None,
                 leaving: leaving.then_some(born),
+                activity_paint: None,
             }
         };
         let mut items = vec![
@@ -4974,21 +4998,7 @@ mod tests {
     }
 
     #[test]
-    fn bot_dm_bubble_keeps_live_step_copy_but_replaces_thinking_with_four_dots() {
-        for label in [None, Some(""), Some("Thinking"), Some(" Thinking… ")] {
-            assert_eq!(bot_bubble_label(label), "....");
-        }
-        for label in [
-            "Reading source files",
-            "Checking results +2",
-            "Writing memory",
-        ] {
-            assert_eq!(bot_bubble_label(Some(label)), label);
-        }
-    }
-
-    #[test]
-    fn bot_loader_never_draws_a_partially_clipped_stage() {
+    fn bot_loader_never_draws_partially_clipped_dots() {
         assert_eq!(bot_loader_look(0.).height, 0.);
         for step in 0..=100 {
             let look = bot_loader_look(step as f32 / 100.);

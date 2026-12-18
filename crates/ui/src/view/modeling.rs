@@ -171,6 +171,52 @@ async fn show_snapshot(
     Ok(())
 }
 
+/// Render only a saved chat snapshot. The agent never supplies a URL, path
+/// or script. An isolated page leaves the user's camera and playback alone.
+pub(super) async fn render_preview(
+    data: PathBuf,
+    chat: String,
+    params: Value,
+    cx: &gpui::AsyncApp,
+) -> Result<Value, String> {
+    let board = keel_proto::modeling::board_dir(&data, &chat).ok_or("Invalid 3D chat.")?;
+    let (_, revision, bytes) = cx
+        .background_spawn(async move { snapshot(&board, None) })
+        .await?
+        .ok_or("No 3D scene.")?;
+    if params["revision"].as_u64() != Some(revision) || bytes.is_none() {
+        return Err("No matching 3D revision.".into());
+    }
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let page = NativePage::offscreen(tx, &data)?;
+    page.load_html(&SHELL.replace("__KEEL_THEME__", "light"));
+    let render = async {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(40)).await;
+            if evaluate(&page, "location.protocol === 'data:' && !!document.getElementById('canvas')").await.ok() == Some(Value::Bool(true)) {
+                break;
+            }
+        }
+        page.lock_navigation();
+        evaluate(&page, RENDERER).await?;
+        evaluate(&page, "window.keelModel.setActivity(false, true, '#1d68bd')").await?;
+        show_snapshot(&page, revision, bytes).await?;
+        let image = evaluate(&page, &format!("window.keelModel.capture({params})")).await?;
+        Ok(json!({"url":null,"title":"3D preview","open":false,"image_base64":image}))
+    };
+    let pump = async {
+        loop {
+            page.spin_soon();
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+        }
+    };
+    tokio::select! {
+        result = render => result,
+        _ = pump => unreachable!(),
+        _ = cx.background_executor().timer(Duration::from_secs(20)) => Err("3D preview timed out.".into()),
+    }
+}
+
 impl KeelWindow {
     /// The current chat's latest turn can contain direct MCP calls and
     /// subagent calls. Old turns must not light up a new, unrelated turn.
@@ -305,6 +351,7 @@ impl KeelWindow {
             let mut last_error = false;
             let mut last_activity = None;
             let mut shown_activity = None;
+            let mut shown_floating_dock = None;
             let mut loading = true;
             let mut first_poll = true;
             loop {
@@ -319,14 +366,22 @@ impl KeelWindow {
                     let tokens = this.browser_tokens(window);
                     let dark = crate::view::controls::is_dark(tokens);
                     let working = this.modeling_agent_active(&chat);
-                    Some((active, dark, working, this.reduced(), tokens.info))
+                    let floating_dock = active && this.floating_chat_full_view();
+                    Some((active, dark, working, this.reduced(), tokens.info, floating_dock))
                 });
-                let Ok(Some((active, current_dark, working, reduced, info))) = current else { break };
+                let Ok(Some((active, current_dark, working, reduced, info, floating_dock))) = current else { break };
                 if last_activity != Some(working) {
                     last_activity = Some(working);
                     let _ = this.update_in(cx, |_, _, cx| cx.notify());
                 }
                 if !active { continue; }
+                if shown_floating_dock != Some(floating_dock)
+                    && evaluate(&page, &format!(
+                        "document.documentElement.toggleAttribute('data-floating-composer', {floating_dock})"
+                    )).await.is_ok()
+                {
+                    shown_floating_dock = Some(floating_dock);
+                }
                 if current_dark != last_dark {
                     if evaluate(&page, &format!("window.keelModel.setTheme({current_dark})")).await.is_ok() {
                         last_dark = current_dark;

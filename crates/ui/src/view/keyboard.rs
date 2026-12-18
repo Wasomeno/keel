@@ -17,7 +17,7 @@ impl KeelWindow {
                 if this.has_blocking_overlay()
                     || this.browser_viewport_focused(window)
                     || this.design_inline_text_focused(window, cx)
-                    || this.design_chat_focused(window, cx)
+                    || this.floating_chat_focused(window, cx)
                 {
                     return;
                 }
@@ -239,7 +239,7 @@ impl KeelWindow {
                     && !m.alt
                     && !this.has_blocking_overlay()
                     && !this.browser_viewport_focused(window)
-                    && (!this.design_chat_full_view() || this.design_chat_focused(window, cx))
+                    && (!this.floating_chat_full_view() || this.floating_chat_focused(window, cx))
                     && this.paste_images(cx)
                 {
                     // An image paste attaches; text pastes reach the field as usual.

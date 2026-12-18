@@ -165,6 +165,7 @@ pub(super) struct TranscriptListProps {
     pub(super) loader_row: Option<usize>,
     pub(super) loader: Option<InlineLoader>,
     pub(super) handoff_row: Option<usize>,
+    pub(super) ordinary_exit: Option<crate::trace_view::ActivityExit>,
 }
 
 pub(super) struct TranscriptListView {
@@ -261,7 +262,7 @@ impl TranscriptListView {
 }
 
 fn bot_reply_slot_height(natural: Pixels, look: crate::motion::RowLook) -> Pixels {
-    let loader = zpx(crate::creature::BOT_DM_LOADER_HEIGHT);
+    let loader = zpx(crate::teammate_avatar::BOT_LOADER_H);
     // Let tall replies reveal downward as they fade in. Short replies take
     // over the old space while it closes, instead of shifting the thread twice.
     let weight = if natural >= loader {
@@ -275,7 +276,7 @@ fn bot_reply_slot_height(natural: Pixels, look: crate::motion::RowLook) -> Pixel
 #[test]
 fn bot_handoff_slot_moves_from_loader_to_natural_reply_height() {
     use crate::motion::RowLook;
-    let loader = zpx(crate::creature::BOT_DM_LOADER_HEIGHT);
+    let loader = zpx(crate::teammate_avatar::BOT_LOADER_H);
     for natural in [loader / 2., loader * 2.] {
         let look = |opacity, height| RowLook {
             opacity,
@@ -299,12 +300,7 @@ impl Render for TranscriptListView {
         let previous = props.previous.clone();
         let now = Instant::now();
         let now_ms = crate::trace_view::now_ms();
-        if Self::is_animating(props, now, now_ms)
-            || props
-                .loader
-                .as_ref()
-                .is_some_and(InlineLoader::animates_label)
-        {
+        if Self::is_animating(props, now, now_ms) {
             window.request_animation_frame();
         }
         let rc = Self::frame_rc(props, now, now_ms);
@@ -313,6 +309,7 @@ impl Render for TranscriptListView {
         let loader_row = props.loader_row;
         let loader = props.loader.clone();
         let handoff_row = props.handoff_row;
+        let ordinary_exit = props.ordinary_exit.clone();
         let hover_cell = self.hovered_row.clone();
         if items.is_empty() {
             self.action_views.borrow_mut().clear();
@@ -442,7 +439,7 @@ impl Render for TranscriptListView {
                                             .relative()
                                             .w_full()
                                             .h(natural.map_or_else(
-                                                || zpx(crate::creature::BOT_DM_LOADER_HEIGHT),
+                                                || zpx(crate::teammate_avatar::BOT_LOADER_H),
                                                 |h| bot_reply_slot_height(h, look),
                                             ))
                                             .overflow_hidden()
@@ -498,9 +495,22 @@ impl Render for TranscriptListView {
                     };
 
                     let hover = hover_cell.clone();
-                    let head_pad = (ix == 0).then(|| HEADER_HEIGHT + zpx(24.));
+                    let head_pad = (ix == 0).then(|| {
+                        let header = if rc.bot_theme.is_some() {
+                            super::bots::dm_header_height()
+                        } else {
+                            HEADER_HEIGHT
+                        };
+                        header + zpx(24.)
+                    });
                     let tail_pad = (ix + 1 == items.len()).then(|| zpx(TAIL_ROOM) + px(dock_h));
-                    let content = div().w_full().max_w(column).child(row);
+                    let content = div()
+                        .relative()
+                        .w_full()
+                        .max_w(column)
+                        .child(row)
+                        .children((ix + 1 == items.len()).then_some(ordinary_exit.as_ref()).flatten()
+                            .and_then(|exit| exit.render(rc.tokens, rc.now, rc.clock_epoch, rc.reduced, 14.)));
                     match row_id_key {
                         Some(id) => div()
                             .id(ElementId::Name(format!("trow-{id}").into()))
@@ -649,6 +659,7 @@ mod tests {
             loader_row: None,
             loader: None,
             handoff_row: None,
+            ordinary_exit: None,
         };
 
         // Mid-animation: is_animating is true and Fold progresses toward open.

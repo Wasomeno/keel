@@ -121,6 +121,7 @@ pub(super) struct HarnessStatus {
     pub display_name: String,
     pub description: String,
     pub installed: bool,
+    pub external: bool,
     pub version: String,
     pub path: Option<String>,
     /// `None` until a sign-in check is asked for.
@@ -372,6 +373,7 @@ impl HarnessStatus {
             display_name: s("display_name"),
             description: s("description"),
             installed: v["installed"].as_bool().unwrap_or(false),
+            external: v["external"].as_bool().unwrap_or_default(),
             version: s("version"),
             path: v["path"].as_str().map(str::to_string),
             accounts: v["accounts"].as_array().map(|rows| {

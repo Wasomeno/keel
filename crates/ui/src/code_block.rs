@@ -5,8 +5,8 @@
 //! over 360 ms. Nothing here starts a gpui animation, so a frame is requested
 //! only while that window is open: no nested animation id, no repeat.
 
-use crate::view::tooltip::TooltipExt;
 use crate::hover_fade::HoverFadeExt;
+use crate::view::tooltip::TooltipExt;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -143,9 +143,6 @@ pub struct CodeBlockProps {
     pub runnable: bool,
     /// Header slot: Open in viewer. Ignored on compact.
     pub open_viewer: bool,
-    /// Inside an accent user bubble: body text uses `text_on_accent` instead
-    /// of the syntax plain colour (chrome already comes from remapped tokens).
-    pub on_accent: bool,
 }
 
 impl CodeBlockProps {
@@ -176,7 +173,6 @@ impl CodeBlockProps {
             reduced: false,
             runnable: false,
             open_viewer: false,
-            on_accent: false,
         }
     }
 }
@@ -408,6 +404,46 @@ pub fn join_diff(lines: &[(LineVariant, String)]) -> (String, Vec<LineVariant>) 
     (text, variants)
 }
 
+/// Plain results wrap to the available width. Bound the text before layout
+/// so a long JSON line can grow naturally without clipping a partial row.
+fn output_preview(content: &str) -> (DisplayWindow, Option<String>) {
+    const MAX_CHARS: usize = 600;
+    const MAX_LINES: usize = 10;
+    let mut lines = 1;
+    for (count, (end, ch)) in content.char_indices().enumerate() {
+        let label = if ch == '\n' && lines == MAX_LINES && end + 1 < content.len() {
+            show_more_label(content[end + 1..].lines().count())
+        } else if count == MAX_CHARS {
+            let hidden = content[end..].chars().count();
+            let unit = if hidden == 1 {
+                "character"
+            } else {
+                "characters"
+            };
+            format!("Show {hidden} more {unit}")
+        } else {
+            lines += usize::from(ch == '\n');
+            continue;
+        };
+        return (
+            DisplayWindow {
+                start: 0,
+                end,
+                truncated: true,
+            },
+            Some(label),
+        );
+    }
+    (
+        DisplayWindow {
+            start: 0,
+            end: content.len(),
+            truncated: false,
+        },
+        None,
+    )
+}
+
 /// Compact blocks keep the tail: [`keel_proto::OUTPUT_TAIL`] bytes, then the
 /// last [`MAX_RENDERED_LINES`] lines, snapped to a line boundary.
 /// Full blocks return the whole string.
@@ -580,7 +616,14 @@ pub fn render(
     } else {
         viewport_h
     };
-    let window = display_window(props.size, &props.content);
+    let (window, preview_label) = if props.size == CodeSize::Compact
+        && props.line_variants.is_none()
+        && props.line_numbers != Some(true)
+    {
+        output_preview(&props.content)
+    } else {
+        (display_window(props.size, &props.content), None)
+    };
     let shown = &props.content[window.start..window.end];
     let rows = split_line_ranges(shown);
     let metrics = block_layout(
@@ -602,9 +645,7 @@ pub fn render(
     let first = props.start_line.filter(|n| *n > 0).unwrap_or(1);
     let bg = surface(tokens, props.variant);
     let border = border_of(tokens, props.variant);
-    let plain = if props.on_accent {
-        c(tokens.text_on_accent)
-    } else if props.variant == CodeVariant::Destructive {
+    let plain = if props.variant == CodeVariant::Destructive {
         c(tokens.text)
     } else {
         c(syntax.plain << 8 | 0xFF)
@@ -659,21 +700,23 @@ pub fn render(
                 let content = props.content.clone();
                 let title = props.title.clone().or_else(|| props.language.clone());
                 let error = props.variant == CodeVariant::Destructive;
-                d.child(floating_show_full(
-                    &props.id,
-                    tokens,
-                    props.variant,
-                    move |_, _, cx| {
-                        on_action(
-                            CodeAction::ShowFull {
-                                content: content.clone(),
-                                title: title.clone(),
-                                error,
-                            },
-                            cx,
-                        )
-                    },
-                ))
+                let open = move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut App| {
+                    on_action(
+                        CodeAction::ShowFull {
+                            content: content.clone(),
+                            title: title.clone(),
+                            error,
+                        },
+                        cx,
+                    )
+                };
+                if let Some(label) = preview_label {
+                    d.child(more_row(
+                        &props.id, "output", &label, 0., tokens, false, open,
+                    ))
+                } else {
+                    d.child(floating_show_full(&props.id, tokens, props.variant, open))
+                }
             },
         )
         .when(metrics.show_more, |d| {
@@ -860,7 +903,7 @@ fn body(
                 },
             ));
         }
-        let copy_for_float = copy_body.clone();
+        let copy_for_float = props.content.clone();
         let styled = if highlights.is_empty() {
             gpui::StyledText::new(copy_body)
         } else {
@@ -875,7 +918,7 @@ fn body(
                     .id(ElementId::Name(format!("code-body-{}", props.id).into()))
                     .w_full()
                     .min_w_0()
-                    .max_h(zpx(metrics.cap))
+                    .when(props.line_variants.is_some(), |d| d.max_h(zpx(metrics.cap)))
                     .overflow_hidden()
                     .px(zpx(pad_x))
                     .py(zpx(line_box(props.size).1))
@@ -2423,6 +2466,22 @@ diff --git a/b.rs b/b.rs
         let closed = visible_spans(content, &spans, true);
         assert_eq!(closed.len(), 2);
         assert!(visible_spans("no newline yet", &spans, false).is_empty());
+    }
+
+    #[test]
+    fn output_preview_counts_hidden_lines_and_unicode_characters() {
+        let short = "path/".repeat(40);
+        let (window, label) = output_preview(&short);
+        assert_eq!(window.end, short.len());
+        assert_eq!(label, None);
+        let long = "海".repeat(630);
+        let (window, label) = output_preview(&long);
+        assert_eq!(long[..window.end].chars().count(), 600);
+        assert_eq!(label.as_deref(), Some("Show 30 more characters"));
+        let rows = "row\n".repeat(40);
+        let (window, label) = output_preview(&rows);
+        assert_eq!(rows[..window.end].lines().count(), 10);
+        assert_eq!(label.as_deref(), Some("Show 30 more lines"));
     }
 
     #[test]

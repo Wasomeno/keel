@@ -6,6 +6,7 @@ mod bots;
 mod browser_panel;
 mod chat_timeline;
 mod composer_todo;
+mod composer_images;
 mod composer_view;
 pub(crate) mod controls;
 mod design_chat;
@@ -26,6 +27,7 @@ mod mcp;
 mod mcp_discover;
 mod mention_inline;
 mod model_picker;
+mod provider_usage;
 mod model_retry;
 mod overlay_routing;
 mod projects;
@@ -79,7 +81,7 @@ use crate::transcript::TranscriptState;
 /// In Bot 1:1 DMs, group consecutive prose/markdown blocks of an assistant turn
 /// into a single unified bubble (`TranscriptBlock::UserMessage`) instead of wrapping
 /// every paragraph, heading, and list in its own separate bubble. Interactive cards
-/// (Choices, completed `create_bot` Hatched cards, etc.) remain standalone.
+/// (Choices, completed `create_bot` cards, etc.) remain standalone.
 fn group_bot_reply_rows(head: &str, rows: Vec<TranscriptBlock>) -> Vec<TranscriptBlock> {
     fn is_bubble_prose(block: &TranscriptBlock) -> bool {
         match block {
@@ -177,6 +179,15 @@ struct MsgEntry {
 impl MsgEntry {
     fn standalone_rows(&self) -> Vec<TranscriptBlock> {
         let id = &self.blocks.message_id;
+        if self.role == "error" {
+            // Provider errors are diagnostic text, not Markdown. Keep the original
+            // reason together, without interpreting it as links or markup.
+            return vec![TranscriptBlock::Paragraph {
+                id: format!("{id}#0"),
+                content: self.blocks.full_text.clone(),
+                spans: Vec::new(),
+            }];
+        }
         let mut rows = Vec::new();
         if !self.images.is_empty() {
             rows.push(TranscriptBlock::Images {
@@ -205,12 +216,14 @@ const MAX_IMAGES: usize = 10;
 #[derive(Clone)]
 struct PendingImage {
     attachment: keel_proto::Attachment,
-    /// Local file for the composer thumbnail.
+    /// Normalized host file for the lightbox (and a thumbnail fallback).
     path: std::path::PathBuf,
+    visual: composer_images::ReadyImageTile,
 }
 
 enum ChatSendSource {
     Composer,
+    Explicit(Vec<PendingImage>),
     Hidden,
 }
 
@@ -254,7 +267,7 @@ pub struct KeelWindow {
     step_break: bool,
     /// First message typed before any chat existed; sent once the new chat is
     /// active, with the bot it addressed.
-    pending_first_message: Option<(String, String, Option<String>)>,
+    pending_first_message: Option<(String, String, Option<String>, Vec<PendingImage>)>,
 
     // Composer, questions, rename.
     composer: Entity<TextareaState>,
@@ -273,7 +286,6 @@ pub struct KeelWindow {
     suggestion_key: Option<u64>,
     suggestion_task: Option<Task<()>>,
     composer_placeholder: String,
-    chat_summaries: HashMap<String, session_summary::ChatSummary>,
     pub(super) summary_hover: session_summary::SessionSummaryHover,
     question_panels: HashMap<String, QuestionPanelState>,
     question_input: Entity<TextareaState>,
@@ -447,8 +459,10 @@ pub struct KeelWindow {
     /// The next publish animates its rows even if the chat is idle (a fold the user toggled).
     row_motion_once: bool,
     loader_exit: Option<(usize, std::time::Instant)>,
-    /// Bot theme and optional DM bubble copy, retained while the inline loader exits.
-    loader_bot: Option<(crate::transcript::BotChatTheme, Option<StepLine>)>,
+    activity_tail: crate::trace_view::ActivityTail,
+    empty_activity_tail: crate::trace_view::ActivityTail,
+    /// Retained until the typing indicator finishes handing off to the reply.
+    loader_bot: Option<main_pane::BotLoader>,
     bot_loader_presence: crate::motion::Presence,
     bot_loader_reply: Option<String>,
     /// Tagged `@Bot` id(s) awaiting their first assistant message per chat (before `note_assistant` lands).
@@ -493,15 +507,13 @@ pub struct KeelWindow {
     /// 60 Hz frame per paint (same idea as `page_at`), so a slow first
     /// history build delays the glide rather than skipping half of it.
     hero_exit: Option<(f32, std::time::Instant)>,
-    /// `hero_image_path` looked up at most every couple of seconds, not
-    /// with stat() calls on every frame.
-    hero_path: std::cell::RefCell<Option<(std::time::Instant, Option<std::path::PathBuf>)>>,
     hero_gen: u64,
     /// Measured, not guessed: where the hero composer panel was last painted,
     /// where the docked composer's slot is, and the hero position captured
     /// when the hero went away (the drop starts exactly there).
     hero_panel: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     model_chip_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    picker_chip_bounds: [std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 4],
     permission_chip_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// The docked composer's height: it floats over the transcript's foot.
     dock_h: std::rc::Rc<std::cell::Cell<f32>>,
@@ -542,6 +554,8 @@ pub struct KeelWindow {
     /// (progress 0..1, last frame).
     page_at: Option<(f32, std::time::Instant)>,
     harness_status: Option<Vec<settings::HarnessStatus>>,
+    external_agents_refreshing: bool,
+    expanded_agent_tools: Option<String>,
     /// Settings → Accounts: the sign-in in progress (provider id and its
     /// last status), and the provider that just landed, whose "Connected"
     /// fades in once (the number names that entrance).
@@ -658,6 +672,7 @@ pub struct KeelWindow {
     picker_filter_task: Option<Task<()>>,
     /// The model menu's highlight, folds and scroll.
     model_menu: model_picker::ModelMenu,
+    provider_usage: provider_usage::UsageCache,
     /// Floating menus open last frame, and those fading out after a close
     /// (key, exit number) until the fade is done. See [`KeelWindow::menu_phase`].
     menus_open: HashSet<SharedString>,
@@ -717,6 +732,8 @@ pub struct KeelWindow {
     /// Images waiting in the composer, and how many are still being stored.
     pending_images: Vec<PendingImage>,
     attaching: usize,
+    image_drafts: HashMap<Option<String>, Vec<PendingImage>>,
+    image_jobs: HashMap<uuid::Uuid, composer_images::Job>,
     /// The last thumbnails while their row closes, the close's number, and
     /// the open's number (replayed when the first image arrives).
     images_leaving: Vec<PendingImage>,
@@ -775,7 +792,7 @@ pub struct KeelWindow {
     sound_menu_scroll_y: Option<gpui::Pixels>,
     system_sounds: Vec<String>,
     sound_preview_epoch: u64,
-    /// Settings → Background / sound import: the last failure.
+    /// Settings → Sound import: the last failure.
     import_error: Option<String>,
     /// Non-blocking top-edge sweep triggered by ⌘R (`RefreshApp`).
     app_refresh: Option<(std::time::Instant, u64)>,
@@ -918,7 +935,7 @@ impl KeelWindow {
         let skills_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name"));
         let shortcuts_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts"));
-        let bots_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search bots"));
+        let bots_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search teammates"));
         let memory_desc =
             cx.new(|cx| InputState::new(window, cx).placeholder("One line shown in the index"));
         let memory_body = cx.new(|cx| {
@@ -1102,8 +1119,9 @@ impl KeelWindow {
                 |this, _, event: &InputEvent, _, cx| {
                     if let InputEvent::Change = event {
                         this.debounce_picker_query(cx);
-                        // The model menu filters as you type.
+                        // One search filters all eligible model sources.
                         if this.model_picker_is_open() {
+                            this.model_menu_search_acp(cx);
                             cx.notify();
                         }
                     }
@@ -1729,7 +1747,6 @@ impl KeelWindow {
             suggestion_task: None,
             composer_placeholder: "Do anything…".to_string(),
             todo_state: Default::default(),
-            chat_summaries: HashMap::new(),
             summary_hover: Default::default(),
             question_panels: HashMap::new(),
             question_input,
@@ -1842,6 +1859,8 @@ impl KeelWindow {
             loader_at: None,
             row_motion_once: false,
             loader_exit: None,
+            activity_tail: Default::default(),
+            empty_activity_tail: Default::default(),
             loader_bot: None,
             bot_loader_presence: crate::motion::Presence::hidden().with_durations(
                 std::time::Duration::from_millis(170),
@@ -1868,10 +1887,10 @@ impl KeelWindow {
             main_page: Default::default(),
             rendered_route: Default::default(),
             hero_exit: None,
-            hero_path: Default::default(),
             hero_gen: 0,
             hero_panel: Default::default(),
             model_chip_bounds: Default::default(),
+            picker_chip_bounds: Default::default(),
             permission_chip_bounds: Default::default(),
             dock_h,
             tail_dock_h: 0.,
@@ -1895,6 +1914,8 @@ impl KeelWindow {
             page_from: Default::default(),
             page_at: None,
             harness_status: None,
+            external_agents_refreshing: false,
+            expanded_agent_tools: None,
             sign_in: None,
             auth_landed: None,
             api_key_input,
@@ -1967,6 +1988,7 @@ impl KeelWindow {
             picker_query: String::new(),
             picker_filter_task: None,
             model_menu: Default::default(),
+            provider_usage: Default::default(),
             menus_open: HashSet::new(),
             menus_leaving: HashMap::new(),
             menu_leave_gen: 0,
@@ -1995,6 +2017,8 @@ impl KeelWindow {
             hovered_row,
             pending_images: Vec::new(),
             attaching: 0,
+            image_drafts: HashMap::new(),
+            image_jobs: HashMap::new(),
             images_leaving: Vec::new(),
             images_gen: 0,
             images_folding: Vec::new(),
@@ -2055,65 +2079,6 @@ impl KeelWindow {
         this
     }
 
-    /// Store images on the host and queue them in the composer.
-    pub(super) fn attach_paths(
-        &mut self,
-        mut paths: Vec<std::path::PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let room = MAX_IMAGES.saturating_sub(self.pending_images.len() + self.attaching);
-        if paths.len() > room {
-            paths.truncate(room);
-            self.report(
-                "can't attach",
-                format!("up to {MAX_IMAGES} images per message"),
-            );
-        }
-        if !paths.is_empty() && self.pending_images.is_empty() && self.attaching == 0 {
-            self.images_row_gen += 1;
-            self.images_leaving.clear();
-        }
-        for path in paths {
-            self.attaching += 1;
-            let client = client.clone();
-            cx.spawn(async move |this, cx| {
-                let res = client
-                    .call(
-                        "attach_file",
-                        serde_json::json!({ "path": path.to_string_lossy() }),
-                    )
-                    .await
-                    .and_then(|v| {
-                        serde_json::from_value::<keel_proto::Attachment>(v)
-                            .map_err(|e| e.to_string())
-                    });
-                let _ = this.update(cx, |this, cx| {
-                    this.attaching = this.attaching.saturating_sub(1);
-                    match res {
-                        Ok(attachment) => {
-                            if !this
-                                .pending_images
-                                .iter()
-                                .any(|p| p.attachment.id == attachment.id)
-                            {
-                                this.pending_images.push(PendingImage { attachment, path });
-                            }
-                        }
-                        Err(err) => this.report("can't attach", err),
-                    }
-                    // A failed lone attach takes its spinner with it.
-                    this.close_images_row(Vec::new(), cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
     /// A thumbnail's ×: the last one closes the row with it; any other
     /// folds its width away in place, its neighbours sliding over.
     pub(super) fn remove_image(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2125,12 +2090,14 @@ impl KeelWindow {
             return;
         };
         let image = self.pending_images.remove(ix);
+        let slot = ix + self.preparing_image_tiles().iter()
+            .filter(|(id, at, _)| (*at, *id) < (image.visual.queued_at, image.visual.id)).count();
         if self.pending_images.is_empty() && self.attaching == 0 {
             self.close_images_row(vec![image], cx);
         } else if !self.reduced() {
             self.images_gen += 1;
             let n = self.images_gen;
-            self.images_folding.push((ix, image, n));
+            self.images_folding.push((slot, image, n));
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(crate::motion::SLOW + Duration::from_millis(20))
@@ -2169,49 +2136,8 @@ impl KeelWindow {
         .detach();
     }
 
-    /// ⌘V with an image (or copied image files) on the clipboard. True when handled.
-    pub(super) fn paste_images(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else {
-            return false;
-        };
-        let mut paths = Vec::new();
-        for entry in item.entries() {
-            match entry {
-                gpui::ClipboardEntry::Image(image) => {
-                    let ext = match image.format {
-                        gpui::ImageFormat::Jpeg => "jpg",
-                        gpui::ImageFormat::Gif => "gif",
-                        gpui::ImageFormat::Webp => "webp",
-                        _ => "png",
-                    };
-                    let dir = self.state.data_dir.join("tmp");
-                    let file = dir.join(format!("paste-{}.{ext}", uuid::Uuid::new_v4()));
-                    if std::fs::create_dir_all(&dir).is_ok()
-                        && std::fs::write(&file, &image.bytes).is_ok()
-                    {
-                        paths.push(file);
-                    }
-                }
-                gpui::ClipboardEntry::ExternalPaths(external) => {
-                    paths.extend(
-                        external
-                            .paths()
-                            .iter()
-                            .filter(|p| is_image_path(p))
-                            .cloned(),
-                    );
-                }
-                _ => {}
-            }
-        }
-        if paths.is_empty() {
-            return false;
-        }
-        self.attach_paths(paths, cx);
-        true
-    }
-
     pub(super) fn pick_images(&mut self, cx: &mut Context<Self>) {
+        let owner = self.current_chat.clone();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -2220,7 +2146,14 @@ impl KeelWindow {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.attach_paths(paths, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if this.current_chat != owner || this.state.active_tab != owner {
+                        this.report("Not attached", "The chat changed while the file picker was open. Choose the image again.");
+                        cx.notify();
+                    } else {
+                        this.attach_paths(paths,cx);
+                    }
+                });
             }
         })
         .detach();
@@ -2671,6 +2604,13 @@ impl KeelWindow {
             return;
         }
 
+        // Images belong to the draft (including the new-session draft), not the window.
+        // In-flight operations publish to the same owner even if it is no longer visible.
+        if !self.pending_images.is_empty() {
+            self.image_drafts.insert(self.current_chat.clone(), std::mem::take(&mut self.pending_images));
+        }
+        self.images_leaving.clear();
+        self.images_folding.clear();
         // Persist the outgoing chat's draft right away.
         if let Some(old) = self.current_chat.take() {
             let draft = self.composer.read(cx).content();
@@ -2685,6 +2625,8 @@ impl KeelWindow {
         self.mention = None;
 
         self.current_chat = want.clone();
+        self.pending_images = self.image_drafts.remove(&want).unwrap_or_default();
+        self.refresh_attaching();
         if self.settings_surface.is_open() {
             self.load_skills(cx);
         }
@@ -2735,6 +2677,8 @@ impl KeelWindow {
         self.loader_row = None;
         self.loader_at = None;
         self.loader_exit = None;
+        self.activity_tail = Default::default();
+        self.empty_activity_tail = Default::default();
         self.loader_bot = None;
         self.bot_loader_presence.cut();
         self.bot_loader_reply = None;
@@ -2783,6 +2727,12 @@ impl KeelWindow {
         }
 
         let Some(chat_id) = want else {
+            if self.selected_harness_is_external() {
+                self.selected_permission = keel_proto::PermissionMode::Ask;
+                self.selected_harness = HarnessOption::default_id(&self.harnesses).unwrap_or_default();
+                self.selected_model.clear();
+                self.selected_effort.clear();
+            }
             self.apply_harness_prefs();
             return;
         };
@@ -2794,11 +2744,11 @@ impl KeelWindow {
         self.fetch_subagent_caps(chat_id.clone(), cx);
         self.ensure_git_stats(cx);
 
-        if let Some((pending_chat, text, target_bot)) = self.pending_first_message.take() {
+        if let Some((pending_chat, text, target_bot, images)) = self.pending_first_message.take() {
             if pending_chat == chat_id {
-                self.send_text(&chat_id, text, true, target_bot, cx);
+                self.send_chat_text(&chat_id, text, ChatSendSource::Explicit(images), target_bot, cx);
             } else {
-                self.pending_first_message = Some((pending_chat, text, target_bot));
+                self.pending_first_message = Some((pending_chat, text, target_bot, images));
             }
         }
     }
@@ -2808,6 +2758,13 @@ impl KeelWindow {
         if !chat.harness.is_empty() {
             self.selected_harness = chat.harness.clone();
             self.ensure_models(chat.harness.clone(), cx);
+        }
+        if self.selected_harness_is_external() {
+            self.selected_model = chat.model.clone();
+            self.selected_effort = chat.reasoning.clone();
+            self.selected_permission = keel_proto::PermissionMode::parse(&chat.permission);
+            self.restore_cached_acp_detail(cx);
+            return;
         }
         if !chat.model.is_empty() {
             self.selected_model = chat.model.clone();
@@ -2824,6 +2781,30 @@ impl KeelWindow {
             }
         }
         self.selected_permission = keel_proto::PermissionMode::parse(&chat.permission);
+    }
+
+    fn current_harness_option(&self) -> Option<&HarnessOption> {
+        self.harnesses.iter().find(|h| h.id == self.selected_harness)
+    }
+
+    fn selected_harness_is_external(&self) -> bool {
+        crate::composer::external_agent_setup(&self.selected_harness).is_some()
+            || self.current_harness_option().is_some_and(|h| h.external)
+    }
+
+    fn selected_harness_missing(&self) -> bool {
+        self.selected_harness_is_external()
+            && !self.current_harness_option().is_some_and(|h| h.installed)
+    }
+
+    fn selected_harness_supports_plan(&self) -> bool {
+        self.current_harness_option()
+            .map_or_else(|| !self.selected_harness_is_external(), |h| h.supports_plan)
+    }
+
+    fn selected_harness_supports_models(&self) -> bool {
+        self.current_harness_option()
+            .map_or_else(|| !self.selected_harness_is_external(), |h| h.supports_model_selection)
     }
 
     /// Modes the selected harness honours (just Ask before the list loads).
@@ -2849,6 +2830,12 @@ impl KeelWindow {
     /// A new chat starts from what was last picked for its harness. Models
     /// not loaded yet are checked when they arrive (`ensure_models`).
     fn apply_harness_prefs(&mut self) {
+        if self.selected_harness_is_external() {
+            self.selected_model.clear();
+            self.selected_effort.clear();
+            self.selected_permission = keel_proto::PermissionMode::Ask;
+            return;
+        }
         let Some(prefs) = self
             .state
             .ui_settings
@@ -2873,7 +2860,7 @@ impl KeelWindow {
 
     /// Saves the pickers as this harness's last choice.
     fn remember_harness_prefs(&mut self) {
-        if self.selected_harness.is_empty() {
+        if self.selected_harness.is_empty() || self.selected_harness_is_external() {
             return;
         }
         let old = self
@@ -3095,6 +3082,27 @@ impl KeelWindow {
                 if let Some(id) = path.strip_prefix("chats.") {
                     let before = self.state.chats.get(id).map(|chat| chat.status);
                     self.state.update_chat_from_view(id, view);
+                    if let Some(runs) = view["active_teammates"].as_array() {
+                        let mut active = Vec::new();
+                        let mut pending = Vec::new();
+                        for run in runs {
+                            let Some(bot) = run["id"].as_str() else { continue };
+                            active.push((bot.to_owned(), run["waiting"] == true));
+                            if run["started"] != true {
+                                pending.push(bot.to_owned());
+                            }
+                        }
+                        if active.is_empty() {
+                            self.bots.active.remove(id);
+                        } else {
+                            self.bots.active.insert(id.to_owned(), active);
+                        }
+                        if pending.is_empty() {
+                            self.pending_target_bots.remove(id);
+                        } else {
+                            self.pending_target_bots.insert(id.to_owned(), pending);
+                        }
+                    }
                     self.sync_sidechat_status(id, cx);
                     let after = self
                         .state
@@ -3127,7 +3135,6 @@ impl KeelWindow {
                                 self.files_on_turn_end(id, cx);
                                 self.invalidate_git_stats();
                                 self.refresh_git_stats(cx);
-                                self.record_chat_summary_on_turn_end(id);
                                 // A held-back card can land on completion.
                                 if self.current_chat.as_deref() == Some(id)
                                     && let Some(last) = self.msg_order.last().cloned()
@@ -3321,19 +3328,6 @@ impl KeelWindow {
         {
             self.last_sent_prompt = Some((chat.clone(), text.to_string()));
             if let Some(target) = self.submitted_sends.remove(id) {
-                // The real local user row is now published; not a queued
-                // send, historical replay, or a partial assistant update.
-                if self.design_chat_full_view()
-                    && !self.reduced()
-                    && !self.messages.contains_key(id)
-                {
-                    self.right_panel.design_chat.recent.local_user_published(
-                        &chat,
-                        self.chat_gen,
-                        id,
-                        std::time::Instant::now(),
-                    );
-                }
                 self.start_prompt_loader(&chat, target, text);
             }
         }
@@ -3351,34 +3345,11 @@ impl KeelWindow {
         {
             self.bot_messages_gen += 1;
         }
-        let is_new_message = !self.messages.contains_key(id);
-        if role == "assistant"
-            && let Some(chat) = self.current_chat.clone()
+        if let Some(bid) = bot_id.as_deref()
+            && let Some(chat) = self.current_chat.as_ref()
+            && let Some(list) = self.pending_target_bots.get_mut(chat)
         {
-            if let Some(bid) = bot_id.as_deref() {
-                if let Some(list) = self.pending_target_bots.get_mut(&chat) {
-                    list.retain(|pending| pending != bid);
-                    if list.is_empty() {
-                        self.pending_target_bots.remove(&chat);
-                    }
-                }
-            } else if is_new_message {
-                self.pending_target_bots.remove(&chat);
-            } else if self.active_bot().is_none()
-                && !self.pending_target_bots.contains_key(&chat)
-                && !self.awaiting_first_output
-            {
-                let created = self.bots.store.bots.iter().filter(|b| !b.builtin);
-                let mut ids: Vec<String> = Vec::new();
-                for (_, bot) in keel_proto::bots::mentioned_bots(text, created) {
-                    if !ids.iter().any(|existing| existing == &bot.id) {
-                        ids.push(bot.id.clone());
-                    }
-                }
-                if !ids.is_empty() {
-                    self.pending_target_bots.insert(chat, ids);
-                }
-            }
+            list.retain(|pending| pending != bid);
         }
         let entry = self.message_entry(id, role);
         if bot_id.is_some() {
@@ -3566,48 +3537,7 @@ impl KeelWindow {
                     self.invalidate_git_stats();
                     self.refresh_git_stats(cx);
                     if let Some(chat) = self.current_chat.clone() {
-                        let handoff_bots = if matches!(status, TurnStatus::Completed {})
-                            && self.active_bot().is_none()
-                        {
-                            self.msg_order
-                                .iter()
-                                .rev()
-                                .find_map(|id| {
-                                    let entry = self.messages.get(id)?;
-                                    if entry.role == "user" {
-                                        return Some(Vec::new());
-                                    }
-                                    if entry.role != "assistant" {
-                                        return None;
-                                    }
-                                    let from_bot = entry.bot_id.as_deref();
-                                    let created = self
-                                        .bots
-                                        .store
-                                        .bots
-                                        .iter()
-                                        .filter(|b| !b.builtin)
-                                        .filter(|b| Some(b.id.as_str()) != from_bot);
-                                    let mut ids: Vec<String> = Vec::new();
-                                    for (_, bot) in keel_proto::bots::mentioned_bots(
-                                        &entry.blocks.full_text,
-                                        created,
-                                    ) {
-                                        if !ids.iter().any(|existing| existing == &bot.id) {
-                                            ids.push(bot.id.clone());
-                                        }
-                                    }
-                                    (!ids.is_empty()).then_some(ids)
-                                })
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        if handoff_bots.is_empty() {
-                            self.pending_target_bots.remove(&chat);
-                        } else {
-                            self.pending_target_bots.insert(chat.clone(), handoff_bots);
-                        }
+                        self.pending_target_bots.remove(&chat);
                         if let Some(item) = self.state.chats.get_mut(&chat) {
                             item.status = match status {
                                 TurnStatus::Completed {} | TurnStatus::Interrupted {} => {
@@ -3659,9 +3589,6 @@ impl KeelWindow {
                         let entry = self.message_entry(&id, "error");
                         entry.blocks.set_text(&format!("⚠ {reason}"));
                         self.mark_dirty(id, cx);
-                    }
-                    if let Some(chat) = self.current_chat.clone() {
-                        self.record_chat_summary_on_turn_end(&chat);
                     }
                 }
                 AgentEvent::Reasoning {
@@ -3858,14 +3785,21 @@ impl KeelWindow {
         }
         rows.extend(document_rows(file_changes));
         rows = present_turn_rows(&head, rows, summary, is_bot_turn, open, streaming);
+        let immediate_reply =
+            !is_bot_turn && last_turn && (streaming || self.streaming_turns.contains(&head));
         if streaming {
             self.streaming_turns.insert(head.clone());
         } else {
             self.streaming_turns.remove(&head);
         }
         let later = self.later_messages(&head);
-        self.transcript
-            .upsert_message_before(&head, "assistant", rows, &later);
+        self.transcript.upsert_message_before_with_reply_motion(
+            &head,
+            "assistant",
+            rows,
+            &later,
+            immediate_reply,
+        );
         self.settle_prior_streaming_turns(Some(&head));
     }
 
@@ -4098,6 +4032,20 @@ impl KeelWindow {
 
     /// Open or close a folded row (`{message_id}#tools` / `#reasoning`).
     pub(super) fn toggle_row(&mut self, row_id: &str, cx: &mut Context<Self>) {
+        let explicit = row_id
+            .rsplit_once('=')
+            .filter(|(_, state)| matches!(*state, "0" | "1"))
+            .map(|(line, _)| line);
+        let group_id = explicit.and_then(|line| line.split_once('~').map(|(group, _)| group));
+        let trace_ix = self.transcript.items.iter().position(|item| {
+            use crate::markdown::TranscriptBlock;
+            item.leaving.is_none()
+                && ((group_id.is_some_and(|group| item.row_id() == group)
+                    && matches!(&item.block, TranscriptBlock::ToolGroup { tools, .. } if tools.iter().any(|tool| !tool.is_receipt())))
+                    || (explicit.is_none() && item.row_id() == row_id
+                        && matches!(item.block, TranscriptBlock::TurnSummary { .. })))
+        });
+        let anchor = trace_ix.and_then(|_| self.transcript.hold_inline_disclosure());
         // A trace line sends the state the user chose: `{line}=1` or `=0`.
         let base = match row_id.rsplit_once('=') {
             Some((base, "0" | "1")) => {
@@ -4128,6 +4076,17 @@ impl KeelWindow {
             self.row_motion_once = row.ends_with("#worked");
             self.publish_rows(&message_id);
             self.row_motion_once = false;
+        }
+        // Nested script rows live inside a virtual ToolGroup. Their change
+        // may not appear in the top-level override vector and must still be
+        // measured, using the same anchored viewport as the main fold.
+        if let Some(group) = group_id
+            && let Some(ix) = self.transcript.items.iter().position(|item| item.row_id() == group)
+        {
+            self.transcript.list_state.remeasure_items(ix..ix + 1);
+        }
+        if let Some(anchor) = anchor {
+            self.transcript.restore_inline_disclosure(anchor);
         }
         self.kick_motion(cx);
         cx.notify();
@@ -4728,6 +4687,9 @@ impl KeelWindow {
         let Some(m) = self.mention.as_mut() else {
             return false;
         };
+        if count == 0 && !m.slash {
+            return false;
+        }
         if count > 0 {
             m.active = if down {
                 (m.active + 1) % count
@@ -4749,14 +4711,20 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(m) = self.mention.take() else {
+        let Some(m) = self.mention.as_ref() else {
             return false;
         };
         let Some(item) =
-            item.or_else(|| self.mention_matches_for(&m, cx).into_iter().nth(m.active))
+            item.or_else(|| self.mention_matches_for(m, cx).into_iter().nth(m.active))
         else {
-            return true;
+            if m.slash {
+                self.mention = None;
+                return true;
+            }
+            // A hidden @ picker must not consume Enter or Tab.
+            return false;
         };
+        let m = self.mention.take().expect("mention checked above");
         let text = if let Some(path) = item.drill_text(drill) {
             path
         } else {
@@ -4919,7 +4887,7 @@ impl KeelWindow {
             .store
             .bots
             .iter()
-            .filter(|bot| !bot.builtin)
+            .filter(|bot| !bot.builtin && !self.selected_harness_is_external())
             .cloned()
             .collect();
         let bot_keys: Vec<(&str, &str, &str)> = bots
@@ -4977,6 +4945,26 @@ impl KeelWindow {
         {
             return; // bot chat is still resolving; never send into the previous session
         }
+        if self.external_model_save_pending() {
+            self.report("Not sent", "The external agent’s model selection is still being saved.");
+            cx.notify();
+            return;
+        }
+        if self.selected_harness_missing() {
+            if self.active_status() == Some(ChatStatus::Running)
+                && self.composer.read(cx).value().trim().is_empty()
+                && self.pending_refs.is_empty() && self.pending_images.is_empty()
+            {
+                self.handle_interrupt(cx);
+            } else {
+                self.report("Not sent", format!(
+                    "{} is not detected. Install it in Settings → Accounts, then refresh.",
+                    self.harness_label(),
+                ));
+            }
+            cx.notify();
+            return;
+        }
         let draft = self.composer.read(cx).content();
         let tagged = frame_mentions::has_frames(&draft);
         let typed = if tagged {
@@ -5011,6 +4999,13 @@ impl KeelWindow {
             .as_ref()
             .and_then(|reply| reply.bot_id.as_deref());
         let target_bot = send_target(&text, &self.bots.store, reply_bot);
+        if self.selected_harness_is_external() && (reply_bot.is_some()
+            || keel_proto::bots::addressed_bots(&text, self.bots.store.bots.iter().filter(|b| !b.builtin)).next().is_some())
+        {
+            self.report("Not sent", "Teammate mentions are unavailable with external agents.");
+            cx.notify();
+            return;
+        }
         if self.attaching > 0 {
             return; // an image is still being stored; sending now would drop it
         }
@@ -5058,7 +5053,7 @@ impl KeelWindow {
                     None => text,
                 };
                 self.clear_composer(window, cx);
-                self.send_text(&chat_id, text, true, target_bot, cx);
+                self.send_chat_text(&chat_id, text, ChatSendSource::Composer, target_bot, cx);
             }
             PrimaryButtonAction::Stop => self.handle_interrupt(cx),
         }
@@ -5081,6 +5076,7 @@ impl KeelWindow {
     }
 
     fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_harness_supports_plan() { return; }
         let next = !self.plan_on_value();
         if let Some(id) = self.current_chat.clone()
             && let Some(chat) = self.state.chats.get_mut(&id)
@@ -5094,6 +5090,7 @@ impl KeelWindow {
     }
 
     fn plan_on_value(&self) -> bool {
+        if !self.selected_harness_supports_plan() { return false; }
         if let Some(id) = &self.current_chat
             && let Some(chat) = self.state.chats.get(id)
         {
@@ -5500,7 +5497,7 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) {
         let source = if shown {
-            ChatSendSource::Composer
+            ChatSendSource::Explicit(Vec::new())
         } else {
             ChatSendSource::Hidden
         };
@@ -5524,14 +5521,14 @@ impl KeelWindow {
         };
         self.invalidate_suggestion();
         let message_id = uuid::Uuid::new_v4().to_string();
-        let images = if matches!(source, ChatSendSource::Composer) {
-            std::mem::take(&mut self.pending_images)
-        } else {
-            Vec::new()
+        let images = match source {
+            ChatSendSource::Composer => std::mem::take(&mut self.pending_images),
+            ChatSendSource::Explicit(images) => images,
+            ChatSendSource::Hidden => Vec::new(),
         };
         let attachments: Vec<keel_proto::Attachment> =
             images.iter().map(|p| p.attachment.clone()).collect();
-        self.close_images_row(images, cx);
+        self.close_images_row(images.clone(), cx);
         if shown {
             self.submitted_sends
                 .insert(message_id.clone(), target_bot.clone());
@@ -5561,6 +5558,7 @@ impl KeelWindow {
             if let Some(err) = error {
                 let _ = this.update(cx, |this, cx| {
                     this.submitted_sends.remove(&message_id);
+                    this.restore_images(Some(chat_id.clone()), images);
                     this.report("send failed", err);
                     cx.notify();
                 });
@@ -6023,9 +6021,9 @@ impl KeelWindow {
         if self.has_blocking_overlay() {
             return;
         }
-        // The approval dock and design editor are both visible here. A key
-        // pressed on the canvas or in Properties must not pick an approval.
-        if self.design_chat_full_view()
+        // A key pressed on the canvas or in its controls must not pick an
+        // approval in the floating dock.
+        if self.floating_chat_full_view()
             && !self.focus_handle.is_focused(window)
             && !self
                 .question_input
@@ -6090,6 +6088,15 @@ impl KeelWindow {
             return;
         };
         let action = if question.is_permission() {
+            // A newly arrived external request cannot inherit Enter/Space (or
+            // a digit) from the user’s typing. Explicit navigation or clicking
+            // is required before a permissive keyboard action.
+            if self.selected_harness_is_external() && !panel.keyboard
+                && matches!(key, crate::approval::Key::Enter | crate::approval::Key::Space | crate::approval::Key::Digit(_))
+            {
+                cx.stop_propagation();
+                return;
+            }
             let buttons = permission_buttons(&question);
             permission_key(&buttons, panel.focus, key, m.platform).map(|a| match a {
                 // Buttons index into the role-ordered row; answer with the option behind it.
@@ -6350,12 +6357,17 @@ impl KeelWindow {
             return;
         };
         let harness = self.selected_harness.clone();
-        let model = self.selected_model.clone();
-        let effort = self.selected_effort.clone();
+        let (model, effort) = if self.selected_harness_is_external() && self.selected_model.is_empty() {
+            ("agent-default".to_owned(), String::new())
+        } else {
+            (self.selected_model.clone(), self.selected_effort.clone())
+        };
         let permission = self.effective_permission().as_str();
         let plan_mode = self.plan_on_value();
         // The branch this chat starts on, before the registry mirror lands.
         let branch = self.state.selected_branch.clone();
+        let owner = self.current_chat.clone();
+        let first_images = if first_message.is_some() {std::mem::take(&mut self.pending_images)} else {Vec::new()};
         self.creating_chat = first_message.is_some();
         self.create_error = None;
         let scratch = target.is_none();
@@ -6447,7 +6459,7 @@ impl KeelWindow {
                         }
                         this.projects.picked = None;
                         if let Some(text) = first_message {
-                            this.pending_first_message = Some((chat_id.clone(), text, target_bot));
+                            this.pending_first_message = Some((chat_id.clone(), text, target_bot, first_images));
                         }
                         this.state.open_or_focus_tab(&chat_id);
                     }
@@ -6456,6 +6468,7 @@ impl KeelWindow {
                         // branch switch); the message goes back in the input.
                         tracing::warn!("create_chat failed: {err}");
                         this.create_error = Some(err);
+                        this.restore_images(owner, first_images);
                         this.restore_draft = first_message;
                     }
                 }
@@ -6991,16 +7004,23 @@ impl KeelWindow {
                 match res {
                     Ok(rows) => {
                         this.harnesses = HarnessOption::parse_list(&rows);
-                        let selectable = this
-                            .harnesses
-                            .iter()
-                            .any(|h| h.installed && h.id == this.selected_harness);
-                        if !selectable && let Some(id) = HarnessOption::default_id(&this.harnesses)
+                        if let Some(harness) = this.current_chat.as_ref()
+                            .and_then(|chat_id| this.state.chats.get(chat_id))
+                            .map(|chat| &chat.harness).filter(|id| !id.is_empty())
                         {
-                            this.selected_harness = id;
-                        }
-                        if this.current_chat.is_none() {
-                            this.apply_harness_prefs();
+                            // Refreshing detection must never move an existing chat to another agent.
+                            this.selected_harness.clone_from(harness);
+                        } else if this.current_chat.is_none() {
+                            let selectable = this.harnesses.iter()
+                                .any(|h| h.installed && h.id == this.selected_harness);
+                            if !selectable && !this.selected_harness_is_external()
+                                && let Some(id) = HarnessOption::default_id(&this.harnesses)
+                            {
+                                this.selected_harness = id;
+                            }
+                            if !this.selected_harness_is_external() {
+                                this.apply_harness_prefs();
+                            }
                         }
                         let harness = this.selected_harness.clone();
                         if !harness.is_empty() {
@@ -7016,6 +7036,11 @@ impl KeelWindow {
     }
 
     fn ensure_models(&mut self, harness: String, cx: &mut Context<Self>) {
+        if crate::composer::external_agent_setup(&harness).is_some()
+            || self.harnesses.iter().any(|h| h.id == harness && !h.supports_model_selection)
+        {
+            return;
+        }
         if self.models.contains_key(&harness) || !self.models_loading.insert(harness.clone()) {
             return;
         }
@@ -7064,8 +7089,10 @@ impl KeelWindow {
     }
 
     fn select_harness(&mut self, id: String, cx: &mut Context<Self>) {
-        // A chat keeps the harness it started with.
-        if self.current_chat.is_some() {
+        // A chat keeps the harness it started with, and absent agents cannot be selected.
+        if self.current_chat.is_some()
+            || !self.harnesses.iter().any(|h| h.id == id && h.installed)
+        {
             return;
         }
         let before = self.model_chip_parts();
@@ -7076,6 +7103,7 @@ impl KeelWindow {
             .map(|m| m.initial_model())
             .unwrap_or_default();
         self.selected_effort.clear();
+        self.selected_permission = keel_proto::PermissionMode::Ask;
         self.selected_harness = id.clone();
         self.apply_harness_prefs();
         if self.effective_permission() != permission {
@@ -7091,6 +7119,7 @@ impl KeelWindow {
     }
 
     fn select_model(&mut self, model: String, effort: Option<String>, cx: &mut Context<Self>) {
+        if !self.selected_harness_supports_models() { return; }
         let before = self.model_chip_parts();
         let before_effort = self.selected_effort.clone();
         let before_has_effort = self.model_has_effort(&self.selected_model);
@@ -7144,6 +7173,7 @@ impl KeelWindow {
     /// Model + effort apply to the active chat's next turn (when it runs the
     /// selected harness), and to new sessions.
     fn push_chat_options(&mut self, cx: &mut Context<Self>) {
+        let external = self.selected_harness_is_external();
         let Some(chat_id) = self.current_chat.clone() else {
             return;
         };
@@ -7170,13 +7200,17 @@ impl KeelWindow {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let params = serde_json::json!({
-            "chat_id": chat_id,
-            "model": self.selected_model,
-            "reasoning": self.selected_effort,
-            "permission": permission,
-            "plan_mode": plan_mode,
-        });
+        let params = if external {
+            serde_json::json!({"chat_id": chat_id, "permission": permission})
+        } else {
+            serde_json::json!({
+                "chat_id": chat_id,
+                "model": self.selected_model,
+                "reasoning": self.selected_effort,
+                "permission": permission,
+                "plan_mode": plan_mode,
+            })
+        };
         cx.spawn(async move |this, cx| {
             if let Err(err) = client.call("set_chat_options", params).await {
                 let _ = this.update(cx, |this, cx| {
@@ -7277,13 +7311,14 @@ impl KeelWindow {
                 if self.selected_harness.is_empty() {
                     "…".into()
                 } else {
-                    self.selected_harness.clone()
+                    crate::composer::external_agent_setup(&self.selected_harness)
+                        .map_or_else(|| self.selected_harness.clone(), |(name, _)| name.to_owned())
                 }
             })
     }
 
     fn model_has_effort(&self, model: &str) -> bool {
-        self.models
+        self.selected_harness_supports_models() && self.models
             .get(&self.selected_harness)
             .is_some_and(|list| !list.levels(model).is_empty())
     }
@@ -7700,8 +7735,17 @@ fn drag_region(id: &'static str) -> gpui::Stateful<gpui::Div> {
     )
 }
 
-/// Run state: a running turn uses the chat's dot-grid wave; waiting is a
-/// warning dot, aborted danger, unknown faint, idle nothing.
+fn status_color(status: keel_proto::DisplayStatus, t: Tokens) -> Option<u32> {
+    use keel_proto::DisplayStatus;
+    Some(match status {
+        DisplayStatus::Running => t.accent,
+        DisplayStatus::AwaitingInput => t.warning,
+        DisplayStatus::Aborted => t.danger,
+        DisplayStatus::Unknown => t.text_faint,
+        DisplayStatus::Idle => return None,
+    })
+}
+
 fn status_dot(
     status: keel_proto::DisplayStatus,
     id: &str,
@@ -7709,13 +7753,7 @@ fn status_dot(
     reduced: bool,
 ) -> Option<AnyElement> {
     use keel_proto::DisplayStatus;
-    let color = match status {
-        DisplayStatus::Running => t.accent,
-        DisplayStatus::AwaitingInput => t.warning,
-        DisplayStatus::Aborted => t.danger,
-        DisplayStatus::Unknown => t.text_faint,
-        DisplayStatus::Idle => return None,
-    };
+    let color = status_color(status, t)?;
     Some(match status {
         DisplayStatus::Running => div()
             .flex_none()
@@ -8398,7 +8436,7 @@ mod turn_tests {
         else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed · View trace");
+        assert_eq!(label, "2 steps completed");
         assert!(!failed);
         assert!(!expanded);
 
@@ -8413,7 +8451,7 @@ mod turn_tests {
         else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed · Hide trace");
+        assert_eq!(label, "2 steps completed");
         assert!(!failed);
         assert!(expanded);
 
@@ -8457,7 +8495,7 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, failed, .. } = timed_summary else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed in 2.4s · View trace");
+        assert_eq!(label, "2 steps completed in 2.4s");
         assert!(!failed);
 
         // > 60 seconds formats in minutes (e.g. 158.1s -> 2m 38s)
@@ -8477,7 +8515,7 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, .. } = min_summary else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed in 2m 38s · View trace");
+        assert_eq!(label, "2 steps completed in 2m 38s");
 
         // > 60 minutes formats in hours
         let hour_tool2 = ToolEntry {
@@ -8496,7 +8534,7 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, .. } = hour_summary else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed in 1h 1m 5s · View trace");
+        assert_eq!(label, "2 steps completed in 1h 1m 5s");
 
         // Even when tools encountered errors, the turn summary stays regular and non-misleading
         let failed_tool = ToolEntry {
@@ -8514,7 +8552,7 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, failed, .. } = failed_summary else {
             panic!()
         };
-        assert_eq!(label, "1 step completed · View trace");
+        assert_eq!(label, "1 step completed");
         assert!(!failed);
     }
 
@@ -9122,7 +9160,7 @@ mod turn_tests {
         // steps folds with them.
         assert_eq!(folded_closed.len(), 2);
         assert!(
-            matches!(&folded_closed[0], TranscriptBlock::TurnSummary { label, .. } if label == "3 steps completed · View trace")
+            matches!(&folded_closed[0], TranscriptBlock::TurnSummary { label, .. } if label == "3 steps completed")
         );
         assert!(
             matches!(&folded_closed[1], TranscriptBlock::Paragraph { content, .. } if content == "Here are the figures from the original reports.")
@@ -9134,7 +9172,7 @@ mod turn_tests {
         // narration muted (same row id), then the answer as prose.
         assert_eq!(folded_open.len(), 6);
         assert!(
-            matches!(&folded_open[0], TranscriptBlock::TurnSummary { label, .. } if label == "3 steps completed · Hide trace")
+            matches!(&folded_open[0], TranscriptBlock::TurnSummary { label, .. } if label == "3 steps completed")
         );
         assert!(matches!(&folded_open[1], TranscriptBlock::Reasoning { .. }));
         assert!(
@@ -9235,7 +9273,7 @@ mod turn_tests {
         let rows = vec![reply, receipt("denied", Decision::Denied)];
         let summary = super::worked_summary(&rows, "trace".into(), false, false).unwrap();
         assert!(
-            matches!(&summary, TranscriptBlock::TurnSummary { label, .. } if label == "1 step completed · View trace")
+            matches!(&summary, TranscriptBlock::TurnSummary { label, .. } if label == "1 step completed")
         );
         let folded = super::fold_turn_rows(rows, summary, false, false);
         assert_eq!(
@@ -9705,7 +9743,7 @@ mod refs_tests {
             system_prompt: String::new(),
             anti_jobs: Vec::new(),
             chat_id: None,
-            appearance: keel_proto::bots::BotAppearance::naked_default(),
+            appearance: keel_proto::bots::BotAppearance::default(),
             avatar: None,
             created_at: 0,
         };
@@ -9723,7 +9761,7 @@ mod refs_tests {
             system_prompt: String::new(),
             anti_jobs: Vec::new(),
             chat_id: None,
-            appearance: keel_proto::bots::BotAppearance::naked_default(),
+            appearance: keel_proto::bots::BotAppearance::default(),
             avatar: None,
             created_at: 0,
         };
@@ -10493,10 +10531,8 @@ fn worked_summary_at(
         _ => String::new(),
     };
 
-    let action = if expanded { "Hide trace" } else { "View trace" };
-
     let label = format!(
-        "{count} step{} completed{duration} · {action}",
+        "{count} step{} completed{duration}",
         if count == 1 { "" } else { "s" }
     );
 
@@ -11011,7 +11047,7 @@ fn opening_is_provisional(rows: &[TranscriptBlock]) -> bool {
 const OPENING_HOLD_CHARS: usize = 280;
 
 /// Text the agent writes between steps, which folds with them.
-fn is_trace_text(row: &TranscriptBlock) -> bool {
+pub(crate) fn is_trace_text(row: &TranscriptBlock) -> bool {
     // Generated diagrams use the code renderer but are UI cards, not narration.
     if let TranscriptBlock::Code {
         id,

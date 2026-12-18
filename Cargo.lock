@@ -4196,6 +4196,7 @@ dependencies = [
 name = "keel"
 version = "0.3.0-beta.12"
 dependencies = [
+ "base64 0.22.1",
  "cef",
  "clap",
  "futures",

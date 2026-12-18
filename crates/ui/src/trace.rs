@@ -175,6 +175,8 @@ pub struct TraceStep {
     pub needs_user: bool,
     /// Which browser action this is, for its icon.
     pub browser: Option<BrowserOp>,
+    /// Kept on the step because folded children no longer have a tool name.
+    pub builtin_icon: Option<crate::icons::Icon>,
 }
 
 impl TraceStep {
@@ -195,6 +197,7 @@ impl TraceStep {
             children: Vec::new(),
             needs_user: false,
             browser: None,
+            builtin_icon: None,
         }
     }
 
@@ -285,6 +288,29 @@ fn join_subject(head: &str, subject: &str) -> String {
     }
 }
 
+fn builtin_tool_icon(name: &str) -> Option<crate::icons::Icon> {
+    use crate::icons::Icon;
+    use keel_proto::{design_frames, modeling};
+
+    let name = name.trim();
+    if keel_proto::mcp::ui_tool_name(name) == Some("show_model") {
+        return Some(Icon::BuiltinModeling);
+    }
+    let qualified = name.strip_prefix("mcp__").unwrap_or(name);
+    let (server, tool) = qualified.split_once("__").unwrap_or(("", name));
+    match server {
+        "" | modeling::MCP_NAME | "keel_modeling" if modeling::TOOLS.contains(&tool) => {
+            Some(Icon::BuiltinModeling)
+        }
+        "" | design_frames::MCP_NAME | "keel_design_frames"
+            if design_frames::TOOLS.contains(&tool) =>
+        {
+            Some(Icon::BuiltinDesignFrames)
+        }
+        _ => None,
+    }
+}
+
 impl From<&ToolEntry> for TraceStep {
     fn from(tool: &ToolEntry) -> Self {
         if let Some(step) = browser_step(tool) {
@@ -315,6 +341,7 @@ impl From<&ToolEntry> for TraceStep {
             children: Vec::new(),
             needs_user: matches!(status, StepStatus::Pending),
             browser: None,
+            builtin_icon: builtin_tool_icon(&tool.name),
         };
         step.description = describe(&step);
         step
@@ -365,6 +392,7 @@ fn browser_step(tool: &ToolEntry) -> Option<TraceStep> {
         children: Vec::new(),
         needs_user: matches!(status, StepStatus::Pending),
         browser: Some(op),
+        builtin_icon: None,
     };
     step.description = describe(&step);
     Some(step)
@@ -577,6 +605,7 @@ fn web_step(tool: &ToolEntry) -> Option<TraceStep> {
         children: Vec::new(),
         needs_user: matches!(status, StepStatus::Pending),
         browser: None,
+        builtin_icon: None,
     };
     step.description = describe(&step);
     // A running search's counter, muted beside the query.
@@ -1181,6 +1210,7 @@ mod tests {
             children: Vec::new(),
             needs_user: false,
             browser: None,
+            builtin_icon: None,
         }
     }
 

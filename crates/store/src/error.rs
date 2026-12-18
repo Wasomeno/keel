@@ -6,6 +6,8 @@ pub enum StoreError {
     SchemaTooNew { found: i64, known: i64 },
     #[error("session {0} is already in the store")]
     DuplicateSession(String),
+    #[error("external agent returned a session that conflicts with a saved binding")]
+    AcpBindingConflict,
     #[error("document {0} is not in the store")]
     UnknownDoc(String),
     #[error("sidecar kind {0} is not tail or diff")]

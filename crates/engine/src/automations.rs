@@ -470,6 +470,7 @@ mod tests {
             prompt: "Summarize recent changes.".into(),
             skills: vec!["code-review".into()],
             harness: String::new(),
+            teammate_id: Some("scout".into()),
             model: String::new(),
             reasoning: String::new(),
             schedule: AutomationSchedule {

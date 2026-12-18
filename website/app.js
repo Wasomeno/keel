@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Keel Landing Page — Smooth Scroll, Interactive Demos & 3D Bot Controls
+   Keel Landing Page — Smooth Scroll, Interactive Demos & Team Portraits
    ========================================================================== */
 
 (function () {
@@ -16,9 +16,6 @@
       var next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
       html.setAttribute('data-theme', next);
       try { localStorage.setItem('keel-theme', next); } catch (e) {}
-      if (window.KeelCreatures && window.KeelCreatures.redrawStatic) {
-        window.KeelCreatures.redrawStatic();
-      }
     });
   }
 
@@ -397,30 +394,6 @@
       });
     });
   }
-
-  /* 9. Interactive 3D Bot Customizer (Color, Outfit, Hair, Eyes) */
-  var studioCanvas = document.getElementById('studioCreature');
-
-  function bindPicker(containerId, prop) {
-    var wrap = document.getElementById(containerId);
-    if (!wrap || !studioCanvas) return;
-    var items = wrap.querySelectorAll('button[data-val]');
-    items.forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        items.forEach(function (b) { b.classList.toggle('is-active', b === btn); });
-        var patch = {};
-        patch[prop] = btn.getAttribute('data-val');
-        if (window.KeelCreatures) {
-          window.KeelCreatures.update(studioCanvas, patch);
-        }
-      });
-    });
-  }
-
-  bindPicker('colorSwatches', 'color');
-  bindPicker('attirePicker', 'attire');
-  bindPicker('hairPicker', 'hair');
-  bindPicker('eyesPicker', 'eyes');
 
   /* 10. Scroll Progress Hairline, Wave Reveals & Subtle Hero Depth */
   var progressBar = document.getElementById('scrollProgressBar');

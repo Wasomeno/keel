@@ -48,6 +48,7 @@ pub(crate) const PILL_SPRING: SpringConfig = SpringConfig::new(1400., 74.8, 1.);
 pub(crate) const KNOB_SPRING: SpringConfig = SpringConfig::new(2100., 91.6, 1.);
 /// Loops.
 pub const SPIN: Duration = Duration::from_millis(900);
+pub(crate) const DOT_GRID_PERIOD: Duration = Duration::from_millis(1200);
 pub const PULSE: Duration = Duration::from_millis(1600);
 /// One skeleton sweep.
 pub const SHIMMER: Duration = Duration::from_millis(1400);
@@ -434,6 +435,13 @@ pub const ROW_OPEN: Duration = Duration::from_millis(200);
 /// Removed or replaced: fade out over the first 60%, while the height
 /// closes over all of it on `ease_in_out`, so content is gone before the space folds.
 pub const ROW_EXIT: Duration = Duration::from_millis(180);
+/// Activity changes paint at a fixed size; the answer never waits for it.
+pub const ACTIVITY_FADE: Duration = Duration::from_millis(140);
+
+pub fn activity_progress(elapsed: Duration, reduced: bool) -> Option<f32> {
+    (!reduced && elapsed < ACTIVITY_FADE)
+        .then(|| ease_out(elapsed.as_secs_f32() / ACTIVITY_FADE.as_secs_f32()))
+}
 /// Rows this close together are one burst, each `ROW_STAGGER` after the last.
 pub const ROW_BURST: Duration = Duration::from_millis(100);
 pub const ROW_STAGGER: Duration = Duration::from_millis(30);
@@ -1048,6 +1056,13 @@ pub fn spin(
     .into_any_element()
 }
 
+/// Original diagonal opacity wave. Dot dimensions and positions stay fixed.
+pub(crate) fn dot_grid_opacity(phase: f32, index: usize) -> f32 {
+    let diagonal = (index / 3 + index % 3) as f32;
+    let phase = (phase - diagonal / 5.).rem_euclid(1.);
+    0.2 + 0.8 * ((phase * std::f32::consts::TAU).cos() * 0.5 + 0.5)
+}
+
 /// A 3×3 grid of dots with a brightness wave running corner to corner:
 /// the turn's loader. 3 px dots, 2 px gaps (13 px). Static under reduced motion.
 pub fn dot_grid(
@@ -1085,20 +1100,69 @@ pub fn dot_grid_at(
         return grid(&|_| cell().opacity(0.6).into_any_element()).into_any_element();
     }
     grid(&|i| {
-        // Diagonal index 0..=4: the wave reaches each diagonal a fifth of a cycle apart.
-        let diagonal = (i / 3 + i % 3) as f32;
         cell()
             .with_animation(
                 (id.clone(), i),
-                Animation::new(SPIN + SPIN / 3).repeat(),
-                move |el, delta| {
-                    let phase = (delta - diagonal / 5.0).rem_euclid(1.0);
-                    let bump = (phase * std::f32::consts::TAU).cos() * 0.5 + 0.5;
-                    el.opacity(0.2 + 0.8 * bump)
-                },
+                Animation::new(DOT_GRID_PERIOD).repeat(),
+                move |el, delta| el.opacity(dot_grid_opacity(delta, i)),
             )
             .into_any_element()
     })
+    .into_any_element()
+}
+
+/// Panel activity uses the same four fixed strokes as modeling/shell.html.
+/// Three light passes, then a solid mark without a perpetual frame request.
+fn panel_stroke_opacity(elapsed_ms: f32, index: usize) -> f32 {
+    let phase = ((elapsed_ms - index as f32 * 100.) / 1200.).clamp(0., 3.).fract();
+    let wave = (phase * std::f32::consts::TAU).cos();
+    0.7 + 0.3 * wave
+}
+
+pub fn panel_activity(
+    id: impl Into<ElementId>,
+    color: gpui::Hsla,
+    reduced: bool,
+) -> gpui::AnyElement {
+    let mark = gpui::div().flex_none().flex().items_center().gap(zpx(2.));
+    let draw = move |row: gpui::Div, progress: f32| {
+        row.children([5., 10., 14., 8.].into_iter().enumerate().map(|(i, height)| {
+            gpui::div()
+                .w(zpx(2.))
+                .h(zpx(height))
+                .rounded_full()
+                .bg(color)
+                .opacity(panel_stroke_opacity(progress * 3900., i))
+        }))
+    };
+    if reduced {
+        return draw(mark, 1.).into_any_element();
+    }
+    mark.with_animation(id, Animation::new(Duration::from_millis(3900)), draw)
+        .into_any_element()
+}
+
+/// Keep the middle bar tallest at rest and stagger the peaks while running.
+pub fn activity_bars(id: &str, color: gpui::Hsla, reduced: bool) -> gpui::AnyElement {
+    let bars = gpui::div().flex().items_center().gap(zpx(2.));
+    let draw = move |row: gpui::Div, phase: f32| {
+        row.children([-0.25, 0., 0.25].map(|offset| {
+            let wave = ((phase + offset) * std::f32::consts::TAU).cos();
+            gpui::div()
+                .w(zpx(1.75))
+                .h(zpx(6.5 + 2.5 * wave))
+                .rounded_full()
+                .bg(color)
+        }))
+    };
+    if reduced {
+        return draw(bars, 0.).into_any_element();
+    }
+    bars.with_animation(
+        ElementId::Name(format!("session-activity-{id}").into()),
+        Animation::new(PULSE).repeat(),
+        draw,
+    )
     .into_any_element()
 }
 
@@ -1406,6 +1470,16 @@ pub fn copy_pill_look(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn panel_activity_staggers_then_settles() {
+        for i in 0..4 {
+            let delay = i as f32 * 100.;
+            assert_eq!(super::panel_stroke_opacity(delay, i), 1.);
+            assert!((super::panel_stroke_opacity(delay + 600., i) - 0.4).abs() < 0.001);
+            assert_eq!(super::panel_stroke_opacity(3900., i), 1.);
+        }
+    }
+
     #[test]
     fn unit_is_always_a_fraction() {
         for (x, want) in [

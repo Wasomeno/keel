@@ -40,6 +40,8 @@ macro_rules! icons {
 icons! {
     Plus => "plus",
     Minus => "minus",
+    SessionReply => "session-reply",
+    SessionUnlink => "session-unlink",
     Ellipsis => "ellipsis",
     ChevronDown => "chevron-down",
     Close => "close",
@@ -120,7 +122,6 @@ icons! {
     LayoutTemplate => "layout-template",
     ListChecks => "list-checks",
     Agent => "bot",
-    Creature => "creature",
     Circle => "circle",
     Terminal => "terminal",
     MoveRight => "move-right",
@@ -171,15 +172,29 @@ icons! {
     BuiltinModeling => "builtin-modeling",
     BuiltinBrowser => "builtin-browser",
     BuiltinDesignBank => "builtin-design-bank",
-    // Provider logos: Lobe Icons (MIT); Command Code from commandcode.ai.
+    // Provider logos: Lobe Icons / models.dev (MIT); Command Code from commandcode.ai.
     LogoAntigravity => "logo-antigravity",
     LogoClaude => "logo-claude",
+    // Factory Droid's official Zed mark, in its theme-aware ACP Registry rendering:
+    // https://github.com/Factory-AI/factory-zed-extension/blob/main/droid-zed.svg
+    // https://cdn.agentclientprotocol.com/registry/v1/latest/factory-droid.svg
+    LogoFactoryDroid => "logo-factory-droid",
     LogoOpenAi => "logo-openai",
     LogoGrok => "logo-grok",
     LogoKeel => "logo-keel",
+    StampRing => "stamp-ring",
     LogoCommandCode => "logo-command-code",
     LogoOpenCode => "logo-opencode",
     LogoCopilot => "logo-copilot",
+    LogoMiniMax => "logo-minimax",
+    LogoNeuralWatt => "logo-neuralwatt",
+    LogoGoogle => "logo-google",
+    LogoMistral => "logo-mistral",
+    LogoDeepSeek => "logo-deepseek",
+    LogoOpenRouter => "logo-openrouter",
+    LogoZai => "logo-zai",
+    LogoAlibaba => "logo-alibaba",
+    LogoMoonshot => "logo-moonshot",
 }
 
 /// The shared zoom-aware scale for standard interface glyphs.
@@ -215,24 +230,43 @@ impl Icon {
 }
 
 impl Icon {
-    /// The logo for a model provider ID (Settings → Accounts); a bot for any other.
-    pub fn provider(id: &str) -> Icon {
-        match id {
-            "anthropic" => Icon::LogoClaude,
-            "openai" | "openai-codex" => Icon::LogoOpenAi,
-            "github-copilot" => Icon::LogoCopilot,
-            "commandcode" => Icon::LogoCommandCode,
-            "opencode" | "opencode-go" => Icon::LogoOpenCode,
-            "xai" => Icon::LogoGrok,
-            "antigravity" => Icon::LogoAntigravity,
-            _ => Icon::Agent,
+    /// The logo for a model provider ID or display name, or `None` for custom/unknown providers.
+    pub fn provider_logo(name_or_id: &str) -> Option<Icon> {
+        match name_or_id.trim().to_ascii_lowercase().as_str() {
+            "anthropic" | "claude" => Some(Icon::LogoClaude),
+            "openai" | "openai-codex" => Some(Icon::LogoOpenAi),
+            "github-copilot" | "github copilot" | "copilot" => Some(Icon::LogoCopilot),
+            "commandcode" | "command-code" | "command code" => Some(Icon::LogoCommandCode),
+            "opencode" | "opencode-go" | "opencode go" => Some(Icon::LogoOpenCode),
+            "xai" | "x-ai" | "grok" => Some(Icon::LogoGrok),
+            "antigravity" => Some(Icon::LogoAntigravity),
+            "minimax" | "minimaxai" => Some(Icon::LogoMiniMax),
+            "neuralwatt" => Some(Icon::LogoNeuralWatt),
+            "google" | "gemini" | "vertex" | "vertexai" => Some(Icon::LogoGoogle),
+            "mistral" | "mistralai" => Some(Icon::LogoMistral),
+            "deepseek" => Some(Icon::LogoDeepSeek),
+            "openrouter" => Some(Icon::LogoOpenRouter),
+            "zai" | "z-ai" | "z.ai" | "zai-org" | "zhipu" => Some(Icon::LogoZai),
+            "alibaba" | "qwen" => Some(Icon::LogoAlibaba),
+            "moonshot" | "moonshotai" | "kimi" => Some(Icon::LogoMoonshot),
+            _ => None,
         }
     }
 
-    /// The logo for a harness id (`keel`); a terminal for any other.
+    /// The logo for a model provider ID (Settings → Accounts); a bot for any other.
+    pub fn provider(id: &str) -> Icon {
+        Self::provider_logo(id).unwrap_or(Icon::Agent)
+    }
+
+    /// The native or external agent mark; a terminal for unknown harnesses.
     pub fn harness(id: &str) -> Icon {
         match id {
             "keel" => Icon::LogoKeel,
+            "acp_factory" => Icon::LogoFactoryDroid,
+            // These vendor marks are already bundled for model providers and match
+            // the linework of the Antigravity and Claude Code ACP Registry marks.
+            "acp_antigravity" => Icon::LogoAntigravity,
+            "acp_claude" => Icon::LogoClaude,
             _ => Icon::Tool,
         }
     }
@@ -377,6 +411,9 @@ impl AssetSource for Assets {
         if path == HERO_IMAGE {
             return Ok(Some(Cow::Borrowed(HERO_BYTES)));
         }
+        if let Some(bytes) = crate::background::chat_asset_bytes(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         if let Some(bytes) = mcp_logo_bytes(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -407,6 +444,21 @@ mod tests {
             assert!(bytes.starts_with(b"<svg"), "{icon:?} is not an svg");
         }
         assert!(Assets.load("icons/nope.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn external_harnesses_use_their_vendor_marks() {
+        for (id, path) in [
+            ("acp_factory", "icons/logo-factory-droid.svg"),
+            ("acp_antigravity", "icons/logo-antigravity.svg"),
+            ("acp_claude", "icons/logo-claude.svg"),
+        ] {
+            let icon = Icon::harness(id);
+            assert_eq!(icon.path(), path);
+            assert!(Icon::bytes(path).unwrap().starts_with(b"<svg"));
+        }
+        assert_eq!(Icon::harness("keel"), Icon::LogoKeel);
+        assert_eq!(Icon::harness("other"), Icon::Tool);
     }
 
     #[test]

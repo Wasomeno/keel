@@ -8,7 +8,9 @@ package's published SHA-512 integrity is:
 `sha512-Qiu7R+Cmh8CstZsY1uJOSWnVlfo7ZtNLV7mF8Jltk3LB3AtDu9cRZlcnRKkAk8Y4z6KKw35z7Y7Urd7jWY8etA==`
 
 To rebuild, put the pinned package in a disposable directory's
-`node_modules/three`, copy `viewer.js` there, and run
+`node_modules/three`, copy `viewer.js`, `environment.js`, and `camera_clipping.mjs` there, and run
 `bun build viewer.js --target=browser --minify --outfile viewer.min.js`.
 Copy the resulting bundle back next to the source. The app uses the bundle
 offline; the HTML shell loads no external resources.
+
+Run the clipping math tests with `node --test camera_clipping.test.mjs`.

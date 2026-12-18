@@ -24,6 +24,39 @@ pub enum HarnessId {
     Mock,
     /// Keel’s in-process agent harness.
     Keel,
+    AcpFactory,
+    AcpAntigravity,
+    AcpClaude,
+}
+
+impl HarnessId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::Keel => "keel",
+            Self::AcpFactory => "acp_factory",
+            Self::AcpAntigravity => "acp_antigravity",
+            Self::AcpClaude => "acp_claude",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "mock" => Some(Self::Mock),
+            "keel" => Some(Self::Keel),
+            "acp_factory" => Some(Self::AcpFactory),
+            "acp_antigravity" => Some(Self::AcpAntigravity),
+            "acp_claude" => Some(Self::AcpClaude),
+            _ => None,
+        }
+    }
+
+    pub const fn is_external(self) -> bool {
+        matches!(
+            self,
+            Self::AcpFactory | Self::AcpAntigravity | Self::AcpClaude
+        )
+    }
 }
 
 /// How much a harness may do before asking. `Ask` is each CLI's own default;
@@ -254,10 +287,7 @@ pub struct ToolOutcomeCounts {
 
 impl ToolOutcomeCounts {
     pub fn is_empty(self) -> bool {
-        self.completed == 0
-            && self.failed == 0
-            && self.unknown == 0
-            && self.verification.is_empty()
+        self.completed == 0 && self.failed == 0 && self.unknown == 0 && self.verification.is_empty()
     }
 }
 

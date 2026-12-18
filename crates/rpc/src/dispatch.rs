@@ -24,6 +24,7 @@ impl Transport {
 }
 
 pub enum Step {
+    Deferred(crate::DeferredReply),
     Reply(String),
     ReplyClose(String),
     Close,
@@ -99,6 +100,9 @@ pub fn step(
             Ok(json) => Step::Reply(json),
             Err(_) => Step::Close,
         };
+    }
+    if let Some(future) = host.and_then(|host| host.handle_deferred(&request)) {
+        return Step::Deferred(future);
     }
     if let Some(host) = host
         && let Some(json) = host.handle(&request, outbound)

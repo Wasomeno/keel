@@ -187,7 +187,7 @@ mod tests {
             system_prompt: String::new(),
             anti_jobs: Vec::new(),
             chat_id: None,
-            appearance: keel_proto::bots::BotAppearance::naked_default(),
+            appearance: keel_proto::bots::BotAppearance::default(),
             avatar: None,
             created_at: 0,
         }

@@ -52,7 +52,7 @@
   }
   .status { display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 11px; border-radius: 8px; color: var(--muted); white-space: nowrap; }
   .status-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--faint); }
-  .status[data-state="ready"] .status-dot { background: #70b894; }
+  .actions { margin-left: auto; }
   .actions { position: relative; pointer-events: auto; }
   .toolbar { display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; }
   button { font: inherit; color: var(--muted); cursor: pointer; }
@@ -76,12 +76,27 @@
   [hidden] { display: none !important; }
   .hint-bar { position: absolute; bottom: 16px; left: 16px; right: 16px; display: flex; justify-content: center; gap: 10px; color: var(--faint); font-size: 11px; pointer-events: none; }
   .hint-bar .separator { opacity: .55; }
-  html[data-agent-active="true"] .hint-bar { visibility: hidden; }
-  .agent-indicator { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; align-items: center; gap: 7px; min-height: 34px; padding: 0 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); box-shadow: var(--shadow); color: var(--text); font-weight: 500; white-space: nowrap; pointer-events: none; }
-  .agent-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--agent-accent); animation: agent-pulse 1.6s ease-in-out infinite; }
-  @keyframes agent-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
-  html[data-reduced-motion="true"] .agent-dot { animation: none; }
-  @media (prefers-reduced-motion: reduce) { .agent-dot { animation: none; } }
+  html[data-agent-active="true"] :is(.hint-bar, #hint, #scene-status) { visibility: hidden; }
+  .agent-indicator {
+    position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px;
+    border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
+    box-shadow: var(--shadow); color: var(--text); font-weight: 500;
+    white-space: nowrap; pointer-events: none;
+  }
+  /* Match motion::panel_activity, including its solid resting frame. */
+  .agent-mark { display: flex; align-items: center; gap: 2px; }
+  .agent-mark i { width: 2px; height: 5px; border-radius: 1px; background: var(--agent-accent); }
+  .agent-mark i:nth-child(2) { height: 10px; animation-delay: 100ms; }
+  .agent-mark i:nth-child(3) { height: 14px; animation-delay: 200ms; }
+  .agent-mark i:nth-child(4) { height: 8px; animation-delay: 300ms; }
+  @keyframes agent-wave { 50% { opacity: .4; } }
+  @media (prefers-reduced-motion: no-preference) {
+    html:not([data-reduced-motion="true"]) .agent-mark i {
+      animation-name: agent-wave; animation-duration: 1.2s;
+      animation-timing-function: ease-in-out; animation-iteration-count: 3;
+    }
+  }
   @media (max-width: 360px) {
     .chrome { top: 10px; left: 10px; right: 10px; }
     .status { padding: 0 8px; }
@@ -89,6 +104,30 @@
     .hint-bar { font-size: 10px; gap: 6px; }
   }
   html[data-loading] #hint, html[data-loading] #scene-status { visibility: hidden; }
+  #player { position:absolute; bottom:14px; left:50%; transform:translateX(-50%); width:min(420px, calc(100% - 20px)); align-items:center; gap:3px; padding:5px 7px; border-radius:12px; }
+  #player:not([hidden]) { display:flex; }
+  #player:not([hidden]) ~ .hint-bar { display:none; }
+  #player:not([hidden]) ~ .agent-indicator { bottom:66px; }
+
+  /* Keep the controls reachable above the native dock. The 3D canvas and
+     its orbit/input bounds stay full-size in both layouts. */
+  html[data-floating-composer] #player { top:58px; bottom:auto; }
+  html[data-floating-composer] .hint-bar { top:62px; bottom:auto; }
+  html[data-floating-composer] .agent-indicator { top:58px; bottom:auto; }
+  html[data-floating-composer] #player:not([hidden]) ~ .agent-indicator { top:106px; bottom:auto; }
+
+  /* Before the first model arrives, use the empty canvas for a single status. */
+  #hint:not([hidden]) ~ .agent-indicator { top: 46%; bottom: auto; transform: translate(-50%, -50%); }
+
+  #play[data-playing=true] .play, #play[data-playing=false] .pause { display:none; }
+  #loop[aria-pressed=true] { color:var(--agent-accent); background:var(--surface-hover); }
+  #scrub { flex:1; min-width:30px; height:20px; margin:0 4px; accent-color:var(--agent-accent); cursor:pointer; }
+  #clock { color:var(--muted); font-variant-numeric:tabular-nums; min-width:4em; text-align:right; }
+  @media (max-width:310px) { #clock { display:none; } }
+  html[data-loading] #canvas { opacity:0; transform:scale(.97); }
+  html:not([data-loading]) #canvas { transition:opacity 180ms ease-out, transform 340ms cubic-bezier(.2,.8,.25,1); }
+  html[data-reduced-motion=true] #canvas { transform:none; }
+  @media (prefers-reduced-motion:reduce) { html[data-loading] #canvas { transform:none; } }
 </style>
 </head>
 <body>
@@ -129,7 +168,17 @@
     </div>
   </div>
 </div>
+<div id="player" class="toolbar" role="group" aria-label="Animation playback" hidden>
+  <button id="restart" class="tool" aria-label="Restart" title="Restart"><svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><path d="M2 2h2v12H2zm12 0L5 8l9 6z"/></svg></button>
+  <button id="play" class="tool" aria-label="Play" data-playing="false"><svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><path class="play" d="M3 1l11 7-11 7z"/><path class="pause" d="M3 2h4v12H3zm6 0h4v12H9z"/></svg></button>
+  <input id="scrub" aria-label="Time in seconds" type="range" min="0" step="0.001" value="0">
+  <output id="clock" aria-live="off">0.00s</output>
+  <button id="loop" class="tool" aria-label="Loop" title="Loop" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10V8q0-4 4-4h9m-3-3 3 3-3 3m4 3v2q0 4-4 4H4m3-3-3 3 3 3"/></svg></button>
+</div>
 <div class="hint-bar" aria-hidden="true"><span>Drag to orbit</span><span class="separator">·</span><span>Scroll to zoom</span></div>
-<div class="agent-indicator" id="agent-indicator" role="status" aria-live="polite" hidden><span class="agent-dot" aria-hidden="true"></span><span>Agent · Modeling</span></div>
+<div class="agent-indicator" id="agent-indicator" role="status" aria-live="polite" hidden>
+  <span class="agent-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+  <span>Keel is modeling</span>
+</div>
 </body>
 </html>

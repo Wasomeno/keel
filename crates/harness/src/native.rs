@@ -4,6 +4,8 @@
 //! Runs the native Rust agent
 //! loop while preserving the [`Harness`] contract expected by `keel-engine`.
 
+pub mod usage;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,7 +69,7 @@ pub const MEMORY_UNAVAILABLE: &str = "Memory is unavailable this turn.";
 /// Must equal `keel_rpc::PROTO_VERSION` (checked by engine tests).
 pub const MEMORY_PROTO: u32 = 1;
 
-/// System prompt for Dr. Keelee, Keel's built-in bot creator & fleet auditor.
+/// System prompt for Dr. Keelee, Keel's built-in teammate designer and team advisor.
 pub const DR_KEELEE_SYSTEM_PROMPT: &str =
     include_str!("../../../prompts/dr-keelee.md").trim_ascii_end();
 
@@ -719,7 +721,6 @@ async fn run_session(
             mcp_servers,
             &sessions_dir,
             resumed_session,
-            has_stored_system,
             workspace,
             max_turns,
             cancel,
@@ -846,7 +847,7 @@ async fn run_session(
     push_sidechat_context(&mut session, spec.sidechat_context.as_deref());
     push_chat_context(&mut session, spec.chat_context.as_deref());
 
-    let (inline_imgs, unread_imgs) = crate::inline_images(&spec.attachments);
+    let inline_imgs = crate::inline_images(&spec.attachments, model_spec.compat().supports_images)?;
     if !inline_imgs.is_empty() {
         let mut msg = Message::new(Role::User);
         for (file, data) in inline_imgs {
@@ -858,7 +859,6 @@ async fn run_session(
     }
 
     let mut initial_prompt = normalize_skill_invocation(&spec.initial_text);
-    initial_prompt.push_str(&crate::attachment_note(&unread_imgs));
     if initial_prompt.trim().is_empty() && !spec.attachments.is_empty() {
         initial_prompt = "See the attached image(s).".to_string();
     }
@@ -1014,6 +1014,16 @@ fn native_timing_probe() -> Option<TimingProbe> {
     Some(probe)
 }
 
+fn refresh_teammate_profile(session: &mut Session, config: &BotHarnessConfig) {
+    // A log header is a snapshot. Keep transcript and working memory, then
+    // let prepare_wake inject the latest notes into the rebuilt system.
+    session.system = Some(keel_bot_harness::build_bot_base_system_prompt(
+        &config.profile,
+        config.include_working_rules,
+        None,
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_bot_session(
     spec: SessionSpec,
@@ -1029,7 +1039,6 @@ async fn run_bot_session(
     mcp_servers: Option<String>,
     sessions_dir: &Path,
     mut resumed_session: Option<ResumedSession>,
-    has_stored_system: bool,
     workspace: Workspace,
     max_turns: usize,
     cancel: CancellationToken,
@@ -1053,30 +1062,28 @@ async fn run_bot_session(
     } else {
         bot_spec.system_prompt
     };
-    if !has_stored_system {
-        if !spec.bot_creator {
-            if !prompt_text.trim().is_empty() {
-                prompt_text.push_str("\n\n");
-            }
-            prompt_text.push_str(BOT_CONVERSATION_PROMPT);
-        }
-        if has_ui_tools {
+    if !spec.bot_creator {
+        if !prompt_text.trim().is_empty() {
             prompt_text.push_str("\n\n");
-            prompt_text.push_str(crate::UI_CARDS_PROMPT);
         }
-        if let Some(extra_prompt) = bot_workspace_prompt(spec.scratch, spec.allow_external_paths) {
-            prompt_text.push_str("\n\n");
-            prompt_text.push_str(extra_prompt);
+        prompt_text.push_str(BOT_CONVERSATION_PROMPT);
+    }
+    if has_ui_tools {
+        prompt_text.push_str("\n\n");
+        prompt_text.push_str(crate::UI_CARDS_PROMPT);
+    }
+    if let Some(extra_prompt) = bot_workspace_prompt(spec.scratch, spec.allow_external_paths) {
+        prompt_text.push_str("\n\n");
+        prompt_text.push_str(extra_prompt);
+    }
+    if let Some(project) = spec.project.as_ref().filter(|p| !p.roots.is_empty()) {
+        let mut roots = project.roots.clone();
+        if roots.len() > 1 {
+            roots[1..].sort_by(|a, b| a.0.cmp(&b.0));
         }
-        if let Some(project) = spec.project.as_ref().filter(|p| !p.roots.is_empty()) {
-            let mut roots = project.roots.clone();
-            if roots.len() > 1 {
-                roots[1..].sort_by(|a, b| a.0.cmp(&b.0));
-            }
-            let text = keel_proto::projects::roots_prompt(&project.name, &roots);
-            prompt_text.push_str("\n\n");
-            prompt_text.push_str(text.trim_end());
-        }
+        let text = keel_proto::projects::roots_prompt(&project.name, &roots);
+        prompt_text.push_str("\n\n");
+        prompt_text.push_str(text.trim_end());
     }
 
     let profile = BotProfile::new(bot_spec.id, bot_spec.name, bot_spec.memory_dir)
@@ -1106,8 +1113,10 @@ async fn run_bot_session(
     } else {
         HookConfig::empty()
     };
-    let subagent_config = build_bot_team_catalog(&spec.team_bots).map(|bot_catalog| {
-        let mut cfg = SubagentConfig::new(bot_catalog)
+    // One level of short-lived helpers. BotHarness strips the private memory
+    // tools from their registry. Keep creation and plan-only turns scoped.
+    let subagent_config = (!spec.bot_creator && !spec.plan_mode).then(|| {
+        let mut cfg = main_subagent_config(&[])
             .with_model_catalog(Arc::clone(&catalog))
             .with_log_dir(sessions_dir.join(format!("{session_id}.subagents")))
             .with_allow_worktree(!spec.scratch);
@@ -1130,7 +1139,13 @@ async fn run_bot_session(
     cfg.skills = skills;
     cfg.subagents = subagent_config;
 
+    let mut session = session;
+    if resumed {
+        refresh_teammate_profile(&mut session, &cfg);
+    }
     let mut bot_harness = BotHarness::new(session, workspace, cfg).map_err(failed)?;
+    bot_harness.inner_mut().set_plan_mode(spec.plan_mode);
+    *stopper.lock().unwrap_or_else(|p| p.into_inner()) = bot_harness.inner().subagent_stopper();
     if let Err(err) = bot_harness.prepare_wake().await {
         tracing::warn!(
             target: "keel_harness::native",
@@ -1190,7 +1205,7 @@ async fn run_bot_session(
         )));
     }
 
-    let (inline_imgs, unread_imgs) = crate::inline_images(&spec.attachments);
+    let inline_imgs = crate::inline_images(&spec.attachments, model_spec.compat().supports_images)?;
     if !inline_imgs.is_empty() {
         let mut msg = Message::new(Role::User);
         for (file, data) in inline_imgs {
@@ -1202,7 +1217,6 @@ async fn run_bot_session(
     }
 
     let mut initial_prompt = normalize_skill_invocation(&spec.initial_text);
-    initial_prompt.push_str(&crate::attachment_note(&unread_imgs));
     if initial_prompt.trim().is_empty() && !spec.attachments.is_empty() {
         initial_prompt = "See the attached image(s).".to_string();
     }
@@ -2422,9 +2436,9 @@ struct McpRegistration {
     servers: Vec<crate::mcp_servers::McpServerNote>,
 }
 
-async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> McpRegistration {
+pub(super) fn builtin_servers(spec: &SessionSpec, include_ui: bool) -> BTreeMap<String, ServerConfig> {
     let mut servers = BTreeMap::new();
-    if let Some(ui) = crate::ui_mcp()
+    if include_ui && let Some(ui) = crate::ui_mcp()
         && is_keel_mcp_exe(&ui.command)
     {
         servers.insert(
@@ -2494,10 +2508,18 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> M
                 startup_timeout_ms: 10_000,
                 url: None,
                 headers: BTreeMap::new(),
-                env_vars: BTreeMap::new(),
+                env_vars: crate::browser_token()
+                    .map(|token| (crate::BROWSER_TOKEN_ENV.to_string(), token))
+                    .into_iter()
+                    .collect(),
             },
         );
     }
+    servers
+}
+
+async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> McpRegistration {
+    let servers = builtin_servers(spec, true);
     let path = mcp_servers_path();
     let user = path
         .as_deref()
@@ -2785,18 +2807,35 @@ impl Tool for BotCreateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "create_bot".to_string(),
-            description: "Hatch a new Keel bot with a focused job, voice, system prompt, and anti-jobs. All new bots start as a default naked creature that the user can customize in the UI.".to_string(),
+            description: "Add a teammate to Keel’s Team with a focused job, voice, system prompt, and anti-jobs. Choose a complete built-in ink portrait for each teammate.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "label": {"type": "string", "description": LABEL_DESC},
-                    "name": {"type": "string", "description": "Short, memorable bot name (e.g. 'Patch', 'Scout', 'Loom')."},
-                    "tagline": {"type": "string", "description": "Crisp 3-6 word summary of the bot's single job and voice."},
-                    "system_prompt": {"type": "string", "description": "Full operating instructions: the bot's one job, voice, workflow, and verification rules."},
+                    "name": {"type": "string", "description": "Short, memorable teammate name (e.g. 'Patch', 'Scout', 'Loom')."},
+                    "tagline": {"type": "string", "description": "Crisp 3-6 word summary of the teammate's single job and voice."},
+                    "system_prompt": {"type": "string", "description": "Full operating instructions: the teammate's one job, voice, workflow, and verification rules."},
                     "anti_jobs": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Explicit hard boundaries the bot must never cross."
+                        "description": "Explicit hard boundaries the teammate must never cross."
+                    },
+                    "portrait": {
+                        "type": "object",
+                        "description": "Supply all nine choices for the ink portrait.",
+                        "additionalProperties": false,
+                        "properties": {
+                            "face": {"type": "string", "enum": ["round", "square", "tapered", "oval"]},
+                            "hair": {"type": "string", "enum": ["coils", "sweep", "crop", "bob", "waves", "bun", "pixie"]},
+                            "eyes": {"type": "string", "enum": ["focused", "open", "relaxed"]},
+                            "glasses": {"type": "string", "enum": ["none", "round", "square"]},
+                            "beard": {"type": "string", "enum": ["none", "short", "full"]},
+                            "nose": {"type": "string", "enum": ["angle", "soft", "small"]},
+                            "mouth": {"type": "string", "enum": ["neutral", "quiet_smile", "warm_smile"]},
+                            "collar": {"type": "string", "enum": ["crew", "point", "lapel"]},
+                            "tone": {"type": "string", "enum": ["porcelain", "beige", "umber"]}
+                        },
+                        "required": ["face", "hair", "eyes", "glasses", "beard", "nose", "mouth", "collar", "tone"]
                     }
                 },
                 "required": ["label", "name", "tagline", "system_prompt", "anti_jobs"]
@@ -2805,11 +2844,13 @@ impl Tool for BotCreateTool {
     }
 
     fn summarize(&self, arguments: &Value) -> String {
-        let name = arguments
+        arguments
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("bot");
-        format!("Hatching bot {name}")
+            .map_or_else(
+                || "Adding teammate".into(),
+                |name| format!("Adding {name} to the team"),
+            )
     }
 
     fn execute<'a>(&'a self, mut arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
@@ -2822,7 +2863,7 @@ impl Tool for BotCreateTool {
                 Ok(result) => ToolOutcome::ok(
                     serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                Err(err) => ToolOutcome::error(format!("Failed to hatch bot: {err}")),
+                Err(err) => ToolOutcome::error(format!("Couldn’t add teammate: {err}")),
             }
         })
     }
@@ -2846,7 +2887,7 @@ impl Tool for BotListTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_bots".to_string(),
-            description: "Inspect every bot currently in the user's Keel roster, including their taglines, prompts, and anti-jobs.".to_string(),
+            description: "Inspect the user's Keel Team, including teammates’ taglines, prompts, and anti-jobs.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2858,7 +2899,7 @@ impl Tool for BotListTool {
     }
 
     fn summarize(&self, _arguments: &Value) -> String {
-        "Checking bot roster".to_string()
+        "Checking the team".to_string()
     }
 
     fn execute<'a>(&'a self, _arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
@@ -2868,7 +2909,7 @@ impl Tool for BotListTool {
                 Ok(result) => ToolOutcome::ok(
                     serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                Err(err) => ToolOutcome::error(format!("Failed to list bots: {err}")),
+                Err(err) => ToolOutcome::error(format!("Couldn’t list teammates: {err}")),
             }
         })
     }
@@ -2892,14 +2933,13 @@ impl Tool for BotUpdateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "update_bot".to_string(),
-            description:
-                "Tighten or update an existing bot's name, tagline, system_prompt, or anti_jobs."
-                    .to_string(),
+            description: "Update a teammate's name, tagline, system_prompt, or anti_jobs."
+                .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "label": {"type": "string", "description": LABEL_DESC},
-                    "id": {"type": "string", "description": "Target bot id from list_bots."},
+                    "id": {"type": "string", "description": "Target teammate ID from list_bots."},
                     "name": {"type": "string"},
                     "tagline": {"type": "string"},
                     "system_prompt": {"type": "string"},
@@ -2914,8 +2954,10 @@ impl Tool for BotUpdateTool {
     }
 
     fn summarize(&self, arguments: &Value) -> String {
-        let id = arguments.get("id").and_then(Value::as_str).unwrap_or("bot");
-        format!("Updating bot {id}")
+        arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or_else(|| "Updating teammate".into(), |id| format!("Updating {id}"))
     }
 
     fn execute<'a>(&'a self, mut arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
@@ -2928,7 +2970,7 @@ impl Tool for BotUpdateTool {
                 Ok(result) => ToolOutcome::ok(
                     serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                Err(err) => ToolOutcome::error(format!("Failed to update bot: {err}")),
+                Err(err) => ToolOutcome::error(format!("Couldn’t update teammate: {err}")),
             }
         })
     }
@@ -2952,13 +2994,12 @@ impl Tool for BotDeleteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "delete_bot".to_string(),
-            description: "Retire and delete a non-builtin bot by id. Never deletes dr-keelee."
-                .to_string(),
+            description: "Remove a teammate by ID. This cannot remove Dr. Keelee.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "label": {"type": "string", "description": LABEL_DESC},
-                    "id": {"type": "string", "description": "Bot id to delete."}
+                    "id": {"type": "string", "description": "ID of the teammate to remove."}
                 },
                 "required": ["label", "id"]
             }),
@@ -2966,8 +3007,13 @@ impl Tool for BotDeleteTool {
     }
 
     fn summarize(&self, arguments: &Value) -> String {
-        let id = arguments.get("id").and_then(Value::as_str).unwrap_or("bot");
-        format!("Retiring bot {id}")
+        arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or_else(
+                || "Removing teammate".into(),
+                |id| format!("Removing {id} from the team"),
+            )
     }
 
     fn execute<'a>(&'a self, mut arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
@@ -2980,7 +3026,7 @@ impl Tool for BotDeleteTool {
                 Ok(result) => ToolOutcome::ok(
                     serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                Err(err) => ToolOutcome::error(format!("Failed to delete bot: {err}")),
+                Err(err) => ToolOutcome::error(format!("Couldn’t remove teammate: {err}")),
             }
         })
     }
@@ -3350,7 +3396,7 @@ fn build_bot_team_catalog(team_bots: &[crate::TeamBotSpec]) -> Option<SubagentCa
         }
         let tagline = bot.tagline.trim();
         let description = if tagline.is_empty() {
-            format!("{name} — specialized Keel bot")
+            format!("{name} · Keel teammate")
         } else {
             format!("{name} — {tagline}")
         };
@@ -3966,7 +4012,7 @@ fn list_models_metadata_for_with(
 }
 
 /// `mcp-servers.json`, beside the credential store.
-fn mcp_servers_path() -> Option<PathBuf> {
+pub(super) fn mcp_servers_path() -> Option<PathBuf> {
     credential_store().map(|store| crate::mcp_servers::path_beside(store.path()))
 }
 
@@ -7672,6 +7718,8 @@ mod tests {
             team_dispatch: None,
             attachments: Vec::new(),
             report_session: None,
+            report_acp_session: None,
+            report_acp_card: None,
             report_usage: None,
             data_dir: None,
             browser_sock: None,
@@ -7979,6 +8027,27 @@ mod tests {
             started.elapsed()
         );
         assert!(tools.iter().any(|t| t == "echo"));
+    }
+
+    #[test]
+    fn bot_create_tool_exposes_optional_closed_portrait_recipe() {
+        let spec = BotCreateTool::new(PathBuf::new()).spec();
+        assert_eq!(
+            spec.input_schema["required"],
+            json!(["label", "name", "tagline", "system_prompt", "anti_jobs"])
+        );
+        let recipe = &spec.input_schema["properties"]["portrait"];
+        assert_eq!(recipe["additionalProperties"], false);
+        let properties = recipe["properties"].as_object().expect("recipe fields");
+        let required = recipe["required"].as_array().expect("required recipe fields");
+        assert_eq!(properties.len(), 9);
+        assert_eq!(required.len(), properties.len());
+        for field in required {
+            let property = &properties[field.as_str().expect("recipe field name")];
+            assert_eq!(property["type"], "string");
+            assert!(property["enum"].as_array().is_some_and(|v| v.len() >= 3));
+        }
+        assert_eq!(properties["hair"]["enum"], json!(["coils", "sweep", "crop", "bob", "waves", "bun", "pixie"]));
     }
 
     #[test]
@@ -9398,6 +9467,44 @@ mod tests {
         assert_eq!(bot_workspace_prompt(true, true), Some(crate::BOT_DM_PROMPT));
     }
 
+    #[tokio::test]
+    async fn teammate_resume_refreshes_identity_and_recalls_only_its_own_notes() {
+        let dir = TmpDir::new("team-resume");
+        let catalog = load_catalog().catalog;
+        let (provider, model) =
+            resolve_model(&catalog, &EnvResolver, None, "openai/gpt-4.1").unwrap();
+        let route = build_route(&provider, &model).unwrap();
+        let client = Client::with_resolver(Arc::new(EnvResolver)).unwrap();
+        let mut session = Session::new(route, client);
+        session.system = Some("Legacy persona and rules".into());
+        session.push_message(Message::user("prior context"));
+        let memory = dir.path().join("scout");
+        assert!(crate::recent_bot_notes(&memory).unwrap().is_empty());
+        for (path, note) in [(&memory, "Prefers short reviews"), (&dir.path().join("other"), "Other private note")] {
+            keel_optmem::OptMemStore::open_or_init(path, Default::default())
+                .unwrap().note(note).unwrap();
+        }
+        let profile = BotProfile::new("scout", "Captain Scout", memory.clone())
+            .with_system_prompt("Review the changes.")
+            .with_anti_jobs(["Never publish."]);
+        let mut cfg = BotHarnessConfig::new(profile);
+        cfg.nap_mode = NapMode::Disabled;
+        refresh_teammate_profile(&mut session, &cfg);
+        let mut bot = BotHarness::new(session, Workspace::open(dir.path()).unwrap(), cfg).unwrap();
+        bot.prepare_wake().await.unwrap();
+        let prompt = bot.session().system.as_deref().unwrap();
+        for required in ["Captain Scout", "Review the changes.", "Never publish.", "Prefers short reviews"] {
+            assert!(prompt.contains(required), "{required}");
+        }
+        assert!(!prompt.contains("Legacy persona"));
+        assert!(!prompt.contains("Other private note"));
+        assert_eq!(bot.session().history.len(), 1);
+        let notes = crate::recent_bot_notes(&memory).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Prefers short reviews"));
+        bot.shutdown().await;
+    }
+
     #[test]
     fn resume_restores_pinned_system_prompt_and_tracks_memory_updates() {
         let dir = TmpDir::new("resume-sys");
@@ -9579,12 +9686,12 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_defaults_parallel_work_to_subagents_and_gates_bots() {
+    fn system_prompt_defaults_parallel_work_to_subagents_and_gates_teammates() {
         let p = crate::keel::KEEL_SYSTEM_PROMPT;
         assert!(p.contains("hand them to fresh subagents with `spawn_subagents`"));
         assert!(p.contains("all in one call, each subagent with its own files"));
         assert!(p.contains("only when the user explicitly asks for them this turn"));
-        assert!(p.contains("Never recruit bots on your own initiative"));
+        assert!(p.contains("Never recruit teammates on your own initiative"));
         // The old opt-in rule ("only when the user explicitly asks to use
         // subagents") is gone.
         assert!(!p.contains("Spawn or resume subagents only when the user explicitly asks"));
@@ -10615,6 +10722,8 @@ mod tests {
                 report_session: Some(Arc::new(move |id, _path| {
                     *session_slot.lock().unwrap() = Some(id);
                 })),
+                report_acp_session: None,
+                report_acp_card: None,
                 report_usage: None,
                 data_dir: Some(data_dir.clone()),
                 browser_sock: None,
@@ -10927,6 +11036,8 @@ mod tests {
                 report_session: Some(Arc::new(move |id, _path| {
                     *session_slot.lock().unwrap() = Some(id);
                 })),
+                report_acp_session: None,
+                report_acp_card: None,
                 report_usage: None,
                 data_dir: Some(data_dir.clone()),
                 browser_sock: None,

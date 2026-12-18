@@ -32,6 +32,10 @@ impl Outbound {
     }
 }
 
+/// A reply produced by a bounded asynchronous host operation, so a long image
+/// conversion never blocks another request on the same client connection.
+pub type DeferredReply = Pin<Box<dyn Future<Output = String> + Send>>;
+
 /// Methods the engine owns. `hello` stays in the RPC crate.
 pub trait EngineHost: Send + Sync {
     fn live_runs(&self) -> u64;
@@ -39,6 +43,10 @@ pub trait EngineHost: Send + Sync {
 
     /// `None` leaves the method unknown. `Some` is the full JSON envelope.
     fn handle(&self, request: &RpcRequest, outbound: &Outbound) -> Option<String>;
+
+    /// Checked after authentication; a deferred reply has exactly the same
+    /// response envelope and request ID as a synchronous one.
+    fn handle_deferred(&self, _request: &RpcRequest) -> Option<DeferredReply> { None }
 
     /// Runs on the engine runtime until the host is dropped.
     fn supervise(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;

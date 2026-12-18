@@ -18,7 +18,7 @@ mod token;
 pub use boot::{BootConfig, HelloOk, Identity, Mode, Outcome, ServerGuard, boot};
 pub use client::{BranchInfo, RpcClient};
 pub use error::BootError;
-pub use host::{EngineHost, Outbound};
+pub use host::{DeferredReply, EngineHost, Outbound};
 pub use lock::{EngineLock, LockResult, try_lock};
 pub use status::status_report;
 

@@ -664,14 +664,15 @@ impl KeelWindow {
             self.right_panel_active_kind(),
             Some(RightTabKind::Browser(_))
         );
-        let design_frames = self.right_panel_active_kind() == Some(&RightTabKind::DesignFrames);
+        let chat_canvas = self.right_panel_active_kind()
+            .is_some_and(|kind| self.right_tab_hosts_chat(kind));
         let reduced = reduced || (browser && from_key);
         let rp = &mut self.right_panel;
         rp.browser_expand_motion = browser;
         rp.browser_expand_reversed = browser && reversing;
         rp.expanded = !rp.expanded;
         rp.design_chat.mark_pointer_enter(
-            rp.expanded && design_frames && !from_key && !reduced,
+            rp.expanded && chat_canvas && !from_key && !reduced,
             self.chat_gen,
         );
         rp.expand_from = current;
@@ -1526,8 +1527,8 @@ impl KeelWindow {
                 .pl(px(pad_left))
         });
 
-        // Only the active Design Frames body can host the composer. The
-        // outgoing tab kept for animation never gets its own input or overlay.
+        // Only the active chat canvas can host the composer. The outgoing
+        // tab kept for animation never gets its own input or overlay.
         let outgoing = transition
             .filter(|frame| frame.exit > 0.)
             .and_then(|frame| {
@@ -1718,7 +1719,7 @@ impl KeelWindow {
                 let chat = design_dock.map(|show_question| {
                     let anchor = editor.read(cx).canvas_anchor();
                     let dock = self.render_design_chat(show_question, t, window, cx);
-                    super::design_chat::float_over_canvas(dock, anchor)
+                    super::design_chat::float_over_canvas(dock, Some(anchor))
                 });
                 div()
                     .relative()
@@ -1776,7 +1777,7 @@ impl KeelWindow {
                 {
                     self.browser.active = b_ix;
                 }
-                div()
+                let viewport = div()
                     .id("right-browser-scope")
                     .track_focus(&self.browser.focus)
                     .key_context(crate::keys::BROWSER)
@@ -1784,7 +1785,28 @@ impl KeelWindow {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .child(self.render_browser_content(content_w, t, window, cx))
+                    .child(self.render_browser_content(content_w, t, window, cx));
+                let Some(show_question) = design_dock
+                    .filter(|_| self.right_tab_hosts_chat(&RightTabKind::Browser(id)))
+                else {
+                    return viewport.into_any_element();
+                };
+                let dock = self.render_design_chat(show_question, t, window, cx);
+                // CEF paints an offscreen image in GPUI, not a native child
+                // view. Paint the dock later as a sibling, outside the browser's
+                // keyboard scope. Only the card occludes; the viewport keeps
+                // exactly the same layout, input bounds, and camera.
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(viewport)
+                    .child(super::design_chat::float_over_canvas(dock, None))
                     .into_any_element()
             }
             RightTabKind::Terminal(id) => {
@@ -2190,6 +2212,8 @@ impl KeelWindow {
 
         div()
             .id("right-launcher-root")
+            .role(gpui::Role::Group)
+            .aria_label("Tools")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -2203,15 +2227,6 @@ impl KeelWindow {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .t_caption()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(t.text_muted))
-                            .child("Open a tool"),
-                    )
                     .children(
                         actions
                             .into_iter()
@@ -2504,7 +2519,6 @@ impl KeelWindow {
                                         d.child(
                                             div()
                                                 .flex_none()
-                                                .font_family(crate::style::MONO)
                                                 .t_caption()
                                                 .text_color(c(t.text_faint))
                                                 .child(tag),
@@ -2528,7 +2542,6 @@ impl KeelWindow {
                         div()
                             .flex_none()
                             .mt(zpx(1.))
-                            .font_family(crate::style::MONO)
                             .t_caption()
                             .text_color(c(
                                 if is_running || status == "error" || status == "blocked" {
@@ -2766,7 +2779,7 @@ impl KeelWindow {
             merges: Default::default(),
             mr_fetches: Default::default(),
             armed_runs: Default::default(),
-            run_at: None,
+            run_at: is_running.then_some(self.loader_seed.0),
             step_from: None,
             tool_from: Default::default(),
             muted: false,
@@ -2848,13 +2861,13 @@ impl KeelWindow {
                 .px_4()
                 .pt_2()
                 .child(crate::trace_view::live_status_chrome(
-                    div()
-                        .whitespace_nowrap()
-                        .child(status_text)
-                        .into_any_element(),
+                    &status_text,
                     None,
                     t,
                     reduced,
+                    self.clock_epoch,
+                    self.loader_seed.0,
+                    "subagent-footer-relay",
                 ))
                 .into_any_element()
         });
@@ -2906,7 +2919,6 @@ impl KeelWindow {
                             .child(
                                 div()
                                     .ml_1()
-                                    .font_family(crate::style::MONO)
                                     .t_caption()
                                     .text_color(c(t.text_faint))
                                     .child("Esc"),

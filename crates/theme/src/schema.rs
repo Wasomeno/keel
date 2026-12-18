@@ -58,21 +58,22 @@ impl Tokens {
     /// Built-in light scheme.
     pub const fn light() -> Self {
         Self {
-            window: 0xF7F4EEFF,
-            sidebar: 0xECE6DCFF,
-            surface: 0xE4DDD2FF,
-            floating: 0xEEEAE4FF,
-            input: 0xE8E3DAFF,
-            code: 0xEBE5DBFF,
+            // Off-whites with a quiet, slightly warm hierarchy, never pure white.
+            window: 0xF6F5F3FF,
+            sidebar: 0xEDECE9FF,
+            surface: 0xF2F1EFFF,
+            floating: 0xFAF9F7FF,
+            input: 0xF5F4F2FF,
+            code: 0xF0EFECFF,
             hover: 0x1E1D1B0D,
             selected: 0x1E1D1B17,
             border: 0x1E1D1B1A,
             shadow: 0x1E1D1B24,
 
             text: 0x1E1D1BFF,
-            text_muted: 0x615C54FF,
-            text_faint: 0x8C857AFF,
-            text_on_accent: 0xEEEAE4FF,
+            text_muted: 0x56534FFF,
+            text_faint: 0x65625DFF,
+            text_on_accent: 0xF6F5F3FF,
 
             // Neutral: warm near-black ink.
             accent: 0x1E1D1BFF,
@@ -85,6 +86,13 @@ impl Tokens {
             success: 0x1F7A3CFF,
             info: 0x1D68BDFF,
         }
+    }
+
+    /// Opaque fill and hairline for a regular outgoing bubble on light paper.
+    /// Dark and custom/accent bubbles intentionally keep their existing paint.
+    pub fn light_user_bubble(self) -> Option<(u32, u32)> {
+        // Use the same fill and quiet outline tokens as the composer frame.
+        (self == Self::light()).then_some((self.floating, self.border))
     }
 
     /// Built-in dark scheme.
@@ -219,6 +227,33 @@ mod tests {
             let accent = contrast(t.accent, t.window);
             assert!(accent >= 3.0, "{name} accent on window: {accent:.2}");
         }
+    }
+
+    #[test]
+    fn light_surfaces_keep_off_white_and_readable_placeholder_text() {
+        let t = Tokens::light();
+        for surface in [t.window, t.sidebar, t.surface, t.floating, t.input, t.code] {
+            let (r, g, b, a) = split(surface);
+            assert_eq!(a, 1.0);
+            assert!(r.max(g).max(b) < 1.0);
+            assert!(r.min(g).min(b) >= 0.90);
+            assert!(r.max(g).max(b) - r.min(g).min(b) <= 4.0 / 255.0);
+            assert!(contrast(t.text_faint, surface) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn light_user_bubble_has_an_edge_and_readable_text() {
+        let light = Tokens::light();
+        let (fill, edge) = light.light_user_bubble().unwrap();
+        assert_eq!(fill, light.floating);
+        assert_eq!(fill & 0xFF, 0xFF);
+        assert_eq!(edge, light.border);
+        assert!(contrast(edge, fill) >= 1.15);
+        for ink in [light.text, light.text_muted, light.text_faint] {
+            assert!(contrast(ink, fill) >= 4.5);
+        }
+        assert_eq!(Tokens::dark().light_user_bubble(), None);
     }
 
     #[test]

@@ -3,25 +3,31 @@
 //!
 //! Motion is timestamp-driven: every progress value here is computed from
 //! `rc.now` against a stored instant (a toggle, a tool's start or end), and
-//! the view's motion ticker repaints while any of those windows is open. No
-//! `with_animation`, so nothing nests and nothing repeats on its own.
+//! the view's motion ticker repaints while any of those windows is open.
+//! Standalone activity outside a trace uses one repaint animation.
 
 use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
 use gpui::{
-    AnyElement, ElementId, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    Animation, AnimationExt, AnyElement, Element, ElementId, InteractiveElement, IntoElement,
+    ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
 };
 
 use crate::code_block::{self, CodeAction, CodeBlockProps, CodeSize, CodeVariant, LineVariant};
 use crate::icons::Icon;
 use crate::markdown::ToolEntry;
-use crate::motion::{ease_in_out, ease_out};
+use crate::motion::ease_out;
 use crate::style::{KeelStyled, MONO, c, zpx};
 use crate::trace::{PlanItem, StepBody, StepKind, StepStatus, TraceNode, TraceStep};
 use crate::transcript::{RowAction, RowContext, TranscriptRowItem};
 
 /// Line height (spec D4).
 pub const LINE_H: f32 = 26.;
+/// Same font size as chat prose, with tighter leading for one-line activity.
+pub const ACTIVITY_TITLE: crate::style::TypeStep = crate::style::TypeStep {
+    size: crate::style::READING.size,
+    line: crate::style::BODY.line,
+    weight: gpui::FontWeight::NORMAL,
+};
 /// The hover pill reaches this far into the gutter; content stays on the
 /// prose edge.
 pub const INSET: f32 = 8.;
@@ -46,8 +52,6 @@ const STATUS_FADE_MS: f32 = 160.;
 /// Shimmer: a sweep of `SWEEP_MS`, then a rest, every `PERIOD_MS`.
 const SHIMMER_SWEEP_MS: f32 = 1400.;
 const SHIMMER_PERIOD_MS: f32 = 1800.;
-/// At most this many titles shimmer in one group; the rest show the dot only.
-const MAX_SHIMMERS: usize = 3;
 /// Everything here that moves finishes within this long of its stamp; the
 /// motion ticker keeps painting at 60 fps until then.
 pub const TRANSITION_WINDOW_MS: i64 = (AUTO_CLOSE_DELAY_MS + CLOSE_MS + 120.) as i64;
@@ -155,38 +159,6 @@ pub fn shimmer_left(clock_ms: f32, phase: f32) -> Option<f32> {
     (t < SHIMMER_SWEEP_MS).then(|| -0.6 + 1.6 * (t / SHIMMER_SWEEP_MS))
 }
 
-/// Text shimmer: the highlight eases through the title in `GLYPH_SWEEP_MS`,
-/// then rests, every `GLYPH_PERIOD_MS`.
-const GLYPH_SWEEP_MS: f32 = 1500.;
-const GLYPH_PERIOD_MS: f32 = 1900.;
-/// Peak: the muted title moves this far toward the full text color.
-const GLYPH_PEAK: f32 = 0.85;
-
-/// Where the highlight's center is this frame, as a fraction of the
-/// title's length, or `None` during the rest. It starts and ends one
-/// half-width outside the text, so it fades in and out at the edges.
-pub fn glyph_center(clock_ms: f32, phase: f32, half: f32) -> Option<f32> {
-    let t = ((clock_ms / GLYPH_PERIOD_MS) + phase).fract() * GLYPH_PERIOD_MS;
-    (t < GLYPH_SWEEP_MS).then(|| -half + (1. + 2. * half) * ease_in_out(t / GLYPH_SWEEP_MS))
-}
-
-/// The highlight's half-width for a title of `chars` characters: about six
-/// characters, never thinner than an eighth of the text or wider than half.
-pub fn glyph_half_width(chars: usize) -> f32 {
-    (6. / chars.max(1) as f32).clamp(0.12, 0.45)
-}
-
-/// How much of the highlight a glyph at `x` (0..1 along the title) gets: a
-/// raised-cosine falloff, 1 at the center and 0 one half-width away.
-pub fn glyph_weight(x: f32, center: f32, half: f32) -> f32 {
-    let d = (x - center) / half;
-    if d.abs() >= 1. {
-        0.
-    } else {
-        0.5 + 0.5 * (std::f32::consts::PI * d).cos()
-    }
-}
-
 fn lerp_color(a: gpui::Hsla, b: gpui::Hsla, t: f32) -> gpui::Hsla {
     let (a, b) = (a.to_rgb(), b.to_rgb());
     let m = |x: f32, y: f32| x + (y - x) * t;
@@ -197,46 +169,6 @@ fn lerp_color(a: gpui::Hsla, b: gpui::Hsla, t: f32) -> gpui::Hsla {
         a: m(a.a, b.a),
     }
     .into()
-}
-
-/// `text` as styled text whose glyphs brighten toward `peak` where the
-/// highlight passes. `offset` and `total` place it within the whole title
-/// (the verb and the subject share one sweep).
-pub(crate) fn shimmer_text(
-    text: String,
-    offset: usize,
-    total: usize,
-    center: Option<f32>,
-    half: f32,
-    base: gpui::Hsla,
-    peak: gpui::Hsla,
-) -> gpui::StyledText {
-    let Some(center) = center else {
-        return gpui::StyledText::new(text);
-    };
-    let n = total.max(1) as f32;
-    let mut runs: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
-    for (k, (at, ch)) in text.char_indices().enumerate() {
-        let w = glyph_weight((offset + k) as f32 / n + 0.5 / n, center, half);
-        if w < 0.02 || ch.is_whitespace() {
-            continue;
-        }
-        let color = lerp_color(base, peak, w * GLYPH_PEAK);
-        runs.push((
-            at..at + ch.len_utf8(),
-            gpui::HighlightStyle {
-                color: Some(color),
-                ..Default::default()
-            },
-        ));
-    }
-    gpui::StyledText::new(text).with_highlights(runs)
-}
-
-/// Opacity of the running dot: breathes 0.35..1 on the shared clock.
-pub fn dot_opacity(clock_ms: f32, phase: f32) -> f32 {
-    let x = ((clock_ms / 1600.) + phase).fract() * std::f32::consts::TAU;
-    0.35 + 0.65 * (0.5 - 0.5 * x.cos())
 }
 
 /// Opacity and rise of a line that arrived `age_ms` ago, `k`-th of a burst.
@@ -265,7 +197,21 @@ pub fn entry_height(age_ms: f32, k: usize, reduced: bool) -> f32 {
     ))
 }
 
+fn shared_builtin_icon(step: &TraceStep) -> Option<Icon> {
+    if let Some(icon) = step.builtin_icon {
+        return Some(icon);
+    }
+    let (first, rest) = step.children.split_first()?;
+    let icon = shared_builtin_icon(first)?;
+    rest.iter()
+        .all(|child| shared_builtin_icon(child) == Some(icon))
+        .then_some(icon)
+}
+
 fn icon_for(step: &TraceStep, name: &str) -> Icon {
+    if let Some(icon) = shared_builtin_icon(step) {
+        return icon;
+    }
     if step.status == StepStatus::Pending && step.kind == StepKind::Plan {
         return Icon::Circle;
     }
@@ -297,7 +243,7 @@ fn icon_for(step: &TraceStep, name: &str) -> Icon {
 }
 
 /// The title split into the verb ("Ran", "Failed to run") and the subject,
-/// which paints in mono when it is a path or a command.
+/// with literal command text set apart from the surrounding UI label.
 fn split_title(step: &TraceStep) -> (String, String) {
     let title = step.title();
     let subject = step.subject.trim();
@@ -306,18 +252,6 @@ fn split_title(step: &TraceStep) -> (String, String) {
         return (head, subject.to_string());
     }
     (title, String::new())
-}
-
-fn mono_subject(kind: StepKind) -> bool {
-    matches!(
-        kind,
-        StepKind::Read
-            | StepKind::Edit
-            | StepKind::Delete
-            | StepKind::Move
-            | StepKind::Execute
-            | StepKind::Search
-    )
 }
 
 /// Paths keep their file name: the middle goes.
@@ -344,8 +278,6 @@ pub struct LineCtx<'a> {
     pub line_id: String,
     pub name: &'a str,
     pub over: Option<bool>,
-    /// The line shimmers (running, under the cap, motion on).
-    pub shimmer: bool,
     /// Burst index for the entry stagger.
     pub burst: usize,
     /// The command the output belongs to (execute lines prefix `$ cmd`).
@@ -355,11 +287,6 @@ pub struct LineCtx<'a> {
     /// The row's own `expanded` is the open state: a click sends the plain
     /// row id (thinking, plans) instead of a `{line}=0/1` choice.
     pub row_toggle: bool,
-    /// Optional custom leading visual (e.g. animated subagent creature) replacing the default icon.
-    pub leading_icon: Option<AnyElement>,
-    /// Width and height of the custom leading box (22 for the creatures and
-    /// avatars; a plain status icon's 16 keeps titles in one column).
-    pub leading_px: f32,
 }
 
 impl<'a> LineCtx<'a> {
@@ -368,19 +295,16 @@ impl<'a> LineCtx<'a> {
             line_id,
             name,
             over: None,
-            shimmer: false,
             burst: 0,
             command: None,
             title: None,
             row_toggle: false,
-            leading_icon: None,
-            leading_px: 22.,
         }
     }
 }
 
 /// One trace line, and its body when open.
-pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowContext) -> AnyElement {
+pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext) -> AnyElement {
     let t = rc.tokens;
     let now_ms = rc.now_ms;
     let toggled_ms = rc
@@ -393,13 +317,6 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
     } else {
         Fold::rest(false)
     };
-    let clock = rc
-        .now
-        .saturating_duration_since(rc.clock_epoch)
-        .as_secs_f32()
-        * 1000.;
-    let phase = (lc.burst as f32 * 0.17).fract();
-
     let (head, subject) = match &lc.title {
         Some(title) => (title.clone(), String::new()),
         None => split_title(step),
@@ -427,7 +344,7 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
     };
     let description = step.description.clone();
 
-    // Running to done: the old title (still shimmering) and icon fade out
+    // Running to done: the old title and indicator fade out
     // over the new ones in STATUS_FADE_MS, instead of a swap.
     let was = (!rc.reduced
         && lc.title.is_none()
@@ -442,42 +359,29 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
         .as_ref()
         .map(split_title)
         .filter(|old| *old != (head.clone(), subject.clone()));
-    let was_icon = was
-        .as_ref()
-        .map(|w| icon_for(w, lc.name))
-        .filter(|old| *old != icon_for(step, lc.name));
-
-    // Running: the icon itself breathes (no badge dot over it).
-    let breathe = if step.status == StepStatus::Running && !rc.reduced {
-        0.5 + 0.5 * (dot_opacity(clock, phase) - 0.35) / 0.65
-    } else {
-        1.
-    };
-    let icon = if let Some(custom) = lc.leading_icon.take() {
-        div()
-            .relative()
-            .flex_none()
-            .size(zpx(lc.leading_px))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(custom)
-    } else {
-        div()
-            .relative()
-            .flex_none()
-            .size(zpx(16.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(c(icon_color))
-            .opacity((0.6 + 0.4 * settle) * breathe)
-            .child(
+    let elapsed = rc.now.saturating_duration_since(rc.clock_epoch);
+    let label_elapsed = rc.now.saturating_duration_since(rc.run_at.unwrap_or(rc.clock_epoch));
+    let running = step.status == StepStatus::Running;
+    let icon = div()
+        .relative()
+        .flex_none()
+        .size(zpx(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(c(icon_color))
+        .when(running, |d| {
+            d.child(activity_dots(c(icon_color), elapsed, rc.reduced))
+        })
+        .when(!running, |d| {
+            d.child(
                 div()
-                    .when(was_icon.is_some(), |d| d.opacity(settle))
+                    .opacity(if was.is_some() { settle } else { 1. })
                     .child(icon_for(step, lc.name).el(zpx(14.))),
             )
-            .children(was_icon.map(|old| {
+        })
+        .when(was.is_some(), |d| {
+            d.child(
                 div()
                     .absolute()
                     .inset_0()
@@ -485,84 +389,58 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
                     .items_center()
                     .justify_center()
                     .opacity(1. - settle)
-                    .child(old.el(zpx(14.)))
-            }))
-    };
-
-    let mono = mono_subject(step.kind);
-    let shown_subject = |subject: &str| {
-        if mono
-            && matches!(
-                step.kind,
-                StepKind::Read | StepKind::Edit | StepKind::Delete | StepKind::Move
+                    .child(activity_dots(c(t.text_muted), elapsed, rc.reduced)),
             )
-        {
+        });
+
+    let command = step.kind == StepKind::Execute;
+    let shown_subject = |subject: &str| {
+        if matches!(
+            step.kind,
+            StepKind::Read | StepKind::Edit | StepKind::Delete | StepKind::Move
+        ) {
             middle_ellipsis(subject, 64)
         } else {
             subject.to_string()
         }
     };
-    // The shimmer lights the glyphs only: per-character colors from a soft
-    // moving highlight, no band painted over the line.
-    let peak = c(t.text);
-    let title_row =
-        |head: String, subject_text: String, shimmer: bool, head_color: u32, subject_color: u32| {
-            let total = head.chars().count()
-                + usize::from(!subject_text.is_empty())
-                + subject_text.chars().count();
-            let half = glyph_half_width(total);
-            let center = (shimmer && !rc.reduced)
-                .then(|| glyph_center(clock, phase, half))
-                .flatten();
-            let head_len = head.chars().count();
-            let head_el = shimmer_text(head, 0, total, center, half, c(head_color), peak);
-            let subject_el = (!subject_text.is_empty()).then(|| {
-                shimmer_text(
-                    subject_text,
-                    head_len + 1,
-                    total,
-                    center,
-                    half,
-                    c(subject_color),
-                    peak,
-                )
-            });
-            div()
-                .flex()
-                .flex_row()
-                .items_baseline()
-                .gap(zpx(4.))
-                .child(
+    let title_row = |head: String, subject_text: String, head_color: u32, subject_color: u32, active: bool| {
+        div()
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .gap(zpx(4.))
+            .type_step(ACTIVITY_TITLE)
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(head_color))
+                    .child(live_activity_word(
+                        &head, label_elapsed, c(head_color), c(t.text), rc.reduced || !active,
+                    )),
+            )
+            .when(!subject_text.is_empty(), |d| {
+                d.child(
                     div()
-                        .flex_none()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(c(head_color))
-                        .child(head_el),
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_color(c(subject_color))
+                        .when(command, |d| d.font_family(MONO).text_size(zpx(11.5)))
+                        .child(live_activity_word(
+                            &subject_text, label_elapsed, c(subject_color), c(t.text),
+                            rc.reduced || !active || command,
+                        )),
                 )
-                .when_some(subject_el, |d, subject_el| {
-                    d.child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_color(c(subject_color))
-                            .when(mono, |d| d.font_family(MONO).text_size(zpx(11.5)))
-                            .child(subject_el),
-                    )
-                })
-        };
+            })
+    };
     let subject_text = shown_subject(&subject);
     let fading = was_title.is_some();
     let label_swap = rc.tool_from.get(&step.id);
     let title = if label_swap.is_some() && lc.title.is_none() {
         fading_content(&head, label_swap, rc, |text| {
-            title_row(
-                text.to_string(),
-                String::new(),
-                lc.shimmer,
-                head_color,
-                subject_color,
-            )
+            title_row(text.to_string(), String::new(), head_color, subject_color, running && text == head)
         })
     } else {
         div()
@@ -572,13 +450,12 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
-            .t_small()
             .child(
-                title_row(head, subject_text, lc.shimmer, head_color, subject_color)
+                title_row(head, subject_text, head_color, subject_color, running)
                     .when(fading, |d| d.opacity(settle)),
             )
             .children(was_title.map(|(old_head, old_subject)| {
-                // The running look it had: muted, and its shimmer fading with it.
+                // Fade the old muted wording into its settled replacement.
                 div()
                     .absolute()
                     .top_0()
@@ -587,9 +464,9 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
                     .child(title_row(
                         old_head,
                         shown_subject(&old_subject),
-                        true,
                         t.text_muted,
                         t.text_muted,
+                        false,
                     ))
             }))
             .into_any_element()
@@ -636,6 +513,11 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
     let on_action = rc.on_action.clone();
     let open_now = fold.open;
     let row_toggle = lc.row_toggle;
+    let tool_trigger = expandable && line_id.contains('~');
+    let trigger_title = lc.title.clone().unwrap_or_else(|| step.title());
+    let choice = if row_toggle { line_id } else {
+        format!("{line_id}={}", if open_now { 0 } else { 1 })
+    };
     let line = div()
         .id(ElementId::Name(format!("trace-{}", lc.line_id).into()))
         .h(zpx(LINE_H))
@@ -652,14 +534,35 @@ pub fn render_line(step: &TraceStep, mut lc: LineCtx, depth: usize, rc: &RowCont
         .child(title)
         .children(desc)
         .children(chevron)
+        .when(tool_trigger, |d| {
+            let keyboard = on_action.clone();
+            let a11y = on_action.clone();
+            let key_choice = choice.clone();
+            let a11y_choice = choice.clone();
+            d.role(gpui::Role::Button)
+                .aria_label(trigger_title)
+                .aria_expanded(open_now)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.shadow(vec![gpui::BoxShadow {
+                    color: c(t.focus), offset: gpui::point(zpx(0.), zpx(0.)),
+                    blur_radius: zpx(0.), spread_radius: zpx(1.), inset: true,
+                }]))
+                .on_key_down(move |event, _, cx| {
+                    if !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        keyboard(RowAction::Toggle { row_id: key_choice.clone() }, cx);
+                        cx.stop_propagation();
+                    }
+                })
+                .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                    a11y(RowAction::Toggle { row_id: a11y_choice.clone() }, cx);
+                })
+        })
         .when(expandable, |d| {
             d.cursor_pointer().on_click(move |_, _, cx| {
-                let row_id = if row_toggle {
-                    line_id.clone()
-                } else {
-                    format!("{line_id}={}", if open_now { 0 } else { 1 })
-                };
-                on_action(RowAction::Toggle { row_id }, cx);
+                on_action(RowAction::Toggle { row_id: choice.clone() }, cx);
             })
         });
 
@@ -896,7 +799,6 @@ fn render_body(step: &TraceStep, lc: &LineCtx, depth: usize, rc: &RowContext) ->
                     && matches!(child.body, StepBody::Output { .. }))
                 .then_some(true)
             });
-            child_lc.shimmer = child.status == StepStatus::Running && k < MAX_SHIMMERS;
             child_lc.burst = k;
             if child.kind == StepKind::Execute && !child.subject.is_empty() {
                 child_lc.command = Some(child.subject.clone());
@@ -1170,9 +1072,6 @@ fn browser_body(
                     .text_ellipsis()
                     .t_small()
                     .text_color(c(if error { t.danger } else { t.text_muted }))
-                    .when(matches!(*label, "URL" | "Saved"), |d| {
-                        d.font_family(MONO).text_size(zpx(11.5))
-                    })
                     .child(value.clone()),
             )
     });
@@ -1262,14 +1161,11 @@ fn plan_entries(entries: &[PlanItem], line_id: &str, rc: &RowContext) -> AnyElem
             };
             let text_color = match step.status {
                 StepStatus::Done => t.text_faint,
-                StepStatus::Running => t.text,
+                StepStatus::Running => t.text_muted,
                 _ => t.text_muted,
             };
-            let clock = rc
-                .now
-                .saturating_duration_since(rc.clock_epoch)
-                .as_secs_f32()
-                * 1000.;
+            let elapsed = rc.now.saturating_duration_since(rc.clock_epoch);
+            let label_elapsed = rc.now.saturating_duration_since(rc.run_at.unwrap_or(rc.clock_epoch));
             div()
                 .id(ElementId::Name(format!("{line_id}-plan{ix}").into()))
                 .h(zpx(LINE_H))
@@ -1286,10 +1182,12 @@ fn plan_entries(entries: &[PlanItem], line_id: &str, rc: &RowContext) -> AnyElem
                         .items_center()
                         .justify_center()
                         .text_color(c(color))
-                        .when(step.status == StepStatus::Running && !rc.reduced, |d| {
-                            d.opacity(dot_opacity(clock, 0.))
+                        .when(step.status == StepStatus::Running, |d| {
+                            d.child(activity_dots(c(color), elapsed, rc.reduced))
                         })
-                        .child(icon.el(zpx(12.))),
+                        .when(step.status != StepStatus::Running, |d| {
+                            d.child(icon.el(zpx(12.)))
+                        }),
                 )
                 .child(
                     div()
@@ -1297,10 +1195,13 @@ fn plan_entries(entries: &[PlanItem], line_id: &str, rc: &RowContext) -> AnyElem
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .t_small()
+                        .type_step(ACTIVITY_TITLE)
                         .text_color(c(text_color))
                         .when(step.status == StepStatus::Done, |d| d.line_through())
-                        .child(entry.content.clone()),
+                        .child(live_activity_word(
+                            &entry.content, label_elapsed, c(text_color), c(t.text),
+                            rc.reduced || step.status != StepStatus::Running,
+                        )),
                 )
         }))
         .into_any_element()
@@ -1452,7 +1353,6 @@ pub fn render_tool_group(
             .collect::<std::collections::HashMap<_, _>>()
     });
     let nodes = tool_nodes(tools);
-    let mut shimmers = 0usize;
     // Lines that started together cascade in.
     let mut last_start: Option<i64> = None;
     let mut burst = 0usize;
@@ -1473,16 +1373,12 @@ pub fn render_tool_group(
                     None => tools.iter().rev().find(|tool| tool.tool_id == step.id),
                 };
                 let line_id = crate::turn::line_id(&group_id, &step.id);
-                let running = step.status == StepStatus::Running;
-                let shimmer = running && shimmers < MAX_SHIMMERS;
-                shimmers += usize::from(shimmer);
                 let b = next_burst(step.started_ms);
                 let command = (step.kind == StepKind::Execute
                     && tool.is_some_and(|t| t.name != "script"))
                 .then(|| tool.map(|t| t.detail.clone()).unwrap_or_default());
                 let mut lc = LineCtx::new(line_id.clone(), tool.map_or("", |t| t.name.as_str()));
                 lc.over = over(&line_id);
-                lc.shimmer = shimmer;
                 lc.burst = b;
                 lc.command = command;
                 lines.push(render_line(&step, lc, 0, rc));
@@ -1503,13 +1399,9 @@ pub fn render_tool_group(
                 parent.started_ms = group.steps.iter().filter_map(|s| s.started_ms).min();
                 parent.ended_ms = group.steps.iter().filter_map(|s| s.ended_ms).max();
                 parent.children = group.steps.clone();
-                let running = group.status == StepStatus::Running;
-                let shimmer = running && shimmers < MAX_SHIMMERS;
-                shimmers += usize::from(shimmer);
                 let b = next_burst(parent.started_ms);
                 let mut lc = LineCtx::new(line_id.clone(), "");
                 lc.over = over(&line_id);
-                lc.shimmer = shimmer;
                 lc.burst = b;
                 lc.title = Some(group.title.clone());
                 lines.push(render_line(&parent, lc, 0, rc));
@@ -1529,13 +1421,9 @@ pub fn render_tool_group(
                 parent.started_ms = group.steps.iter().filter_map(|s| s.started_ms).min();
                 parent.ended_ms = group.steps.iter().filter_map(|s| s.ended_ms).max();
                 parent.children = group.steps.clone();
-                let running = group.status == StepStatus::Running;
-                let shimmer = running && shimmers < MAX_SHIMMERS;
-                shimmers += usize::from(shimmer);
                 let b = next_burst(parent.started_ms);
                 let mut lc = LineCtx::new(line_id.clone(), "");
                 lc.over = over(&line_id);
-                lc.shimmer = shimmer;
                 lc.burst = b;
                 lc.title = Some(group.title.clone());
                 lines.push(render_line(&parent, lc, 0, rc));
@@ -1588,7 +1476,6 @@ pub fn render_plan(
     let step = TraceStep::plan(item.row_id().to_string(), entries.to_vec(), status);
     let mut lc = LineCtx::new(item.row_id().to_string(), "plan");
     lc.over = expanded.or(Some(live));
-    lc.shimmer = live;
     div()
         .w_full()
         .ml(zpx(-INSET))
@@ -1596,13 +1483,53 @@ pub fn render_plan(
         .child(render_line(&step, lc, 0, rc))
 }
 
-/// Shared chrome for the waiting loader and the live trace header. Only the
-/// wording changes when the first agent-generated title arrives.
+/// A live status outside the transcript row's repaint clock. One animation
+/// schedules frames; every dot samples the same shared wave phase.
 pub fn live_status_chrome(
-    label: gpui::AnyElement,
+    label: &str,
     chevron: Option<f32>,
     t: keel_theme::Tokens,
     reduced: bool,
+    dot_epoch: std::time::Instant,
+    label_epoch: std::time::Instant,
+    animation_id: &'static str,
+) -> gpui::Div {
+    let ink = c(t.text_muted);
+    if reduced {
+        return live_status_chrome_with_indicator(
+            div().min_w_0().whitespace_nowrap().child(label.to_owned()).into_any_element(),
+            chevron,
+            t,
+            activity_dots(ink, std::time::Duration::ZERO, true),
+        );
+    }
+    let label = label.to_owned();
+    div().max_w_full().child(
+        div().with_animation(
+            animation_id,
+            Animation::new(crate::motion::DOT_GRID_PERIOD).repeat(),
+            move |d, _| {
+                d.child(live_status_chrome_with_indicator(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(live_activity_word(&label, label_epoch.elapsed(), ink, c(t.text), false))
+                        .into_any_element(),
+                    chevron,
+                    t,
+                    activity_dots(ink, dot_epoch.elapsed(), false),
+                ))
+            },
+        ),
+    )
+}
+
+fn live_status_chrome_with_indicator(
+    label: gpui::AnyElement,
+    chevron: Option<f32>,
+    t: keel_theme::Tokens,
+    indicator: gpui::AnyElement,
 ) -> gpui::Div {
     div()
         .h(zpx(LINE_H))
@@ -1613,8 +1540,7 @@ pub fn live_status_chrome(
         .items_center()
         .gap(zpx(6.))
         .font_family(crate::style::SANS)
-        .t_small()
-        .font_weight(gpui::FontWeight::NORMAL)
+        .type_step(ACTIVITY_TITLE)
         .text_color(c(t.text_muted))
         .child(
             div()
@@ -1623,11 +1549,7 @@ pub fn live_status_chrome(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(crate::motion::dot_grid(
-                    c(t.text_muted),
-                    "live-status-dots",
-                    reduced,
-                )),
+                .child(indicator),
         )
         .child(div().min_w_0().overflow_hidden().child(label))
         .children(chevron.map(|ch| {
@@ -1639,6 +1561,279 @@ pub fn live_status_chrome(
                     ))),
             )
         }))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActivityExit {
+    label: String,
+    at: std::time::Instant,
+    anchor: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ActivityTail {
+    visible: Option<(String, Option<String>)>,
+    leaving: Option<ActivityExit>,
+}
+
+impl ActivityTail {
+    pub(crate) fn update(
+        &mut self,
+        label: Option<&str>,
+        now: std::time::Instant,
+        reduced: bool,
+        replaced_by_status: bool,
+        anchor: Option<&str>,
+    ) -> Option<ActivityExit> {
+        if let Some(label) = label {
+            if self.visible.as_ref().is_none_or(|(old, slot)| old != label || slot.as_deref() != anchor) {
+                self.visible = Some((label.to_owned(), anchor.map(str::to_owned)));
+            }
+            self.leaving = None;
+        } else if let Some((label, slot)) = self.visible.take()
+            && !reduced && !replaced_by_status && slot.as_deref() == anchor
+        {
+            self.leaving = Some(ActivityExit { label, at: now, anchor: slot });
+        }
+        if reduced || replaced_by_status || self.leaving.as_ref().is_some_and(|exit| {
+            exit.anchor.as_deref() != anchor
+                || now.saturating_duration_since(exit.at) >= crate::motion::ACTIVITY_FADE
+        }) {
+            self.leaving = None;
+        }
+        self.leaving.clone()
+    }
+}
+
+impl ActivityExit {
+    /// Paint in the existing tail/viewport instead of putting another row
+    /// between the user and answer. Freeze the dots and do not shimmer out.
+    pub(crate) fn render(
+        &self,
+        t: keel_theme::Tokens,
+        now: std::time::Instant,
+        epoch: std::time::Instant,
+        reduced: bool,
+        top_padding: f32,
+    ) -> Option<gpui::Div> {
+        self.paint(t, now, epoch, reduced).map(|body| {
+            div().absolute().top(gpui::relative(1.)).left_0().right_0()
+                .px_4().pt(zpx(top_padding)).child(body)
+        })
+    }
+
+    pub(crate) fn paint(
+        &self,
+        t: keel_theme::Tokens,
+        now: std::time::Instant,
+        epoch: std::time::Instant,
+        reduced: bool,
+    ) -> Option<gpui::Div> {
+        let p = crate::motion::activity_progress(now.saturating_duration_since(self.at), reduced)?;
+        Some(
+            div()
+                .opacity(0.56 * (1. - p))
+                .child(live_status_chrome_with_indicator(
+                    div().whitespace_nowrap().child(self.label.clone()).into_any_element(),
+                    None,
+                    t,
+                    activity_dots(c(t.text_muted), self.at.saturating_duration_since(epoch), false),
+                )),
+        )
+    }
+}
+
+/// The original 3×3 opacity-only wave, sampled against the shared chat
+/// clock so changing a label or moving from waiting to trace never restarts it.
+fn activity_dots(
+    ink: gpui::Hsla,
+    elapsed: std::time::Duration,
+    reduced: bool,
+) -> AnyElement {
+    let phase = (elapsed.as_secs_f64() / crate::motion::DOT_GRID_PERIOD.as_secs_f64()).fract() as f32;
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(zpx(2.))
+        .children((0..3).map(|row| {
+            div().flex().flex_row().gap(zpx(2.)).children((0..3).map(move |col| {
+                let opacity = if reduced {
+                    0.6
+                } else {
+                    crate::motion::dot_grid_opacity(phase, 3 * row + col)
+                };
+                div().size(zpx(3.)).rounded_full().bg(ink).opacity(opacity)
+            }))
+        }))
+        .into_any_element()
+}
+
+const QUIET_LABEL_CYCLE: f64 = 3.60;
+const QUIET_LABEL_SWEEP: f64 = 1.99;
+const QUIET_LABEL_RATE: f64 = 1.20;
+
+fn quiet_label_phase(elapsed: std::time::Duration, reduced: bool) -> Option<f32> {
+    let phase = elapsed.as_secs_f64().rem_euclid(QUIET_LABEL_CYCLE);
+    (!reduced && phase < QUIET_LABEL_SWEEP).then(|| (phase / QUIET_LABEL_SWEEP) as f32)
+}
+
+fn quiet_label_playback_phase(elapsed: std::time::Duration, reduced: bool) -> Option<f32> {
+    // Speed the whole cycle up without shifting its first frame or duty cycle.
+    quiet_label_phase(
+        elapsed.mul_f64(QUIET_LABEL_RATE) + std::time::Duration::from_millis(280),
+        reduced,
+    )
+}
+
+fn quiet_label_weight(x: f32, advance: f32, phase: f32) -> f32 {
+    let d = x - (-34. + (advance + 56.) * phase);
+    let wing = if d >= 0. { 34. } else { 22. };
+    if d.abs() >= wing {
+        0.
+    } else {
+        0.47 * (0.5 + 0.5 * (std::f32::consts::PI * d / wing).cos())
+    }
+}
+
+/// Start the first sweep already approaching short waiting labels. Every
+/// surface uses the turn epoch, not the last wording change.
+pub(crate) fn live_activity_word(
+    label: &str,
+    elapsed: std::time::Duration,
+    base: gpui::Hsla,
+    peak: gpui::Hsla,
+    reduced: bool,
+) -> AnyElement {
+    let plain = gpui::StyledText::new(label.to_owned());
+    if let Some(phase) = quiet_label_playback_phase(
+        elapsed,
+        reduced || label.trim().is_empty() || base == peak,
+    ) {
+        QuietLabel { plain, phase, base, peak }.into_any_element()
+    } else {
+        plain.into_any_element()
+    }
+}
+
+/// GPUI includes color changes in its shaping runs, which can change
+/// kerning, measured width, and disclosure position. Keep ordinary
+/// StyledText in charge of layout and ellipsis, and color the laid-out
+/// glyphs at paint time. No second text layer or extra accessible node.
+struct QuietLabel {
+    plain: gpui::StyledText,
+    phase: f32,
+    base: gpui::Hsla,
+    peak: gpui::Hsla,
+}
+
+impl IntoElement for QuietLabel {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for QuietLabel {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        self.plain.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        state: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        self.plain.prepaint(id, inspector, bounds, state, window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&gpui::GlobalElementId>,
+        inspector: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        state: &mut (),
+        prepaint: &mut (),
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        let layout = self.plain.layout();
+        let lines = layout.line_layouts();
+        // Decoration runs are consumed in glyph order; leave reordered or
+        // unusual multi-line text legible using the native plain paint path.
+        if let [line] = lines.as_slice()
+            && line.wrap_boundaries().is_empty()
+            && line
+                .runs()
+                .iter()
+                .flat_map(|r| &r.glyphs)
+                .map(|g| g.index)
+                .is_sorted()
+        {
+            let shaped = &line.unwrapped_layout;
+            let zoom = crate::style::zoom();
+            let advance = f32::from(shaped.width) / zoom;
+            let mut colors: Vec<gpui::DecorationRun> = Vec::new();
+            for (i, ch) in layout.text().char_indices() {
+                let len = ch.len_utf8();
+                let x0 = f32::from(shaped.x_for_index(i));
+                let x1 = f32::from(shaped.x_for_index(i + len));
+                let weight = quiet_label_weight((x0 + x1) / (2. * zoom), advance, self.phase);
+                let color = if weight == 0. || ch.is_whitespace() {
+                    self.base
+                } else {
+                    lerp_color(self.base, self.peak, weight)
+                };
+                if let Some(last) = colors.last_mut()
+                    && last.color == color
+                {
+                    last.len += len as u32;
+                } else {
+                    colors.push(gpui::DecorationRun {
+                        len: len as u32,
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    });
+                }
+            }
+            let _ = shaped.paint(
+                bounds.origin,
+                layout.line_height(),
+                gpui::TextAlign::Left,
+                Some(bounds.size.width),
+                &colors,
+                window,
+                cx,
+            );
+        } else {
+            self.plain
+                .paint(id, inspector, bounds, state, prepaint, window, cx);
+        }
+    }
 }
 
 /// A turn's steps, folded into an editorial byline.
@@ -1659,29 +1854,76 @@ pub fn render_turn_summary(
     let row_id = item.row_id().to_string();
     let on_action = rc.on_action.clone();
     let group: gpui::SharedString = format!("worked-{row_id}").into();
+    let transition = item.activity_paint.as_ref().and_then(|m| {
+        m.fraction(rc.now, rc.reduced).map(|p| (m, p))
+    });
     if live {
-        let words = fading_content(label, rc.step_from.as_ref(), rc, |text| {
-            div().whitespace_nowrap().child(text.to_string())
+        let elapsed = rc.now.saturating_duration_since(rc.clock_epoch);
+        let muted = c(t.text_muted);
+        let swapping = rc.step_from.as_ref().is_some_and(|swap| {
+            swap.from != label && swap.running(rc.now)
         });
+        let label_elapsed = rc.now.saturating_duration_since(rc.run_at.unwrap_or(rc.clock_epoch));
+        let words = fading_content(label, rc.step_from.as_ref(), rc, |text| {
+            div().whitespace_nowrap().child(live_activity_word(
+                text, label_elapsed, muted, c(t.text), rc.reduced || swapping || text != label,
+            ))
+        });
+        let keyboard_toggle = on_action.clone();
+        let keyboard_row = row_id.clone();
+        let a11y_toggle = on_action.clone();
+        let a11y_row = row_id.clone();
         return div().w_full().h(zpx(LINE_H)).flex().items_center().child(
-            live_status_chrome(words, Some(fold.chevron), t, rc.reduced)
-                .id(ElementId::Name(group.clone()))
-                .group(group)
-                .rounded(crate::style::r_sm())
-                .cursor_pointer()
-                .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-                .on_click(move |_, _, cx| {
-                    on_action(
-                        RowAction::Toggle {
-                            row_id: row_id.clone(),
-                        },
-                        cx,
-                    )
-                }),
+            live_status_chrome_with_indicator(
+                words,
+                Some(fold.chevron),
+                t,
+                activity_dots(muted, elapsed, rc.reduced),
+            )
+            .opacity(transition.map_or(1., |(_, p)| 0.85 + 0.15 * p))
+            .id(ElementId::Name(group.clone()))
+            .group(group)
+            .rounded(crate::style::r_sm())
+            .cursor_pointer()
+            .role(gpui::Role::Button)
+            .aria_label(label.to_owned())
+            .aria_expanded(expanded)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |style| style.shadow(vec![gpui::BoxShadow {
+                color: c(t.focus),
+                offset: gpui::point(zpx(0.), zpx(0.)),
+                blur_radius: zpx(0.),
+                spread_radius: zpx(1.),
+                inset: true,
+            }]))
+            .on_key_down(move |event, _, cx| {
+                if !event.keystroke.modifiers.modified()
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                {
+                    keyboard_toggle(RowAction::Toggle { row_id: keyboard_row.clone() }, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                a11y_toggle(RowAction::Toggle { row_id: a11y_row.clone() }, cx);
+            })
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+            .on_click(move |_, _, cx| {
+                on_action(
+                    RowAction::Toggle {
+                        row_id: row_id.clone(),
+                    },
+                    cx,
+                )
+            }),
         );
     }
     let label_color = if expanded { t.text } else { t.text_muted };
+    let settled = transition.and_then(|(motion, p)| match motion {
+        crate::transcript::ActivityPaint::Settling { label, at } => Some((label, *at, p)),
+        _ => None,
+    });
     let mark = div()
         .flex_none()
         .text_color(c(t.success))
@@ -1690,6 +1932,7 @@ pub fn render_turn_summary(
     div()
         .w_full()
         .h(zpx(LINE_H))
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -1697,6 +1940,7 @@ pub fn render_turn_summary(
             div()
                 .id(ElementId::Name(group.clone()))
                 .group(group.clone())
+                .opacity(settled.map_or(1., |(_, _, p)| 0.78 + 0.22 * p))
                 .role(gpui::Role::Button)
                 .aria_label(label.to_owned())
                 .aria_expanded(expanded)
@@ -1761,10 +2005,28 @@ pub fn render_turn_summary(
                             )),
                         )),
                 ),
+    )
+    .when_some(settled, |d, (outgoing, at, p)| {
+        d.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(zpx(LINE_H))
+                .overflow_hidden()
+                .opacity((1. - p) * 0.40)
+                .child(live_status_chrome_with_indicator(
+                    div().whitespace_nowrap().child(outgoing.to_owned()).into_any_element(),
+                    None,
+                    t,
+                    activity_dots(c(t.text_muted), at.saturating_duration_since(rc.clock_epoch), false),
+                )),
         )
+    })
 }
 
-/// The live line's wording changing. The old words leave upward and fade
+/// Which models use the ordinary, non-interstitial loader.
 /// in [`STEP_EXIT`]; the new ones rise [`STEP_RISE`] px into place in
 /// [`STEP_ENTER`], starting [`STEP_DELAY`] in. The line's width glides
 /// between the two wordings (ahead of the arrival when growing, after the
@@ -1879,9 +2141,8 @@ pub fn is_placeholder_label(text: &str) -> bool {
     )
 }
 
-/// The step name, swapping per [`StepSwap`]. The row masks the move, which
-/// stays inside the line's 5 px of room, so no glyph is sliced. Reduced
-/// motion keeps only the crossfade.
+/// The step name, swapping per [`StepSwap`]. Keep the activity title's
+/// line box centered in the row. Reduced motion keeps only the crossfade.
 fn fading_label(
     label: &str,
     color: u32,
@@ -1892,8 +2153,7 @@ fn fading_label(
     let t = rc.tokens;
     let word = |text: &str| {
         div()
-            .t_small()
-            .font_weight(gpui::FontWeight::NORMAL)
+            .type_step(ACTIVITY_TITLE)
             .text_color(c(color))
             .whitespace_nowrap()
             .group_hover(group.clone(), |s| s.text_color(c(t.text)))
@@ -1934,8 +2194,7 @@ fn fading_content(
     } else {
         swap.arrival_at(rc.now).2
     };
-    // Line box is 16 px inside the 26 px row: 5 px of room each side.
-    let rest = (LINE_H - crate::style::SMALL.line) / 2.;
+    let rest = (LINE_H - ACTIVITY_TITLE.line) / 2.;
     div()
         .relative()
         .min_w_0()
@@ -2062,7 +2321,6 @@ pub fn render_subagent(
     let id = subagent_id.to_string();
     let on_action = rc.on_action.clone();
     let mut lc = LineCtx::new(item.row_id().to_string(), "agent");
-    lc.shimmer = status == StepStatus::Running;
     if fresh {
         let title = live
             .map(|info| info.description.as_str())
@@ -2074,21 +2332,6 @@ pub fn render_subagent(
             compact(title, 60)
         });
     }
-    lc.leading_px = 16.;
-    // Completed rows use the standard status icon.
-    lc.leading_icon = (status == StepStatus::Running).then(|| {
-        div()
-            .size(zpx(14.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(crate::motion::dot_grid(
-                c(t.text_muted),
-                format!("subagent-dots-{subagent_id}"),
-                rc.reduced,
-            ))
-            .into_any_element()
-    });
     let line = render_line(&step, lc, 0, rc);
     let stop = (fresh && status == StepStatus::Running).then(|| {
         let on_stop = rc.on_action.clone();
@@ -2254,7 +2497,13 @@ pub fn render_subagent_group(
     let on_action = rc.on_action.clone();
     let choice = format!("{row_id}={}", if expanded { 0 } else { 1 });
     let group: gpui::SharedString = format!("subs-{row_id}").into();
-    let mark = (!running).then(|| {
+    let mark = if running {
+        activity_dots(
+            c(t.text_muted),
+            rc.now.saturating_duration_since(rc.clock_epoch),
+            rc.reduced,
+        )
+    } else {
         let (icon, color) = if failed > 0 {
             (Icon::Alert, t.danger)
         } else {
@@ -2268,8 +2517,10 @@ pub fn render_subagent_group(
             .justify_center()
             .text_color(c(color))
             .child(icon.el(zpx(10.5)))
-    });
-    let label_color = if expanded { t.text } else { t.text_muted };
+            .into_any_element()
+    };
+    let label_color = if expanded && !running { t.text } else { t.text_muted };
+    let label_elapsed = rc.now.saturating_duration_since(rc.run_at.unwrap_or(rc.clock_epoch));
     div().w_full().h(zpx(LINE_H)).flex().items_center().child(
         div()
             .id(ElementId::Name(group.clone()))
@@ -2293,16 +2544,18 @@ pub fn render_subagent_group(
                     cx,
                 )
             })
-            .children(mark)
+            .child(div().flex_none().child(mark))
             .child(
                 div()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .font_family(crate::style::SANS)
-                    .t_small()
+                    .type_step(ACTIVITY_TITLE)
                     .text_color(c(label_color))
-                    .child(label),
+                    .child(live_activity_word(
+                        &label, label_elapsed, c(label_color), c(t.text), rc.reduced || !running,
+                    )),
             )
             .child(
                 div()
@@ -2365,6 +2618,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modeling_and_frame_icons_survive_script_grouping() {
+        let call = |id: &str, name: &str| ToolEntry {
+            tool_id: id.into(),
+            name: name.into(),
+            state: "done".into(),
+            kind: "execute".into(),
+            ..ToolEntry::default()
+        };
+        for (name, other, expected) in [
+            (
+                "keel-modeling__model_animate",
+                "mcp__keel_modeling__model_preview",
+                Icon::BuiltinModeling,
+            ),
+            (
+                "keel-design-frames__frame_edit",
+                "mcp__keel_design_frames__frame_preview",
+                Icon::BuiltinDesignFrames,
+            ),
+        ] {
+            let mut tools = [
+                call("a", "script"),
+                call("a/script/1", name),
+                call("a/script/2", other),
+            ];
+            assert_eq!(icon_for(&step_of(&tools[1]), name), expected);
+            let steps = build_tool_steps(&tools);
+            let parent = &steps[0].0;
+            assert_eq!(icon_for(parent, "script"), expected);
+            assert_eq!(icon_for(&parent.children[1], ""), expected);
+            tools[2] = call("a/script/2", "bash");
+            assert_eq!(
+                icon_for(&build_tool_steps(&tools)[0].0, "script"),
+                Icon::Terminal
+            );
+        }
+        assert_eq!(
+            icon_for(&step_of(&call("x", "other__model_eval")), ""),
+            Icon::Terminal
+        );
+        assert_eq!(
+            icon_for(&step_of(&call("y", "keel-ui__show_model")), ""),
+            Icon::BuiltinModeling
+        );
+    }
+
+    #[test]
     fn memory_lines_use_a_book_or_a_pen() {
         let step = TraceStep::from(&ToolEntry {
             tool_id: "m".into(),
@@ -2408,48 +2708,67 @@ mod tests {
     }
 
     #[test]
+    fn quiet_label_enters_and_exits_the_glyphs_then_rests() {
+        use std::time::Duration;
+        let phase = |ms| quiet_label_phase(Duration::from_millis(ms), false);
+        assert_eq!(phase(0), Some(0.));
+        assert!(phase(1989).is_some());
+        assert_eq!(phase(1990), None);
+        assert_eq!(phase(3599), None);
+        assert_eq!(phase(3600), Some(0.));
+        assert_eq!(quiet_label_phase(Duration::from_millis(1000), true), None);
+        let advance = 210.;
+        assert_eq!(quiet_label_weight(0., advance, 0.), 0.);
+        assert_eq!(quiet_label_weight(advance, advance, 1.), 0.);
+        let center = -34. + (advance + 56.) * 0.5;
+        assert_eq!(quiet_label_weight(center, advance, 0.5), 0.47);
+        assert_eq!(quiet_label_weight(center - 22., advance, 0.5), 0.);
+        assert_eq!(quiet_label_weight(center + 34., advance, 0.5), 0.);
+    }
+
+    #[test]
+    fn quiet_label_plays_twenty_percent_faster_without_shifting_the_first_frame() {
+        use std::time::Duration;
+        let playback = |ms| quiet_label_playback_phase(Duration::from_millis(ms), false);
+        let initial = playback(0).unwrap();
+        assert_eq!(Some(initial), quiet_label_phase(Duration::from_millis(280), false));
+        assert_eq!(playback(500), quiet_label_phase(Duration::from_millis(880), false));
+        assert!(playback(1424).is_some());
+        assert_eq!(playback(1425), None);
+        assert!((playback(3000).unwrap() - initial).abs() < 1e-6);
+        assert_eq!(quiet_label_playback_phase(Duration::from_millis(500), true), None);
+        // This part of the first sweep still reaches a short "Thinking" label.
+        assert!(quiet_label_weight(12., 54., playback(417).unwrap()) > 0.35);
+    }
+
+    #[test]
+    fn waiting_exit_never_moves_to_the_answer_or_new_tail() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut tail = ActivityTail::default();
+        assert!(tail.update(Some("Thinking"), now, false, false, Some("prompt")).is_none());
+        assert!(tail.update(None, now, false, true, Some("answer")).is_none());
+        assert!(tail.update(Some("Thinking"), now, false, false, Some("prompt")).is_none());
+        assert!(tail.update(None, now, false, false, Some("prompt")).is_some());
+        assert!(tail.update(None, now, false, false, Some("answer")).is_none());
+        assert!(tail.update(Some("Thinking"), now, false, false, None).is_none());
+        assert!(tail.update(None, now, false, false, None).is_some());
+        assert!(tail.update(None, now + Duration::from_millis(140), false, false, None).is_none());
+    }
+
+    #[test]
+    fn activity_title_matches_prose_size_with_compact_leading() {
+        assert_eq!(ACTIVITY_TITLE.size, crate::style::READING.size);
+        assert_eq!(LINE_H - ACTIVITY_TITLE.line, 8.);
+    }
+
+    #[test]
     fn shimmer_sweeps_then_rests() {
         assert_eq!(shimmer_left(0., 0.), Some(-0.6));
         let end = shimmer_left(1399., 0.).unwrap();
         assert!(end > 0.99);
         assert_eq!(shimmer_left(1500., 0.), None);
         assert_eq!(shimmer_left(1800., 0.), Some(-0.6));
-    }
-
-    #[test]
-    fn glyph_shimmer_eases_through_and_rests() {
-        let half = glyph_half_width(20);
-        assert!((half - 0.3).abs() < 1e-6);
-        assert_eq!(glyph_half_width(200), 0.12);
-        assert_eq!(glyph_half_width(3), 0.45);
-        // Starts and ends one half-width outside the text: no hard entry.
-        assert!((glyph_center(0., 0., half).unwrap() + half).abs() < 1e-6);
-        assert!((glyph_center(1499.9, 0., half).unwrap() - (1. + half)).abs() < 1e-3);
-        // Eased: slow at the ends, quick in the middle.
-        let early = glyph_center(150., 0., half).unwrap() - glyph_center(0., 0., half).unwrap();
-        let mid = glyph_center(825., 0., half).unwrap() - glyph_center(675., 0., half).unwrap();
-        assert!(mid > early * 2., "{early} {mid}");
-        // A short rest, then again (period 1.9 s).
-        assert_eq!(glyph_center(1600., 0., half), None);
-        assert!(glyph_center(1900., 0., half).is_some());
-        // Soft falloff: full at the center, smooth to nothing at the edge.
-        assert_eq!(glyph_weight(0.5, 0.5, 0.2), 1.);
-        assert!((glyph_weight(0.6, 0.5, 0.2) - 0.5).abs() < 1e-6);
-        assert_eq!(glyph_weight(0.7, 0.5, 0.2), 0.);
-        assert!(glyph_weight(0.69, 0.5, 0.2) < 0.01);
-        // Peak color stays below the full text color.
-        let base = gpui::hsla(0., 0., 0.5, 1.);
-        let peak = gpui::hsla(0., 0., 1., 1.);
-        let top = lerp_color(base, peak, GLYPH_PEAK);
-        assert!(top.l > 0.9 && top.l < 0.95, "{top:?}");
-    }
-
-    #[test]
-    fn dot_breathes_in_range() {
-        for ms in (0..3200).step_by(100) {
-            let o = dot_opacity(ms as f32, 0.);
-            assert!((0.35..=1.0).contains(&o));
-        }
     }
 
     #[test]

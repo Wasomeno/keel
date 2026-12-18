@@ -1840,7 +1840,7 @@ fn subscribe_and_live_events_cross_the_duplex() {
     let (listed, _) = rpc(&guard, "h1", "list_harnesses", json!({}));
     assert_eq!(
         listed,
-        r#"{"id":"h1","result":{"harnesses":[{"id":"mock","display_name":"Mock","installed":true,"version":"0","permission_modes":["ask"]}]}}"#
+        r#"{"id":"h1","result":{"harnesses":[{"id":"mock","display_name":"Mock","installed":true,"version":"0","permission_modes":["ask"],"external":false,"supports_plan":true,"supports_model_selection":true}]}}"#
     );
     let (registry, registry_events) = rpc(&guard, "r1", "subscribe_registry", json!({}));
     assert_eq!(registry, r#"{"id":"r1","result":{"stream":"s1"}}"#);
@@ -3551,7 +3551,7 @@ async fn attached_image_reaches_the_harness_and_the_user_message() {
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let id = chat(&engine);
     let source = tmp.path().join("shot.png");
-    fs::write(&source, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").expect("png");
+    image::RgbImage::from_pixel(3, 2, image::Rgb([12, 34, 56])).save(&source).expect("png");
     let attachment = crate::attachments::attach_file(&tmp.path().join("profile"), &source, None)
         .expect("attach");
 
@@ -4216,19 +4216,22 @@ async fn text_with_the_same_part_id_stays_in_its_own_message() {
 }
 
 #[test]
-fn keel_is_the_only_harness() {
+fn keel_stays_default_with_optional_external_harnesses() {
     let ids: Vec<&str> = super::cli_harnesses()
         .iter()
         .map(|h| super::harness_name(h.id()))
         .collect();
-    assert_eq!(ids, ["keel"]);
+    assert_eq!(
+        ids,
+        ["keel", "acp_factory", "acp_antigravity", "acp_claude"]
+    );
     assert_eq!(super::cli_harnesses()[0].display_name(), "Keel");
 }
 
 #[test]
 fn harness_ids_round_trip_and_old_ones_are_gone() {
     use HarnessId::*;
-    for id in [Mock, Keel] {
+    for id in [Mock, Keel, AcpFactory, AcpAntigravity, AcpClaude] {
         let name = super::harness_name(id);
         assert_eq!(super::parse_harness(name), Some(id), "{name}");
         assert_eq!(serde_json::to_value(id).unwrap(), json!(name));
@@ -4250,7 +4253,7 @@ fn harness_ids_round_trip_and_old_ones_are_gone() {
 }
 
 #[test]
-fn boot_drops_chats_of_removed_harnesses() {
+fn boot_preserves_chats_of_unavailable_harnesses() {
     let tmp = Tmp::new("drop-old");
     let clock = Arc::new(ManualClock::new(5_000));
     let mut store = DocsStore::open(tmp.path().join("profile")).expect("store");
@@ -4284,7 +4287,457 @@ fn boot_drops_chats_of_removed_harnesses() {
         .into_iter()
         .map(|c| c.id)
         .collect();
-    assert_eq!(ids, ["c-keep"]);
+    assert_eq!(ids, ["c-keep", "c-old"]);
+}
+
+#[tokio::test]
+async fn acp_engine_round_trip_keeps_session_and_scopes_permission() {
+    async fn call(engine: &Engine, method: &str, params: Value) -> Value {
+        let (outbound, mut rx) = Outbound::pair();
+        let request = RpcRequest {
+            id: method.into(),
+            method: method.into(),
+            params,
+        };
+        let mut reply = engine.handle(&request, &outbound).unwrap();
+        if reply == "{}" {
+            reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        serde_json::from_str(&reply).unwrap()
+    }
+    // A real child process needs an elapsed-time budget, not only task yields.
+    async fn until_acp(engine: &Engine, mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready() {
+                engine.drive().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("external fixture did not reach the expected state");
+    }
+    let tmp = Tmp::new("acp-engine");
+    let exe = tmp.path().join("fake-acp");
+    fs::write(&exe, r##"#!/bin/sh
+printf '%s\n' start >> "${0%/*}/peer-starts"
+[ ! -e "${0%/*}/peer-offline" ] || exit 1
+model=paper/base
+effort=low
+options() {
+  printf '[{"type":"select","category":"model","id":"chosen-model","currentValue":"%s","options":[{"value":"paper/base","name":"Paper Base"},{"value":"paper/pro","name":"Paper Pro"},{"value":"paper/other","name":"Paper Other"}]},{"type":"select","category":"thought_level","id":"chosen-effort","currentValue":"%s","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}]' "$model" "$effort"
+}
+while IFS= read -r frame; do
+  printf '%s\n' "$frame" >> wire.jsonl
+  id=$(printf '%s\n' "$frame" | /usr/bin/sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$frame" in
+    *'"method":"initialize"'*)
+      images=true
+      [ ! -e text-only ] || images=false
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":%s}}}}\n' "$id" "$images" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","configOptions":%s}}\n' "$id" "$(options)" ;;
+    *'"method":"session/load"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"REPLAY-NOT-A-NEW-TURN"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(options)" ;;
+    *'"method":"session/set_config_option"'*)
+      case "$frame" in
+        *'"configId":"chosen-model"'*'"value":"paper/pro"'*) model=paper/pro ;;
+        *'"configId":"chosen-model"'*'"value":"paper/base"'*) model=paper/base ;;
+        *'"configId":"chosen-model"'*'"value":"paper/other"'*) model=paper/other ;;
+        *'"configId":"chosen-effort"'*'"value":"high"'*) effort=high ;;
+      esac
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(options)" ;;
+    *'"method":"session/prompt"'*'"text":"ask"'*)
+      prompt_id="$id"
+      printf '%s\n' '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"fixture-session","toolCall":{"toolCallId":"check-1","title":"Inspect fixture","rawInput":{"path":"note.txt"}},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"always","kind":"allow_always","name":"Allow always"},{"optionId":"deny","kind":"reject_once","name":"Deny once"}]}}' ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"READY"}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"id":99'*'"optionId":"deny"'*|*'"id":99'*'"optionId":"once"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt_id" ;;
+    *'"method":"session/cancel"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"cancelled"}}\n' "$prompt_id" ;;
+  esac
+done
+"##).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = tmp.path().join("work");
+    fs::create_dir(&workspace).unwrap();
+    let open = || {
+        Engine::open(EngineConfig {
+            store: DocsStore::open(tmp.path().join("profile")).unwrap(),
+            device_id: DEVICE.into(),
+            scope: "local".into(),
+            clock: Arc::new(ManualClock::new(5_000)),
+            harnesses: vec![Arc::new(keel_harness::AcpHarness::new(
+                keel_harness::AcpProvider::Claude,
+                Some(exe.clone()),
+            ))],
+            compaction_bytes: COMPACTION_BYTES,
+        })
+    };
+    let engine = open();
+    engine.warm_known_acp_catalogs();
+    assert!(engine.inner.acp_warm_scheduled.lock().unwrap().is_empty());
+    assert_eq!(
+        engine.list_models("acp_claude").unwrap()["models"],
+        json!([])
+    );
+    assert!(
+        engine
+            .create_chat(workspace.to_str().unwrap(), "acp_claude", "paper/pro")
+            .is_err()
+    );
+    let args = json!({"harness":"acp_claude","cwd":"draft-workspace-does-not-exist"});
+    let known = call(&engine, "cached_acp_models", args.clone()).await;
+    assert_eq!(known["result"]["known"], false);
+    assert_eq!(known["result"]["models"], json!([]));
+    assert!(
+        !tmp.path().join("peer-starts").exists(),
+        "passive catalog spawned a process"
+    );
+    let (catalog, duplicate) = tokio::join!(
+        call(
+            &engine,
+            "list_acp_models",
+            // An old New Session client sends a draft placeholder, not a real cwd.
+            args.clone(),
+        ),
+        call(&engine, "list_acp_models", args)
+    );
+    assert_eq!(catalog["result"], duplicate["result"]);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("peer-starts")).unwrap(),
+        "start\n"
+    );
+    assert_eq!(
+        catalog["result"]["models"][1],
+        json!({"id":"paper/pro","name":"Paper Pro"})
+    );
+    assert_eq!(catalog["result"]["current_model"], "paper/base");
+    // A reasoning option for one model is not evidence it applies to another.
+    let create =
+        json!({"harness":"acp_claude","cwd":workspace,"model":"paper/pro","reasoning":"high"});
+    assert!(call(&engine, "create_chat", create.clone()).await["error"].is_object());
+    let picker = call(
+        &engine,
+        "list_acp_models",
+        json!({"harness":"acp_claude","model":"paper/pro"}),
+    )
+    .await;
+    assert_eq!(picker["result"]["current_model"], "paper/pro");
+    assert_eq!(picker["result"]["reasoning"][1]["id"], "high");
+    assert!(
+        !workspace.join("wire.jsonl").exists(),
+        "picker used the actual chat workspace"
+    );
+    let created = call(&engine, "create_chat", create).await;
+    let chat_id = created["result"]["chat_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_string();
+    assert!(
+        call(
+            &engine,
+            "list_acp_models",
+            json!({"harness":"acp_factory","chat_id":chat_id})
+        )
+        .await["error"]
+            .is_object()
+    );
+    assert!(engine.set_chat_options(&chat_id, "paper/pro", "").is_ok());
+    assert_eq!(
+        engine
+            .ensure_session(&chat_id)
+            .unwrap()
+            .view()
+            .meta
+            .reasoning,
+        "high"
+    );
+    assert!(engine.set_chat_permission(&chat_id, "auto_edit").is_err());
+    assert!(engine.set_chat_plan_mode(&chat_id, true).is_err());
+    assert!(
+        engine
+            .set_chat_options(&chat_id, "openai/gpt-6-luna", "max")
+            .is_err()
+    );
+    assert_eq!(
+        engine.queue_command(&chat_id, send("first")).unwrap(),
+        QueueStatus::Processed
+    );
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    let binding = engine.lock().store.acp_binding(&chat_id).unwrap().unwrap();
+    assert_eq!(binding.session_id, "fixture-session");
+    let doc = engine.ensure_session(&chat_id).unwrap();
+    let original = doc.view().meta;
+    // The request cannot override a persisted workspace or its ACP binding.
+    // An unrelated real folder in the saved metadata must not admit a probe.
+    doc.set_workspace(&original.space_id, tmp.path().to_str().unwrap())
+        .unwrap();
+    let bad_binding = call(
+        &engine,
+        "list_acp_models",
+        json!({"harness":"acp_claude","chat_id":chat_id,"cwd":workspace}),
+    )
+    .await;
+    assert!(
+        bad_binding["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not match"),
+        "{bad_binding}"
+    );
+    doc.set_workspace(&original.space_id, &original.cwd)
+        .unwrap();
+    assert!(
+        engine
+            .lock()
+            .store
+            .native_session(&chat_id)
+            .unwrap()
+            .is_none()
+    );
+    engine.shutdown();
+    drop(engine);
+
+    let engine = open();
+    let starts = fs::read_to_string(tmp.path().join("peer-starts")).unwrap();
+    let cached = call(
+        &engine,
+        "cached_acp_models",
+        json!({"harness":"acp_claude","model":"paper/pro"}),
+    )
+    .await;
+    assert_eq!(cached["result"]["known"], true);
+    assert_eq!(cached["result"]["updated_at_ms"], 5000);
+    assert_eq!(cached["result"]["reasoning"][1]["id"], "high");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("peer-starts")).unwrap(),
+        starts
+    );
+    fs::write(tmp.path().join("peer-offline"), "").unwrap();
+    let refresh = call(
+        &engine,
+        "list_acp_models",
+        json!({"harness":"acp_claude","model":"paper/pro"}),
+    )
+    .await;
+    assert!(refresh["error"].is_object(), "{refresh}");
+    assert_eq!(
+        call(
+            &engine,
+            "cached_acp_models",
+            json!({"harness":"acp_claude","model":"paper/pro"})
+        )
+        .await,
+        cached
+    );
+    fs::remove_file(tmp.path().join("peer-offline")).unwrap();
+    let warm_start_count = fs::read_to_string(tmp.path().join("peer-starts"))
+        .unwrap()
+        .lines()
+        .count();
+    let other = json!({"harness":"acp_claude","model":"paper/other"});
+    assert_eq!(
+        call(&engine, "cached_acp_models", other.clone()).await["result"]["known"],
+        false
+    );
+    let wire_before_warm = fs::read(workspace.join("wire.jsonl")).unwrap();
+    engine.warm_known_acp_catalogs();
+    engine.warm_known_acp_catalogs();
+    let warmed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cached = call(&engine, "cached_acp_models", other.clone()).await;
+            if cached["result"]["known"] == true {
+                break cached;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("startup warm did not publish the exact unseen model");
+    assert_eq!(warmed["result"]["current_model"], "paper/other");
+    assert_eq!(warmed["result"]["reasoning"][1]["id"], "high");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("peer-starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        warm_start_count + 1
+    );
+    assert_eq!(
+        fs::read(workspace.join("wire.jsonl")).unwrap(),
+        wire_before_warm
+    );
+    let saved = engine.ensure_session(&chat_id).unwrap().view().meta;
+    assert_eq!(
+        (&*saved.harness, &*saved.model, &*saved.reasoning),
+        ("acp_claude", "paper/pro", "high")
+    );
+    engine.queue_command(&chat_id, send("ask")).unwrap();
+    until_acp(&engine, || {
+        engine.chat_status(&chat_id).as_deref() == Some("awaiting_input")
+    })
+    .await;
+    assert!(engine.set_chat_options(&chat_id, "paper/base", "").is_err());
+    let run_id = engine.lock().live[&chat_id][0].run_id.clone();
+    let card = json!({"component":"callout","body":"Ready"});
+    assert!(engine.store_acp_card(&chat_id, "stale", &card).is_err());
+    let foreign = json!({"component":"dashboard","sections":[{"component":"model","path":"/tmp/other.png"}]});
+    assert!(engine.store_acp_card(&chat_id, &run_id, &foreign).is_err());
+    engine.store_acp_card(&chat_id, &run_id, &card).unwrap();
+    let view = engine.ensure_session(&chat_id).unwrap().view();
+    assert!(view.messages.iter().flat_map(|m| &m.parts).any(|part| {
+        matches!(part, PartView::Ui { id, spec } if id == "callout" && spec == &card.to_string())
+    }));
+    let question_id = {
+        let guard = engine.lock();
+        let run = &guard.live[&chat_id][0];
+        assert_eq!(run.asked[0].options.len(), 2);
+        run.asked[0].id.clone()
+    };
+    let answer = |question_id: &str, value: &str| UserCommand::Answer {
+        command_id: Uuid::new_v4(),
+        question_id: question_id.to_string(),
+        answers: vec![UserInputAnswer {
+            question_id: question_id.to_string(),
+            kind: QuestionKind::Select,
+            value: value.to_string(),
+        }],
+    };
+    assert_eq!(
+        engine
+            .queue_command(&chat_id, answer("stale", "once"))
+            .unwrap(),
+        QueueStatus::Rejected
+    );
+    assert_eq!(
+        engine
+            .queue_command(&chat_id, answer(&question_id, "always"))
+            .unwrap(),
+        QueueStatus::Rejected
+    );
+    assert!(receipt_of(&engine, &chat_id, &question_id).is_none());
+    assert_eq!(
+        engine
+            .queue_command(&chat_id, answer(&question_id, "deny"))
+            .unwrap(),
+        QueueStatus::Processed
+    );
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    assert_eq!(
+        receipt_of(&engine, &chat_id, &question_id)
+            .unwrap()
+            .decision,
+        keel_proto::Decision::Denied
+    );
+    assert!(
+        !engine
+            .ensure_session(&chat_id)
+            .unwrap()
+            .view()
+            .messages
+            .iter()
+            .any(|message| message.text.contains("REPLAY-NOT-A-NEW-TURN"))
+    );
+    let wire = fs::read_to_string(workspace.join("wire.jsonl")).unwrap();
+    assert_eq!(
+        wire.lines()
+            .filter(|line| line.contains("\"method\":\"session/new\""))
+            .count(),
+        1
+    );
+    assert_eq!(
+        wire.lines()
+            .filter(|line| line.contains("\"method\":\"session/load\""))
+            .count(),
+        1
+    );
+    assert_eq!(
+        wire.lines()
+            .filter(|line| line.contains("\"method\":\"session/prompt\""))
+            .count(),
+        2
+    );
+    assert!(wire.contains("\"optionId\":\"deny\""));
+    assert!(!wire.contains("\"optionId\":\"always\""));
+    for turn in wire.split("\"method\":\"session/prompt\"").take(2) {
+        assert!(
+            turn.contains("\"configId\":\"chosen-model\"")
+                && turn.contains("\"value\":\"paper/pro\"")
+        );
+        assert!(
+            turn.contains("\"configId\":\"chosen-effort\"") && turn.contains("\"value\":\"high\"")
+        );
+    }
+
+    let source = tmp.path().join("shot.png");
+    image::RgbImage::new(3, 2).save(&source).unwrap();
+    let image = crate::attachments::attach_file(&tmp.path().join("profile"), &source, None).unwrap();
+    let mut upload = send("");
+    if let UserCommand::Send { attachments, .. } = &mut upload {
+        attachments.push(image.clone());
+    }
+    engine.queue_command(&chat_id, upload).unwrap();
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    let wire = fs::read_to_string(workspace.join("wire.jsonl")).unwrap();
+    let frame: Value = serde_json::from_str(wire.lines().last().unwrap()).unwrap();
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(fs::read(source).unwrap());
+    assert_eq!(frame["params"]["prompt"], json!([{"type":"image","mimeType":"image/png","data":data}]));
+    assert!(engine.ensure_session(&chat_id).unwrap().view().messages.iter()
+        .any(|message| message.attachments == [image.clone()]));
+
+    let reply = call(&engine, "set_chat_options",
+        json!({"chat_id":chat_id, "permission":"full_access"})).await;
+    assert!(reply["result"].is_object(), "{reply}");
+    engine.queue_command(&chat_id, send("ask")).unwrap();
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    let wire = fs::read_to_string(workspace.join("wire.jsonl")).unwrap();
+    assert!(wire.contains(r#""optionId":"once""#));
+    assert!(!wire.contains(r#""optionId":"always""#));
+    engine.set_chat_permission(&chat_id, "ask").unwrap();
+
+    engine.queue_command(&chat_id, send("ask")).unwrap();
+    until_acp(&engine, || {
+        engine.chat_status(&chat_id).as_deref() == Some("awaiting_input")
+    })
+    .await;
+    let second = engine.lock().live[&chat_id][0].asked[0].id.clone();
+    engine
+        .queue_command(
+            &chat_id,
+            UserCommand::Interrupt {
+                command_id: Uuid::new_v4(),
+            },
+        )
+        .unwrap();
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    assert_eq!(
+        receipt_of(&engine, &chat_id, &second).unwrap().decision,
+        keel_proto::Decision::Stopped
+    );
+    assert!(
+        fs::read_to_string(workspace.join("wire.jsonl"))
+            .unwrap()
+            .contains("\"method\":\"session/cancel\"")
+    );
+    // The interrupted session reconnects and must honor the new capabilities.
+    fs::write(workspace.join("text-only"), "").unwrap();
+    let mut mixed = send("inspect this image");
+    if let UserCommand::Send { attachments, .. } = &mut mixed {
+        attachments.push(image);
+    }
+    engine.queue_command(&chat_id, mixed).unwrap();
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    assert_eq!(engine.chat_status(&chat_id).as_deref(), Some("aborted"));
+    let wire = fs::read_to_string(workspace.join("wire.jsonl")).unwrap();
+    assert!(!wire.contains("inspect this image"));
+    engine.shutdown();
 }
 
 #[test]
@@ -4767,21 +5220,18 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
         serde_json::from_str(&engine.handle(&req, &outbound).expect("sync reply")).unwrap()
     };
 
-    // 1. Default list always has built-in Dr. Keelee with Doctor attire + Einstein hair & mustache.
     let listed = call("bots_list", json!({}));
     let bots = listed["result"]["bots"].as_array().expect("bots array");
     assert_eq!(bots.len(), 1);
     assert_eq!(bots[0]["id"], json!("dr-keelee"));
     assert_eq!(bots[0]["name"], json!("Dr. Keelee"));
-    assert_eq!(bots[0]["appearance"]["attire"], json!("doctor"));
-    assert_eq!(bots[0]["appearance"]["hair"], json!("einstein"));
-    assert_eq!(bots[0]["appearance"]["mustache"], json!("einstein"));
+    assert_eq!(bots[0]["appearance"]["portrait"], json!(keel_proto::bots::DR_KEELEE_PORTRAIT));
 
     // 2. Dr. Keelee cannot be deleted.
     let del_dr = call("bots_delete", json!({ "id": "dr-keelee" }));
     assert_eq!(del_dr["error"]["code"], json!("bad_params"));
 
-    // 3. Newly created bot always starts as the default naked creature + gets a 1:1 DM chat.
+    // 3. Create a teammate and direct chat.
     let created = call(
         "bots_create",
         json!({
@@ -4799,17 +5249,18 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
         .as_str()
         .expect("chat_id")
         .to_string();
-    assert_eq!(bot_id, "scout");
+    assert!(!bot_id.is_empty());
+    let duplicate = call("bots_create", json!({"name": " sCOUt "}));
+    assert_eq!(duplicate["error"]["code"], "bad_params");
+    let conflict = call("bots_update", json!({"id": bot_id, "name": "Dr. Keelee"}));
+    assert_eq!(conflict["error"]["code"], "bad_params");
     assert!(!chat_id.is_empty());
 
     let listed = call("bots_list", json!({}));
     let scout = &listed["result"]["bots"][1];
-    assert_eq!(scout["appearance"]["attire"], json!("naked"));
-    assert_eq!(scout["appearance"]["hair"], json!("none"));
-    assert_eq!(scout["appearance"]["mustache"], json!("none"));
-    assert_eq!(scout["appearance"]["size"], json!("medium"));
+    assert_eq!(scout["appearance"]["portrait"], json!(keel_proto::bots::InkPortrait::default()));
 
-    // 4. Customizer updates name + appearance (color, attire, eyes, hair, mustache, size).
+    // 4. Customize name, accent and portrait.
     let updated = call(
         "bots_update",
         json!({
@@ -4817,11 +5268,7 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
             "name": "Captain Scout",
             "appearance": {
                 "color": "indigo",
-                "attire": "cape",
-                "eyes": "shades",
-                "hair": "mohawk",
-                "mustache": "handlebar",
-                "size": "large"
+                "portrait": {"glasses":"round"}
             }
         }),
     );
@@ -4830,21 +5277,14 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
         updated["result"]["bot"]["appearance"]["color"],
         json!("indigo")
     );
-    assert_eq!(
-        updated["result"]["bot"]["appearance"]["attire"],
-        json!("cape")
-    );
-    assert_eq!(
-        updated["result"]["bot"]["appearance"]["size"],
-        json!("large")
-    );
+    assert_eq!(updated["result"]["bot"]["appearance"]["portrait"]["glasses"], "round");
 
     // 4b. Custom image/GIF avatar persists, survives unrelated updates, and clears on null.
     let avatar_dir = tmp
         .path()
         .join("profile")
         .join("bots")
-        .join("scout")
+        .join(&bot_id)
         .join("avatar");
     std::fs::create_dir_all(&avatar_dir).expect("avatar dir");
     std::fs::write(avatar_dir.join("avatar-1.gif"), b"GIF89a").expect("gif");
@@ -4852,7 +5292,7 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
 
     let with_avatar = call(
         "bots_update",
-        json!({ "id": "scout", "avatar": "avatar-1.gif" }),
+        json!({ "id": bot_id, "avatar": "avatar-1.gif" }),
     );
     assert_eq!(
         with_avatar["result"]["bot"]["avatar"],
@@ -4863,17 +5303,17 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
 
     let renamed = call(
         "bots_update",
-        json!({ "id": "scout", "name": "Scout Prime" }),
+        json!({ "id": bot_id, "name": "Scout Prime" }),
     );
     assert_eq!(renamed["result"]["bot"]["avatar"], json!("avatar-1.gif"));
 
     let bad_avatar = call(
         "bots_update",
-        json!({ "id": "scout", "avatar": "../escape.gif" }),
+        json!({ "id": bot_id, "avatar": "../escape.gif" }),
     );
     assert_eq!(bad_avatar["error"]["code"], json!("bad_params"));
 
-    let cleared = call("bots_update", json!({ "id": "scout", "avatar": null }));
+    let cleared = call("bots_update", json!({ "id": bot_id, "avatar": null }));
     assert_eq!(cleared["result"]["bot"]["avatar"], Value::Null);
     assert!(!avatar_dir.exists());
 
@@ -4882,13 +5322,13 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
         .path()
         .join("profile")
         .join("bots")
-        .join("scout")
+        .join(&bot_id)
         .join("memory");
     std::fs::create_dir_all(&scout_mem_dir).expect("create bot memory dir");
     let scout_log = scout_mem_dir.join("LOG.txt");
     std::fs::write(&scout_log, "entry-1\n").expect("write bot LOG.txt");
 
-    let reset = call("bots_ensure_chat", json!({ "id": "scout", "reset": true }));
+    let reset = call("bots_ensure_chat", json!({ "id": bot_id, "reset": true }));
     let new_chat_id = reset["result"]["chat_id"].as_str().expect("new chat_id");
     assert_ne!(new_chat_id, chat_id);
     assert!(
@@ -4897,18 +5337,80 @@ fn bots_rpc_lifecycle_and_dr_keelee_protection() {
     );
 
     // 6. Deleting created bot succeeds, cleans up its bots/<id>/ directory, and leaves only Dr. Keelee.
-    let deleted = call("bots_delete", json!({ "id": "scout" }));
-    assert_eq!(deleted["result"]["deleted"], json!("scout"));
+    let deleted = call("bots_delete", json!({ "id": bot_id }));
+    assert_eq!(deleted["result"]["deleted"], json!(bot_id));
     assert!(
         !tmp.path()
             .join("profile")
             .join("bots")
-            .join("scout")
+            .join(&bot_id)
             .exists(),
         "deleting a bot must clean up its bots/<id>/ memory directory"
     );
     let final_list = call("bots_list", json!({}));
     assert_eq!(final_list["result"]["bots"].as_array().unwrap().len(), 1);
+    let replacement = call("bots_create", json!({"name": "Scout"}));
+    assert_ne!(replacement["result"]["bot_id"].as_str().unwrap(), bot_id);
+}
+
+#[test]
+fn bots_create_portrait_is_defaulted_and_validated_before_allocating_chat() {
+    let tmp = Tmp::new("bots-portrait-rpc");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let harness = Arc::new(MockHarness::echo());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let (outbound, _rx) = Outbound::pair();
+    let call = |method: &str, params: Value| -> Value {
+        let req = RpcRequest {
+            id: "ink".into(),
+            method: method.into(),
+            params,
+        };
+        serde_json::from_str(&engine.handle(&req, &outbound).expect("sync reply")).unwrap()
+    };
+
+    let default_bot = call("bots_create", json!({ "name": "Scout" }));
+    let default_id = default_bot["result"]["bot_id"].as_str().unwrap();
+    assert_eq!(default_bot["result"]["portrait"], json!(keel_proto::bots::InkPortrait::default()));
+    let path = tmp.path().join("profile").join(keel_proto::bots::FILE);
+    let registry_before = fs::read_to_string(&path).expect("bots registry exists");
+    let chat_count = || engine.lock().store.registry().view().chats.len();
+    let count_before = chat_count();
+    for invalid in [json!({ "glasses": "laser" }), json!({ "earing": "round" })] {
+        let rejected = call(
+            "bots_create",
+            json!({ "name": "Ink", "portrait": invalid }),
+        );
+        assert_eq!(rejected["error"]["code"], "bad_params", "{rejected}");
+        assert_eq!(chat_count(), count_before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), registry_before);
+    }
+
+    let created = call(
+        "bots_create",
+        json!({
+            "name": "Ink",
+            "portrait": { "face": "tapered", "glasses": "round", "mouth": "quiet_smile" },
+        }),
+    );
+    let ink_id = created["result"]["bot_id"].as_str().unwrap();
+    assert_eq!(created["result"]["portrait"]["face"], "tapered");
+    assert_eq!(created["result"]["portrait"]["glasses"], "round");
+    assert_eq!(created["result"]["portrait"]["mouth"], "quiet_smile");
+    assert_eq!(chat_count(), count_before + 1);
+
+    let listed = call("bots_list", json!({}));
+    let bots = listed["result"]["bots"].as_array().unwrap();
+    let scout = bots.iter().find(|bot| bot["id"] == default_id).unwrap();
+    assert_eq!(scout["appearance"]["portrait"], default_bot["result"]["portrait"]);
+    let creator = bots.iter().find(|bot| bot["id"] == "dr-keelee").unwrap();
+    assert_eq!(
+        creator["appearance"]["portrait"],
+        serde_json::to_value(keel_proto::bots::DR_KEELEE_PORTRAIT).unwrap()
+    );
+    let saved = keel_proto::bots::BotsStore::parse(&fs::read_to_string(&path).unwrap());
+    let ink = saved.by_id(ink_id).unwrap().appearance.portrait;
+    assert_eq!(created["result"]["portrait"], serde_json::to_value(ink).unwrap());
 }
 
 fn send_to(text: &str, bot: &str) -> UserCommand {
@@ -5874,7 +6376,8 @@ async fn automation_runs_bypass_permissions_and_never_plan() {
     fs::create_dir_all("/tmp/keel-work").expect("work dir");
 
     // A stored automation from before: Read-only mode, no permission set.
-    let config = AutomationConfig {
+    let mut config = AutomationConfig {
+        teammate_id: None,
         schema: 1,
         id: "digest".into(),
         name: "Digest".into(),
@@ -5905,6 +6408,15 @@ async fn automation_runs_bypass_permissions_and_never_plan() {
         engine.chat_status(&chat_id).as_deref() == Some("idle")
     })
     .await;
+    config.teammate_id = Some("scout".into());
+    assert!(engine.trigger_automation_run(&config, AutomationTriggerKind::Manual).is_err());
+    write_bot(&tmp.path().join("profile"), "scout", "Scout");
+    engine.trigger_automation_run(&config, AutomationTriggerKind::Manual).unwrap();
+    until(&engine, || harness.runs() == 2).await;
+    assert_eq!(harness.bot().as_deref(), Some("scout"));
+    assert_eq!(harness.permission(), PermissionMode::Ask);
+    assert!(!harness.allow_external_paths());
+
 }
 
 /// Queue through the same validated stage used by the native RPC, without
@@ -6425,4 +6937,75 @@ async fn tool_outcomes_attach_once_after_done_and_stay_in_the_originating_chat()
     let reopened = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     assert_eq!(rows(&reopened, &a), [("a-recap".to_string(), counts)]);
     assert!(rows(&reopened, &b).is_empty());
+}
+
+#[tokio::test]
+async fn parallel_teammates_isolate_approvals_and_keep_both_handoffs() {
+    let tmp = Tmp::new("team-approvals");
+    let clock = Arc::new(ManualClock::new(0));
+    let request = |message: &str, text: &str| {
+        let mut steps = vec![
+            Step::Emit(AgentEvent::Question {
+                id: "perm-1".into(),
+                questions: vec![UserInputQuestion {
+                    id: "perm-1".into(),
+                    kind: QuestionKind::Confirm,
+                    prompt: "Allow edit?".into(),
+                    options: vec![],
+                    required: true,
+                    tool: None,
+                    multi: false,
+                    other: false,
+                }],
+                subagent: None,
+            }),
+            Step::Wait,
+        ];
+        steps.extend(text_reply(message, text));
+        steps
+    };
+    let harness = Arc::new(
+        MockHarness::script(text_reply("fallback", "unused"))
+            .with_bot_script("scout", request("a", "@Echo verify A"))
+            .with_bot_script("rivet", request("b", "@Echo verify B"))
+            .with_bot_script("echo", text_reply("c", "Both checked")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bots(&tmp.path().join("profile"), &[
+        ("scout", "Scout", None), ("rivet", "Rivet", None), ("echo", "Echo", None),
+    ]);
+    engine.queue_command(&chat, send("@Scout @Rivet check")).unwrap();
+    until(&engine, || {
+        engine.lock().live[&chat].iter().filter(|run| !run.asked.is_empty()).count() == 2
+    }).await;
+    let answer = |expected: &str| {
+        let Some(AgentEvent::Question { id, questions, .. }) = engine.lock().pending_question(&chat)
+        else { panic!("missing question") };
+        assert!(questions[0].prompt.starts_with(expected));
+        engine.queue_command(&chat, UserCommand::Answer {
+            command_id: Uuid::new_v4(),
+            question_id: id,
+            answers: vec![UserInputAnswer {
+                question_id: questions[0].id.clone(),
+                kind: QuestionKind::Confirm,
+                value: "yes".into(),
+            }],
+        }).unwrap();
+        questions[0].id.clone()
+    };
+    let first = answer("Scout");
+    until(&engine, || engine.lock().live[&chat].len() == 1).await;
+    assert_eq!(harness.observed().len(), 1);
+    assert_eq!(engine.chat_status(&chat).as_deref(), Some("awaiting_input"));
+    assert_ne!(first, answer("Rivet"));
+    until(&engine, || engine.chat_status(&chat).as_deref() == Some("idle")).await;
+    assert_eq!(harness.runs(), 3);
+    assert_eq!(harness.bot().as_deref(), Some("echo"));
+    let prompt = harness.initial_text();
+    assert!(prompt.contains("verify A") && prompt.contains("verify B"), "{prompt}");
+    for msg in harness.observed() {
+        let ControlMsg::Answer { answers } = msg else { panic!("unexpected control") };
+        assert_eq!(answers[0].question_id, "perm-1");
+    }
 }

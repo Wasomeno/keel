@@ -1,5 +1,9 @@
 //! Chat-scoped Sculta MCP adapter. Successful edits are journaled before they
 //! are acknowledged; a new run reconstructs the same scene and undo history.
+mod animation;
+mod environment;
+use animation::Clip;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -39,6 +43,45 @@ struct Scene {
 }
 
 impl Scene {
+    // Viewer settings follow checkpoints but are never sent to Sculta.
+    fn setting(&self, tool: &str) -> Option<&Value> {
+        let mut current = None;
+        let mut checkpoints = std::collections::HashMap::new();
+        for op in &self.operations {
+            match (op.tool.as_str(), op.arguments["action"].as_str()) {
+                (name, _) if name == tool => current = Some(&op.arguments),
+                ("tx", Some("checkpoint")) => {
+                    checkpoints.insert(op.arguments["tag"].as_str(), current);
+                }
+                ("tx", Some("rollback")) => {
+                    if let Some(saved) = checkpoints.get(&op.arguments["tag"].as_str()) {
+                        current = *saved;
+                    }
+                }
+                _ => {}
+            }
+        }
+        current
+    }
+
+    fn animation(&self) -> Result<Option<Clip>, String> {
+        self.setting("animate").map_or(Ok(None), Clip::parse)
+    }
+
+    fn bake_preview(&self, path: &Path) -> Result<String, String> {
+        let clip = self.animation()?;
+        let settings = self.setting("environment");
+        if clip.is_some() || settings.is_some() {
+            if fs::metadata(path).map_err(|e| e.to_string())?.len() > MAX_PREVIEW_BYTES {
+                return Err("Scene too large to animate.".into());
+            }
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            fs::write(path, animation::bake(&bytes, clip.as_ref(), settings)?)
+                .map_err(|e| e.to_string())?;
+        }
+        file_sha256(path)
+    }
+
     fn empty(workspace: &Path) -> Self {
         Self {
             version: 1,
@@ -69,10 +112,10 @@ impl Scene {
             .map_err(|e| format!("The 3D scene history is invalid: {e}"))?;
         if scene.version != 1
             || scene.operations.len() > MAX_OPERATIONS
-            || scene
-                .operations
-                .iter()
-                .any(|op| !matches!(op.tool.as_str(), "eval" | "tx") || !op.arguments.is_object())
+            || scene.operations.iter().any(|op| {
+                !matches!(op.tool.as_str(), "eval" | "tx" | "animate" | "environment")
+                    || !op.arguments.is_object()
+            })
             || scene
                 .preview
                 .as_ref()
@@ -165,6 +208,7 @@ impl Runtime {
             .arg("--root")
             .arg(board)
             .current_dir(workspace)
+            .env_remove("KEEL_BROWSER_TOKEN")
             .env_remove("SCULTA_MCP_ROOT")
             .env_remove("SCULTA_MCP_LOG")
             .stdin(Stdio::piped())
@@ -250,6 +294,8 @@ impl Drop for Runtime {
 }
 
 struct Host {
+    socket: PathBuf,
+    chat: String,
     board: PathBuf,
     workspace: PathBuf,
     executable: PathBuf,
@@ -263,6 +309,8 @@ impl Host {
             .map_err(|e| format!("Could not open the workspace for 3D modeling: {e}"))?;
         let executable = engine_executable()?;
         Ok(Self {
+            socket: data_dir.join("browser.sock"),
+            chat: chat.to_owned(),
             board,
             workspace,
             executable,
@@ -271,12 +319,33 @@ impl Host {
         })
     }
 
+    fn render_environment(&self, params: Value) -> Result<Value, String> {
+        let response = crate::mcp_browser::render_model(self.socket.clone(), &self.chat, params)?;
+        let data = response["image_base64"]
+            .as_str()
+            .ok_or("Missing canvas image.")?;
+        let bytes = STANDARD.decode(data).map_err(|_| "Invalid canvas image.")?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() as u64 > MAX_REPLY {
+            return Err("Invalid canvas PNG.".into());
+        }
+        let path = self
+            .board
+            .join(format!("render-{:x}.png", Sha256::digest(&bytes)));
+        fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(
+            json!({"content":[{"type":"text","text":format!("For keel-ui__show_model use path {}",path.display())},{"type":"image","mimeType":"image/png","data":data}],"isError":false}),
+        )
+    }
+
     fn restore(&mut self, scene: &Scene) -> Result<(), String> {
         if self.loaded_revision == Some(scene.revision) && self.runtime.is_some() {
             return Ok(());
         }
         let mut runtime = Runtime::start(&self.executable, &self.workspace, &self.board)?;
         for operation in &scene.operations {
+            if matches!(operation.tool.as_str(), "animate" | "environment") {
+                continue;
+            }
             let reply = runtime.call(&operation.tool, operation.arguments.clone())?;
             if reply["isError"] == true {
                 return Err(format!(
@@ -293,7 +362,7 @@ impl Host {
                 .join(format!(".restore-{}.glb", std::process::id()));
             let result = runtime.call("export", json!({"path":verify, "scene":true}));
             let actual = match result {
-                Ok(reply) if reply["isError"] != true => file_sha256(&verify),
+                Ok(reply) if reply["isError"] != true => scene.bake_preview(&verify),
                 _ => Err("Could not reconstruct the saved 3D preview.".into()),
             };
             let _ = fs::remove_file(verify);
@@ -346,14 +415,39 @@ impl Host {
                 }
                 "tx"
             }
+            "model_environment" => {
+                environment::validate(&args)?;
+                "environment"
+            }
+            "model_animate" => {
+                Clip::parse(&args)?;
+                "animate"
+            }
             "model_export" => {
-                only_keys(object, &["path", "paths", "part", "scene", "size", "view"])?;
-                validate_size(object)?;
-                validate_outputs(&self.workspace, object)?;
-                "export"
+                let animated = object.remove("animated").unwrap_or(Value::Bool(false));
+                if animated == true {
+                    only_keys(object, &["path", "scene"])?;
+                    if object.get("scene") != Some(&Value::Bool(true))
+                        || !object
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.to_ascii_lowercase().ends_with(".glb"))
+                    {
+                        return Err("Animated export needs scene=true and one .glb path.".into());
+                    }
+                    validate_outputs(&self.workspace, object)?;
+                    "animated_export"
+                } else if animated == false {
+                    only_keys(object, &["path", "paths", "part", "scene", "size", "view"])?;
+                    validate_size(object)?;
+                    validate_outputs(&self.workspace, object)?;
+                    "export"
+                } else {
+                    return Err("animated must be a boolean.".into());
+                }
             }
             "model_preview" => {
-                only_keys(object, &["size", "view"])?;
+                only_keys(object, &["size", "view", "time"])?;
                 validate_size(object)?;
                 "preview"
             }
@@ -366,7 +460,13 @@ impl Host {
             .map_err(|e| format!("Could not create the 3D scene folder: {e}"))?;
         let _lock = BoardLock::acquire(&self.board)?;
         let scene = Scene::load(&self.board, &self.workspace)?;
-        let writes = matches!(upstream, "eval" | "tx");
+        let undo_setting = upstream == "tx"
+            && args["action"] == "undo"
+            && scene
+                .operations
+                .last()
+                .is_some_and(|op| matches!(op.tool.as_str(), "animate" | "environment"));
+        let writes = matches!(upstream, "eval" | "tx" | "animate" | "environment");
         let mut next = scene.clone();
         if writes {
             if next.operations.len() >= MAX_OPERATIONS {
@@ -376,10 +476,14 @@ impl Host {
                 .revision
                 .checked_add(1)
                 .ok_or("The 3D scene revision overflowed.")?;
-            next.operations.push(Operation {
-                tool: upstream.into(),
-                arguments: args.clone(),
-            });
+            if undo_setting {
+                next.operations.pop();
+            } else {
+                next.operations.push(Operation {
+                    tool: upstream.into(),
+                    arguments: args.clone(),
+                });
+            }
             // Refuse before changing the engine if the history cannot be saved.
             if serde_json::to_vec(&next).map_err(|e| e.to_string())?.len() as u64 > HISTORY_BYTES {
                 return Err("The 3D scene history is full.".into());
@@ -402,7 +506,35 @@ impl Host {
             );
         }
         self.restore(&scene)?;
+        if upstream == "animated_export" {
+            scene
+                .animation()?
+                .ok_or("Create an animation before exporting an animated GLB.")?;
+            let source = self
+                .board
+                .join(scene.preview.as_ref().ok_or("Missing animated preview.")?);
+            let path = self.workspace.join(args["path"].as_str().unwrap());
+            let bytes = fs::read(source).map_err(|e| e.to_string())?;
+            if Some(format!("{:x}", Sha256::digest(&bytes))) != scene.preview_sha256 {
+                return Err("Saved animation changed. Recreate the clip before exporting.".into());
+            }
+            // Write beside the destination, then replace it without following symlinks.
+            let tmp = path.with_extension(format!("glb.{}.tmp", std::process::id()));
+            let mut file = File::create_new(&tmp).map_err(|e| e.to_string())?;
+            if let Err(error) = file.write_all(&bytes).and_then(|_| fs::rename(&tmp, &path)) {
+                let _ = fs::remove_file(tmp);
+                return Err(error.to_string());
+            }
+            return Ok(
+                json!({"content":[{"type":"text","text":format!("Exported animated GLB to {}",path.display())}],"isError":false}),
+            );
+        }
         let preview_png = self.board.join(".agent-preview.png");
+        let time = if upstream == "preview" {
+            args.as_object_mut().unwrap().remove("time")
+        } else {
+            None
+        };
         let (remote, call_args) = if upstream == "preview" {
             let mut args = args;
             args["path"] = json!(preview_png);
@@ -411,7 +543,46 @@ impl Host {
         } else {
             (upstream, args)
         };
-        let response = self.runtime.as_mut().unwrap().call(remote, call_args);
+        let mut fallback = None;
+        if upstream == "preview"
+            && scene.setting("environment").is_some()
+            && scene.preview.is_some()
+        {
+            if let Some(t) = &time {
+                scene
+                    .animation()?
+                    .ok_or("No animation to preview.")?
+                    .pose(t.as_f64().ok_or("Time must be in seconds.")?)?;
+            }
+            let params = json!({"revision":scene.revision, "view":call_args["view"], "size":call_args["size"], "time":time});
+            match self.render_environment(params) {
+                Ok(result) => return Ok(result),
+                Err(error) => fallback = Some(error),
+            }
+        }
+        let response = if upstream == "environment" || undo_setting {
+            Ok(
+                json!({"content":[{"type":"text","text":if undo_setting {"OK viewer change undone"} else {"OK environment updated"}}],"isError":false}),
+            )
+        } else if upstream == "animate" {
+            Ok(
+                json!({"content":[{"type":"text","text":if next.animation()?.is_some() {"OK animation updated"} else {"OK animation cleared"}}],"isError":false}),
+            )
+        } else if let Some(time) = time {
+            let clip = scene.animation()?.ok_or("No animation to preview.")?;
+            let code = clip.pose(time.as_f64().ok_or("Time must be in seconds.")?)?;
+            // Discard the posed runtime even on error. The next call restores
+            // the unchanged scene, including the original Sculta undo stack.
+            let mut posed = self.runtime.take().unwrap();
+            self.loaded_revision = None;
+            let edit = posed.call("eval", json!({"code":code, "strict":true}))?;
+            if edit["isError"] == true {
+                return Ok(edit);
+            }
+            posed.call(remote, call_args)
+        } else {
+            self.runtime.as_mut().unwrap().call(remote, call_args)
+        };
         // Keep the exact render the agent reviewed for historical chat cards.
         let mut response = response;
         if upstream == "preview" {
@@ -435,6 +606,23 @@ impl Host {
                 return Err(error);
             }
         };
+        if let Some(error) = fallback
+            && let Some(content) = result["content"].as_array_mut()
+        {
+            content.insert(0,json!({"type":"text","text":format!("Geometry-only preview. Environment rendering unavailable ({error}). Do not claim the lighting or scenery was verified.")}));
+        }
+        if upstream == "inspect"
+            && let Some(settings) = scene.setting("environment")
+            && let Some(content) = result["content"].as_array_mut()
+        {
+            content.push(json!({"type":"text","text":format!("Environment: {settings}")}));
+        }
+        if upstream == "inspect"
+            && let Some(clip) = scene.animation()?
+            && let Some(content) = result["content"].as_array_mut()
+        {
+            content.push(json!({"type":"text","text":format!("Animation (geometry inspection uses rest pose): {}", json!(clip))}));
+        }
         if !writes || result["isError"] == true {
             return Ok(result);
         }
@@ -447,9 +635,26 @@ impl Host {
             .call("export", json!({"path":preview, "scene":true}));
         let valid = matches!(&snapshot, Ok(reply) if reply["isError"] != true)
             && fs::metadata(&preview).is_ok_and(|m| m.is_file() && m.len() <= MAX_PREVIEW_BYTES);
+        let hash = if valid {
+            next.bake_preview(&preview)
+        } else {
+            Err("Could not export the animated scene.".into())
+        };
+        if let Err(error) = &hash
+            && (upstream == "animate"
+                || next.animation()?.is_some()
+                || (valid && next.setting("environment").is_some()))
+        {
+            self.runtime = None;
+            self.loaded_revision = None;
+            let _ = fs::remove_file(&preview);
+            return Err(format!(
+                "Edit not saved. {error} Clear the clip before removing animated parts."
+            ));
+        }
         if valid {
             next.preview = Some(preview_name(next.revision));
-            next.preview_sha256 = file_sha256(&preview).ok();
+            next.preview_sha256 = hash.ok();
             if next.preview_sha256.is_none() {
                 next.preview = None;
                 let _ = fs::remove_file(&preview);
@@ -588,8 +793,10 @@ fn tools() -> Value {
         {"name":TOOLS[0],"description":"Create or edit the current chat's 3D scene with Sculta-Pipe. Use units(\"mm\") for millimeters; otherwise units default to meters. Example: part = box(30, 20, 5). Assign edits back to named parts. Geometry is strict and transactional by default. The canvas updates after a successful edit. Use model_export separately to write files.","inputSchema":{"type":"object","properties":{"code":{"type":"string","maxLength":262144},"strict":{"type":"boolean"}},"required":["code"],"additionalProperties":false}},
         {"name":TOOLS[1],"description":"Inspect the 3D scene, its geometry invariants, a named part, or a Sculta-Pipe topic. Use topic scene, curves, deform, uv, or remesh to discover specialized modeling operations.","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["scene","curves","deform","uv","normals","remesh"]},"part":{"type":"string"},"lint":{"type":"boolean"}},"additionalProperties":false}},
         {"name":TOOLS[2],"description":"Checkpoint, roll back, undo, or reset this chat's 3D scene. A successful operation updates the canvas.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"],"additionalProperties":false}},
-        {"name":TOOLS[3],"description":"Export the scene to workspace files such as GLB, STL, 3MF, STEP, PNG, or SVG. Set scene=true to include all named parts. PNG results are also returned as images.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"part":{"type":"string"},"scene":{"type":"boolean"},"size":{"type":"integer","minimum":64,"maximum":1024},"view":{"type":"string","enum":["quad","front","back","right","left","top","iso"]}},"additionalProperties":false}},
-        {"name":TOOLS[4],"description":"Render the current 3D scene as an inline PNG for visual inspection without saving a workspace file.","inputSchema":{"type":"object","properties":{"size":{"type":"integer","minimum":64,"maximum":1024},"view":{"type":"string","enum":["quad","front","back","right","left","top","iso"]}},"additionalProperties":false}}
+        {"name":TOOLS[3],"description":"Export the scene to workspace files such as GLB, STL, 3MF, STEP, PNG, or SVG. Set scene=true to include all named parts. For an animated GLB set animated=true, scene=true and one .glb path. Other exports use the rest pose.","inputSchema":{"type":"object","properties":{"animated":{"type":"boolean"},"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"part":{"type":"string"},"scene":{"type":"boolean"},"size":{"type":"integer","minimum":64,"maximum":1024},"view":{"type":"string","enum":["quad","front","back","right","left","top","iso"]}},"additionalProperties":false}},
+        {"name":TOOLS[4],"description":"Render the current 3D scene as an inline PNG for visual inspection without saving a workspace file. Pass time in seconds for an animated pose.","inputSchema":{"type":"object","properties":{"time":{"type":"number","minimum":0},"size":{"type":"integer","minimum":64,"maximum":1024},"view":{"type":"string","enum":["quad","front","back","right","left","top","iso"]}},"additionalProperties":false}},
+        {"name":TOOLS[5],"description":"Replace the scene animation. Tracks run together for duration seconds, applied in order. Use Sculta world axes and units. Empty tracks clear motion.","inputSchema":animation::schema()},
+        {"name":TOOLS[6],"description":"Replace viewer settings with a preset and optional overrides. Colors use #RRGGBB. Use canvas to reset. Environment does not modify geometry. Review with model_preview.","inputSchema":environment::schema()}
     ])
 }
 
@@ -656,10 +863,150 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("keel-modeling-{}-{stamp}-{sequence}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "keel-modeling-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         (root, fs::canonicalize(workspace).unwrap())
+    }
+
+    #[test]
+    fn environment_settings_persist_validate_and_follow_transactions() {
+        let (root, workspace) = fixture();
+        let chat = "c49e8ca7-d171-4d99-80b1-07d89f85d427";
+        let mut host = Host::new(&root, chat, &workspace).unwrap();
+        for bad in [
+            json!({}),
+            json!({"preset":"nope"}),
+            json!({"preset":"canvas","fog":2}),
+            json!({"preset":"night","grid":1}),
+            json!({"preset":"studio","background":"red"}),
+            json!({"preset":"daylight","url":"file:///tmp/a"}),
+        ] {
+            assert!(host.invoke("model_environment", bad).is_err());
+        }
+        assert!(!host.board.join(STATE_FILE).exists());
+        let settings = json!({"preset":"golden-hour","ground":"asphalt","grid":false,"fog":0.08});
+        host.invoke("model_eval", json!({"code":"thing = box(1,2,3)"}))
+            .unwrap();
+        host.invoke("model_environment", settings.clone()).unwrap();
+        let scene = Scene::load(&host.board, &workspace).unwrap();
+        let bytes = fs::read(host.board.join(scene.preview.unwrap())).unwrap();
+        let end = 20 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&bytes[20..end]).unwrap();
+        assert_eq!(doc["scenes"][0]["extras"]["keelEnvironment"], settings);
+        drop(host);
+        let mut host = Host::new(&root, chat, &workspace).unwrap();
+        let preview = host.invoke("model_preview", json!({"size":128})).unwrap();
+        assert!(
+            preview["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["type"] == "image")
+        );
+        host.invoke("model_tx", json!({"action":"checkpoint","tag":"sunset"}))
+            .unwrap();
+        host.invoke("model_environment", json!({"preset":"night"}))
+            .unwrap();
+        host.invoke("model_tx", json!({"action":"undo"})).unwrap();
+        assert_eq!(
+            Scene::load(&host.board, &workspace)
+                .unwrap()
+                .setting("environment"),
+            Some(&settings)
+        );
+        host.invoke("model_environment", json!({"preset":"studio"}))
+            .unwrap();
+        host.invoke("model_tx", json!({"action":"rollback","tag":"sunset"}))
+            .unwrap();
+        assert_eq!(
+            Scene::load(&host.board, &workspace)
+                .unwrap()
+                .setting("environment"),
+            Some(&settings)
+        );
+        host.invoke("model_tx", json!({"action":"reset"})).unwrap();
+        assert!(
+            Scene::load(&host.board, &workspace)
+                .unwrap()
+                .setting("environment")
+                .is_none()
+        );
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn animated_scene_replays_previews_and_exports_without_changing_rest_pose() {
+        let (root, workspace) = fixture();
+        let chat = "c49e8ca7-d171-4d99-80b1-07d89f85d427";
+        let mut host = Host::new(&root, chat, &workspace).unwrap();
+        let made = host.invoke("model_eval", json!({"code":"units(\"mm\")\nblade = box(40,10,4,at=(30,0,0))\nbase = box(6,6,6)"})).unwrap();
+        assert_eq!(made["isError"], false);
+        let clip = json!({"duration":2,"loop":true,"tracks":[
+            {"target":"blade","axis":"z","property":"rotation","pivot":[10,0,0],"values":[0,360]},
+            {"target":"blade","axis":"z","property":"translation","values":[0,10,0],"easing":"ease-in-out"}
+        ]});
+        let mut bad = clip.clone();
+        bad["tracks"][0]["target"] = json!("absent");
+        assert!(host.invoke("model_animate", bad).is_err());
+        assert_eq!(
+            host.invoke("model_animate", clip).unwrap()["isError"],
+            false
+        );
+        let state = host.board.join(STATE_FILE);
+        let before = fs::read(&state).unwrap();
+        let mut host = Host::new(&root, chat, &workspace).unwrap();
+        let mut render = |time: f64| {
+            let reply = host
+                .invoke(
+                    "model_preview",
+                    json!({"time":time,"view":"top","size":256}),
+                )
+                .unwrap();
+            reply["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "image")
+                .unwrap()["data"]
+                .clone()
+        };
+        assert_ne!(render(0.), render(0.5));
+        assert_eq!(before, fs::read(&state).unwrap());
+        assert!(host.invoke("model_preview", json!({"time":3})).is_err());
+        let export = json!({"path":"motion.glb","animated":true,"scene":true});
+        assert_eq!(
+            host.invoke("model_export", export.clone()).unwrap()["isError"],
+            false
+        );
+        let bytes = fs::read(workspace.join("motion.glb")).unwrap();
+        let end = 20 + u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let doc: Value = serde_json::from_slice(&bytes[20..end]).unwrap();
+        assert_eq!(
+            doc["animations"][0]["channels"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(doc["scenes"][0]["extras"]["keelLoop"], true);
+        assert!(
+            host.invoke(
+                "model_export",
+                json!({"path":"../out.glb","animated":true,"scene":true})
+            )
+            .is_err()
+        );
+        assert!(
+            host.invoke("model_eval", json!({"code":"del(\"blade\")"}))
+                .is_err()
+        );
+        host.invoke("model_tx", json!({"action":"undo"})).unwrap();
+        assert!(host.invoke("model_export", export).is_err());
+        assert!(result_text(&host.invoke("model_inspect", json!({})).unwrap()).contains("blade:"));
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -687,11 +1034,22 @@ mod tests {
                 .any(|item| item["type"] == "image")
         );
 
-        let render=image["content"].as_array().unwrap().iter().find_map(|item|
-            item["text"].as_str()?.strip_prefix("For keel-ui__show_model use path ")
-        ).expect("model_preview must return a saved poster");
+        let render = image["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|item| {
+                item["text"]
+                    .as_str()?
+                    .strip_prefix("For keel-ui__show_model use path ")
+            })
+            .expect("model_preview must return a saved poster");
         assert!(Path::new(render).is_file());
-        assert!(keel_engine::ui_call("show_model",&json!({"title":"Box","path":render})).unwrap().is_ok());
+        assert!(
+            keel_engine::ui_call("show_model", &json!({"title":"Box","path":render}))
+                .unwrap()
+                .is_ok()
+        );
 
         let mut second = Host::new(&profile, chat, &workspace).unwrap();
         let inspected = second.invoke("model_inspect", json!({})).unwrap();

@@ -299,6 +299,16 @@ fn call_sock(link: &Link, tool: &str, args: Value) -> Result<Value, String> {
     else {
         return Err(format!("unknown tool: {tool}"));
     };
+    request_socket(link, method, tool, args)
+}
+
+pub(crate) fn render_model(socket: PathBuf, chat: &str, params: Value) -> Result<Value, String> {
+    let token = std::env::var("KEEL_BROWSER_TOKEN").map_err(|_| "No headed renderer.")?;
+    let link = Link { socket, chat: chat.to_owned(), token };
+    request_socket(&link, "model_render", "model_render", params)
+}
+
+fn request_socket(link: &Link, method: &str, tool: &str, args: Value) -> Result<Value, String> {
     let socket = &link.socket;
     let mut stream = UnixStream::connect(socket).map_err(|e| {
         format!("browser.sock unavailable ({e}). Is Keel headed and the engine up?")

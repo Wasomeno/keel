@@ -824,6 +824,13 @@ async fn dispatch(
     shots: Option<&Path>,
     chat: &str,
 ) -> Result<serde_json::Value, String> {
+    // Internal, authenticated canvas render. Never route it through a browser
+    // tab or record it as a browser screenshot.
+    if method == "model_render" {
+        let op = BrowserOp { name: "model_render", url: String::new(), params };
+        let result = host.request(op, chat).await?;
+        return Ok(serde_json::json!({"image_base64":result.image_base64}));
+    }
     if method == "design_inspect" {
         let op = BrowserOp::parse("snapshot", &serde_json::json!({"mode":"design"}))?;
         let page = host.request(op, chat).await?;
@@ -959,6 +966,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("unknown method"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn modeling_preview_routes_to_its_chat_without_browser_screenshot_history() {
+        let host = BrowserHost::default();
+        let (outbound, mut pushed) = Outbound::pair();
+        host.subscribe("s".into(), outbound);
+        let params = serde_json::json!({"revision":3,"time":0.5,"view":"iso","size":256});
+        let request = dispatch(&host, "model_render", params.clone(), None, "test-chat");
+        let answer = async {
+            let item: serde_json::Value =
+                serde_json::from_str(&pushed.recv().await.unwrap()).unwrap();
+            let event = &item["event"];
+            assert_eq!(event["chat"], "test-chat");
+            assert_eq!(event["op"], "model_render");
+            assert_eq!(event["params"], params);
+            host.complete(
+                event["request_id"].as_str().unwrap(),
+                Ok(BrowserResult {
+                    url: None,
+                    title: "3D preview".into(),
+                    text: String::new(),
+                    open: false,
+                    image_base64: "test-image".into(),
+                    image_mime: "image/png".into(),
+                    saved_path: None,
+                    scroll: None,
+                }),
+            );
+        };
+        let (reply, ()) = tokio::join!(request, answer);
+        assert_eq!(reply.unwrap(), serde_json::json!({"image_base64":"test-image"}));
+        assert_eq!(host.claim_shot(None), None);
     }
 
     /// A screenshot from the pane is written to disk, named in the reply,

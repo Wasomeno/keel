@@ -1,173 +1,16 @@
-//! Chat session summary card: an origin-aware, high-density hover popover
-//! that gives developers immediate context recovery on past or running sessions.
-//!
-//! Embodies Emil Kowalski's interaction craft (`cubic-bezier(0.23, 1, 0.32, 1)`,
-//! warm-up delay, tactile active press) and anti-slop frontend taste (monochromatic
-//! chrome, color strictly on semantic data, SF Mono for tabular git deltas).
-
-use std::time::{Duration, Instant};
-
+//! Sidebar session previews, derived from the live chat, question and checkout.
+use crate::icons::Icon;
+use crate::state::{AppState, ChatItem, DiffItem};
+use crate::style::{MONO, c, zpx};
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, IntoElement, ParentElement, Styled, Window, div,
-    point, prelude::*, px,
+    AnyElement, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, point,
+    prelude::*, px,
 };
 use keel_proto::DisplayStatus;
 use keel_theme::Tokens;
+use std::time::{Duration, Instant};
 
-use crate::icons::Icon;
-use crate::style::{CAPTION, KeelStyled, MONO, SMALL, TITLE, c, zpx};
-
-/// Width of the summary card popover.
 pub const SUMMARY_CARD_WIDTH: f32 = 340.;
-
-/// Synthesized summary model for a chat session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatSummary {
-    pub chat_id: String,
-    pub title: String,
-    pub branch: String,
-    pub objective: String,
-    pub summary: String,
-    pub last_handoff: Option<SessionHandoff>,
-    pub git: Option<SessionGitDelta>,
-    pub touched_files: Vec<String>,
-    pub checks: Option<SessionChecks>,
-    pub model: Option<String>,
-    pub token_usage: Option<u64>,
-    pub context_percent: Option<u8>,
-    pub updated_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionHandoff {
-    pub kind: HandoffKind,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandoffKind {
-    Question,
-    #[allow(dead_code)]
-    Deliverable,
-    Error,
-    Step,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionGitDelta {
-    pub branch: String,
-    pub added: i64,
-    pub removed: i64,
-    pub file_count: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionChecks {
-    pub passed: bool,
-    pub summary_label: String,
-}
-
-impl ChatSummary {
-    /// Create a fallback summary from known chat and diff state.
-    pub fn from_chat_state(
-        chat: &crate::state::ChatItem,
-        diff: Option<&crate::state::DiffItem>,
-        status: DisplayStatus,
-        model_display: Option<String>,
-        now_ms: i64,
-    ) -> Self {
-        let title = if chat.title.trim().is_empty() {
-            "New chat".to_string()
-        } else {
-            chat.title.clone()
-        };
-
-        let git = diff
-            .filter(|d| d.additions > 0 || d.deletions > 0 || d.files > 0)
-            .map(|d| SessionGitDelta {
-                branch: if chat.branch.is_empty() {
-                    "HEAD".into()
-                } else {
-                    chat.branch.clone()
-                },
-                added: d.additions,
-                removed: d.deletions,
-                file_count: d.files,
-            });
-
-        let summary = match (&git, status) {
-            (Some(g), _) => format!(
-                "Modified {} files (+{} / −{}) on {}.",
-                g.file_count, g.added, g.removed, g.branch
-            ),
-            (None, DisplayStatus::Running) => "Working on active turn in workspace.".into(),
-            (None, DisplayStatus::AwaitingInput) => "Awaiting input from user to continue.".into(),
-            (None, DisplayStatus::Aborted) => "Session was stopped.".into(),
-            (None, _) => {
-                if chat.branch.is_empty() {
-                    "Clean working tree. Ready for prompt.".into()
-                } else {
-                    format!("Clean working tree on {}.", chat.branch)
-                }
-            }
-        };
-
-        let last_handoff = match status {
-            DisplayStatus::AwaitingInput => Some(SessionHandoff {
-                kind: HandoffKind::Question,
-                message: "Awaiting your prompt or confirmation to proceed.".into(),
-            }),
-            DisplayStatus::Running => Some(SessionHandoff {
-                kind: HandoffKind::Step,
-                message: "Agent is actively processing tools and commands.".into(),
-            }),
-            DisplayStatus::Aborted => Some(SessionHandoff {
-                kind: HandoffKind::Error,
-                message: "Turn was aborted or cancelled.".into(),
-            }),
-            _ => None,
-        };
-
-        let total_tokens = chat.usage.total();
-        let token_usage = if total_tokens > 0 {
-            Some(total_tokens)
-        } else {
-            None
-        };
-        let context_percent = chat
-            .usage
-            .fill()
-            .map(|f| (f * 100.0).round().clamp(0.0, 100.0) as u8);
-
-        let branch = if !chat.branch.is_empty() {
-            chat.branch.clone()
-        } else {
-            String::new()
-        };
-
-        Self {
-            chat_id: chat.id.clone(),
-            title: title.clone(),
-            branch,
-            objective: title,
-            summary,
-            last_handoff,
-            git,
-            touched_files: Vec::new(),
-            checks: None,
-            model: model_display.or_else(|| {
-                (!chat.model.is_empty()).then(|| crate::model_menu::format_name(&chat.model))
-            }),
-            token_usage,
-            context_percent,
-            updated_at: if chat.last_message_at > 0 {
-                chat.last_message_at
-            } else {
-                now_ms
-            },
-        }
-    }
-}
 
 /// Timing constants for chat session summary card interactions and sleek motion.
 /// Embodies Emil Kowalski's interaction craft:
@@ -200,6 +43,8 @@ pub(super) fn hover_card_surface(t: Tokens) -> gpui::Div {
 /// Tracks hover and entrance/exit motion for session summary cards.
 #[derive(Debug, Default)]
 pub struct SessionSummaryHover {
+    pending_leave: Option<Instant>,
+    over_card: bool,
     /// Currently hovered chat row ID, and since when.
     hovered: Option<(String, Instant)>,
     /// Active popover: (chat ID, anchor y, shown at, animate entrance)
@@ -228,6 +73,29 @@ pub struct SummaryMotionLook {
 }
 
 impl SessionSummaryHover {
+    fn defer_leave(&mut self, id: &str, now: Instant) -> bool {
+        if !self.shown.as_ref().is_some_and(|s| s.0 == id) {
+            return false;
+        }
+        self.hovered = None;
+        if self.over_card {
+            return false;
+        }
+        self.pending_leave = Some(now);
+        true
+    }
+
+    fn card_enter(&mut self) {
+        self.pending_leave = None;
+        self.over_card = true;
+    }
+
+    pub(super) fn dismiss(&mut self) -> bool {
+        let visible = self.shown.is_some() || self.leaving.is_some();
+        self.clear();
+        visible
+    }
+
     /// Pointer entered (`on == true`) or left (`on == false`) chat `chat_id`.
     /// Returns `Some(delay)` if cold delay timer should be started.
     pub fn hover(
@@ -243,6 +111,9 @@ impl SessionSummaryHover {
             }
             if self.hovered.as_ref().is_some_and(|(h, _)| h == &chat_id) {
                 self.hovered = None;
+            }
+            if self.over_card {
+                return None;
             }
             if let Some((s, cur_anchor_y, _, _)) = &self.shown {
                 if s == &chat_id {
@@ -263,6 +134,7 @@ impl SessionSummaryHover {
             return None;
         }
 
+        self.pending_leave = None;
         self.hovered = Some((chat_id.clone(), now));
         if self.suppressed.as_deref() == Some(&chat_id)
             || self
@@ -325,6 +197,8 @@ impl SessionSummaryHover {
 
     /// Click on a chat row: fade out immediately and suppress until pointer leaves.
     pub fn press(&mut self, chat_id: &str, now: Instant) {
+        self.pending_leave = None;
+        self.over_card = false;
         self.suppressed = Some(chat_id.to_string());
         if let Some((s, target_anchor_y, _, _)) = self.shown.take() {
             let current_y = if let Some(tr) = self.transition.take() {
@@ -357,7 +231,7 @@ impl SessionSummaryHover {
                 chat_id: chat_id.clone(),
                 anchor_y: *anchor_y,
                 opacity: (1.0 - p).max(0.0),
-                dx: -6.0 * p,
+                dx: -4.0 * p,
                 dy: 0.0,
                 content_opacity: 1.0,
                 content_dy: 0.0,
@@ -373,7 +247,7 @@ impl SessionSummaryHover {
                 (1.0, 0.0, 0.0, false)
             } else {
                 let p = crate::motion::ease_out_strong(x.clamp(0.0, 1.0));
-                (p, -8.0 * (1.0 - p), -3.0 * (1.0 - p), true)
+                (p, -4.0 * (1.0 - p), -3.0 * (1.0 - p), true)
             }
         } else {
             (1.0, 0.0, 0.0, false)
@@ -412,10 +286,7 @@ impl SessionSummaryHover {
 }
 
 fn time_ago_str(updated_at: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now = AppState::now_ms();
     let diff_s = (now - updated_at).max(0) / 1000;
     match diff_s {
         s if s < 60 => "just now".into(),
@@ -425,549 +296,118 @@ fn time_ago_str(updated_at: i64) -> String {
     }
 }
 
-fn render_header(summary: &ChatSummary, status: DisplayStatus, t: Tokens) -> impl IntoElement {
-    let (status_text, dot_color, bg_tint) = match status {
-        DisplayStatus::AwaitingInput => ("Awaiting Input", t.danger, t.danger),
-        DisplayStatus::Running => ("Running", t.info, t.info),
-        DisplayStatus::Idle => ("Completed", t.success, t.success),
-        DisplayStatus::Aborted | DisplayStatus::Unknown => ("Stopped", t.text_faint, t.text_faint),
-    };
-
-    let branch = summary
-        .git
-        .as_ref()
-        .map(|g| g.branch.clone())
-        .or_else(|| (!summary.branch.is_empty()).then(|| summary.branch.clone()))
-        .unwrap_or_else(|| "no repo".into());
-    let time_ago = time_ago_str(summary.updated_at);
-
-    div()
-        .flex()
-        .flex_row()
-        .justify_between()
-        .items_center()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(5.))
-                .px(zpx(7.))
-                .py(zpx(2.))
-                .rounded_full()
-                .bg(c(bg_tint).opacity(0.12))
-                .child(div().size(zpx(6.)).rounded_full().bg(c(dot_color)))
-                .child(
-                    div()
-                        .type_step(CAPTION)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(dot_color))
-                        .child(status_text),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .font_family(MONO)
-                .type_step(CAPTION)
-                .text_color(c(t.text_faint))
-                .child(
-                    div()
-                        .max_w(zpx(120.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(branch),
-                )
-                .child(div().child("·"))
-                .child(div().child(time_ago)),
-        )
+fn status_label(status: DisplayStatus) -> &'static str {
+    match status {
+        DisplayStatus::Running => "Running",
+        DisplayStatus::AwaitingInput => "Needs input",
+        DisplayStatus::Aborted => "Stopped",
+        DisplayStatus::Unknown => "Status unknown",
+        DisplayStatus::Idle => "Idle",
+    }
 }
 
-fn render_objective(summary: &ChatSummary, t: Tokens) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(zpx(3.))
-        .child(
-            div()
-                .type_step(TITLE)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c(t.text))
-                .line_height(zpx(18.))
-                .max_h(zpx(36.))
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(summary.objective.clone()),
-        )
-        .child(
-            div()
-                .type_step(SMALL)
-                .text_color(c(t.text_muted))
-                .line_height(zpx(16.))
-                .max_h(zpx(48.))
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(summary.summary.clone()),
-        )
+fn detail_text(title: &str, text: &str) -> Option<String> {
+    // Bound work during animation frames even for a long assistant response.
+    let excerpt = text.chars().take(512).collect::<String>();
+    let text = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stem = title.trim().trim_end_matches('…').trim_end_matches("...");
+    if text.is_empty()
+        || text.eq_ignore_ascii_case(title.trim())
+        || (!stem.is_empty() && text.starts_with(stem) && stem != title.trim())
+        || matches!(text.as_str(), "⚠ turn aborted" | "turn aborted")
+    {
+        return None;
+    }
+    Some(text)
 }
 
-fn render_handoff(handoff: &SessionHandoff, t: Tokens) -> impl IntoElement {
-    let (icon, label, accent_color) = match handoff.kind {
-        HandoffKind::Question => (Icon::Comment, "Needs your input", t.warning),
-        HandoffKind::Deliverable => (Icon::Check, "Outcome", t.success),
-        HandoffKind::Error => (Icon::Alert, "Turn stopped", t.danger),
-        HandoffKind::Step => (Icon::Tool, "In progress", t.accent),
-    };
-
-    let message = handoff.message.trim().trim_matches('"').trim();
-
-    div()
-        .bg(c(t.window))
-        .border_1()
-        .border_color(c(t.border).opacity(0.6))
-        .rounded(crate::style::r_sm())
-        .px(zpx(10.))
-        .py(zpx(7.))
-        .flex()
-        .flex_col()
-        .gap(zpx(2.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(5.))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(c(accent_color))
-                        .child(icon.el(zpx(12.))),
-                )
-                .child(
-                    div()
-                        .type_step(CAPTION)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(t.text))
-                        .child(label),
-                ),
-        )
-        .child(
-            div()
-                .pl(zpx(17.))
-                .type_step(SMALL)
-                .text_color(c(t.text_muted))
-                .line_height(zpx(15.))
-                .max_h(zpx(45.))
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(message.to_string()),
-        )
+fn changed(diff: &DiffItem) -> bool {
+    diff.files > 0 || diff.additions > 0 || diff.deletions > 0
 }
 
-fn render_git_impact(
-    git: &SessionGitDelta,
-    touched_files: &[String],
-    t: Tokens,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(zpx(4.))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_between()
-                .items_baseline()
-                .child(
-                    div()
-                        .type_step(CAPTION)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(t.text_faint))
-                        .child("CODE IMPACT"),
-                )
-                .child(
-                    div()
-                        .font_family(MONO)
-                        .type_step(CAPTION)
-                        .flex()
-                        .flex_row()
-                        .gap(zpx(5.))
-                        .child(
-                            div()
-                                .text_color(c(t.success))
-                                .child(format!("+{}", git.added)),
-                        )
-                        .child(
-                            div()
-                                .text_color(c(t.danger))
-                                .child(format!("−{}", git.removed)),
-                        )
-                        .child(
-                            div()
-                                .text_color(c(t.text_faint))
-                                .child(format!("in {} files", git.file_count)),
-                        ),
-                ),
-        )
-        .when(!touched_files.is_empty(), |el| {
-            el.child(
-                div()
-                    .bg(c(t.window))
-                    .border_1()
-                    .border_color(c(t.border).opacity(0.6))
-                    .rounded(crate::style::r_sm())
-                    .px(zpx(7.))
-                    .py(zpx(4.))
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(2.))
-                    .children(touched_files.iter().take(3).map(|f| {
+fn git_line(branch: &str, diff: Option<&DiffItem>, t: Tokens) -> Option<gpui::Div> {
+    let diff = diff.filter(|d| changed(d));
+    if branch.is_empty() && diff.is_none() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(zpx(7.))
+            .text_size(zpx(12.))
+            .line_height(zpx(16.))
+            .text_color(c(t.text_faint))
+            .when(!branch.is_empty(), |row| {
+                row.child(Icon::Branch.el(zpx(13.)))
+                    .child(div().flex_1().min_w_0().truncate().child(branch.to_owned()))
+            })
+            .when_some(diff, |row, d| {
+                row.when(d.files > 0, |row| {
+                    row.child(div().flex_none().child(format!(
+                        "{} {}",
+                        d.files,
+                        if d.files == 1 { "file" } else { "files" }
+                    )))
+                })
+                .when(d.additions > 0, |row| {
+                    row.child(
                         div()
+                            .flex_none()
                             .font_family(MONO)
-                            .type_step(CAPTION)
-                            .text_color(c(t.text_muted))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(f.clone())
-                    })),
-            )
-        })
-}
-
-fn render_checks(checks: &SessionChecks, t: Tokens) -> impl IntoElement {
-    let (icon, color) = if checks.passed {
-        (Icon::Check, t.success)
-    } else {
-        (Icon::Close, t.danger)
-    };
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(zpx(4.))
-        .font_family(MONO)
-        .type_step(CAPTION)
-        .text_color(c(t.text_muted))
-        .child(icon.sized(crate::icons::IconSize::Xs).text_color(c(color)))
-        .child(div().child(checks.summary_label.clone()))
-}
-
-fn render_footer(summary: &ChatSummary, t: Tokens) -> impl IntoElement {
-    let model_str = summary
-        .model
-        .clone()
-        .unwrap_or_else(|| "Default agent".into());
-    let token_str = summary.token_usage.map(crate::usage::compact);
-    let pct_str = summary.context_percent.map(|p| format!("({p}%)"));
-
-    div()
-        .pt(zpx(6.))
-        .border_t_1()
-        .border_color(c(t.border))
-        .flex()
-        .flex_row()
-        .justify_between()
-        .items_center()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .font_family(MONO)
-                .type_step(CAPTION)
-                .text_color(c(t.text_faint))
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(c(t.text))
-                        .max_w(zpx(120.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(model_str),
-                )
-                .children(token_str.map(|tok| {
-                    div().child(match pct_str {
-                        Some(pct) => format!("{tok} {pct}"),
-                        None => tok,
-                    })
-                })),
-        )
-        .child(
-            div()
-                .type_step(CAPTION)
-                .text_color(c(t.text_faint))
-                .child("Click chat to open ↵"),
-        )
+                            .text_color(c(t.success))
+                            .child(format!("+{}", d.additions)),
+                    )
+                })
+                .when(d.deletions > 0, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .font_family(MONO)
+                            .text_color(c(t.danger))
+                            .child(format!("−{}", d.deletions)),
+                    )
+                })
+            }),
+    )
 }
 
 impl super::KeelWindow {
-    /// Update or synthesize a summary for a chat when its turn ends.
-    pub(super) fn record_chat_summary_on_turn_end(&mut self, chat_id: &str) {
-        let Some(chat) = self.state.chats.get(chat_id).cloned() else {
-            return;
-        };
-        let diff = (!chat.checkout_id.is_empty())
-            .then(|| self.state.diffs.get(&chat.checkout_id))
-            .flatten()
-            .cloned();
-
-        let model_display = self.model_name(&chat.harness, &chat.model);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        // Find last user prompt and last assistant conclusion if this is the current chat
-        let (objective, summary_text, touched_files, checks, last_handoff) =
-            if self.current_chat.as_deref() == Some(chat_id) {
-                let last_user_msg = self
-                    .msg_order
-                    .iter()
-                    .rev()
-                    .find(|id| self.messages.get(*id).is_some_and(|m| m.role == "user"))
-                    .and_then(|id| self.messages.get(id))
-                    .map(|m| m.blocks.full_text.trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                let last_assistant = self
-                    .msg_order
-                    .iter()
-                    .rev()
-                    .find(|id| {
-                        self.messages
-                            .get(*id)
-                            .is_some_and(|m| m.role == "assistant")
-                    })
-                    .and_then(|id| self.messages.get(id));
-
-                let mut files: Vec<String> = Vec::new();
-                let mut checks_label: Option<String> = None;
-                let mut conclusion: Option<String> = None;
-
-                if let Some(asst) = last_assistant {
-                    conclusion =
-                        Some(asst.blocks.full_text.trim().to_string()).filter(|s| !s.is_empty());
-
-                    for step in &asst.steps {
-                        if let crate::turn::Step::Tools(tools) = step {
-                            for tool in tools {
-                                if let Some(diff) = &tool.diff {
-                                    if !files.contains(&diff.path) {
-                                        files.push(diff.path.clone());
-                                    }
-                                }
-                                if tool.name.contains("test")
-                                    || tool.name.contains("check")
-                                    || tool.summary.contains("passed")
-                                {
-                                    if checks_label.is_none() {
-                                        checks_label = Some(if tool.state == "error" {
-                                            "checks failed".into()
-                                        } else {
-                                            "tests passed".into()
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+    // Resolve each field from its live owner. A checkout can change without a turn ending.
+    fn preview_detail(&self, chat: &ChatItem, status: DisplayStatus) -> Option<String> {
+        let current = self.current_chat.as_deref() == Some(chat.id.as_str());
+        let last = || self.msg_order.last().and_then(|id| self.messages.get(id));
+        let text = match status {
+            DisplayStatus::AwaitingInput => {
+                if self.question_resolved.contains(&chat.id) {
+                    return None;
                 }
-
-                let obj = last_user_msg.unwrap_or_else(|| {
-                    if chat.title.trim().is_empty() {
-                        "New chat".into()
-                    } else {
-                        chat.title.clone()
-                    }
-                });
-
-                // Extract first sentence or up to 100 chars for objective
-                let clean_obj = if let Some(dot_idx) = obj.find(". ") {
-                    obj[..dot_idx].to_string()
-                } else if obj.chars().count() > 100 {
-                    format!("{}…", obj.chars().take(99).collect::<String>())
+                &self
+                    .question_panels
+                    .get(&chat.id)?
+                    .current_question()?
+                    .prompt
+            }
+            DisplayStatus::Running if current => {
+                return detail_text(&chat.title, &self.current_tool_title()?);
+            }
+            DisplayStatus::Aborted if current => {
+                let msg = last().filter(|msg| msg.role == "error")?;
+                msg.blocks.full_text.trim_start_matches("⚠ ")
+            }
+            DisplayStatus::Idle => {
+                if current {
+                    last()
+                        .filter(|msg| msg.role == "assistant")
+                        .map(|msg| msg.blocks.full_text.as_str())
+                        .unwrap_or(&chat.last_message_preview)
                 } else {
-                    obj
-                };
-
-                let sum = conclusion.unwrap_or_else(|| {
-                    if let Some(d) = &diff {
-                        format!(
-                            "Modified {} files (+{} / −{}) on {}.",
-                            d.files, d.additions, d.deletions, chat.branch
-                        )
-                    } else {
-                        format!("Turn completed cleanly on {}.", chat.branch)
-                    }
-                });
-
-                let handoff = if let Some(panel) = self.question_panels.get(chat_id) {
-                    panel.current_question().map(|q| SessionHandoff {
-                        kind: HandoffKind::Question,
-                        message: q.prompt.clone(),
-                    })
-                } else if chat.status == keel_proto::ChatStatus::AwaitingInput {
-                    Some(SessionHandoff {
-                        kind: HandoffKind::Question,
-                        message: "Awaiting user confirmation or response.".into(),
-                    })
-                } else if chat.status == keel_proto::ChatStatus::Aborted {
-                    Some(SessionHandoff {
-                        kind: HandoffKind::Error,
-                        message: "Turn was aborted or stopped.".into(),
-                    })
-                } else if chat.status == keel_proto::ChatStatus::Running {
-                    Some(SessionHandoff {
-                        kind: HandoffKind::Step,
-                        message: "Agent is actively processing tools and commands.".into(),
-                    })
-                } else {
-                    None
-                };
-
-                (
-                    clean_obj,
-                    sum,
-                    files,
-                    checks_label.map(|lbl| SessionChecks {
-                        passed: !lbl.contains("failed"),
-                        summary_label: lbl,
-                    }),
-                    handoff,
-                )
-            } else {
-                let status = match chat.status {
-                    keel_proto::ChatStatus::Idle => DisplayStatus::Idle,
-                    keel_proto::ChatStatus::Running => DisplayStatus::Running,
-                    keel_proto::ChatStatus::AwaitingInput => DisplayStatus::AwaitingInput,
-                    keel_proto::ChatStatus::Aborted => DisplayStatus::Aborted,
-                };
-                let fallback = ChatSummary::from_chat_state(
-                    &chat,
-                    diff.as_ref(),
-                    status,
-                    model_display.clone(),
-                    now_ms,
-                );
-                (
-                    fallback.objective,
-                    fallback.summary,
-                    fallback.touched_files,
-                    fallback.checks,
-                    fallback.last_handoff,
-                )
-            };
-
-        let git = diff
-            .filter(|d| d.additions > 0 || d.deletions > 0 || d.files > 0)
-            .map(|d| SessionGitDelta {
-                branch: if chat.branch.is_empty() {
-                    "HEAD".into()
-                } else {
-                    chat.branch.clone()
-                },
-                added: d.additions,
-                removed: d.deletions,
-                file_count: d.files,
-            });
-
-        let total_tokens = chat.usage.total();
-        let token_usage = if total_tokens > 0 {
-            Some(total_tokens)
-        } else {
-            None
-        };
-        let context_percent = chat
-            .usage
-            .fill()
-            .map(|f| (f * 100.0).round().clamp(0.0, 100.0) as u8);
-
-        let summary = ChatSummary {
-            chat_id: chat_id.to_string(),
-            title: chat.title.clone(),
-            branch: chat.branch.clone(),
-            objective,
-            summary: summary_text,
-            last_handoff,
-            git,
-            touched_files,
-            checks,
-            model: model_display.or_else(|| {
-                (!chat.model.is_empty()).then(|| crate::model_menu::format_name(&chat.model))
-            }),
-            token_usage,
-            context_percent,
-            updated_at: if chat.last_message_at > 0 {
-                chat.last_message_at
-            } else {
-                now_ms
-            },
-        };
-
-        self.chat_summaries.insert(chat_id.to_string(), summary);
-    }
-
-    /// Construct a ChatSummary model for a chat row hover tooltip.
-    pub(super) fn chat_summary(&self, chat_id: &str, status: DisplayStatus) -> ChatSummary {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        if let Some(summary) = self.chat_summaries.get(chat_id) {
-            let mut s = summary.clone();
-            if let Some(chat) = self.state.chats.get(chat_id) {
-                if let Some(diff) = (!chat.checkout_id.is_empty())
-                    .then(|| self.state.diffs.get(&chat.checkout_id))
-                    .flatten()
-                {
-                    if diff.additions > 0 || diff.deletions > 0 || diff.files > 0 {
-                        s.git = Some(SessionGitDelta {
-                            branch: if chat.branch.is_empty() {
-                                "HEAD".into()
-                            } else {
-                                chat.branch.clone()
-                            },
-                            added: diff.additions,
-                            removed: diff.deletions,
-                            file_count: diff.files,
-                        });
-                    }
+                    &chat.last_message_preview
                 }
             }
-            s
-        } else if let Some(chat) = self.state.chats.get(chat_id) {
-            let diff = (!chat.checkout_id.is_empty())
-                .then(|| self.state.diffs.get(&chat.checkout_id))
-                .flatten();
-            let model = self.model_name(&chat.harness, &chat.model);
-            ChatSummary::from_chat_state(chat, diff, status, model, now_ms)
-        } else {
-            ChatSummary {
-                chat_id: chat_id.to_string(),
-                title: "Chat".to_string(),
-                branch: String::new(),
-                objective: "Chat session".to_string(),
-                summary: "No session history recorded yet.".to_string(),
-                last_handoff: None,
-                git: None,
-                touched_files: Vec::new(),
-                checks: None,
-                model: None,
-                token_usage: None,
-                context_percent: None,
-                updated_at: now_ms,
-            }
-        }
+            _ => return None,
+        };
+        detail_text(&chat.title, text)
     }
 
     pub(super) fn chat_summary_hover(
@@ -978,15 +418,34 @@ impl super::KeelWindow {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
+        if !hovered && self.summary_hover.defer_leave(&chat_id, now) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.summary_hover.pending_leave == Some(now) {
+                        this.summary_hover.pending_leave = None;
+                        this.summary_hover
+                            .hover(chat_id, anchor_y, false, Instant::now());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         if let Some(delay) = self
             .summary_hover
             .hover(chat_id.clone(), anchor_y, hovered, now)
         {
-            let id = chat_id.clone();
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(delay).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.summary_hover.ripen(&id, now, anchor_y, Instant::now()) {
+                    if this
+                        .summary_hover
+                        .ripen(&chat_id, now, anchor_y, Instant::now())
+                    {
                         cx.notify();
                     }
                 });
@@ -1006,72 +465,109 @@ impl super::KeelWindow {
         &mut self,
         t: Tokens,
         window: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let reduced = self.reduced();
-        let now = Instant::now();
-        let look = self.summary_hover.phase(now, reduced)?;
+        let look = self.summary_hover.phase(Instant::now(), reduced)?;
         if look.moving {
             window.request_animation_frame();
         }
-
         let chat = self.state.chats.get(&look.chat_id)?;
-        let status = match chat.status {
-            keel_proto::ChatStatus::Idle => DisplayStatus::Idle,
-            keel_proto::ChatStatus::Running => DisplayStatus::Running,
-            keel_proto::ChatStatus::AwaitingInput => DisplayStatus::AwaitingInput,
-            keel_proto::ChatStatus::Aborted => DisplayStatus::Aborted,
+        let status = keel_proto::display_status(chat.status, chat.last_seen_at, AppState::now_ms());
+        let title = if chat.title.trim().is_empty() {
+            "New chat"
+        } else {
+            chat.title.trim()
         };
-        let summary = self.chat_summary(&look.chat_id, status);
-        let sidebar_width = self.state.sidebar_width();
-
-        let target_x = sidebar_width + 8.0 + look.dx;
-        let target_y = (look.anchor_y - 20.0).max(8.0) + look.dy;
-
+        let diff = self
+            .state
+            .diffs
+            .get(&chat.checkout_id)
+            .filter(|_| !chat.checkout_id.is_empty());
+        let id = chat.id.clone();
+        let target_x = px(self.state.sidebar_width()) + zpx(8. + look.dx);
+        let target_y = px(look.anchor_y) + zpx(look.dy);
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(zpx(10.))
+            .opacity(look.content_opacity)
+            .mt(zpx(look.content_dy))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(zpx(6.))
+                    .child(
+                        div()
+                            .text_size(zpx(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .line_height(zpx(19.))
+                            .line_clamp(3)
+                            .overflow_hidden()
+                            .child(title.to_owned()),
+                    )
+                    .children(self.preview_detail(chat, status).map(|text| {
+                        div()
+                            .text_size(zpx(13.))
+                            .text_color(c(t.text_muted))
+                            .line_height(zpx(18.))
+                            .line_clamp(2)
+                            .overflow_hidden()
+                            .child(text)
+                    })),
+            )
+            .children(git_line(chat.branch.trim(), diff, t))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .text_size(zpx(12.))
+                    .line_height(zpx(16.))
+                    .text_color(c(t.text_faint))
+                    .children(super::sidebar::session_indicator(
+                        status,
+                        &format!("preview-{id}"),
+                        t,
+                        reduced,
+                    ))
+                    .child(div().flex_1().child(status_label(status)))
+                    .when(chat.last_message_at > 0, |d| {
+                        d.child(time_ago_str(chat.last_message_at))
+                    }),
+            );
+        let mut shadow = crate::style::elevation_raised(t);
+        shadow.extend(crate::style::elevation_control(t));
+        let card = hover_card_surface(t)
+            .shadow(shadow)
+            .id("session-summary-popover")
+            .occlude()
+            .rounded(zpx(12.))
+            .w(zpx(SUMMARY_CARD_WIDTH))
+            .px(zpx(16.))
+            .py(zpx(14.))
+            .opacity(look.opacity)
+            .overflow_hidden()
+            .child(body)
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if *over {
+                    this.summary_hover.card_enter();
+                } else {
+                    this.summary_hover.over_card = false;
+                    if this.summary_hover.hovered.is_some() {
+                        return;
+                    }
+                    this.chat_summary_hover(id.clone(), 0., false, cx);
+                }
+            }));
         Some(
             gpui::deferred(
                 gpui::anchored()
-                    .position(point(px(target_x), px(target_y)))
+                    .position(point(target_x, target_y))
                     .snap_to_window_with_margin(zpx(8.))
-                    .child(
-                        hover_card_surface(t)
-                            .id(ElementId::Name(
-                                format!("session-summary-popover-{}", summary.chat_id).into(),
-                            ))
-                            .w(zpx(SUMMARY_CARD_WIDTH))
-                            .p(zpx(12.))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .opacity(look.opacity)
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(zpx(10.))
-                                    .opacity(look.content_opacity)
-                                    .mt(zpx(look.content_dy))
-                                    // 1. Header: Status badge, branch, recency
-                                    .child(render_header(&summary, status, t))
-                                    // 2. Objective & Synthesis
-                                    .child(render_objective(&summary, t))
-                                    // 3. Next Action / Handoff Box (if any)
-                                    .children(
-                                        summary.last_handoff.as_ref().map(|h| render_handoff(h, t)),
-                                    )
-                                    // 4. Code Impact / Git Delta (if any)
-                                    .children(
-                                        summary.git.as_ref().map(|g| {
-                                            render_git_impact(g, &summary.touched_files, t)
-                                        }),
-                                    )
-                                    // 5. Automated Checks (if any)
-                                    .children(summary.checks.as_ref().map(|c| render_checks(c, t)))
-                                    // 6. Footer: Model, token usage, hint
-                                    .child(render_footer(&summary, t)),
-                            ),
-                    ),
+                    .child(card),
             )
             .with_priority(2)
             .into_any_element(),
@@ -1082,109 +578,46 @@ impl super::KeelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ChatItem, DiffItem};
-    use crate::usage::{ChatUsage, ModelTokens};
-    use keel_proto::ChatStatus;
 
     #[test]
-    fn chat_summary_fallback_generation() {
-        let chat = ChatItem {
-            id: "chat-1".into(),
-            sidechat_source: None,
-            automation_source: None,
-            space_id: "space-1".into(),
-            title: "Yooo".into(),
-            status: ChatStatus::AwaitingInput,
-            last_message_at: 1000,
-            last_message_preview: String::new(),
-            last_seen_at: 1000,
-            archived: false,
-            tombstoned: false,
-            branch: "develop".into(),
-            checkout_id: "chk-1".into(),
-            cwd: String::new(),
-            harness: "grok".into(),
-            model: "grok-4.5".into(),
-            reasoning: "".into(),
-            reasoning_known: false,
-            permission: "".into(),
-            plan_mode: false,
-            usage: ChatUsage {
-                models: vec![ModelTokens {
-                    model: "grok-4.5".into(),
-                    input: 2000,
-                    output: 500,
-                    cache_read: 0,
-                    cache_write: 0,
-                    cache_warm: 0,
-                }],
-                context_used: 2500,
-                context_window: 10000,
-            },
-        };
-
-        let diff = DiffItem {
-            checkout_id: "chk-1".into(),
-            additions: 84,
-            deletions: 22,
-            files: 2,
-        };
-
-        let summary = ChatSummary::from_chat_state(
-            &chat,
-            Some(&diff),
-            DisplayStatus::AwaitingInput,
-            Some("Grok 4.5".into()),
-            2000,
+    fn details_skip_duplicates_and_empty_fallbacks() {
+        assert_eq!(detail_text("Title", " Title "), None);
+        assert_eq!(detail_text("Title…", "Title expanded"), None);
+        assert_eq!(detail_text("Title", "turn aborted"), None);
+        assert_eq!(detail_text("Title", "  "), None);
+        assert_eq!(
+            detail_text("Title", "Use\nmaster?").as_deref(),
+            Some("Use master?")
         );
-
-        assert_eq!(summary.chat_id, "chat-1");
-        assert_eq!(summary.objective, "Yooo");
-        assert_eq!(summary.model.as_deref(), Some("Grok 4.5"));
-        assert_eq!(summary.context_percent, Some(25));
-        let git = summary.git.expect("git delta present");
-        assert_eq!(git.branch, "develop");
-        assert_eq!(git.added, 84);
-        assert_eq!(git.removed, 22);
-        assert_eq!(git.file_count, 2);
-        let handoff = summary.last_handoff.expect("handoff present");
-        assert_eq!(handoff.kind, HandoffKind::Question);
     }
 
     #[test]
-    fn chat_summary_clean_working_tree() {
-        let chat = ChatItem {
-            id: "chat-2".into(),
-            sidechat_source: None,
-            automation_source: None,
-            space_id: "space-1".into(),
-            title: "".into(),
-            status: ChatStatus::Idle,
-            last_message_at: 0,
-            last_message_preview: String::new(),
-            last_seen_at: 0,
-            archived: false,
-            tombstoned: false,
-            branch: "main".into(),
-            checkout_id: "".into(),
-            cwd: String::new(),
-            harness: "".into(),
-            model: "".into(),
-            reasoning: "".into(),
-            reasoning_known: false,
-            permission: "".into(),
-            plan_mode: false,
-            usage: Default::default(),
+    fn zero_delta_clears_and_status_is_literal() {
+        let mut diff = DiffItem {
+            checkout_id: "repo".into(),
+            additions: 4,
+            deletions: 0,
+            files: 0,
         };
+        assert!(changed(&diff));
+        diff.additions = 0;
+        assert!(!changed(&diff));
+        assert_eq!(status_label(DisplayStatus::Idle), "Idle");
+        assert_eq!(status_label(DisplayStatus::Unknown), "Status unknown");
+    }
 
-        let summary = ChatSummary::from_chat_state(&chat, None, DisplayStatus::Idle, None, 5000);
-
-        assert_eq!(summary.title, "New chat");
-        assert_eq!(summary.objective, "New chat");
-        assert_eq!(summary.branch, "main");
-        assert!(summary.summary.contains("Clean working tree on main"));
-        assert!(summary.git.is_none());
-        assert!(summary.last_handoff.is_none());
+    #[test]
+    fn crossing_to_card_cancels_leave_and_escape_dismisses() {
+        let mut hover = SessionSummaryHover::default();
+        let now = Instant::now();
+        hover.hover("a".into(), 24., true, now);
+        assert!(hover.ripen("a", now, 24., now + SUMMARY_HOVER_DELAY));
+        assert!(hover.defer_leave("a", now + SUMMARY_HOVER_DELAY));
+        hover.card_enter();
+        assert!(hover.pending_leave.is_none());
+        assert!(hover.dismiss());
+        assert!(hover.phase(now, false).is_none());
+        assert!(!hover.dismiss());
     }
 
     #[test]
@@ -1216,11 +649,11 @@ mod tests {
         let t_ripe = t0 + SUMMARY_HOVER_DELAY;
         assert!(hover.ripen("chat-1", t0, 100.0, t_ripe));
 
-        // 4. At start of entrance: opacity 0, dx -8px, dy -3px
+        // 4. At start of entrance: opacity 0, dx -4px, dy -3px
         let look0 = hover.phase(t_ripe, false).expect("look present");
         assert_eq!(look0.chat_id, "chat-1");
         assert_eq!(look0.opacity, 0.0);
-        assert_eq!(look0.dx, -8.0);
+        assert_eq!(look0.dx, -4.0);
         assert_eq!(look0.dy, -3.0);
         assert!(look0.moving);
 
@@ -1229,7 +662,7 @@ mod tests {
             .phase(t_ripe + Duration::from_millis(80), false)
             .expect("look present");
         assert!(look_mid.opacity > 0.0 && look_mid.opacity < 1.0);
-        assert!(look_mid.dx > -8.0 && look_mid.dx < 0.0);
+        assert!(look_mid.dx > -4.0 && look_mid.dx < 0.0);
         assert!(look_mid.moving);
 
         // 6. Finished entrance: opacity 1, dx 0, dy 0, settled
@@ -1322,12 +755,12 @@ mod tests {
         let t_leave = t0 + SUMMARY_HOVER_DELAY + Duration::from_millis(200);
         hover.hover("chat-1".into(), 100.0, false, t_leave);
 
-        // Exit plays: opacity 1 -> 0, dx 0 -> -6px
+        // Exit plays: opacity 1 -> 0, dx 0 -> -4px
         let look_mid = hover
             .phase(t_leave + Duration::from_millis(60), false)
             .expect("leaving look");
         assert!(look_mid.opacity < 1.0 && look_mid.opacity > 0.0);
-        assert!(look_mid.dx < 0.0 && look_mid.dx >= -6.0);
+        assert!(look_mid.dx < 0.0 && look_mid.dx >= -4.0);
         assert!(look_mid.moving);
 
         // Exit finishes: None

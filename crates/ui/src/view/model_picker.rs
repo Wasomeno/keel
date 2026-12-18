@@ -1,14 +1,18 @@
-//! The composer's model menu: a pinned search over a hairline, "Recent",
-//! then "All models" by provider. Three tiers share one left edge and differ
-//! by type: section labels (11 px faint), provider headers (12 px semibold,
-//! trailing chevron), models (13 px, check on the left). Inside a provider,
-//! models run by family, newest first, with "Show N older" last. Keyboard: Up/Down move the highlight (kept in view), Enter picks
-//! (or folds). Effort for the selected model stays below the scrolling list;
-//! Tab moves between model search and effort, and Escape closes the menu.
+//! The composer's model menu: a pinned search over a hairline, a horizontal
+//! logo tab strip (Recent + one logo tab per provider with a smooth sliding
+//! active indicator), and the active tab's models. Inside a provider tab,
+//! models run by family, newest first, with "Show N older" last. Keyboard:
+//! Left/Right switches provider tabs (when search is empty), Up/Down moves the
+//! highlight (kept in view), Enter picks (or folds). Effort for the selected
+//! model stays below the scrolling list; Tab moves between model search and
+//! effort, and Escape closes the menu.
 //!
-//! Motion: the menu and a family's fold use the strong ease-out
-//! (`cubic-bezier(0.23, 1, 0.32, 1)`) at 200 ms or less; frames run only
-//! while something moves, and reduced motion cuts instead.
+//! Motion: the menu, active tab indicator, and older-versions fold use the
+//! strong ease-out (`cubic-bezier(0.23, 1, 0.32, 1)`) at 200 ms or less;
+//! frames run only while something moves, and reduced motion cuts instead.
+
+#[path = "model_picker_acp.rs"]
+mod acp;
 
 use crate::view::tooltip::TooltipExt;
 use std::collections::HashMap;
@@ -31,31 +35,85 @@ use crate::motion::{ease_out_strong, unit};
 use crate::style::{KeelStyled, c, zpx};
 
 /// Row heights by tier: a model (and the older-versions line), a provider
-/// header, a section label. Then the list's tallest before it scrolls (the
-/// search above it stays put; the whole menu stays near 360 px).
+/// search header. Then the list's tallest before it scrolls.
 const ROW_H: f32 = 30.;
 const PROV_H: f32 = 28.;
-const LABEL_H: f32 = 24.;
-const LIST_MAX: f32 = 308.;
+const LIST_MAX: f32 = 286.;
+/// Provider logo tab geometry: uniform width lets the sliding indicator glide
+/// cleanly without layout lag.
+const TAB_W: f32 = 34.;
+const TAB_H: f32 = 28.;
+const TAB_GAP: f32 = 2.;
+const TAB_SLIDE_DUR: Duration = Duration::from_millis(180);
+// Only the indicator travels on a pointer tab switch. Cached text stays in
+// place at full ink; navigation never waits for a content transition.
+/// Adaptive list-height transition bounds (proportional to height delta).
+const HEIGHT_MIN_SECS: f32 = 0.15;
+const HEIGHT_MAX_SECS: f32 = 0.25;
 /// The one left text edge every tier shares, and the right inset.
 const PAD_X: f32 = 10.;
 const PAD_R: f32 = 8.;
-/// Air between provider groups, centered hairline divider between model
-/// families, air above Recent's divider, and at the list's top and bottom.
+/// Air between search provider groups, centered hairline divider between model
+/// families, and at the list's top and bottom.
 const GROUP_GAP: f32 = 4.;
 const FAMILY_GAP: f32 = 9.;
-const DIVIDER_GAP: f32 = 6.;
 const LIST_PAD: f32 = 4.;
 /// A family's older versions opening or folding.
 const EXPAND: Duration = Duration::from_millis(180);
 /// The popover hugs the longest name between these widths.
-const MENU_MIN_W: f32 = 294.;
+const MENU_MIN_W: f32 = 316.;
 const MENU_MAX_W: f32 = 380.;
+
+/// Adaptive height-transition duration proportional to how much height changed
+/// (short jumps stay snappy; large jumps stay silky under 250 ms).
+fn adaptive_height_duration(from_h: f32, to_h: f32) -> Duration {
+    let delta = (to_h - from_h).abs();
+    Duration::from_secs_f32((delta / 700.).clamp(HEIGHT_MIN_SECS, HEIGHT_MAX_SECS))
+}
+
+/// A provider logo icon, or a crisp monochrome initial monogram for custom/unknown providers.
+pub(super) fn provider_mark(provider: &str, size: f32, color: Hsla, t: Tokens) -> AnyElement {
+    if let Some(icon) = Icon::provider_logo(provider) {
+        return icon.el(zpx(size)).text_color(color).into_any_element();
+    }
+    let ch = provider
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_ascii_uppercase())
+        .unwrap_or('?');
+    div()
+        .flex_none()
+        .size(zpx(size))
+        .rounded(zpx((size * 0.28).max(3.)))
+        .bg(c(t.surface).opacity(0.9))
+        .border_1()
+        .border_color(c(t.border).opacity(0.75))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_size(zpx((size * 0.60).max(8.5)))
+        .line_height(zpx(size))
+        .text_color(color)
+        .child(ch.to_string())
+        .into_any_element()
+}
+
+/// A tab in the model picker's top provider strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderTab {
+    Recent,
+    Provider(String),
+    NativeSetup,
+    Agent(String),
+}
 
 /// What a keyboard-reachable line does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Nav {
     Model(String),
+    Agent(acp::Choice),
+    Connect,
     /// A provider (`p:…`) or its older versions (`o:…`).
     Fold(String),
 }
@@ -73,6 +131,21 @@ fn effort_choices(levels: &[String]) -> Vec<&str> {
                 .filter(|level| !level.is_empty()),
         )
         .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffortStop {
+    id: String,
+    label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffortBinding {
+    surface: u64,
+    chat: Option<String>,
+    harness: String,
+    model: String,
+    stops: Vec<String>,
 }
 
 /// Painting and hit testing share the same end stops.
@@ -541,6 +614,7 @@ impl EffortSlider {
 /// Visual snapshot passed into the rail's canvas painter.
 #[derive(Clone, Copy)]
 struct EffortPaintState {
+    has_thumb: bool,
     pos: f32,
     hover_stop: Option<usize>,
     hover_t: f32,
@@ -631,7 +705,7 @@ impl EffortRail {
         );
 
         // 2. Active fill from left cap smoothly behind the thumb.
-        if state.pos > 0.002 {
+        if state.has_thumb && state.pos > 0.002 {
             let fill_w = (fill_end_x - track_left).max(track_h);
             paint_pill(
                 w,
@@ -646,7 +720,7 @@ impl EffortRail {
         for i in 0..=self.last {
             let sx = self.x(i);
             let is_hover_target = !state.dragging && state.hover_stop == Some(i);
-            let covered = state.pos > 0.002 && sx < fill_end_x;
+            let covered = state.has_thumb && state.pos > 0.002 && sx < fill_end_x;
             let dot = if is_hover_target {
                 zpx(3.0)
             } else {
@@ -666,6 +740,9 @@ impl EffortRail {
             paint_circle(w, sx, y, dot, color);
         }
 
+        if !state.has_thumb {
+            return;
+        }
         // 4. Soft focus / active halo around the thumb.
         let halo_alpha = (state.focus_t * 0.20).max(state.press_t * 0.14);
         if halo_alpha > 0.005 {
@@ -707,16 +784,13 @@ impl EffortRail {
     }
 }
 
-fn provider_key(p: &str) -> String {
-    format!("p:{p}")
-}
-
 fn older_key(p: &str) -> String {
     format!("o:{p}")
 }
 
 #[derive(Default)]
 pub(super) struct ModelMenu {
+    pub(super) has_usage: bool,
     /// The highlighted line, an index into `nav`.
     hi: usize,
     nav: Vec<Nav>,
@@ -724,14 +798,29 @@ pub(super) struct ModelMenu {
     spans: Vec<(f32, f32)>,
     content_h: f32,
     query: String,
-    /// Folds by key (see [`Nav::Fold`]): open, and when that last changed.
+    /// Currently visible provider tabs (Recent + providers) when `query` is empty.
+    tabs: Vec<ProviderTab>,
+    /// Selected tab in the provider tab strip.
+    active_tab: Option<ProviderTab>,
+    /// Sliding indicator position (in tab indices, 0.0..N-1).
+    tab_indicator: SmoothScalar,
+    /// One clock survives reopen so exit/entry can reverse from the current pose.
+    pub(super) presence: crate::motion::Presence,
+    /// Interruptible animated height of the scrollable model list (in scaled px).
+    list_h: SmoothScalar,
+    list_h_seeded: bool,
+    /// Horizontal scroll handle for the provider tab strip when many providers exist.
+    tab_scroll: ScrollHandle,
+    /// Older-versions folds by key (`o:…`): open, and when that last changed.
     expanded: HashMap<String, (bool, Option<Instant>)>,
     scroll: ScrollHandle,
     /// Bring the highlight into view: `true` centres it (on open).
     reveal: Option<bool>,
-    /// Just opened: set the folds, highlight the current model.
+    /// Just opened: select the current model's provider tab, highlight the current model.
     fresh: bool,
     effort_hi: Option<usize>,
+    effort_binding: Option<EffortBinding>,
+    surface: u64,
     /// Tactile slider physics, direct-manipulation drag, and hover/press/focus state.
     effort: EffortSlider,
     /// Pinned popover anchor while open, so model or effort width changes never shift the modal.
@@ -740,6 +829,7 @@ pub(super) struct ModelMenu {
     pinned_width: Option<f32>,
     /// Recent can reorder after a pick; retain the model rather than the row index.
     rehighlight: Option<String>,
+    acp: acp::PickerState,
 }
 
 /// How open a fold is (0..1) at `now`, or its settled state in Reduce Motion.
@@ -759,14 +849,6 @@ fn fold_amount(state: Option<&(bool, Option<Instant>)>, now: Instant, reduced: b
     }
 }
 
-/// The fold row's chevron: right (-90°) folded, down open. In radians, since
-/// gpui's `percentage()` only takes 0..=1 and this turns backwards.
-fn chevron_turn(amount: f32) -> gpui::Transformation {
-    gpui::Transformation::rotate(gpui::radians(
-        -std::f32::consts::FRAC_PI_2 * (1. - unit(amount)),
-    ))
-}
-
 /// The older-versions chevron: down folded, up open.
 fn older_turn(amount: f32) -> gpui::Transformation {
     gpui::Transformation::rotate(gpui::radians(std::f32::consts::PI * unit(amount)))
@@ -781,8 +863,10 @@ fn menu_width(models: &[ModelOption], recent_ids: &[String]) -> f32 {
                 .iter()
                 .take(model_menu::RECENT_MAX)
                 .any(|r| r == &m.id)
+                && crate::model_menu::display_provider_of(m).is_some()
             {
-                crate::model_menu::display_provider_of(m).map_or(0, |p| p.chars().count() + 3)
+                // Logo (13 px) + gap (6 px) ≈ 2.6 chars
+                3
             } else {
                 0
             };
@@ -791,12 +875,127 @@ fn menu_width(models: &[ModelOption], recent_ids: &[String]) -> f32 {
         .max()
         .unwrap_or(0) as f32;
     let note = if models.iter().any(|m| m.context_window.is_some()) {
-        48.
+        50.
     } else {
         0.
     };
-    // left edge + gap + trailing check + right inset + panel padding
-    (longest * 7.4 + PAD_X + 8. + 14. + PAD_R + 8. + note).clamp(MENU_MIN_W, MENU_MAX_W)
+    // left edge + check + gap + right inset + panel padding + mono context pill
+    (longest * 7.4 + PAD_X + 14. + 8. + PAD_R + 8. + note).clamp(MENU_MIN_W, MENU_MAX_W)
+}
+
+/// Shared model row: leading explicit choice, optional measured context,
+/// and identical keyboard and pointer actions in native and agent lists.
+#[allow(clippy::too_many_arguments)]
+fn model_picker_row(
+    key: &str, m: &ModelOption, nav: &Nav, selected: bool, prov: Option<String>,
+    older: bool, ix: usize, hi: usize, enabled: bool, t: Tokens,
+    context_upper_bound: Option<&str>, cx: &mut Context<KeelWindow>,
+) -> AnyElement {
+    let identity = match nav {
+        Nav::Agent(acp::Choice::Model { harness, id }) => {
+            format!("{harness}:{id}")
+        }
+        _ => m.id.clone(),
+    };
+    let nav = nav.clone();
+    let value = m.context_window.map(crate::usage::compact);
+    let bound = context_upper_bound.filter(|_| value.is_none());
+    let note = value.clone().or_else(|| bound.map(str::to_owned));
+    let context = value.as_ref().map(|value| format!("{value} context"))
+        .or_else(|| bound.map(|bound| format!("Up to {bound} tokens")));
+    let tip = context.as_ref().map_or_else(|| m.id.clone(), |context| format!("{} · {context}", m.id));
+    let accessible_name = context.as_ref().map_or_else(|| m.name.clone(), |context| format!("{} · {context}", m.name));
+    let active_row = selected || ix == hi;
+    div()
+        .id(ElementId::Name(format!("model-{key}-{identity}").into()))
+        .flex_none()
+        .h(zpx(ROW_H))
+        .pl(zpx(PAD_X))
+        .pr(zpx(PAD_R))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .rounded(crate::style::r_sm())
+        .t_body()
+        .text_color(c(if older { t.text_muted } else { t.text }))
+        .when(enabled, |d| d.cursor_pointer())
+        .role(gpui::Role::Button)
+        .aria_selected(selected)
+        .aria_label(accessible_name)
+        .when(selected, |d| d.bg(c(t.selected)))
+        .when(ix == hi && !selected, |d| d.bg(c(t.hover)))
+        .child(
+            div()
+                .w(zpx(14.))
+                .flex_none()
+                .text_color(c(t.accent))
+                .when(selected, |d| d.child(Icon::Check.el(zpx(13.)))),
+        )
+        .child(
+            div()
+                .flex_initial()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(zpx(6.))
+                .overflow_hidden()
+                .when_some(prov, |d, p| {
+                    d.child(provider_mark(
+                        &p,
+                        13.,
+                        c(if active_row { t.text } else { t.text_muted }),
+                        t,
+                    ))
+                })
+                .child(
+                    div()
+                        .flex_initial()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(m.name.clone()),
+                ),
+        )
+        .child(div().flex_1().min_w(zpx(8.)))
+        .when_some(note, |d, n| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(zpx(5.5))
+                    .py(zpx(1.5))
+                    .rounded(zpx(5.))
+                    .bg(c(if active_row { t.floating } else { t.surface }).opacity(0.82))
+                    .border_1()
+                    .border_color(c(t.border).opacity(if active_row { 0.72 } else { 0.48 }))
+                    .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+                        "tnum".into(),
+                        1,
+                    )])))
+                    .text_size(zpx(10.5))
+                    .line_height(zpx(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(if active_row { t.text_muted } else { t.text_faint }))
+                    .child(n),
+            )
+        })
+        .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(tip.clone(), t)).into())
+        .when(enabled, |d| d
+            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                this.model_menu_hover(ix, cx)
+            }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.model_menu_hover(ix, cx);
+                this.model_menu_activate(nav.clone(), window, cx);
+            })))
+        .into_any_element()
+}
+
+fn model_list_status(label: &str, t: Tokens) -> AnyElement {
+    div().flex_none().h(zpx(ROW_H)).px(zpx(PAD_X)).flex().items_center()
+        .t_small().text_color(c(t.text_muted)).child(label.to_owned()).into_any_element()
 }
 
 impl KeelWindow {
@@ -804,12 +1003,20 @@ impl KeelWindow {
     pub(super) fn model_menu_opened(&mut self) {
         let scroll = std::mem::take(&mut self.model_menu.scroll);
         scroll.set_offset(point(px(0.), px(0.)));
+        let tab_scroll = std::mem::take(&mut self.model_menu.tab_scroll);
+        tab_scroll.set_offset(point(px(0.), px(0.)));
         let anchor_at = self
             .model_chip_bounds
             .get()
             .map(|b| point(b.left().round(), (b.top() - zpx(5.)).round()));
+        let mut acp = std::mem::take(&mut self.model_menu.acp);
+        acp.reset_surface(self.current_chat.as_deref());
         self.model_menu = ModelMenu {
             scroll,
+            presence: self.model_menu.presence,
+            acp,
+            surface: self.model_menu.surface.wrapping_add(1),
+            tab_scroll,
             fresh: true,
             reveal: Some(true),
             anchor_at,
@@ -817,15 +1024,46 @@ impl KeelWindow {
         };
     }
 
-    /// Repaint while a fold or the effort slider moves.
+    /// Sample once per render, also while leaving. Keyboard transitions and
+    /// reduced motion cut, pointer reversals keep their current opacity/offset.
+    pub(super) fn model_menu_presence(
+        &mut self, open: bool, window: &Window,
+    ) -> Option<bool> {
+        let cut = self.reduced() || self.menus_cut_now || window.last_input_was_keyboard();
+        let now = Instant::now();
+        let presence = &mut self.model_menu.presence;
+        presence.set(open, now, cut);
+        if presence.animating(now) {
+            window.request_animation_frame();
+        }
+        presence.mounted(now).then_some(!open)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn model_picker_motion_report(&self) -> String {
+        let p = self.model_menu.presence;
+        let now = Instant::now();
+        let pose = p.look_at(now);
+        serde_json::json!({
+            "open": self.model_picker_is_open(), "mounted": p.mounted(now),
+            "animating": p.animating(now), "opacity": pose.opacity, "dy": pose.dy,
+            "usage_footer": self.model_menu.has_usage,
+        }).to_string()
+    }
+
+    /// Repaint while a fold, the provider tab indicator, the list height
+    /// transition, or the effort slider moves.
     pub(super) fn model_menu_animating(&self) -> bool {
+        let now = Instant::now();
         self.model_picker_is_open()
             && (self
                 .model_menu
                 .expanded
                 .values()
                 .any(|(_, at)| at.is_some_and(|at| at.elapsed() < EXPAND))
-                || self.model_menu.effort.is_animating(Instant::now()))
+                || self.model_menu.tab_indicator.animating(now)
+                || self.model_menu.list_h.animating(now)
+                || self.model_menu.effort.is_animating(now))
     }
 
     /// Keys while the menu is open, ahead of the search field's own
@@ -843,16 +1081,8 @@ impl KeelWindow {
         if m.platform || m.control || m.alt || m.function {
             return false;
         }
-        if key.key == "enter" && self.model_setup_needed() {
-            self.open_model_accounts(cx);
-            return true;
-        }
         if key.key != "escape" && (key.key == "tab" || self.model_menu.effort_hi.is_some()) {
-            let levels = effort_choices(
-                self.models
-                    .get(&self.selected_harness)
-                    .map_or(&[][..], |list| list.levels(&self.selected_model)),
-            );
+            let (levels, selected) = self.model_effort_levels();
             let now = Instant::now();
             let reduced = self.reduced();
             let last = levels.len().saturating_sub(1);
@@ -861,10 +1091,7 @@ impl KeelWindow {
                 if self.model_menu.effort_hi.take().is_some() {
                     self.model_menu.effort.set_focused(false, now, reduced);
                     if !levels.is_empty() {
-                        let selected = levels
-                            .iter()
-                            .position(|level| *level == self.selected_effort.as_str())
-                            .unwrap_or(0);
+                        let selected = selected.unwrap_or(0);
                         self.model_menu.effort.animate_to_stop(
                             selected,
                             last,
@@ -876,10 +1103,7 @@ impl KeelWindow {
                     }
                     self.picker_filter.update(cx, |s, cx| s.focus(window, cx));
                 } else if !levels.is_empty() {
-                    let selected = levels
-                        .iter()
-                        .position(|level| *level == self.selected_effort.as_str())
-                        .unwrap_or(0);
+                    let selected = selected.unwrap_or(0);
                     self.model_menu.effort_hi = Some(selected);
                     self.model_menu.effort.set_focused(true, now, reduced);
                     window.focus(&self.focus_handle, cx);
@@ -901,7 +1125,7 @@ impl KeelWindow {
                     "home" => Some(0),
                     "end" => Some(last),
                     "enter" => {
-                        let level = levels[hi.min(last)].to_string();
+                        let level = levels[hi.min(last)].id.clone();
                         self.model_menu_set_effort(level, cx);
                         None
                     }
@@ -942,25 +1166,33 @@ impl KeelWindow {
                 true
             }
             "enter" => {
-                match on {
-                    Some(Nav::Model(id)) => self.model_menu_pick(id, window, cx),
-                    Some(Nav::Fold(key)) => self.model_menu_toggle(key, false, cx),
-                    None => {}
+                // Input changes can precede the new list's first paint.
+                let query = self.picker_filter.read(cx).value().trim().to_lowercase();
+                if query == self.model_menu.query && let Some(nav) = on {
+                    self.model_menu_activate(nav, window, cx);
                 }
                 true
             }
-            // On group rows, Left folds and Right unfolds.
+            // When search is empty, Left/Right steps cleanly through provider tabs.
             "left" | "right" => {
-                let Some(Nav::Fold(fold)) = on else {
+                if !self.model_menu.query.is_empty() || self.model_menu.tabs.len() <= 1 {
                     return false;
-                };
-                let open = self
+                }
+                let cur = self
                     .model_menu
-                    .expanded
-                    .get(&fold)
-                    .is_some_and(|(open, _)| *open);
-                if open != (key.key == "right") {
-                    self.model_menu_toggle(fold, false, cx);
+                    .active_tab
+                    .as_ref()
+                    .and_then(|t| self.model_menu.tabs.iter().position(|x| x == t))
+                    .unwrap_or(0);
+                let last = self.model_menu.tabs.len().saturating_sub(1);
+                let next = if key.key == "left" {
+                    cur.saturating_sub(1)
+                } else {
+                    (cur + 1).min(last)
+                };
+                if next != cur {
+                    let tab = self.model_menu.tabs[next].clone();
+                    self.model_menu_select_tab(tab, next, false, cx);
                 }
                 true
             }
@@ -974,9 +1206,32 @@ impl KeelWindow {
         }
     }
 
+    fn model_menu_activate(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
+        match nav {
+            Nav::Model(id) => self.model_menu_pick(id, window, cx),
+            Nav::Agent(choice) => self.model_menu_choose_acp(choice, window, cx),
+            Nav::Connect => self.open_model_accounts(cx),
+            Nav::Fold(key) => self.model_menu_toggle(key, false, cx),
+        }
+    }
+
     fn model_menu_pick(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.model_picker_is_open() {
+        let query = self.picker_filter.read(cx).value().trim().to_lowercase();
+        if !self.model_picker_is_open() || query != self.model_menu.query
+            || (query.is_empty() && matches!(self.model_menu.active_tab, Some(ProviderTab::Agent(_)))) {
             return;
+        }
+        if self.selected_harness_is_external() {
+            // Browsing native providers never switches agents. Only a real model
+            // row can return a new-session draft to its native harness.
+            let native = self.model_menu_native_harness();
+            if self.current_chat.is_some()
+                || !self.harnesses.iter().any(|h| h.id == native && h.installed && !h.external)
+                || self.models.get(&native).and_then(|list| list.get(&id)).is_none()
+            {
+                return;
+            }
+            self.select_harness(native, cx);
         }
         let now = Instant::now();
         let reduced = self.reduced();
@@ -1008,33 +1263,94 @@ impl KeelWindow {
         self.select_model(id, None, cx);
     }
 
+    fn model_effort_levels(&self) -> (Vec<EffortStop>, Option<usize>) {
+        if self.demo_model_loader { return (Vec::new(), None); }
+        let agent_tab = match self.model_menu.active_tab.as_ref() {
+            Some(ProviderTab::Agent(id)) => Some(id),
+            _ => None,
+        };
+        let (choices, provider_current) = if self.selected_harness_is_external() {
+            if self.model_menu.query.is_empty() && agent_tab != Some(&self.selected_harness) {
+                return (Vec::new(), None);
+            }
+            self.acp_effort_stops()
+        } else {
+            if agent_tab.is_some() {
+                return (Vec::new(), None);
+            }
+            let choices = effort_choices(self.models.get(&self.selected_harness)
+                .map_or(&[][..], |list| list.levels(&self.selected_model)))
+                .into_iter().map(|level| EffortStop { id: level.into(), label: effort_label(level) })
+                .collect();
+            (choices, Some(String::new()))
+        };
+        let selected = if self.selected_effort.is_empty() {
+            provider_current.as_deref()
+        } else {
+            Some(self.selected_effort.as_str())
+        }.and_then(|id| choices.iter().position(|choice| choice.id == id))
+            .or_else(|| (!self.selected_harness_is_external() && !choices.is_empty()).then_some(0));
+        (choices, selected)
+    }
+
+    fn model_effort_binding(&self, stops: &[EffortStop]) -> EffortBinding {
+        EffortBinding {
+            surface: self.model_menu.surface,
+            chat: self.current_chat.clone(),
+            harness: self.selected_harness.clone(),
+            model: self.selected_model.clone(),
+            stops: stops.iter().map(|stop| stop.id.clone()).collect(),
+        }
+    }
+
+    fn effort_binding_is_live(&self, binding: &EffortBinding) -> bool {
+        self.model_picker_is_open() && !self.external_model_save_pending()
+            && self.model_menu.effort_binding.as_ref() == Some(binding)
+            && self.current_chat == binding.chat && self.selected_harness == binding.harness
+            && self.selected_model == binding.model
+    }
+
+    fn model_menu_clear_effort_focus(&mut self) {
+        self.model_menu.effort_hi = None;
+        self.model_menu.effort_binding = None;
+        self.model_menu.effort.reset();
+    }
+
     fn model_menu_set_effort(&mut self, level: String, cx: &mut Context<Self>) {
-        if self.model_picker_is_open() && self.selected_effort != level {
+        let (stops, _) = self.model_effort_levels();
+        let binding = self.model_effort_binding(&stops);
+        if !self.effort_binding_is_live(&binding) || self.selected_effort == level
+            || !stops.iter().any(|stop| stop.id == level)
+        {
+            return;
+        }
+        if self.selected_harness_is_external() {
+            self.commit_acp_effort(level, cx);
+        } else {
             self.select_model(self.selected_model.clone(), Some(level), cx);
         }
     }
 
     fn render_model_effort_footer(
         &self,
-        levels: &[&str],
+        levels: &[EffortStop],
+        selected: Option<usize>,
         now: Instant,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let last = levels.len().saturating_sub(1);
-        let selected = levels
-            .iter()
-            .position(|&level| level == self.selected_effort)
-            .unwrap_or(0);
         let focus = self.model_menu.effort_hi;
         let drag = self.model_menu.effort.drag_stop();
-        let stop = drag.or(focus).unwrap_or(selected).min(last);
-        let title = effort_label(levels[stop]);
-        let end = effort_label(levels[last]);
+        let stop = drag.or(focus).or(selected).map(|stop| stop.min(last));
+        let title = stop.map_or_else(|| "Not set".to_owned(), |stop| levels[stop].label.clone());
+        let start = levels[0].label.clone();
+        let end = levels[last].label.clone();
         let pending_key = drag.is_none() && focus.is_some() && stop != selected;
         let dragging = self.model_menu.effort.is_dragging();
         let active_badge = dragging || focus.is_some();
         let paint_state = EffortPaintState {
+            has_thumb: stop.is_some(),
             pos: self.model_menu.effort.pos,
             hover_stop: self.model_menu.effort.hover_stop,
             hover_t: self.model_menu.effort.hover_anim.sample(now),
@@ -1042,7 +1358,12 @@ impl KeelWindow {
             focus_t: self.model_menu.effort.focus_anim.sample(now),
             dragging,
         };
-        let levels: Vec<String> = levels.iter().map(|&level| level.to_string()).collect();
+        let binding = self.model_effort_binding(levels);
+        let pointer_binding = binding.clone();
+        let a11y_value = selected.map_or_else(|| "Not set".to_owned(), |i| levels[i].label.clone());
+        let levels: Vec<String> = levels.iter().map(|level| level.id.clone()).collect();
+        let up_level = levels[selected.map_or(0, |i| (i + 1).min(last))].clone();
+        let down_level = levels[selected.map_or(last, |i| i.saturating_sub(1))].clone();
         let weak = cx.entity().downgrade();
         let rail = canvas(
             |bounds, w, _| w.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
@@ -1060,6 +1381,7 @@ impl KeelWindow {
 
                 // Pointer down: grab thumb 1:1 with grab offset, or glide cleanly to clicked stop.
                 let down = weak.clone();
+                let down_binding = pointer_binding.clone();
                 let down_hb = hitbox.clone();
                 w.on_mouse_event(move |e: &MouseDownEvent, phase, w, cx| {
                     if phase == DispatchPhase::Bubble
@@ -1067,7 +1389,7 @@ impl KeelWindow {
                         && down_hb.is_hovered(w)
                     {
                         let _ = down.update(cx, |this, cx| {
-                            if this.model_picker_is_open() {
+                            if this.effort_binding_is_live(&down_binding) {
                                 let now = Instant::now();
                                 let reduced = this.reduced();
                                 this.model_menu
@@ -1086,13 +1408,14 @@ impl KeelWindow {
                 let moved = weak.clone();
                 let move_hb = hitbox.clone();
                 let move_levels = levels.clone();
+                let move_binding = pointer_binding.clone();
                 w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
                     let hovered = move_hb.is_hovered(w);
                     let _ = moved.update(cx, |this, cx| {
-                        if !this.model_picker_is_open() {
+                        if !this.effort_binding_is_live(&move_binding) {
                             return;
                         }
                         let now = Instant::now();
@@ -1137,13 +1460,14 @@ impl KeelWindow {
 
                 // Pointer up: velocity-seeded spring settle and commit.
                 let up_hb = hitbox;
+                let up_binding = pointer_binding.clone();
                 w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
                     if phase != DispatchPhase::Capture || e.button != MouseButton::Left {
                         return;
                     }
                     let hovered = up_hb.is_hovered(w);
                     let _ = weak.update(cx, |this, cx| {
-                        if !this.model_picker_is_open() {
+                        if !this.effort_binding_is_live(&up_binding) {
                             return;
                         }
                         let now = Instant::now();
@@ -1170,7 +1494,32 @@ impl KeelWindow {
         )
         .w_full()
         .h(zpx(28.));
+        let down_binding = binding.clone();
+        let increment = cx.entity().downgrade();
+        let decrement = increment.clone();
         div()
+            .id("model-thinking-effort")
+            .role(gpui::Role::Slider)
+            .aria_label("Thinking effort")
+            .aria_value(a11y_value)
+            .aria_min_numeric_value(0.)
+            .aria_max_numeric_value(last as f64)
+            .aria_numeric_value_step(1.)
+            .when_some(selected, |slider, i| slider.aria_numeric_value(i as f64))
+            .on_a11y_action(gpui::AccessibleAction::Increment, move |_, _, cx| {
+                let _ = increment.update(cx, |this, cx| {
+                    if this.effort_binding_is_live(&binding) {
+                        this.model_menu_set_effort(up_level.clone(), cx);
+                    }
+                });
+            })
+            .on_a11y_action(gpui::AccessibleAction::Decrement, move |_, _, cx| {
+                let _ = decrement.update(cx, |this, cx| {
+                    if this.effort_binding_is_live(&down_binding) {
+                        this.model_menu_set_effort(down_level.clone(), cx);
+                    }
+                });
+            })
             .flex_none()
             .px(zpx(PAD_X))
             .pt(zpx(10.))
@@ -1256,12 +1605,12 @@ impl KeelWindow {
                     .child(
                         div()
                             .flex_none()
-                            .text_color(c(if stop == 0 {
+                            .text_color(c(if stop == Some(0) {
                                 t.text_muted
                             } else {
                                 t.text_faint
                             }))
-                            .child("Default"),
+                            .child(start),
                     )
                     .child(
                         div()
@@ -1277,19 +1626,153 @@ impl KeelWindow {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_color(c(if stop == last {
+                            .text_color(c(if stop == Some(last) {
                                 t.text_muted
                             } else {
                                 t.text_faint
                             }))
-                            .child(end),
+                            .when(last > 0, |d| d.child(end)),
                     ),
             )
             .into_any_element()
     }
 
-    /// Open or fold; a reversal mid-way starts from where it is. A
-    /// provider's state is remembered for this harness.
+    /// New rows are usable immediately; only pointer changes move the indicator.
+    fn model_menu_select_tab(
+        &mut self, tab: ProviderTab, ix: usize, pointer: bool, cx: &mut Context<Self>,
+    ) {
+        if !self.model_picker_is_open() || self.model_menu.active_tab.as_ref() == Some(&tab) {
+            return;
+        }
+        let now = Instant::now();
+        let reduced = self.reduced() || !pointer;
+        if reduced {
+            // Lay out this tab at its own height on the first frame.
+            self.model_menu.list_h_seeded = false;
+        }
+        self.model_menu.active_tab = Some(tab.clone());
+        self.model_menu.nav.clear();
+        self.model_menu.spans.clear();
+        self.model_menu.effort_hi = None;
+        self.model_menu.effort.set_focused(false, now, reduced);
+        self.model_menu.effort.cancel_drag(now, reduced);
+        self.model_menu
+            .tab_indicator
+            .set(ix as f32, TAB_SLIDE_DUR, now, reduced);
+        self.model_menu.hi = 0;
+        self.model_menu.reveal = Some(false);
+        self.model_menu.scroll.set_offset(point(px(0.), px(0.)));
+        self.model_menu_reveal_tab(ix);
+        if let ProviderTab::Agent(id) = tab {
+            self.model_menu_load_acp(id, None, false, cx);
+        }
+        if !reduced {
+            self.kick_motion(cx);
+        }
+        cx.notify();
+    }
+
+    fn model_menu_reveal_tab(&self, ix: usize) {
+        // Keep the selected tab in view when the tab strip overflows horizontally.
+        let view_w = f32::from(self.model_menu.tab_scroll.bounds().size.width);
+        if view_w > 0. {
+            let pitch = f32::from(zpx(TAB_W + TAB_GAP));
+            let tab_w = f32::from(zpx(TAB_W));
+            let tab_left = ix as f32 * pitch;
+            let cur_x = -f32::from(self.model_menu.tab_scroll.offset().x);
+            let next_x = if tab_left < cur_x {
+                tab_left
+            } else if tab_left + tab_w > cur_x + view_w {
+                tab_left + tab_w - view_w
+            } else {
+                cur_x
+            };
+            self.model_menu
+                .tab_scroll
+                .set_offset(point(px(-next_x.max(0.)), px(0.)));
+        }
+    }
+
+    /// Local Debug-only check using the exact mounted provider logo action.
+    #[cfg(debug_assertions)]
+    pub(in crate::view) fn dev_acp_models(&mut self, arg: &str, window: &mut Window, cx: &mut Context<Self>) -> String {
+        if !self.model_picker_is_open() || (!arg.is_empty() && self.current_chat.is_some()) {
+            return "error: open the model picker; tests only change New Session search".into();
+        }
+        if arg.is_empty() {
+            let active = match self.model_menu.active_tab.as_ref() {
+                Some(ProviderTab::Agent(id)) => Some(id.as_str()),
+                _ => None,
+            };
+            let mut result = self.model_menu.acp.debug_observation(active, self.current_chat.as_deref());
+            let query = &self.model_menu.query;
+            let mut sources = std::collections::BTreeMap::new();
+            for item in &self.model_menu.nav {
+                if let Nav::Agent(acp::Choice::Model { harness, .. }) = item {
+                    *sources.entry(harness.as_str()).or_insert(0usize) += 1;
+                }
+            }
+            result["searching"] = serde_json::json!(!query.is_empty());
+            result["native_matches"] = serde_json::json!(
+                self.model_menu.nav.iter().filter(|n| matches!(n, Nav::Model(_))).count()
+            );
+            result["agent_matches"] = serde_json::json!(sources);
+            result["selected_harness"] = serde_json::json!(self.selected_harness);
+            result["selected_visible"] = serde_json::json!(
+                self.model_menu.nav.iter().any(|n| match n {
+                    Nav::Model(id) => !self.selected_harness_is_external() && id == &self.selected_model,
+                    Nav::Agent(acp::Choice::Model { harness, id }) => harness == &self.selected_harness && id == &self.selected_model,
+                    _ => false,
+                })
+            );
+            let (levels, selected) = self.model_effort_levels();
+            result["slider_mounted"] = serde_json::json!(self.model_menu.effort_binding.is_some());
+            result["slider_stops"] = serde_json::json!(levels.len());
+            result["slider_selected"] = serde_json::json!(selected);
+            result["slider_focus"] = serde_json::json!(self.model_menu.effort_hi);
+            result["selected_model_present"] = serde_json::json!(!self.selected_model.is_empty() && self.selected_model != "agent-default");
+            result["selected_effort_present"] = serde_json::json!(!self.selected_effort.is_empty());
+            return result.to_string();
+        }
+        if let Some(arg) = arg.strip_prefix("choose ") {
+            let Some((harness, id)) = arg.split_once('/') else {
+                return "error: choose requires an exact mounted agent/model".into();
+            };
+            let target = Nav::Agent(acp::Choice::Model { harness: harness.into(), id: id.into() });
+            if !self.model_menu.nav.contains(&target) {
+                return "error: no matching mounted model".into();
+            }
+            self.model_menu_activate(target, window, cx);
+            return "ok".into();
+        }
+        if let Some(id) = arg.strip_prefix("effort ") {
+            let (levels, _) = self.model_effort_levels();
+            if !self.selected_harness_is_external() || !self.effort_binding_is_live(&self.model_effort_binding(&levels))
+                || !levels.iter().any(|level| level.id == id)
+            {
+                return "error: no matching installed ACP slider stop".into();
+            }
+            self.model_menu_set_effort(id.to_owned(), cx);
+            return "ok".into();
+        }
+        if arg == "search" || arg.starts_with("search ") {
+            let query = arg.strip_prefix("search").unwrap_or_default().trim();
+            self.picker_filter.update(cx, |input, cx| input.set_value(query, window, cx));
+            // GPUI set_value deliberately suppresses InputEvent::Change.
+            // Match the real typing subscriber; rows still render normally.
+            self.model_menu_search_acp(cx);
+            cx.notify();
+            return "ok".into();
+        }
+        let tab = ProviderTab::Agent(arg.to_owned());
+        let Some(ix) = self.model_menu.tabs.iter().position(|visible| visible == &tab) else {
+            return "error: no mounted installed agent tab".into();
+        };
+        self.model_menu_select_tab(tab, ix, true, cx);
+        "ok".into()
+    }
+
+    /// Open or fold older versions; a reversal mid-way starts from where it is.
     fn model_menu_toggle(&mut self, key: String, animate: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
         let reduced = self.reduced();
@@ -1302,22 +1785,7 @@ impl KeelWindow {
             let done = unit(if open { amount } else { 1. - amount });
             Some(now.checked_sub(EXPAND.mul_f32(done * 0.999)).unwrap_or(now))
         };
-        self.model_menu.expanded.insert(key.clone(), (open, at));
-        if key.starts_with("p:") && !self.selected_harness.is_empty() {
-            let mut providers: Vec<String> = self
-                .model_menu
-                .expanded
-                .iter()
-                .filter(|(k, (open, _))| *open && k.starts_with("p:"))
-                .map(|(k, _)| k[2..].to_string())
-                .collect();
-            providers.sort();
-            self.state
-                .ui_settings
-                .open_model_providers
-                .insert(self.selected_harness.clone(), providers);
-            self.state.save_settings();
-        }
+        self.model_menu.expanded.insert(key, (open, at));
         if at.is_some() {
             self.kick_motion(cx);
         }
@@ -1339,8 +1807,9 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, f32) {
-        let harness = self.selected_harness.clone();
-        let models = if self.demo_model_loader {
+        let harness = self.model_menu_native_harness();
+        let show_native = self.current_chat.is_none() || !self.selected_harness_is_external();
+        let models = if self.demo_model_loader || !show_native {
             None
         } else {
             self.models.get(&harness).cloned()
@@ -1365,74 +1834,34 @@ impl KeelWindow {
             }
             w
         };
-        if self.model_setup_needed() {
-            items.push(super::menu_label("No models available", t).into_any_element());
-            items.push(
-                super::menu_item("model-connect-provider", t, true, false)
-                    .child("Connect provider")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_model_accounts(cx);
-                    }))
-                    .into_any_element(),
-            );
-            return (items, width);
-        }
-        let levels = effort_choices(
-            models
-                .as_ref()
-                .map_or(&[][..], |list| list.levels(&self.selected_model)),
-        );
-        if levels.is_empty() {
-            self.model_menu.effort.reset();
-        }
         let query = self.picker_filter.read(cx).value().trim().to_lowercase();
+        let previous_search_pick = (!query.is_empty() && query == self.model_menu.query)
+            .then(|| self.model_menu.nav.get(self.model_menu.hi).cloned()).flatten();
         if query != self.model_menu.query {
             self.model_menu.query = query.clone();
             self.model_menu.hi = 0;
             self.model_menu.reveal = Some(false);
             self.model_menu.scroll.set_offset(point(px(0.), px(0.)));
         }
-        // A fixed header: the search, whose own hairline the list scrolls under.
+        let (levels, selected_effort) = self.model_effort_levels();
+        let binding = (!levels.is_empty()).then(|| self.model_effort_binding(&levels));
+        if self.model_menu.effort_binding != binding {
+            if self.selected_harness_is_external()
+                || self.model_menu.effort_binding.as_ref().is_some_and(|prev| prev.harness != self.selected_harness)
+                || binding.is_none()
+            {
+                self.model_menu_clear_effort_focus();
+            }
+            self.model_menu.effort_binding = binding;
+        }
+        // One global search box, independent of the browsed tab.
         let mut search = vec![self.picker_search_box(Icon::Search, t)];
         search.append(&mut items);
         let mut items = search;
-
-        if let Some(err) = self.models_error.get(&harness).cloned() {
-            let h = harness.clone();
-            items.push(
-                super::menu_item("model-retry", t, true, false)
-                    .text_color(c(t.danger))
-                    .child(format!("{err}. Retry"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.ensure_models(h.clone(), cx);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-        let clock = self.clock_epoch.elapsed().as_secs_f32() * 1000.;
         let reduced = self.reduced();
-        match models {
-            None if self.demo_model_loader || self.models_loading.contains(&harness) => {
-                items.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .children(super::composer_view::model_skeleton(t, clock, reduced))
-                        .into_any_element(),
-                );
-                return (items, width);
-            }
-            None => return (items, width),
-            Some(l) if l.models.is_empty() => {
-                items.push(super::menu_label("No models reported", t).into_any_element());
-                return (items, width);
-            }
-            Some(_) => {}
-        }
 
         let now = Instant::now();
-        let current = self.selected_model.clone();
+        let current = if self.selected_harness_is_external() { String::new() } else { self.selected_model.clone() };
         let current_ix = list.iter().position(|m| m.id == current);
         let mut lines: Vec<AnyElement> = Vec::new();
         let mut nav: Vec<Nav> = Vec::new();
@@ -1445,23 +1874,6 @@ impl KeelWindow {
         } else {
             self.model_menu.hi
         };
-        // Every tier starts at the same left edge (PAD_X); hierarchy comes
-        // from type, colour and spacing, not indents.
-        let section_label = |text: &'static str| {
-            div()
-                .flex_none()
-                .h(zpx(LABEL_H))
-                .pl(zpx(PAD_X))
-                .pr(zpx(PAD_R))
-                .pb(zpx(4.))
-                .flex()
-                .items_end()
-                .t_caption()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(c(t.text_faint))
-                .child(text)
-                .into_any_element()
-        };
         let gap = |h: f32| div().flex_none().h(zpx(h)).into_any_element();
         let family_divider = || {
             div()
@@ -1473,8 +1885,12 @@ impl KeelWindow {
                 .child(div().w_full().h(px(1.)).bg(c(t.border).opacity(0.45)))
                 .into_any_element()
         };
-        // Provider name (12 px semibold, secondary) and its count (faint).
-        let provider_inner = |name: String, count: usize| {
+        // Search results provider header: logo + provider name + tabular count.
+        let search_provider_head = |name: String, count: usize, agent: Option<Icon>| {
+            let logo = agent.map_or_else(
+                || provider_mark(&name, 13., c(t.text_muted), t),
+                |icon| icon.el(zpx(13.)).text_color(c(t.text_muted)).into_any_element(),
+            );
             div()
                 .flex_none()
                 .h(zpx(PROV_H))
@@ -1488,137 +1904,25 @@ impl KeelWindow {
                 .t_small()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(c(t.text_muted))
+                .child(logo)
                 .child(div().flex_none().whitespace_nowrap().child(name))
+                .child(div().flex_1().min_w(zpx(8.)))
                 .child(
                     div()
                         .flex_none()
+                        .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+                            "tnum".into(),
+                            1,
+                        )])))
+                        .text_size(zpx(10.5))
                         .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(c(t.text_faint))
                         .child(count.to_string()),
                 )
-                .child(div().flex_1().min_w(zpx(8.)))
         };
-        // A foldable provider header: the chevron trails at the right edge.
-        let provider_head = |key: String,
-                             name: String,
-                             count: usize,
-                             amount: f32,
-                             ix: usize,
-                             cx: &mut Context<Self>| {
-            let k = key.clone();
-            provider_inner(name, count)
-                .id(ElementId::Name(format!("model-fold-{key}").into()))
-                .cursor_pointer()
-                .when(ix == hi, |d| d.bg(c(t.hover)))
-                .child(
-                    div()
-                        .w(zpx(14.))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .text_color(c(t.text_faint))
-                        .child(
-                            Icon::ChevronDown
-                                .el(zpx(11.))
-                                .with_transformation(chevron_turn(amount)),
-                        ),
-                )
-                .on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
-                    this.model_menu_hover(ix, cx)
-                }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.model_menu_toggle(k.clone(), true, cx)
-                }))
-                .into_any_element()
-        };
-        // One model line: 13 px name, with the check on the left.
-        // `key` keeps a model listed twice (Recent and its provider)
-        // apart; `older` lines read one step quieter.
         let row = |key: &str, m: &ModelOption, ix: usize, older: bool, cx: &mut Context<Self>| {
-            let (id, tip) = (m.id.clone(), m.id.clone());
-            let note = m
-                .context_window
-                .map(|w| format!("{} ctx", crate::usage::compact(w)));
-            let selected = m.id == current;
-            let prov = (key == "recent")
-                .then(|| crate::model_menu::display_provider_of(m))
-                .flatten();
-            div()
-                .id(ElementId::Name(format!("model-{key}-{}", m.id).into()))
-                .flex_none()
-                .h(zpx(ROW_H))
-                .pl(zpx(PAD_X))
-                .pr(zpx(PAD_R))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .rounded(crate::style::r_sm())
-                .t_body()
-                .text_color(c(if older { t.text_muted } else { t.text }))
-                .cursor_pointer()
-                .when(selected, |d| d.bg(c(t.selected)))
-                .when(ix == hi && !selected, |d| d.bg(c(t.hover)))
-                .child(
-                    div()
-                        .w(zpx(14.))
-                        .flex_none()
-                        .text_color(c(t.accent))
-                        .when(selected, |d| d.child(Icon::Check.el(zpx(13.)))),
-                )
-                .child(
-                    div()
-                        .flex_initial()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .overflow_hidden()
-                        .when_some(prov, |d, p| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .whitespace_nowrap()
-                                    .text_color(c(t.text_muted))
-                                    .child(p),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px(zpx(4.))
-                                    .text_color(c(t.text_faint))
-                                    .child("/"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_initial()
-                                .min_w_0()
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(m.name.clone()),
-                        ),
-                )
-                .child(div().flex_1().min_w(zpx(8.)))
-                .when_some(note, |d, n| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .t_caption()
-                            .text_color(c(t.text_faint))
-                            .child(n),
-                    )
-                })
-                .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(tip.clone(), t)).into())
-                .on_mouse_move(cx.listener(move |this, _: &gpui::MouseMoveEvent, _, cx| {
-                    this.model_menu_hover(ix, cx)
-                }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.model_menu_hover(ix, cx);
-                    this.model_menu_pick(id.clone(), window, cx)
-                }))
-                .into_any_element()
+            let prov = (key == "recent").then(|| model_menu::display_provider_of(m)).flatten();
+            model_picker_row(key, m, &Nav::Model(m.id.clone()), m.id == current, prov, older, ix, hi, true, t, None, cx)
         };
         // The provider's last line: "Show N older" / "Hide older", on the
         // model rows' geometry, 12 px faint, with a small trailing chevron.
@@ -1690,178 +1994,369 @@ impl KeelWindow {
                 .filter_map(|id| list.iter().position(|m| &m.id == id))
                 .take(model_menu::RECENT_MAX)
                 .collect();
-            if !recent.is_empty() {
-                lines.push(section_label("Recent"));
-                y += z(LABEL_H);
-                for i in recent {
-                    let ix = nav.len();
-                    lines.push(row("recent", &list[i], ix, false, cx));
-                    nav.push(Nav::Model(list[i].id.clone()));
-                    spans.push((y, z(ROW_H)));
-                    y += z(ROW_H);
-                }
-                lines.push(
-                    div()
-                        .flex_none()
-                        .pt(zpx(DIVIDER_GAP))
-                        .child(div().h(zpx(1.)).bg(c(t.border)))
-                        .into_any_element(),
-                );
-                y += z(DIVIDER_GAP + 1.);
-            }
-            lines.push(section_label("All models"));
-            y += z(LABEL_H);
             let sections = model_menu::sections(&list);
+
+            // Build the provider tab order: Recent (clock) first when non-empty, then each provider.
+            let mut tabs: Vec<ProviderTab> = Vec::with_capacity(sections.len() + 1);
+            if !recent.is_empty() {
+                tabs.push(ProviderTab::Recent);
+            }
+            for s in &sections {
+                tabs.push(ProviderTab::Provider(s.provider.clone()));
+            }
+            if tabs.is_empty() && show_native {
+                tabs.push(ProviderTab::NativeSetup);
+            }
+            tabs.extend(acp::installed_agent_tabs(&self.harnesses,
+                self.current_chat.as_ref().map(|_| self.selected_harness.as_str())));
+
             if self.model_menu.fresh {
-                let saved = self
-                    .state
-                    .ui_settings
-                    .open_model_providers
-                    .get(&harness)
-                    .map(Vec::as_slice);
-                let open = model_menu::open_providers(saved, &sections, current_ix);
+                // Open directly on the current model's provider tab (or Recent / first tab).
+                let bound_agent = ProviderTab::Agent(self.selected_harness.clone());
+                let initial_tab = tabs.contains(&bound_agent).then_some(bound_agent)
+                    .or_else(|| current_ix.and_then(|ci| sections.iter().find(|s| s.contains(ci)))
+                        .map(|s| ProviderTab::Provider(s.provider.clone())))
+                    .or_else(|| tabs.first().cloned());
+                self.model_menu.active_tab = initial_tab;
                 for s in &sections {
-                    let is_open = open.contains(&s.provider);
-                    self.model_menu
-                        .expanded
-                        .insert(provider_key(&s.provider), (is_open, None));
                     let older_current = current_ix.is_some_and(|i| s.older.contains(&i));
                     self.model_menu
                         .expanded
-                        .insert(older_key(&s.provider), (is_open && older_current, None));
+                        .insert(older_key(&s.provider), (older_current, None));
+                }
+                if let Some(ix) = self
+                    .model_menu
+                    .active_tab
+                    .as_ref()
+                    .and_then(|active| tabs.iter().position(|x| x == active))
+                {
+                    self.model_menu
+                        .tab_indicator
+                        .set(ix as f32, Duration::ZERO, now, true);
                 }
             }
-            for (si, s) in sections.into_iter().enumerate() {
-                if si > 0 {
-                    lines.push(gap(GROUP_GAP));
-                    y += z(GROUP_GAP);
-                }
-                let pkey = provider_key(&s.provider);
-                let pstate = self.model_menu.expanded.get(&pkey).copied();
-                let popen = pstate.is_some_and(|(open, _)| open);
-                let pamount = fold_amount(pstate.as_ref(), now, reduced);
-                let ix = nav.len();
-                nav.push(Nav::Fold(pkey.clone()));
-                spans.push((y, z(PROV_H)));
-                y += z(PROV_H);
-                lines.push(provider_head(
-                    pkey,
-                    s.provider.clone(),
-                    s.count(),
-                    pamount,
-                    ix,
-                    cx,
-                ));
-                if pamount <= 0. {
-                    continue;
-                }
-                // The body; only an open provider's lines take the keyboard.
-                let mut body = Vec::new();
-                let mut full = 0f32;
-                let line = |nav: &mut Vec<Nav>,
-                            spans: &mut Vec<(f32, f32)>,
-                            y: &mut f32,
-                            n: Option<Nav>,
-                            h: f32|
-                 -> usize {
-                    match n.filter(|_| popen) {
-                        Some(n) => {
-                            nav.push(n);
-                            spans.push((*y, z(h)));
-                            *y += z(h);
-                            nav.len() - 1
-                        }
-                        None => {
-                            if popen {
-                                *y += z(h);
-                            }
-                            usize::MAX
-                        }
-                    }
-                };
-                // Family order, newest first; sleek hairline divider between families.
-                for (i, family_break) in s.listed() {
-                    if family_break {
-                        body.push(family_divider());
-                        line(&mut nav, &mut spans, &mut y, None, FAMILY_GAP);
-                        full += FAMILY_GAP;
-                    }
-                    let ix = line(
-                        &mut nav,
-                        &mut spans,
-                        &mut y,
-                        Some(Nav::Model(list[i].id.clone())),
-                        ROW_H,
-                    );
-                    body.push(row("list", &list[i], ix, false, cx));
-                    full += ROW_H;
-                }
-                if !s.older.is_empty() {
-                    let okey = older_key(&s.provider);
-                    let ostate = self.model_menu.expanded.get(&okey).copied();
-                    let oopen = ostate.is_some_and(|(open, _)| open);
-                    let oamount = fold_amount(ostate.as_ref(), now, reduced);
-                    if oamount > 0. {
-                        let mut older = Vec::new();
-                        for &i in &s.older {
-                            let ix = if oopen {
-                                line(
-                                    &mut nav,
-                                    &mut spans,
-                                    &mut y,
-                                    Some(Nav::Model(list[i].id.clone())),
-                                    ROW_H,
+
+            // Ensure active_tab always resolves to a valid tab (e.g., if recent changed).
+            let active_ix = self
+                .model_menu
+                .active_tab
+                .as_ref()
+                .and_then(|active| tabs.iter().position(|x| x == active))
+                .unwrap_or(0);
+            let active_tab = tabs.get(active_ix).cloned();
+            if self.model_menu.active_tab != active_tab {
+                self.model_menu.active_tab = active_tab.clone();
+            }
+            // If tabs shifted (e.g. Recent tab appeared after first pick) while indicator is idle, sync it.
+            if !self.model_menu.tab_indicator.animating(now)
+                && (self.model_menu.tab_indicator.target - active_ix as f32).abs() > 0.001
+            {
+                self.model_menu
+                    .tab_indicator
+                    .set(active_ix as f32, Duration::ZERO, now, true);
+            }
+            self.model_menu.tabs = tabs.clone();
+            if matches!(active_tab, Some(ProviderTab::Agent(_))) && query.is_empty() {
+                self.model_menu_reveal_tab(active_ix);
+            }
+
+            // Render the horizontal provider logo tab strip pinned directly under the search bar.
+            if !tabs.is_empty() && query.is_empty() {
+                let slide_pos = self.model_menu.tab_indicator.sample(now);
+                let pill_left = zpx(slide_pos * (TAB_W + TAB_GAP));
+                let tab_buttons: Vec<AnyElement> = tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(ti, tab)| {
+                        let is_active = ti == active_ix;
+                        let icon_color = c(if is_active { t.text } else { t.text_muted });
+                        let (id_str, tip_text, glyph) = match tab {
+                            ProviderTab::Recent => (
+                                "model-tab-recent".to_string(),
+                                format!("Recent · {}", recent.len()),
+                                Icon::History
+                                    .el(zpx(15.))
+                                    .text_color(icon_color)
+                                    .into_any_element(),
+                            ),
+                            ProviderTab::Provider(name) => {
+                                let count = sections
+                                    .iter()
+                                    .find(|s| &s.provider == name)
+                                    .map_or(0, model_menu::Section::count);
+                                (
+                                    format!("model-tab-prov-{name}"),
+                                    format!("{name} · {count}"),
+                                    provider_mark(name, 15., icon_color, t),
                                 )
-                            } else {
-                                usize::MAX
-                            };
-                            older.push(row("older", &list[i], ix, true, cx));
-                        }
-                        let ofull = s.older.len() as f32 * ROW_H;
-                        body.push(fold_body(ofull, oamount, older));
-                        full += ofull * oamount;
-                    }
-                    let ix = line(
-                        &mut nav,
-                        &mut spans,
-                        &mut y,
-                        Some(Nav::Fold(okey.clone())),
-                        ROW_H,
-                    );
-                    body.push(older_toggle(okey, s.older.len(), oopen, oamount, ix, cx));
-                    full += ROW_H;
-                }
-                lines.push(fold_body(full, pamount, body));
-            }
-        } else {
-            let hits = model_menu::search_by_provider(&list, &query);
-            if hits.is_empty() {
-                lines.push(
+                            }
+                            ProviderTab::NativeSetup => (
+                                "model-tab-native-setup".into(), "Model providers".into(),
+                                Icon::LogoKeel.el(zpx(15.)).text_color(icon_color).into_any_element(),
+                            ),
+                            ProviderTab::Agent(id) => (
+                                format!("model-tab-agent-{id}"),
+                                crate::composer::external_agent_setup(id).map_or(id.as_str(), |(name, _)| name).to_owned(),
+                                Icon::harness(id).el(zpx(15.)).text_color(icon_color).into_any_element(),
+                            ),
+                        };
+                        let accessible_label = tip_text.clone();
+                        let tab_click = tab.clone();
+                        div()
+                            .id(ElementId::Name(id_str.into()))
+                            .role(gpui::Role::Button)
+                            .aria_label(accessible_label)
+                            .aria_selected(is_active)
+                            .flex_none()
+                            .w(zpx(TAB_W))
+                            .h(zpx(TAB_H))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(crate::style::r_md())
+                            .cursor_pointer()
+                            .when(!is_active, |d| {
+                                d.hover(|h| h.bg(c(t.hover).opacity(0.85)).text_color(c(t.text)))
+                            })
+                            .active(|a| a.opacity(crate::style::PRESS_OPACITY))
+                            .child(glyph)
+                            .keel_tooltip(move |_, cx| {
+                                cx.new(|_| Tip::new(tip_text.clone(), t)).into()
+                            })
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                this.model_menu_select_tab(tab_click.clone(), ti, !event.is_keyboard(), cx);
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                items.push(
                     div()
-                        .h(zpx(ROW_H))
-                        .pl(zpx(PAD_X))
-                        .flex()
-                        .items_center()
-                        .t_small()
-                        .text_color(c(t.text_muted))
-                        .child("No models match")
+                        .flex_none()
+                        .px(zpx(PAD_X))
+                        .py(zpx(6.))
+                        .border_b_1()
+                        .border_color(c(t.border).opacity(0.65))
+                        .child(
+                            div()
+                                .id("model-provider-tabs")
+                                .track_scroll(&self.model_menu.tab_scroll)
+                                .w_full()
+                                .overflow_x_scroll()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(zpx(TAB_GAP))
+                                        // Smooth sliding active tab highlight pill.
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left(pill_left)
+                                                .w(zpx(TAB_W))
+                                                .h(zpx(TAB_H))
+                                                .rounded(crate::style::r_md())
+                                                .bg(c(t.selected))
+                                                .border_1()
+                                                .border_color(c(t.border).opacity(0.65)),
+                                        )
+                                        .children(tab_buttons),
+                                ),
+                        )
                         .into_any_element(),
                 );
             }
-            // Flat, folds ignored, still under their providers.
-            for (pi, (provider, hits)) in hits.into_iter().enumerate() {
+
+            // Populate the list for whichever tab is active.
+            let mut fold_animating = false;
+            let mut visual_y = y;
+            match active_tab {
+                Some(ProviderTab::Recent) => {
+                    for i in recent {
+                        let ix = nav.len();
+                        lines.push(row("recent", &list[i], ix, false, cx));
+                        nav.push(Nav::Model(list[i].id.clone()));
+                        spans.push((y, z(ROW_H)));
+                        y += z(ROW_H);
+                        visual_y += z(ROW_H);
+                    }
+                }
+                Some(ProviderTab::Provider(ref prov_name)) => {
+                    if let Some(s) = sections.into_iter().find(|s| &s.provider == prov_name) {
+                        // Family order, newest first; sleek hairline divider between families.
+                        for (i, family_break) in s.listed() {
+                            if family_break {
+                                lines.push(family_divider());
+                                y += z(FAMILY_GAP);
+                                visual_y += z(FAMILY_GAP);
+                            }
+                            let ix = nav.len();
+                            lines.push(row("list", &list[i], ix, false, cx));
+                            nav.push(Nav::Model(list[i].id.clone()));
+                            spans.push((y, z(ROW_H)));
+                            y += z(ROW_H);
+                            visual_y += z(ROW_H);
+                        }
+                        if !s.older.is_empty() {
+                            let okey = older_key(&s.provider);
+                            let ostate = self.model_menu.expanded.get(&okey).copied();
+                            let oopen = ostate.is_some_and(|(open, _)| open);
+                            let oamount = fold_amount(ostate.as_ref(), now, reduced);
+                            if ostate.is_some_and(|(_, at)| at.is_some_and(|at| at.elapsed() < EXPAND)) {
+                                fold_animating = true;
+                            }
+                            if oamount > 0. {
+                                let mut older = Vec::new();
+                                for &i in &s.older {
+                                    let ix = if oopen {
+                                        let ix = nav.len();
+                                        nav.push(Nav::Model(list[i].id.clone()));
+                                        spans.push((y, z(ROW_H)));
+                                        y += z(ROW_H);
+                                        ix
+                                    } else {
+                                        usize::MAX
+                                    };
+                                    older.push(row("older", &list[i], ix, true, cx));
+                                }
+                                let ofull = s.older.len() as f32 * ROW_H;
+                                lines.push(fold_body(ofull, oamount, older));
+                                visual_y += z(ofull * oamount);
+                            }
+                            let ix = nav.len();
+                            nav.push(Nav::Fold(okey.clone()));
+                            spans.push((y, z(ROW_H)));
+                            y += z(ROW_H);
+                            visual_y += z(ROW_H);
+                            lines.push(older_toggle(okey, s.older.len(), oopen, oamount, ix, cx));
+                        }
+                    }
+                }
+                Some(ProviderTab::Agent(id)) => {
+                    for (element, entry) in self.render_acp_model_rows(&id, hi, t, cx) {
+                        lines.push(element);
+                        if let Some(entry) = entry {
+                            nav.push(entry);
+                            spans.push((y, z(ROW_H)));
+                        }
+                        y += z(ROW_H);
+                        visual_y += z(ROW_H);
+                    }
+                }
+                Some(ProviderTab::NativeSetup) => {
+                    if let Some(err) = self.models_error.get(&harness).cloned() {
+                        let retry = harness.clone();
+                        lines.push(super::menu_item("model-retry", t, true, false)
+                            .text_color(c(t.danger)).child(format!("{err}. Retry"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.ensure_models(retry.clone(), cx);
+                                cx.notify();
+                            })).into_any_element());
+                        visual_y += z(ROW_H);
+                    } else if self.demo_model_loader || self.models_loading.contains(&harness) {
+                        let clock = self.clock_epoch.elapsed().as_secs_f32() * 1000.;
+                        let skeleton = super::composer_view::model_skeleton(t, clock, reduced);
+                        visual_y += z(ROW_H * skeleton.len() as f32);
+                        lines.extend(skeleton);
+                    } else if harness == "keel" && models.is_some() {
+                        lines.push(super::menu_item("model-connect-provider", t, true, false)
+                            .child("Connect provider").role(gpui::Role::Button)
+                            .focusable().tab_stop(true)
+                            .focus_visible(move |s| s.shadow(super::controls::settings_focus_outline(t)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_model_accounts(cx)))
+                            .into_any_element());
+                        nav.push(Nav::Connect);
+                        spans.push((y, z(ROW_H)));
+                        visual_y += z(ROW_H);
+                    } else {
+                        lines.push(super::menu_label("No models reported", t).into_any_element());
+                        visual_y += z(ROW_H);
+                    }
+                }
+                None => {}
+            }
+            let _ = (visual_y, fold_animating);
+            // Stash visual height + fold state for the smooth list-height transition below.
+            let target_h = (visual_y + z(LIST_PAD)).min(z(LIST_MAX));
+            if !self.model_menu.list_h_seeded {
+                self.model_menu
+                    .list_h
+                    .set(target_h, Duration::ZERO, now, true);
+                self.model_menu.list_h_seeded = true;
+            } else if fold_animating {
+                self.model_menu
+                    .list_h
+                    .set(target_h, Duration::ZERO, now, true);
+            } else if (self.model_menu.list_h.target - target_h).abs() > 0.5 {
+                let cur_h = self.model_menu.list_h.sample(now);
+                let dur = adaptive_height_duration(cur_h, target_h);
+                self.model_menu.list_h.set(target_h, dur, now, reduced);
+                if !reduced {
+                    self.kick_motion(cx);
+                }
+            }
+        } else {
+            self.model_menu.tabs.clear();
+            let hits = model_menu::search_by_provider(&list, &query);
+            let (acp_hits, cold_loading, incomplete) = self.global_acp_hits(&query);
+            if hits.is_empty() && acp_hits.is_empty() {
+                let label = if cold_loading { "Checking external agent models…" }
+                    else if incomplete { "No matches in available models" } else { "No models match" };
+                lines.push(model_list_status(label, t));
+                y += z(ROW_H);
+            }
+            // Keep providers distinct even when advertised names/IDs collide.
+            type Group = (i32, String, Option<String>, Vec<(ModelOption, Option<String>)>);
+            let mut groups: Vec<Group> = hits.into_iter().map(|(provider, hits)| {
+                let options: Vec<_> = hits.into_iter().map(|i| (list[i].clone(), None)).collect();
+                let best = options.first().and_then(|(m, _)| model_menu::fuzzy_score(&query, &m.name, &m.id)).unwrap_or(0);
+                (best, provider, None, options)
+            }).collect();
+            groups.extend(acp_hits.into_iter().map(|(id, options)| {
+                let provider = crate::composer::external_agent_setup(&id).map_or(id.as_str(), |(name, _)| name).to_owned();
+                let best = options.first().and_then(|row| model_menu::fuzzy_score(&query, &row.name, &row.id)).unwrap_or(0);
+                let options = options.into_iter().map(|row| (row.as_model(), row.context_bound().map(str::to_owned))).collect();
+                (best, provider, Some(id), options)
+            }));
+            groups.sort_by_key(|(score, _, _, _)| std::cmp::Reverse(*score));
+            for (pi, (_, provider, agent, options)) in groups.into_iter().enumerate() {
                 if pi > 0 {
                     lines.push(gap(GROUP_GAP));
                     y += z(GROUP_GAP);
                 }
-                lines.push(provider_inner(provider, hits.len()).into_any_element());
+                lines.push(search_provider_head(provider, options.len(), agent.as_deref().map(Icon::harness)).into_any_element());
                 y += z(PROV_H);
-                for i in hits {
+                for (m, bound) in options {
                     let ix = nav.len();
-                    lines.push(row("hit", &list[i], ix, false, cx));
-                    nav.push(Nav::Model(list[i].id.clone()));
-                    spans.push((y, z(ROW_H)));
+                    let entry = if let Some(agent) = &agent {
+                        Nav::Agent(acp::Choice::Model { harness: agent.clone(), id: m.id.clone() })
+                    } else { Nav::Model(m.id.clone()) };
+                    let selected = agent.as_ref().map_or(!self.selected_harness_is_external(), |id| id == &self.selected_harness)
+                        && m.id == self.selected_model;
+                    let enabled = agent.is_none() || !self.external_model_save_pending();
+                    lines.push(model_picker_row("hit", &m, &entry, selected, None, false, ix, hi, enabled, t, bound.as_deref(), cx));
+                    if enabled {
+                        nav.push(entry);
+                        spans.push((y, z(ROW_H)));
+                    }
                     y += z(ROW_H);
+                }
+            }
+            let target_h = (y + z(LIST_PAD)).min(z(LIST_MAX));
+            if !self.model_menu.list_h_seeded {
+                self.model_menu
+                    .list_h
+                    .set(target_h, Duration::ZERO, now, true);
+                self.model_menu.list_h_seeded = true;
+            } else if (self.model_menu.list_h.target - target_h).abs() > 0.5 {
+                let cur_h = self.model_menu.list_h.sample(now);
+                let dur = adaptive_height_duration(cur_h, target_h);
+                self.model_menu.list_h.set(target_h, dur, now, reduced);
+                if !reduced {
+                    self.kick_motion(cx);
                 }
             }
         }
@@ -1874,6 +2369,14 @@ impl KeelWindow {
                 .position(|n| *n == Nav::Model(current.clone()))
                 .unwrap_or(0);
             // Re-render so the highlight shows on the current model.
+            cx.notify();
+        }
+        if let Some(previous) = previous_search_pick
+            && let Some(i) = nav.iter().position(|entry| entry == &previous)
+            && i != menu.hi
+        {
+            menu.hi = i;
+            menu.reveal = Some(false);
             cx.notify();
         }
         if let Some(model) = menu.rehighlight.take()
@@ -1916,47 +2419,51 @@ impl KeelWindow {
                 None => menu.reveal = None,
             }
         }
-        // A list arriving while the menu was open fades in.
-        let fade = self
-            .models_ready_at
-            .get(&harness)
-            .map(|at| at.elapsed().as_secs_f32() * 1000. / super::MODEL_FADE_MS as f32)
-            .filter(|p| !reduced && *p < 1.)
-            .map_or(1., |p| unit(ease_out_strong(unit(p))));
+        self.model_menu.has_usage = false;
+        if query.is_empty() && !self.demo_model_loader {
+            let provider = match self.model_menu.active_tab.as_ref() {
+                Some(ProviderTab::Agent(id)) => Some(id.clone()),
+                Some(ProviderTab::Provider(name)) if name == "OpenAI"
+                    && list.iter().any(|m| m.id.starts_with("openai/")) => Some("openai".into()),
+                _ => None,
+            };
+            if let Some(id) = provider
+                && let Some(panel) = self.usage_panel(&id, true, t, cx)
+            {
+                self.model_menu.has_usage = true;
+                items.push(panel.into_any_element());
+            }
+        }
+        // Rows are live, not an outgoing snapshot. Moving/fading them while
+        // the indicator and panel already move makes selections hard to track.
+        let animating_h = self.model_menu.list_h.animating(now);
+        let live_h = self.model_menu.list_h.sample(now);
         items.push(
             div()
                 .id("model-list")
                 .track_scroll(&self.model_menu.scroll)
-                .max_h(zpx(LIST_MAX))
+                .when(animating_h, |d| d.h(px(live_h)))
+                .when(!animating_h, |d| d.max_h(zpx(LIST_MAX)))
                 .min_h_0()
                 .py(zpx(LIST_PAD))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .opacity(fade)
                 .children(lines)
                 .into_any_element(),
         );
         if !levels.is_empty() {
             let last = levels.len().saturating_sub(1);
-            let selected = levels
-                .iter()
-                .position(|&level| level == self.selected_effort)
-                .unwrap_or(0);
-            let logical_stop = self
-                .model_menu
-                .effort
-                .drag_stop()
-                .or(self.model_menu.effort_hi)
-                .unwrap_or(selected)
-                .min(last);
+            let logical_stop = self.model_menu.effort.drag_stop()
+                .or(self.model_menu.effort_hi).or(selected_effort);
+            let stop = logical_stop.unwrap_or(0).min(last);
             if !self.model_menu.effort.seeded {
-                self.model_menu.effort.snap_to_stop(logical_stop, last);
+                self.model_menu.effort.snap_to_stop(stop, last);
             } else if !self.model_menu.effort.is_dragging() {
-                let target_norm = stop_norm(logical_stop, last);
+                let target_norm = stop_norm(stop, last);
                 if (self.model_menu.effort.target - target_norm).abs() > 0.0005 {
                     self.model_menu.effort.animate_to_stop(
-                        logical_stop,
+                        stop,
                         last,
                         1.0,
                         SLIDER_CLICK_RESPONSE,
@@ -1969,18 +2476,25 @@ impl KeelWindow {
                 }
             }
             self.model_menu.effort.tick(now, reduced);
-            let title = effort_label(levels[logical_stop]);
+            let title = logical_stop.map_or("Not set", |_| levels[stop].label.as_str());
             if self
                 .model_menu
                 .effort
-                .sync_label(logical_stop, &title, now, reduced)
+                .sync_label(stop, title, now, reduced)
             {
                 self.kick_motion(cx);
             }
-            items.push(self.render_model_effort_footer(&levels, now, t, cx));
+            items.push(self.render_model_effort_footer(&levels, selected_effort, now, t, cx));
         }
         (items, width)
     }
+}
+
+// The anchor already includes the trigger gap. Leave room for GPUI's
+// window inset and the panel's outer margin so snapping cannot push it down.
+fn picker_height(has_usage: bool, anchor_y: Option<f32>, zoom: f32) -> f32 {
+    let cap: f32 = if has_usage { 404. } else { 360. };
+    anchor_y.map_or(cap, |y| cap.min((y / zoom - 14.).max(0.)))
 }
 
 /// The model menu's shared panel, clipping its own scrollable list while
@@ -1990,24 +2504,67 @@ pub(super) fn model_menu_shell(
     id: &'static str,
     t: Tokens,
     width: f32,
+    has_usage: bool,
     anchor: gpui::Anchor,
     at: Option<gpui::Point<gpui::Pixels>>,
     up: bool,
-    leaving: Option<u64>,
-    reduced: bool,
+    leaving: bool,
+    pose: crate::motion::Look,
     on_dismiss: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     items: Vec<AnyElement>,
 ) -> AnyElement {
-    let panel = super::menu_panel(id, t, width, up, items)
+    // Reserve room below the provider tabs without squeezing the model list away.
+    let max_h = picker_height(
+        has_usage,
+        at.filter(|_| up).map(|point| f32::from(point.y)),
+        crate::style::zoom(),
+    );
+    let panel = super::menu_panel_with_max_h(id, t, width, max_h, up, items)
         .overflow_hidden()
-        .when(leaving.is_none(), |d| d.on_mouse_down_out(on_dismiss));
-    let el = crate::motion::popover(panel, id, up, leaving, reduced);
-    super::anchored_menu_positioned(anchor, at, el)
+        .relative()
+        .top(zpx(if up { pose.dy } else { -pose.dy }))
+        .opacity(pose.opacity)
+        .when(!leaving, |d| d.on_mouse_down_out(on_dismiss))
+        // The outgoing visual must not pick a row or drag the effort rail.
+        .when(leaving, |d| d.child(div().absolute().inset_0().occlude()));
+    super::anchored_menu_positioned(anchor, at, panel.into_any_element())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_shell_reverses_without_a_flash_and_cuts_for_keyboard_or_reduced_motion() {
+        let mut menu = ModelMenu::default();
+        let start = Instant::now();
+        menu.presence.set(true, start, false);
+        let partial = start + Duration::from_millis(34);
+        let entering = menu.presence.look_at(partial);
+        assert!(entering.opacity > 0. && entering.opacity < 1.);
+        menu.presence.set(false, partial, false);
+        assert_eq!(menu.presence.look_at(partial), entering);
+        let reverse = partial + Duration::from_millis(15);
+        let exiting = menu.presence.look_at(reverse);
+        assert!(exiting.opacity < entering.opacity);
+        menu.presence.set(true, reverse, false);
+        assert_eq!(menu.presence.look_at(reverse), exiting);
+        menu.presence.set(true, reverse, true);
+        assert_eq!(menu.presence.look_at(reverse), crate::motion::Look::REST);
+        menu.presence.set(false, reverse, true);
+        assert!(!menu.presence.mounted(reverse));
+    }
+
+    #[test]
+    fn picker_height_keeps_usage_above_the_trigger_at_every_zoom() {
+        for zoom in [0.8, 1., 1.25, 1.5] {
+            for y in [300., 415., 720.] {
+                assert!((picker_height(true, Some(y), zoom) + 14.) * zoom <= y + 0.01);
+            }
+        }
+        assert_eq!(picker_height(false, Some(600.), 1.), 360.);
+        assert_eq!(picker_height(true, Some(600.), 1.), 404.);
+    }
 
     #[test]
     fn footer_offers_default_once_before_supported_levels() {
@@ -2060,14 +2617,6 @@ mod tests {
     }
 
     #[test]
-    fn chevron_turn_takes_any_amount() {
-        // The old `percentage(-0.25 * (1 - amount))` panicked for every folded row.
-        for a in [0., 0.5, 1., -3., 7., f32::NAN] {
-            let _ = chevron_turn(a);
-        }
-    }
-
-    #[test]
     fn older_turn_takes_any_amount() {
         for a in [0., 0.5, 1., -3., 7., f32::NAN] {
             let _ = older_turn(a);
@@ -2075,9 +2624,33 @@ mod tests {
     }
 
     #[test]
-    fn fold_keys_are_distinct_per_provider() {
-        assert_ne!(provider_key("OpenAI"), older_key("OpenAI"));
-        assert!(provider_key("xAI").starts_with("p:"));
+    fn older_fold_keys_are_distinct_per_provider() {
+        assert_ne!(older_key("OpenAI"), older_key("xAI"));
+        assert!(older_key("OpenAI").starts_with("o:"));
+    }
+
+    #[test]
+    fn adaptive_height_duration_scales_with_delta_and_clamps() {
+        assert_eq!(adaptive_height_duration(100., 100.), Duration::from_secs_f32(HEIGHT_MIN_SECS));
+        assert_eq!(adaptive_height_duration(60., 120.), Duration::from_secs_f32(HEIGHT_MIN_SECS));
+        let mid = adaptive_height_duration(80., 220.);
+        assert!(mid > Duration::from_secs_f32(HEIGHT_MIN_SECS));
+        assert!(mid < Duration::from_secs_f32(HEIGHT_MAX_SECS));
+        assert_eq!(adaptive_height_duration(60., 360.), Duration::from_secs_f32(HEIGHT_MAX_SECS));
+    }
+
+    #[test]
+    fn provider_logo_resolves_bundled_providers_and_none_for_custom() {
+        assert_eq!(Icon::provider_logo("OpenAI"), Some(Icon::LogoOpenAi));
+        assert_eq!(Icon::provider_logo("OpenCode"), Some(Icon::LogoOpenCode));
+        assert_eq!(Icon::provider_logo("MiniMax"), Some(Icon::LogoMiniMax));
+        assert_eq!(
+            Icon::provider_logo("NeuralWatt"),
+            Some(Icon::LogoNeuralWatt)
+        );
+        assert_eq!(Icon::provider_logo("Anthropic"), Some(Icon::LogoClaude));
+        assert_eq!(Icon::provider_logo("xAI"), Some(Icon::LogoGrok));
+        assert_eq!(Icon::provider_logo("LM Studio"), None);
     }
 
     #[test]

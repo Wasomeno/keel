@@ -256,6 +256,9 @@ pub struct AutomationConfig {
     pub skills: Vec<String>,
     #[serde(default)]
     pub harness: String,
+    /// Stable teammate identity. A missing owner must never fall back to the main agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teammate_id: Option<String>,
     #[serde(default)]
     pub model: String,
     #[serde(default)]

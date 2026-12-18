@@ -9,7 +9,7 @@ use super::controls::{ButtonKind, button, close_icon_button, input_shell, settin
 use super::{MemoryConfirm, MemoryNote, MemoryOpen, MemoryScopeView, MemoryTab};
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
-use crate::style::{KeelStyled, MONO, ROW_MIN_H, c, r_sm, r_xl, zpx};
+use crate::style::{KeelStyled, ROW_MIN_H, c, r_sm, r_xl, zpx};
 
 impl KeelWindow {
     pub(in crate::view) fn load_memory(&mut self, cx: &mut Context<Self>) {
@@ -198,7 +198,7 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let tag = |text: String, mono: bool| {
+        let tag = |text: String| {
             div()
                 .flex_none()
                 .px(zpx(6.))
@@ -209,7 +209,6 @@ impl KeelWindow {
                 .bg(c(t.input))
                 .t_caption()
                 .text_color(c(t.text_muted))
-                .when(mono, |d| d.font_family(MONO))
                 .child(text)
         };
         let description = if note.description.is_empty() {
@@ -252,11 +251,11 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap(zpx(6.))
-                    .when(note.unindexed, |d| d.child(tag("Unindexed".into(), false)))
+                    .when(note.unindexed, |d| d.child(tag("Unindexed".into())))
                     .when(!note.kind.is_empty(), |d| {
-                        d.child(tag(note.kind.clone(), false))
+                        d.child(tag(note.kind.clone()))
                     })
-                    .child(tag(note.slug.clone(), true)),
+                    .child(tag(note.slug.clone())),
             )
     }
 
@@ -424,7 +423,7 @@ impl KeelWindow {
                 .child(label)
         };
         let input_box = |focus| input_shell(t, focus, false).w_full().flex_none();
-        let tag = |text: String, mono: bool| {
+        let tag = |text: String| {
             div()
                 .flex_none()
                 .px(zpx(6.))
@@ -435,7 +434,6 @@ impl KeelWindow {
                 .bg(c(t.input))
                 .t_caption()
                 .text_color(c(t.text_muted))
-                .when(mono, |d| d.font_family(MONO))
                 .child(text)
         };
 
@@ -458,11 +456,11 @@ impl KeelWindow {
                     .items_center()
                     .gap(zpx(8.))
                     .child(div().t_title().text_color(c(t.text)).child("Edit note"))
-                    .when(note.unindexed, |d| d.child(tag("Unindexed".into(), false)))
+                    .when(note.unindexed, |d| d.child(tag("Unindexed".into())))
                     .when(!note.kind.is_empty(), |d| {
-                        d.child(tag(note.kind.clone(), false))
+                        d.child(tag(note.kind.clone()))
                     })
-                    .child(tag(note.slug.clone(), true)),
+                    .child(tag(note.slug.clone())),
             )
             .child(
                 close_icon_button("memory-modal-close-x", t).on_click(

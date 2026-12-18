@@ -1,8 +1,7 @@
-//! Persistent bots registry (`{data_dir}/bots.json`) and creature appearance model.
+//! Persistent teammate registry and ink portraits.
 //!
 //! Keel always ships with one built-in bot, **Dr. Keelee** (`dr-keelee`), who is the
-//! sole creator of new bots. Newly created bots start with the default naked creature
-//! appearance and can be customized freely from the Bot Customizer modal.
+//! sole creator of new bots. Each teammate has a customizable ink portrait.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +15,10 @@ pub const DR_KEELEE_ID: &str = "dr-keelee";
 pub const DR_KEELEE_NAME: &str = "Dr. Keelee";
 
 /// Default tagline for Dr. Keelee.
-pub const DR_KEELEE_TAGLINE: &str = "Bot architect & lab director";
+pub const DR_KEELEE_TAGLINE: &str = "Team architect & lab director";
+
+const LEGACY_DR_KEELEE_TAGLINE: &str = "Bot architect & lab director";
+const DR_KEELEE_TEAM_RULE: &str = "never create a teammate with an unfocused role";
 
 /// Prefix used when a created bot is registered as a parallel team subagent.
 pub const BOT_SUBAGENT_PREFIX: &str = "bot:";
@@ -34,7 +36,7 @@ pub fn bot_id_from_subagent(name: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// Creature body color theme (also tints messaging accents & studio backdrop).
+/// Messaging accent and studio backdrop color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotColor {
@@ -74,248 +76,99 @@ impl BotColor {
         }
     }
 
-    /// `(body_hex, shadow_hex, belly_hex, accent_rgba)`
-    pub fn palette(self) -> (&'static str, &'static str, &'static str, u32) {
-        match self {
-            Self::Clay => ("#E9C7B0", "#CFA58B", "#F6E2D4", 0xC98862FF),
-            Self::Coral => ("#F28B7A", "#D66857", "#FCC3B9", 0xE05E4BFF),
-            Self::Amber => ("#F4C364", "#D9A13E", "#FCE1A6", 0xD98E24FF),
-            Self::Sage => ("#92C298", "#6FA376", "#C8E4CB", 0x4E945BFF),
-            Self::Mint => ("#6FD0BE", "#4BB09E", "#B8EDE3", 0x2F9E8BFF),
-            Self::Sky => ("#78B7F5", "#5195DC", "#C2E0FC", 0x3482E0FF),
-            Self::Indigo => ("#8D91F0", "#686CD4", "#CCCFFD", 0x5B5FE0FF),
-            Self::Plum => ("#C78DE6", "#A467C7", "#E6C7F7", 0x9C57C4FF),
-        }
-    }
-
-    /// Primary RGBA accent color for UI badges, rings, and message bubbles.
     pub fn accent_rgba(self) -> u32 {
-        self.palette().3
+        match self {
+            Self::Clay => 0xC98862FF,
+            Self::Coral => 0xE05E4BFF,
+            Self::Amber => 0xD98E24FF,
+            Self::Sage => 0x4E945BFF,
+            Self::Mint => 0x2F9E8BFF,
+            Self::Sky => 0x3482E0FF,
+            Self::Indigo => 0x5B5FE0FF,
+            Self::Plum => 0x9C57C4FF,
+        }
     }
 }
 
-/// Creature clothing / attire.
+macro_rules! ink_options {
+    ($name:ident { $default:ident => $default_label:literal $(, $variant:ident => $label:literal)* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            #[default]
+            $default,
+            $($variant,)*
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[Self::$default, $(Self::$variant,)*];
+
+            pub const fn label(self) -> &'static str {
+                match self {
+                    Self::$default => $default_label,
+                    $(Self::$variant => $label,)*
+                }
+            }
+        }
+    };
+}
+
+ink_options!(InkFace { Round => "Round", Square => "Square", Tapered => "Tapered", Oval => "Oval" });
+ink_options!(InkHair { Coils => "Coils", Sweep => "Sweep", Crop => "Crop", Bob => "Bob", Waves => "Waves", Bun => "Bun", Pixie => "Pixie" });
+ink_options!(InkEyes { Focused => "Focused", Open => "Open", Relaxed => "Relaxed" });
+ink_options!(InkGlasses { None => "None", Round => "Round", Square => "Square" });
+ink_options!(InkBeard { None => "None", Short => "Short", Full => "Full" });
+ink_options!(InkNose { Angle => "Angular", Soft => "Soft", Small => "Small" });
+ink_options!(InkMouth { Neutral => "Neutral", QuietSmile => "Quiet smile", WarmSmile => "Warm smile" });
+ink_options!(InkCollar { Crew => "Crew", Point => "Point", Lapel => "Lapel" });
+ink_options!(InkTone { Porcelain => "Porcelain", Beige => "Beige", Umber => "Umber" });
+
+/// Independently selectable parts of an Ink portrait. A partial object can
+/// opt into the defaults; unknown parts or variants are rejected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BotAttire {
-    #[default]
-    Naked,
-    Doctor,
-    Hoodie,
-    Suit,
-    Overalls,
-    Cape,
-    Sweater,
+#[serde(default, deny_unknown_fields)]
+pub struct InkPortrait {
+    pub face: InkFace,
+    pub hair: InkHair,
+    pub eyes: InkEyes,
+    pub glasses: InkGlasses,
+    pub beard: InkBeard,
+    pub nose: InkNose,
+    pub mouth: InkMouth,
+    pub collar: InkCollar,
+    pub tone: InkTone,
 }
 
-impl BotAttire {
-    pub const ALL: &'static [Self] = &[
-        Self::Naked,
-        Self::Doctor,
-        Self::Hoodie,
-        Self::Suit,
-        Self::Overalls,
-        Self::Cape,
-        Self::Sweater,
-    ];
+/// The built-in creator's signature Ink portrait.
+pub const DR_KEELEE_PORTRAIT: InkPortrait = InkPortrait {
+    face: InkFace::Tapered,
+    hair: InkHair::Pixie,
+    eyes: InkEyes::Relaxed,
+    glasses: InkGlasses::Round,
+    beard: InkBeard::Short,
+    nose: InkNose::Soft,
+    mouth: InkMouth::QuietSmile,
+    collar: InkCollar::Lapel,
+    tone: InkTone::Porcelain,
+};
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Naked => "Naked",
-            Self::Doctor => "Doctor Coat",
-            Self::Hoodie => "Hoodie",
-            Self::Suit => "Suit & Tie",
-            Self::Overalls => "Overalls",
-            Self::Cape => "Hero Cape",
-            Self::Sweater => "Sweater",
-        }
-    }
-}
-
-/// Creature eye style.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BotEyes {
-    #[default]
-    Dot,
-    Wide,
-    Sleepy,
-    Specs,
-    Shades,
-    Wink,
-}
-
-impl BotEyes {
-    pub const ALL: &'static [Self] = &[
-        Self::Dot,
-        Self::Wide,
-        Self::Sleepy,
-        Self::Specs,
-        Self::Shades,
-        Self::Wink,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dot => "Classic",
-            Self::Wide => "Curious",
-            Self::Sleepy => "Chill",
-            Self::Specs => "Lab Specs",
-            Self::Shades => "Shades",
-            Self::Wink => "Wink",
-        }
-    }
-}
-
-/// Creature hair style.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BotHair {
-    #[default]
-    None,
-    Einstein,
-    Tuft,
-    Spiky,
-    Bob,
-    Mohawk,
-    Beanie,
-}
-
-impl BotHair {
-    pub const ALL: &'static [Self] = &[
-        Self::None,
-        Self::Einstein,
-        Self::Tuft,
-        Self::Spiky,
-        Self::Bob,
-        Self::Mohawk,
-        Self::Beanie,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::Einstein => "Einstein",
-            Self::Tuft => "Sprout",
-            Self::Spiky => "Spiky",
-            Self::Bob => "Sleek Bob",
-            Self::Mohawk => "Mohawk",
-            Self::Beanie => "Beanie",
-        }
-    }
-}
-
-/// Creature mustache / facial hair style.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BotMustache {
-    #[default]
-    None,
-    Einstein,
-    Handlebar,
-    Chevron,
-    Pencil,
-    Goatee,
-}
-
-impl BotMustache {
-    pub const ALL: &'static [Self] = &[
-        Self::None,
-        Self::Einstein,
-        Self::Handlebar,
-        Self::Chevron,
-        Self::Pencil,
-        Self::Goatee,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::Einstein => "Einstein",
-            Self::Handlebar => "Handlebar",
-            Self::Chevron => "Chevron",
-            Self::Pencil => "Pencil",
-            Self::Goatee => "Goatee",
-        }
-    }
-}
-
-/// Creature body size / proportions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BotSize {
-    Small,
-    #[default]
-    Medium,
-    Large,
-}
-
-impl BotSize {
-    pub const ALL: &'static [Self] = &[Self::Small, Self::Medium, Self::Large];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Small => "Small",
-            Self::Medium => "Medium",
-            Self::Large => "Large",
-        }
-    }
-
-    /// Relative SVG scale multiplier for the creature inside its canvas.
-    pub fn scale(self) -> f32 {
-        match self {
-            Self::Small => 0.84,
-            Self::Medium => 1.0,
-            Self::Large => 1.13,
-        }
-    }
-}
-
-/// Visual appearance of a bot creature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BotAppearance {
-    #[serde(default)]
     pub color: BotColor,
-    #[serde(default)]
-    pub attire: BotAttire,
-    #[serde(default)]
-    pub eyes: BotEyes,
-    #[serde(default)]
-    pub hair: BotHair,
-    #[serde(default)]
-    pub mustache: BotMustache,
-    #[serde(default)]
-    pub size: BotSize,
+    #[serde(deserialize_with = "read_portrait")]
+    pub portrait: InkPortrait,
 }
 
-impl Default for BotAppearance {
-    fn default() -> Self {
-        Self::naked_default()
-    }
+fn read_portrait<'de, D: serde::Deserializer<'de>>(d: D) -> Result<InkPortrait, D::Error> {
+    Ok(Option::<InkPortrait>::deserialize(d)?.unwrap_or_default())
 }
 
 impl BotAppearance {
-    /// The default look for every newly hatched bot: a naked creature.
-    pub const fn naked_default() -> Self {
-        Self {
-            color: BotColor::Clay,
-            attire: BotAttire::Naked,
-            eyes: BotEyes::Dot,
-            hair: BotHair::None,
-            mustache: BotMustache::None,
-            size: BotSize::Medium,
-        }
-    }
-
-    /// Dr. Keelee's signature look: doctor attire + Einstein hair & mustache + lab specs.
     pub const fn dr_keelee_default() -> Self {
         Self {
             color: BotColor::Mint,
-            attire: BotAttire::Doctor,
-            eyes: BotEyes::Specs,
-            hair: BotHair::Einstein,
-            mustache: BotMustache::Einstein,
-            size: BotSize::Medium,
+            portrait: DR_KEELEE_PORTRAIT,
         }
     }
 }
@@ -360,7 +213,7 @@ impl Bot {
             tagline: DR_KEELEE_TAGLINE.to_string(),
             system_prompt: String::new(),
             anti_jobs: vec![
-                "never build bloated do-everything bots".to_string(),
+                DR_KEELEE_TEAM_RULE.to_string(),
                 "never skip anti-jobs or voice definition".to_string(),
             ],
             chat_id: None,
@@ -372,7 +225,7 @@ impl Bot {
 
     /// Effective host system prompt for a created bot (combines identity, prompt, and anti-jobs).
     pub fn effective_system_prompt(&self) -> String {
-        let mut out = format!("You are {}, a specialized Keel bot.", self.name.trim());
+        let mut out = format!("You are {}, a specialized Keel teammate.", self.name.trim());
         if !self.tagline.trim().is_empty() {
             out.push_str(&format!("\nRole: {}", self.tagline.trim()));
         }
@@ -414,6 +267,14 @@ impl Default for BotsStore {
 }
 
 impl BotsStore {
+    /// Match the same trimmed, case-insensitive names as chat mentions.
+    pub fn name_taken(&self, name: &str, except: Option<&str>) -> bool {
+        let key = name.trim().to_lowercase();
+        self.bots.iter().any(|bot| {
+            Some(bot.id.as_str()) != except && bot.name.trim().to_lowercase() == key
+        })
+    }
+
     /// Parse JSON from disk, always guaranteeing Dr. Keelee exists and is pinned first.
     pub fn parse(text: &str) -> Self {
         let mut store: Self = serde_json::from_str(text).unwrap_or_default();
@@ -428,7 +289,18 @@ impl BotsStore {
     /// Guarantees the built-in Dr. Keelee bot exists and is at index 0.
     pub fn ensure_dr_keelee(&mut self) {
         if let Some(pos) = self.bots.iter().position(|b| b.id == DR_KEELEE_ID) {
-            self.bots[pos].builtin = true;
+            let dr = &mut self.bots[pos];
+            dr.builtin = true;
+            // Only the reserved creator entry adopts the built-in portrait.
+            dr.appearance.portrait = DR_KEELEE_PORTRAIT;
+            if dr.tagline == LEGACY_DR_KEELEE_TAGLINE {
+                dr.tagline = DR_KEELEE_TAGLINE.into();
+            }
+            for rule in &mut dr.anti_jobs {
+                if rule == "never build bloated do-everything bots" {
+                    *rule = DR_KEELEE_TEAM_RULE.into();
+                }
+            }
             if pos != 0 {
                 let dr = self.bots.remove(pos);
                 self.bots.insert(0, dr);
@@ -590,6 +462,9 @@ where
             }
         })
         .collect();
+    if explicit_team_request(&plain) {
+        return true;
+    }
     let lower = plain.to_lowercase();
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric())
@@ -599,7 +474,7 @@ where
     if phrase("bot", "team") || phrase("bots", "team") || phrase("tim", "bot") {
         return true;
     }
-    const NOUNS: &[&str] = &["bot", "bots", "teammate", "teammates"];
+    const NOUNS: &[&str] = &["bot", "bots"];
     // A created bot named in plain words counts too ("say hi to rivet").
     let names: Vec<Vec<String>> = bots
         .iter()
@@ -632,6 +507,90 @@ where
                 .iter()
                 .any(|verb| VERBS.contains(verb))
     })
+}
+
+/// Recognize an instruction aimed at Keel's Team, not a generic reference to
+/// a team. Keep the spelling of the product label "Team" to distinguish it
+/// from "the team"; explicit possessives and "Keel team" also qualify.
+fn explicit_team_request(text: &str) -> bool {
+    let words: Vec<_> = text
+        .split_whitespace()
+        .map(|word| word.trim_matches([',', '.', '?', '!', ':', ';', '…']))
+        .filter(|word| !word.is_empty())
+        .take(16)
+        .collect();
+    let is = |word: &str, term: &str| word.eq_ignore_ascii_case(term);
+    let any = |word: &str, terms: &[&str]| terms.iter().any(|term| is(word, term));
+    let mut words = words.as_slice();
+    if let [please, tail @ ..] = words
+        && is(please, "please")
+    {
+        words = tail;
+    }
+    if let [question, you, tail @ ..] = words
+        && any(question, &["can", "could", "would", "will"])
+        && is(you, "you")
+    {
+        words = tail;
+    }
+    if let [please, tail @ ..] = words
+        && is(please, "please")
+    {
+        words = tail;
+    }
+    let [verb, tail @ ..] = words else {
+        return false;
+    };
+    let mut tail = tail;
+    if !any(
+        verb,
+        &[
+            "ask", "bring", "call", "consult", "have", "include", "invite", "involve", "let",
+            "loop", "ping", "summon", "tag", "use",
+        ],
+    ) {
+        return false;
+    }
+    if let [inside, rest @ ..] = tail
+        && is(inside, "in")
+        && any(verb, &["bring", "call", "loop"])
+    {
+        tail = rest;
+    }
+
+    let remaining = match tail {
+        [whose, keel, team, rest @ ..]
+            if any(whose, &["the", "my", "our", "your"])
+                && is(keel, "keel")
+                && is(team, "team") => rest,
+        [keel, team, rest @ ..] if is(keel, "keel") && is(team, "team") => rest,
+        [whose, team, rest @ ..]
+            if (any(whose, &["my", "our", "your"]) && is(team, "team"))
+                || (is(whose, "the") && *team == "Team") => rest,
+        [whose, person, rest @ ..]
+            if any(whose, &["a", "the", "my", "our", "your"])
+                && any(person, &["teammate", "teammates"]) => rest,
+        [people, rest @ ..] if is(people, "teammates") => rest,
+        _ => return false,
+    };
+
+    if let [next, ..] = remaining
+        && any(next, &["not", "never"])
+    {
+        return false;
+    }
+    // A bare "have the Team" isn't a request. Reject common status-question
+    // continuations as well ("Have the Team already finished?").
+    !any(verb, &["have", "let"])
+        || remaining.first().is_some_and(|next| {
+            !any(
+                next,
+                &[
+                    "already", "been", "begun", "completed", "done", "ever", "finished", "had",
+                    "received", "started", "yet",
+                ],
+            )
+        })
 }
 
 /// Byte ranges covered by fenced code blocks and inline code spans.
@@ -706,6 +665,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ink_portrait_round_trips() {
+        let portrait = InkPortrait {
+            face: InkFace::Square,
+            hair: InkHair::Sweep,
+            eyes: InkEyes::Open,
+            glasses: InkGlasses::Round,
+            beard: InkBeard::Short,
+            nose: InkNose::Soft,
+            mouth: InkMouth::QuietSmile,
+            collar: InkCollar::Lapel,
+            tone: InkTone::Umber,
+        };
+        let ink = BotAppearance { portrait, ..Default::default() };
+        let json = serde_json::to_value(ink).unwrap();
+        assert_eq!(json["portrait"]["mouth"], "quiet_smile");
+        assert_eq!(json["portrait"]["tone"], "umber");
+        assert_eq!(serde_json::from_value::<BotAppearance>(json).unwrap(), ink);
+    }
+
+    #[test]
+    fn ink_portrait_rejects_unknown_parts_and_variants() {
+        let portrait = serde_json::from_str::<InkPortrait>(r#"{"eyes":"relaxed"}"#).unwrap();
+        assert_eq!(portrait.eyes, InkEyes::Relaxed);
+        assert_eq!(portrait, InkPortrait { eyes: InkEyes::Relaxed, ..InkPortrait::default() });
+        for invalid in [r#"{"ears":"tiny"}"#, r#"{"face":"star"}"#, r#""round""#] {
+            assert!(serde_json::from_str::<InkPortrait>(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn default_store_always_has_dr_keelee_first() {
         let store = BotsStore::default();
         assert_eq!(store.bots.len(), 1);
@@ -713,19 +702,73 @@ mod tests {
         assert_eq!(dr.id, DR_KEELEE_ID);
         assert_eq!(dr.name, DR_KEELEE_NAME);
         assert!(dr.is_creator());
-        assert_eq!(dr.appearance.attire, BotAttire::Doctor);
-        assert_eq!(dr.appearance.hair, BotHair::Einstein);
-        assert_eq!(dr.appearance.mustache, BotMustache::Einstein);
+        assert_eq!(dr.appearance.portrait, DR_KEELEE_PORTRAIT);
     }
 
     #[test]
-    fn newly_hatched_bot_defaults_to_naked_creature() {
-        let look = BotAppearance::naked_default();
-        assert_eq!(look.attire, BotAttire::Naked);
-        assert_eq!(look.hair, BotHair::None);
-        assert_eq!(look.mustache, BotMustache::None);
-        assert_eq!(look.eyes, BotEyes::Dot);
-        assert_eq!(look.size, BotSize::Medium);
+    fn parse_updates_only_the_creator_portrait() {
+        let mut creator = Bot::dr_keelee();
+        creator.tagline = "Custom team guide".into();
+        creator.system_prompt = "Custom operating notes".into();
+        creator.anti_jobs = vec!["Preserve prior work".into()];
+        creator.chat_id = Some("creator-dm".into());
+        creator.avatar = Some("creator-avatar.png".into());
+        creator.created_at = 123;
+        creator.appearance.color = BotColor::Indigo;
+        let mut expected = creator.clone();
+        expected.appearance.portrait = DR_KEELEE_PORTRAIT;
+
+        let mut custom = named("vale", "Vale");
+        custom.avatar = Some("vale.png".into());
+        custom.appearance.portrait.eyes = InkEyes::Relaxed;
+        let scout = named("scout", "Scout");
+
+        creator.appearance.portrait = InkPortrait::default();
+        let saved = BotsStore {
+            bots: vec![scout.clone(), creator.clone(), custom.clone()],
+        };
+        let parsed = BotsStore::parse(&saved.to_json());
+        assert_eq!(
+            parsed.bots,
+            vec![expected.clone(), scout.clone(), custom.clone()]
+        );
+        assert_eq!(BotsStore::parse(&parsed.to_json()), parsed);
+    }
+
+    #[test]
+    fn only_the_legacy_creator_seed_gets_updated_team_copy() {
+        let mut saved_creator = Bot::dr_keelee();
+        saved_creator.tagline = LEGACY_DR_KEELEE_TAGLINE.into();
+        let mut teammate = named("scout", "Scout");
+        teammate.tagline = LEGACY_DR_KEELEE_TAGLINE.into();
+        let mut store = BotsStore {
+            bots: vec![teammate, saved_creator],
+        };
+        store.ensure_dr_keelee();
+        assert_eq!(store.bots[0].name, DR_KEELEE_NAME);
+        assert_eq!(store.bots[0].tagline, DR_KEELEE_TAGLINE);
+        assert_eq!(store.bots[1].tagline, LEGACY_DR_KEELEE_TAGLINE);
+        store.bots[0].tagline = "Customized role".into();
+        store.ensure_dr_keelee();
+        assert_eq!(store.bots[0].tagline, "Customized role");
+    }
+
+    #[test]
+    fn missing_and_null_portraits_become_ink_on_save() {
+        for appearance in [r#"{"color":"sky","size":"large"}"#, r#"{"color":"sky","portrait":null}"#] {
+            let mut bot = serde_json::to_value(named("scout", "Scout")).unwrap();
+            bot["appearance"] = serde_json::from_str(appearance).unwrap();
+            bot["avatar"] = "scout.png".into();
+            bot["chat_id"] = "dm".into();
+            let saved: Bot = serde_json::from_value(bot).unwrap();
+            assert_eq!(saved.appearance.portrait, InkPortrait::default());
+            let json = serde_json::to_value(saved).unwrap();
+            assert_eq!(json["avatar"], "scout.png");
+            assert_eq!(json["chat_id"], "dm");
+            assert_eq!(json["appearance"], serde_json::json!({
+                "color": "sky", "portrait": InkPortrait::default()
+            }));
+        }
     }
 
     #[test]
@@ -735,7 +778,7 @@ mod tests {
         assert_eq!(store.bots.len(), 2);
         assert_eq!(store.bots[0].id, DR_KEELEE_ID);
         assert_eq!(store.bots[1].id, "scout");
-        assert_eq!(store.bots[1].appearance, BotAppearance::naked_default());
+        assert_eq!(store.bots[1].appearance, BotAppearance::default());
     }
 
     #[test]
@@ -760,6 +803,36 @@ mod tests {
         assert!(!asks("```\n@Rivet\n```"));
     }
 
+    #[test]
+    fn team_label_requires_an_explicit_request() {
+        let team = [named("scout", "Code Scout")];
+        let asks = |text: &str| asks_for_bots(text, team.iter());
+        for request in [
+            "Ask a teammate to review it",
+            "Bring in my team",
+            "Have the Team inspect this",
+            "Could you please invite the Keel team?",
+            "Please loop in our team.",
+            "Ask a bot to review it",
+        ] {
+            assert!(asks(request), "{request}");
+        }
+        for non_request in [
+            "The team finished a review",
+            "Have the team review this",
+            "Can you ask the infrastructure team to check?",
+            "How does 'ask a teammate' work?",
+            "For example: have the Team review it.",
+            "\"Have the Team review it\"",
+            "Don't bring in my team",
+            "Have the Team already finished?",
+            "Why does `Ask a teammate` appear in the log?",
+            "```text\nBring in my team\n```",
+        ] {
+            assert!(!asks(non_request), "{non_request}");
+        }
+    }
+
     fn named(id: &str, name: &str) -> Bot {
         Bot {
             id: id.to_string(),
@@ -769,7 +842,7 @@ mod tests {
             system_prompt: String::new(),
             anti_jobs: Vec::new(),
             chat_id: None,
-            appearance: BotAppearance::naked_default(),
+            appearance: BotAppearance::default(),
             avatar: None,
             created_at: 0,
         }

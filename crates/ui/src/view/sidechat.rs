@@ -64,6 +64,8 @@ struct Pane {
     loader_verbs: &'static [&'static str],
     model_retries: super::model_retry::ModelRetries,
     loader_seed: (Instant, usize),
+    activity_tail: crate::trace_view::ActivityTail,
+    activity_turn: SideActivity,
     /// A live delta crossed a reasoning/tool boundary.
     step_break: bool,
     /// Sequence for placeholders created by live deltas.
@@ -215,7 +217,7 @@ impl Pane {
                 underline: None,
                 strikethrough: None,
             };
-            let size = crate::style::zpx(crate::style::SMALL.size);
+            let size = crate::style::zpx(crate::trace_view::ACTIVITY_TITLE.size);
             f32::from(
                 window
                     .text_system()
@@ -384,6 +386,7 @@ impl Pane {
                         crate::markdown::TranscriptBlock::TurnSummary { live: true, .. }
                     )
                 });
+                out.visible_reply = rows.iter().any(super::is_trace_text);
             }
             out.entries
                 .push((head_index, head_id, "assistant".to_string(), rows));
@@ -489,11 +492,69 @@ impl Pane {
 }
 
 #[derive(Default)]
+struct SideActivity {
+    owner: String,
+    was_live: bool,
+    live_label: Option<(String, String)>,
+    reply_seen: bool,
+    marks: Vec<(String, crate::transcript::ActivityPaint)>,
+}
+
+impl SideActivity {
+    fn update(
+        &mut self,
+        owner: &str,
+        blocks: &[crate::markdown::TranscriptBlock],
+        live: bool,
+        at: Instant,
+        reduced: bool,
+    ) {
+        use crate::{markdown::TranscriptBlock, transcript::ActivityPaint};
+        if self.owner != owner {
+            *self = Self { owner: owner.to_owned(), ..Self::default() };
+        }
+        self.marks.retain(|(_, mark)| mark.fraction(at, reduced).is_some());
+        let header = blocks.iter().find_map(|block| match block {
+            TranscriptBlock::TurnSummary { id, label, live: true, .. } => Some((id.clone(), label.clone())),
+            _ => None,
+        });
+        if let Some((id, _)) = &header
+            && self.live_label.is_none()
+            && !reduced
+        {
+            self.marks.push((id.clone(), ActivityPaint::Entered(at)));
+        }
+        if let Some((id, label)) = &self.live_label
+            && header.is_none() && !reduced
+            && blocks.iter().any(|block| {
+                block.id() == id && matches!(block, TranscriptBlock::TurnSummary { live: false, .. })
+            })
+        {
+            self.marks.retain(|(row, _)| row != id);
+            self.marks.push((id.clone(), ActivityPaint::Settling { label: label.clone(), at }));
+        }
+        if !self.reply_seen {
+            let reply = blocks.iter().filter(|block| super::is_trace_text(block)).collect::<Vec<_>>();
+            if !reply.is_empty() {
+                if !reduced && (live || self.was_live) {
+                    self.marks.extend(reply.into_iter().map(|block| (block.id().to_owned(), ActivityPaint::Reply(at))));
+                }
+                self.reply_seen = true;
+            }
+        }
+        self.live_label = header;
+        self.was_live = live;
+    }
+}
+
+#[derive(Default)]
 struct PreparedRows {
     /// `(message index, message id, role, rows)`, in transcript order.
     entries: Vec<(usize, String, String, Vec<crate::markdown::TranscriptBlock>)>,
     /// A live `TurnSummary` is already the status line, so the loader hides.
     trace_status: bool,
+    /// A real (not provisional) answer replaces the fallback loader.
+    visible_reply: bool,
     step_from: Option<crate::trace_view::StepSwap>,
     tool_from: HashMap<String, crate::trace_view::StepSwap>,
 }
@@ -768,6 +829,8 @@ impl KeelWindow {
                     step_line: None,
                     live_tool_labels: LiveToolLabels::default(),
                     tool_lines: Default::default(),
+                    activity_tail: Default::default(),
+                    activity_turn: Default::default(),
                     loader_verbs: super::main_pane::THINKING_VERBS,
                     model_retries: Default::default(),
                     loader_seed: (Instant::now(), Uuid::new_v4().as_u128() as usize),
@@ -1392,7 +1455,8 @@ impl KeelWindow {
         };
         // The loader sits under the newest row, exactly like main chat, and
         // yields to a live TurnSummary already acting as the status line.
-        let show_loader = running && pane.question.is_none() && !trace_status;
+        let show_loader =
+            running && pane.question.is_none() && !trace_status && !prepared.visible_reply;
         let animate = !reduced
             && (show_loader
                 || tool_lines_running
@@ -1408,7 +1472,22 @@ impl KeelWindow {
             bot: None,
             extra_bots: Vec::new(),
         });
-        if animate {
+        let ordinary_exit = pane.activity_tail.update(
+            loader.as_ref().map(|loader| loader.current_verb(loader_label)),
+            Instant::now(),
+            reduced,
+            trace_status || pane_question || prepared.visible_reply,
+            prepared.entries.last().map(|(_, id, _, _)| id.as_str()),
+        );
+        if let Some((_, id, role, blocks)) = prepared.entries.last()
+            && role == "assistant"
+        {
+            pane.activity_turn.update(id, blocks, running, now, reduced);
+        } else {
+            pane.activity_turn = SideActivity::default();
+        }
+        let marks = &pane.activity_turn.marks;
+        if animate || ordinary_exit.is_some() || !marks.is_empty() {
             window.request_animation_frame();
         }
         let rows: Vec<AnyElement> = prepared
@@ -1419,7 +1498,9 @@ impl KeelWindow {
                     order: (*index as u64) << 24,
                     ..rc.clone()
                 };
-                crate::transcript::render_chat_message_blocks(id, role, blocks.clone(), &row)
+                crate::transcript::render_chat_message_blocks_with_activity(
+                    id, role, blocks.clone(), &row, marks,
+                )
             })
             .collect();
         let has_stream = pane.stream.is_some();
@@ -1476,6 +1557,11 @@ impl KeelWindow {
                     .children(rows)
                     .when_some(loader, |d, loader| {
                         d.child(loader.render_with_label(clock_epoch, loader_label))
+                    })
+                    .when_some(ordinary_exit, |d, exit| {
+                        d.child(div().relative().w_full().children(
+                            exit.render(t, Instant::now(), clock_epoch, reduced, 14.)
+                        ))
                     }),
             )
             .when(queued.count > 0, |d| {

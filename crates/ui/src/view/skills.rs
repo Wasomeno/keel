@@ -2257,7 +2257,7 @@ impl KeelWindow {
             creator_avatar,
             &author,
             &slash_cmd,
-            &[(category, false), (repo, true)],
+            &[category, repo],
             Some((
                 if installed {
                     "Installed"
@@ -2857,7 +2857,6 @@ impl KeelWindow {
                     .child(
                         div()
                             .t_caption()
-                            .font_family(MONO)
                             .text_color(c(t.text_muted))
                             .child(if line_count > 0 {
                                 format!("SKILL.md · {line_count} lines")
@@ -4036,7 +4035,7 @@ pub(super) fn render_detail_header(
     avatar: Option<AnyElement>,
     creator: &str,
     slash_cmd: &str,
-    details: &[(String, bool)],
+    details: &[String],
     status: Option<(&str, bool)>,
     subtitle: Option<String>,
     error: Option<String>,
@@ -4052,13 +4051,12 @@ pub(super) fn render_detail_header(
                 .into_any_element(),
         );
     }
-    for (text, mono) in details {
+    for text in details {
         if text.is_empty() {
             continue;
         }
         parts.push(
             div()
-                .when(*mono, |d| d.font_family(MONO))
                 .t_caption()
                 .text_color(c(t.text_faint))
                 .child(text.clone())
@@ -4363,7 +4361,6 @@ impl KeelWindow {
             )
             .child(
                 div()
-                    .font_family(MONO)
                     .t_caption()
                     .text_color(c(t.text_faint))
                     .child(meta),
@@ -4510,7 +4507,7 @@ fn builtin_skill_copy(skill: &SkillRow) -> Option<(&'static str, &'static str)> 
         ),
         "keel-modeling" => (
             "3D modeling",
-            "Create, inspect, and export 3D models in the chat’s canvas.",
+            "Create, animate, inspect, and export 3D models in the chat’s canvas.",
         ),
         _ => return None,
     })

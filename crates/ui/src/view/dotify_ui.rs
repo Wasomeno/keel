@@ -98,7 +98,6 @@ fn key_chip(label: &'static str, bg: Hsla, fg: Hsla) -> gpui::Div {
         .items_center()
         .justify_center()
         .bg(bg)
-        .font_family(MONO)
         .text_size(zpx(crate::style::CAPTION.size))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -763,7 +762,7 @@ impl KeelWindow {
                 row.child(div().w(zpx(10.)).flex().justify_center().child(dot_el))
                     .child(
                         div()
-                            .font_family(MONO)
+                            .tabular_figures()
                             .text_size(zpx(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(time_color)
@@ -2166,7 +2165,7 @@ impl KeelWindow {
                     .child(div().size(zpx(6.)).rounded_full().bg(dot).opacity(breath))
                     .child(
                         div()
-                            .font_family(MONO)
+                            .tabular_figures()
                             .text_size(zpx(22.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(t, 0.94))

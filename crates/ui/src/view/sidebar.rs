@@ -196,7 +196,7 @@ impl KeelWindow {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(c(t.sidebar))
+            .bg(c(t.window))
             .border_r_1()
             .border_color(c(t.border))
             .child(self.render_sidebar_titlebar(t, cx))
@@ -228,7 +228,7 @@ impl KeelWindow {
             .w(px(self.state.sidebar_width()))
             .occlude()
             .floating_surface(t)
-            .bg(c(t.sidebar))
+            .bg(c(t.window))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -280,114 +280,23 @@ impl KeelWindow {
         let auto_unread = self.state.automation_unread_count();
         let reduced = self.reduced();
         let (_coworkers, running, awaiting) = self.bots_fleet_counts();
-        let stack_bots: Vec<_> = self.bots.store.bots.iter().take(3).cloned().collect();
-
-        let squad_member = |bot: &keel_proto::bots::Bot, size: f32| {
-            let status = self.bot_display_status(bot);
-            let mood = match status {
-                keel_proto::DisplayStatus::Running => crate::creature::BotMood::Working,
-                keel_proto::DisplayStatus::AwaitingInput => crate::creature::BotMood::Awaiting,
-                _ => crate::creature::BotMood::Idle,
-            };
-            let avatar_path = self.bot_avatar_path(bot);
-            crate::creature::render_bot_avatar(
-                &bot.id,
-                bot.appearance,
-                avatar_path.as_deref(),
-                bot.is_creator(),
-                mood,
-                size,
-                self.clock_epoch,
+        let bots_indicator = if awaiting > 0 {
+            status_dot(
+                keel_proto::DisplayStatus::AwaitingInput,
+                "sidebar-bots-await",
                 t,
                 reduced,
             )
+        } else if running > 0 {
+            status_dot(
+                keel_proto::DisplayStatus::Running,
+                "sidebar-bots-run",
+                t,
+                reduced,
+            )
+        } else {
+            None
         };
-
-        let avatar_stack: AnyElement = match stack_bots.as_slice() {
-            [] => div().into_any_element(),
-            [b0] => div()
-                .size(zpx(22.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(squad_member(b0, 22.))
-                .into_any_element(),
-            [b0, b1] => div()
-                .relative()
-                .w(zpx(34.))
-                .h(zpx(24.))
-                .flex_none()
-                .child(
-                    div()
-                        .absolute()
-                        .left(zpx(0.))
-                        .top(zpx(0.))
-                        .child(squad_member(b1, 19.)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(zpx(13.))
-                        .top(zpx(2.))
-                        .child(squad_member(b0, 21.)),
-                )
-                .into_any_element(),
-            [b0, b1, b2, ..] => div()
-                .relative()
-                .w(zpx(46.))
-                .h(zpx(24.))
-                .flex_none()
-                // Back flankers paint first; lead creature paints last in front-center.
-                .child(
-                    div()
-                        .absolute()
-                        .left(zpx(0.))
-                        .top(zpx(0.))
-                        .child(squad_member(b1, 19.)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(zpx(26.))
-                        .top(zpx(0.))
-                        .child(squad_member(b2, 19.)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left(zpx(12.))
-                        .top(zpx(2.))
-                        .child(squad_member(b0, 22.)),
-                )
-                .into_any_element(),
-        };
-
-        let bots_indicator: Option<AnyElement> = Some(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(5.))
-                .when(awaiting > 0, |d| {
-                    d.children(status_dot(
-                        keel_proto::DisplayStatus::AwaitingInput,
-                        "sidebar-bots-await",
-                        t,
-                        reduced,
-                    ))
-                })
-                .when(awaiting == 0 && running > 0, |d| {
-                    d.children(status_dot(
-                        keel_proto::DisplayStatus::Running,
-                        "sidebar-bots-run",
-                        t,
-                        reduced,
-                    ))
-                })
-                .child(avatar_stack)
-                .into_any_element(),
-        );
 
         let nav_row_base = |id: &'static str, icon: Icon, label: &'static str, active: bool| {
             div()
@@ -471,7 +380,7 @@ impl KeelWindow {
                 nav_row(
                     "sidebar-bots-btn",
                     Icon::NavBotsActive,
-                    "Bots",
+                    "Team",
                     bots_active,
                 )
                 .children(bots_indicator)
@@ -1857,7 +1766,15 @@ impl KeelWindow {
             .chats
             .get(&chat.id)
             .filter(|c| !c.model.is_empty())
-            .map(|c| self.model_display_parts(&c.harness, &c.model));
+            .map(|c| {
+                let (provider, name) = self.model_display_parts(&c.harness, &c.model);
+                // Antigravity can report bare Gemini IDs, which imply the Google mark.
+                if c.harness == "acp_antigravity" {
+                    (Some("Antigravity".into()), name)
+                } else {
+                    (provider, name)
+                }
+            });
         let git = self.git_badge(&chat.id);
         let has_git = git.is_some();
         let group = format!("chat-row-{}", chat.id);
@@ -1869,9 +1786,10 @@ impl KeelWindow {
             .group(group.clone())
             .when(!selecting, |d| {
                 let cid = chat_id.clone();
+                let probe = gpui::SharedString::from(group.clone());
                 d.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    let mouse_y = f32::from(window.mouse_position().y);
-                    this.chat_summary_hover(cid.clone(), mouse_y, *hovered, cx);
+                    let y = crate::hover_fade::probe_top(&probe).unwrap_or(window.mouse_position().y);
+                    this.chat_summary_hover(cid.clone(), f32::from(y), *hovered, cx);
                 }))
             })
             .pl(zpx(if nested { 32. } else { 8. }))
@@ -1879,8 +1797,8 @@ impl KeelWindow {
             .py(zpx(5.))
             .rounded(zpx(8.))
             .border_1()
-            .border_color(if active || selected {
-                c(t.border).opacity(0.6)
+            .border_color(if selected && !active {
+                c(t.border).opacity(0.35)
             } else {
                 gpui::transparent_black()
             })
@@ -2053,21 +1971,14 @@ impl KeelWindow {
                                     .flex()
                                     .flex_row()
                                     .items_center()
+                                    .gap(zpx(4.5))
                                     .when_some(provider, |d, p| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .whitespace_nowrap()
-                                                .text_color(c(t.text_faint).opacity(0.85))
-                                                .child(p),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px(zpx(3.))
-                                                .text_color(c(t.text_faint).opacity(0.6))
-                                                .child("/"),
-                                        )
+                                        d.child(super::model_picker::provider_mark(
+                                            &p,
+                                            11.,
+                                            c(t.text_faint).opacity(0.9),
+                                            t,
+                                        ))
                                     })
                                     .child(
                                         div()
@@ -2087,12 +1998,11 @@ impl KeelWindow {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .font_family(crate::style::MONO)
                                     .child(git)
                             })),
                     ),
             )
-            .children(status_dot(status, &chat.id, t, self.reduced()))
+            .children(session_indicator(status, &chat.id, t, self.reduced()))
     }
 
     /// Compare this frame's layout with the last one. An item that moved
@@ -2295,6 +2205,41 @@ fn inline_card(t: Tokens, edge: u32) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_2()
+}
+
+pub(super) fn session_indicator(
+    status: keel_proto::DisplayStatus,
+    id: &str,
+    t: Tokens,
+    reduced: bool,
+) -> Option<gpui::Div> {
+    use keel_proto::DisplayStatus;
+
+    let slot = div()
+        .flex_none()
+        .size(zpx(14.))
+        .flex()
+        .items_center()
+        .justify_center();
+    Some(match status {
+        DisplayStatus::Running => {
+            slot.child(crate::motion::activity_bars(id, c(t.accent), reduced))
+        }
+        DisplayStatus::AwaitingInput => {
+            slot.child(Icon::SessionReply.el(zpx(14.)).text_color(c(t.warning)))
+        }
+        DisplayStatus::Aborted => slot.child(
+            div()
+                .w(zpx(10.))
+                .h(zpx(1.75))
+                .rounded_full()
+                .bg(c(t.danger)),
+        ),
+        DisplayStatus::Unknown => {
+            slot.child(Icon::SessionUnlink.el(zpx(14.)).text_color(c(t.text_muted)))
+        }
+        DisplayStatus::Idle => return None,
+    })
 }
 
 /// A folded header shows its urgent mark only when no listed row already

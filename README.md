@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/Keel-alt.png">
-    <img src="assets/Keel.png" alt="Keel Logo" width="160" height="160" />
-  </picture>
+  <img src="assets/Keel.png" alt="Keel Logo" width="160" height="160" />
 </p>
 
 <h1 align="center">Keel</h1>

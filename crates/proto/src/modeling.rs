@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 
 pub const MCP_NAME: &str = "keel-modeling";
-pub const TOOLS: [&str; 5] = [
+pub const TOOLS: [&str; 7] = [
     "model_eval",
     "model_inspect",
     "model_tx",
     "model_export",
     "model_preview",
+    "model_animate",
+    "model_environment",
 ];
 pub const STATE_FILE: &str = "scene.json";
 pub const MAX_PREVIEW_BYTES: u64 = 128 * 1024 * 1024;

@@ -1425,7 +1425,7 @@ impl KeelWindow {
             ),
             &entry.author,
             "",
-            &[(entry.category.clone(), false)],
+            std::slice::from_ref(&entry.category),
             Some(match &saved {
                 Some(s) if s.enabled => ("Installed", true),
                 Some(_) => ("Installed, off", false),
@@ -1675,7 +1675,6 @@ impl KeelWindow {
                 .py(zpx(2.))
                 .rounded(r_md())
                 .bg(c(t.hover))
-                .font_family(MONO)
                 .t_caption()
                 .text_color(c(t.text_muted))
                 .child(text)
@@ -1789,7 +1788,9 @@ fn connection_line(entry: &CatalogMcp, t: Tokens) -> gpui::Div {
                 .bg(c(t.code))
                 .border_1()
                 .border_color(c(t.border))
-                .font_family(MONO)
+                .when(matches!(entry.transport, CatalogTransport::Command { .. }), |d| {
+                    d.font_family(MONO)
+                })
                 .t_caption()
                 .text_color(c(t.text_muted))
                 .child(entry.target_line()),

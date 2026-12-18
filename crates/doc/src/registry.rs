@@ -14,12 +14,17 @@ use keel_proto::automations::{
     AutomationExecutionMode, AutomationReviewState, AutomationRunSource, AutomationTriggerKind,
 };
 use keel_proto::rpc::SidechatSource;
-use keel_proto::{ChatStatus, TokenUsage};
+use keel_proto::{ChatStatus, HarnessId, TokenUsage};
 use loro::{ExportMode, LoroDoc, LoroMap, Subscription, ToJson, VersionVector};
 
 use crate::error::DocError;
 use crate::limits::SCHEMA_VERSION;
 use crate::loro_util::{as_map, map_bool, map_i64, map_str, map_u64};
+
+/// Older hosts delete rows whose harness they do not recognize. Stamp the
+/// registry in the same commit as the first ACP row so those hosts refuse it
+/// on open. Ordinary profiles and individual session documents stay at 1.
+const ACP_REGISTRY_SCHEMA: i64 = 2;
 
 /// A folder on one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +282,12 @@ impl RegistryDoc {
             return Err(DocError::Tombstoned(row.space_id.clone()));
         }
         let chat = ensure_map(&chats, &row.id)?;
+        if HarnessId::parse(&row.harness).is_some_and(HarnessId::is_external) {
+            let meta = doc.get_map("meta");
+            if map_i64(&meta, "schema") < ACP_REGISTRY_SCHEMA {
+                meta.insert("schema", ACP_REGISTRY_SCHEMA)?;
+            }
+        }
         match existing {
             Some(existing) => {
                 let mut kept = row.clone();
@@ -608,10 +619,10 @@ fn check_schema(doc: &LoroDoc) -> Result<(), DocError> {
         Some(loro::ValueOrContainer::Value(loro::LoroValue::I64(schema))) => schema,
         _ => return Err(DocError::SchemaMissing),
     };
-    if schema > SCHEMA_VERSION {
+    if schema > ACP_REGISTRY_SCHEMA {
         return Err(DocError::SchemaTooNew {
             found: schema,
-            known: SCHEMA_VERSION,
+            known: ACP_REGISTRY_SCHEMA,
         });
     }
     Ok(())
@@ -1031,14 +1042,33 @@ mod tests {
     #[test]
     fn newer_registry_schema_refuses_to_open() {
         let raw = LoroDoc::new();
-        raw.get_map("meta").insert("schema", 2_i64).unwrap();
+        raw.get_map("meta").insert("schema", 3_i64).unwrap();
         raw.commit();
         let bytes = raw.export(ExportMode::Snapshot).unwrap();
         match RegistryDoc::open(&bytes) {
-            Err(DocError::SchemaTooNew { found: 2, known: 1 }) => {}
+            Err(DocError::SchemaTooNew { found: 3, known: 2 }) => {}
             Err(err) => panic!("unexpected error: {err}"),
             Ok(_) => panic!("opened a newer schema"),
         }
+    }
+
+    #[test]
+    fn first_external_chat_stamps_the_downgrade_guard_without_affecting_native_profiles() {
+        let registry = RegistryDoc::create().unwrap();
+        registry.put_chat(&chat("native", "s1", "host")).unwrap();
+        assert_eq!(registry.deep_json()["meta"]["schema"], 1);
+        let mut external = chat("external", "s1", "host");
+        external.harness = HarnessId::AcpFactory.as_str().to_string();
+        registry.put_chat(&external).unwrap();
+        let bytes = registry.export_snapshot().unwrap();
+        let reopened = RegistryDoc::open(&bytes).unwrap();
+        assert_eq!(reopened.deep_json()["meta"]["schema"], 2);
+        assert!(reopened.view().chats.iter().any(|row| row.id == "external"));
+        // The previous desktop's registry loader rejects a schema above 1
+        // before its engine can delete externally identified chats.
+        assert!(reopened.deep_json()["meta"]["schema"].as_i64().unwrap() > SCHEMA_VERSION);
+        reopened.delete_chats(&["external".to_string()]).unwrap();
+        assert_eq!(reopened.deep_json()["meta"]["schema"], 2);
     }
 
     #[test]

@@ -219,6 +219,10 @@ async fn session_framed<S>(
             Err(FrameError::Io(_)) => break,
         };
         match state.step(&text, &mut hello_done, transport, &outbound) {
+            Step::Deferred(future) => {
+                let sink = reply_tx.clone();
+                tokio::spawn(async move { let _ = sink.send(Some(future.await)); });
+            }
             Step::Reply(body) => {
                 if reply_tx.send(Some(body)).is_err() {
                     break;
@@ -332,6 +336,10 @@ where
             _ => break,
         };
         match state.step(&text, &mut hello_done, Transport::Socket, &outbound) {
+            Step::Deferred(future) => {
+                let sink = reply_tx.clone();
+                tokio::spawn(async move { let _ = sink.send(Some(future.await)); });
+            }
             Step::Reply(body) => {
                 if reply_tx.send(Some(body)).is_err() {
                     break;

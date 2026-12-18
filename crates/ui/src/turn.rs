@@ -1045,12 +1045,6 @@ pub fn push_rows(
         });
     }
     if let Some(counts) = tool_outcomes {
-        if counts.completed != 0 || counts.failed != 0 || counts.unknown != 0 {
-            out.push(TranscriptBlock::ToolOutcomeSummary {
-                id: format!("{message_id}#tool-outcomes"),
-                label: tool_outcome_label(counts),
-            });
-        }
         if !counts.verification.is_empty() {
             out.push(TranscriptBlock::ToolOutcomeSummary {
                 id: format!("{message_id}#verification"),
@@ -1058,36 +1052,6 @@ pub fn push_rows(
             });
         }
     }
-}
-
-fn tool_outcome_label(counts: keel_proto::ToolOutcomeCounts) -> String {
-    let mut pieces = Vec::new();
-    if counts.completed > 0 {
-        pieces.push(format!("{} reported success", counts.completed));
-    }
-    if counts.failed > 0 {
-        pieces.push(format!(
-            "{} reported {}",
-            counts.failed,
-            if counts.failed == 1 {
-                "an error"
-            } else {
-                "errors"
-            },
-        ));
-    }
-    if counts.unknown > 0 {
-        pieces.push(format!(
-            "{} {} unknown",
-            counts.unknown,
-            if counts.unknown == 1 {
-                "outcome"
-            } else {
-                "outcomes"
-            },
-        ));
-    }
-    format!("Tool results: {}", pieces.join(" · "))
 }
 
 fn verification_label(counts: keel_proto::VerificationCounts) -> String {
@@ -1626,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn native_tool_outcomes_render_after_prose_without_changing_copy_text() {
+    fn native_tool_outcomes_stay_typed_without_rendering_the_aggregate_footer() {
         use serde_json::json;
 
         let confirmation = json!({
@@ -1649,23 +1613,15 @@ mod tests {
         }
         let mut rows = Vec::new();
         push_rows("answer", &steps, &|_| false, &mut rows);
-        assert_eq!(rows.len(), 2);
+        assert!(steps.iter().any(|step| matches!(
+            step, Step::ToolOutcomeSummary(counts)
+                if (counts.completed, counts.failed, counts.unknown) == (2, 1, 2)
+        )));
+        assert_eq!(rows.len(), 1);
         assert_eq!(
             crate::transcript::block_markdown(&rows[0]).as_deref(),
             Some("Here is my recap.")
         );
-        assert!(
-            matches!(rows.last(), Some(TranscriptBlock::ToolOutcomeSummary { id, label })
-            if id == "answer#tool-outcomes"
-                && label == "Tool results: 2 reported success · 1 reported an error · 2 outcomes unknown")
-        );
-        assert_eq!(
-            rows.iter()
-                .filter(|row| matches!(row, TranscriptBlock::ToolOutcomeSummary { .. }))
-                .count(),
-            1,
-        );
-        assert!(crate::transcript::block_markdown(rows.last().unwrap()).is_none());
     }
 
     #[test]
@@ -1686,6 +1642,12 @@ mod tests {
         let steps = merge_doc("answer", Vec::new(), doc_steps(&view));
         let mut rows = Vec::new();
         push_rows("answer", &steps, &|_| false, &mut rows);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, TranscriptBlock::ToolOutcomeSummary { .. }))
+                .count(),
+            1,
+        );
         assert!(matches!(
             rows.last(),
             Some(TranscriptBlock::ToolOutcomeSummary { id, label })

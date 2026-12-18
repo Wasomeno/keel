@@ -365,6 +365,15 @@ impl KeelWindow {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if op == "model_render" {
+            let data = self.state.data_dir.clone();
+            cx.spawn(async move |_, cx| {
+                let result = super::modeling::render_preview(data, chat, params, cx).await;
+                let _ = client.browser_complete(&request_id, result).await;
+            })
+            .detach();
+            return;
+        }
         let req = HostRequest {
             request_id,
             op,

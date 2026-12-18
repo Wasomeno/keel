@@ -40,6 +40,8 @@ async fn keel_harness_answers_a_real_read_only_prompt() {
         team_dispatch: None,
         attachments: Vec::new(),
         report_session: Some(report),
+        report_acp_session: None,
+        report_acp_card: None,
         data_dir: Some(data.clone()),
         browser_sock: Some(data.join("browser.sock")),
         browser_chat: Some("smoke".into()),

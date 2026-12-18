@@ -1185,10 +1185,7 @@ fn write_new(doc: &LoroDoc, fields: &NewSession) -> Result<(), DocError> {
 }
 
 pub(crate) fn harness_name(id: HarnessId) -> &'static str {
-    match id {
-        HarnessId::Mock => "mock",
-        HarnessId::Keel => "keel",
-    }
+    id.as_str()
 }
 
 fn read_schema(doc: &LoroDoc) -> Result<i64, DocError> {

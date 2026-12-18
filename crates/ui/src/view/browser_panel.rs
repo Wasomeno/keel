@@ -530,11 +530,11 @@ impl gpui::Render for BrowserControlHudView {
         let status_label: String = if is_agent {
             if busy {
                 match state.op_label {
-                    Some(op) => format!("Agent · {op}"),
-                    None => "Agent in control".into(),
+                    Some(op) => format!("Keel is {}", op.to_ascii_lowercase()),
+                    None => "Keel is working".into(),
                 }
             } else {
-                "Agent in control".into()
+                "Keel is in control".into()
             }
         } else {
             "You're in control".into()
@@ -586,16 +586,19 @@ impl gpui::Render for BrowserControlHudView {
             None => c(if is_agent { t.info } else { t.success }),
         };
 
-        let dot_base = div().flex_none().size(zpx(7.)).rounded_full().bg(dot_color);
-        let dot: AnyElement = if busy {
-            crate::motion::pulse(
-                dot_base,
-                ("browser-hud-pulse", state.tab_id as usize),
+        let mark = if busy {
+            crate::motion::panel_activity(
+                ("browser-hud-activity", state.tab_id as usize),
+                dot_color,
                 state.reduced,
             )
         } else {
-            dot_base
-                .opacity(if is_agent { 0.85 } else { 0.9 })
+            div()
+                .flex_none()
+                .w(zpx(14.))
+                .flex()
+                .justify_center()
+                .child(div().size(zpx(6.)).rounded_full().bg(dot_color))
                 .into_any_element()
         };
 
@@ -632,6 +635,9 @@ impl gpui::Render for BrowserControlHudView {
                 .child(text)
         };
         let label_frame = div()
+            .id("browser-control-status")
+            .role(gpui::Role::Status)
+            .aria_label(status_label.clone())
             .relative()
             .flex_shrink(1.)
             .min_w_0()
@@ -681,7 +687,7 @@ impl gpui::Render for BrowserControlHudView {
                 .opacity(swap_op)
                 .h(zpx(24.))
                 .px(zpx(10.))
-                .rounded_full()
+                .rounded(zpx(8.))
                 .bg(c(t.accent))
                 .border_1()
                 .border_color(if nudge_hi > 0.01 {
@@ -724,7 +730,7 @@ impl gpui::Render for BrowserControlHudView {
                 .opacity(swap_op)
                 .h(zpx(24.))
                 .px(zpx(10.))
-                .rounded_full()
+                .rounded(zpx(8.))
                 .bg(c(t.surface))
                 .border_1()
                 .border_color(c(t.border))
@@ -768,7 +774,7 @@ impl gpui::Render for BrowserControlHudView {
             .pl(zpx(12.))
             .pr(zpx(5.))
             .floating_surface(t)
-            .rounded_full()
+            .rounded(zpx(12.))
             .border_color(capsule_border)
             .opacity(look_opacity)
             .flex()
@@ -784,7 +790,7 @@ impl gpui::Render for BrowserControlHudView {
                     .flex_row()
                     .items_center()
                     .gap(zpx(7.))
-                    .child(dot)
+                    .child(mark)
                     .child(label_el),
             )
             .child(action_btn);
@@ -2615,26 +2621,25 @@ impl KeelWindow {
     ) -> impl IntoElement {
         let now = Instant::now();
         let tab = self.browser.tab();
-        let agent_controlled = tab.agent_in_control(now)
-            || tab
-                .modeling_chat
-                .as_deref()
-                .is_some_and(|chat| self.modeling_agent_active(chat));
+        let is_modeling = tab.modeling_chat.is_some();
+        let agent_controlled = tab.agent_in_control(now);
         self.sync_browser_hud(t, cx);
         let card = div()
             .id("browser-page")
             .relative()
             .flex_1()
             .min_h_0()
-            .mx(px(PAGE_INSET))
-            .mb(px(PAGE_INSET))
-            // Match the fixed border around the native CEF clipping surface.
-            .rounded(RADIUS_LG)
-            .border_1()
-            .border_color(if agent_controlled {
-                c(t.info).opacity(0.45)
-            } else {
-                c(t.border)
+            // The 3D canvas fills the side panel, including its loading poster.
+            .when(!is_modeling, |page| {
+                page.mx(px(PAGE_INSET))
+                    .mb(px(PAGE_INSET))
+                    .rounded(RADIUS_LG)
+                    .border_1()
+                    .border_color(if agent_controlled {
+                        c(t.info).opacity(0.45)
+                    } else {
+                        c(t.border)
+                    })
             })
             .overflow_hidden()
             .bg(c(t.floating));
@@ -2646,6 +2651,17 @@ impl KeelWindow {
         // Reuse the transcript thumbnail while Chromium boots and decodes the GLB.
         // Keep the viewport mounted beneath it so it gets the correct dimensions.
         let poster = self.browser.tab().modeling_poster.clone().map(|path| {
+            let reduced = self.reduced();
+            let sweep = div().absolute().h_full().w(relative(0.36)).rounded_full().bg(c(t.info));
+            let sweep = if reduced {
+                sweep.left(relative(0.32)).into_any_element()
+            } else {
+                sweep.with_animation(
+                    "model-loading-sweep",
+                    Animation::new(Duration::from_millis(1150)).repeat(),
+                    |el, d| el.left(relative(0.32 * (1. - (d * std::f32::consts::TAU).cos()))),
+                ).into_any_element()
+            };
             div()
                 .absolute()
                 .inset_0()
@@ -2654,12 +2670,19 @@ impl KeelWindow {
                 .items_center()
                 .justify_center()
                 .occlude()
+                .flex_col()
+                .gap(zpx(16.))
                 .child(
                     gpui::img(crate::thumbs::source(path, 212., 212., false))
                         .size(zpx(212.))
                         .rounded(zpx(10.))
                         .object_fit(gpui::ObjectFit::Contain),
                 )
+                .child(div().relative().w(zpx(88.)).h(zpx(3.)).rounded_full()
+                    .bg(c(t.info).opacity(0.14)).child(sweep))
+                .with_animation("model-poster-in", Animation::new(BASE).with_easing(ease_out), move |el, d| {
+                    el.opacity(0.45 + 0.55 * d).pt(zpx(if reduced { 0. } else { 14. * (1. - d) }))
+                })
         });
         if self.browser.tab().page.url.is_none() {
             if self.browser.tab().modeling_chat.is_some() {
@@ -2747,7 +2770,6 @@ impl KeelWindow {
                 .border_color(c(t.border).opacity(0.65))
                 .bg(c(t.surface).opacity(0.75))
                 .t_small()
-                .font_family(crate::style::MONO)
                 .text_color(c(t.text_muted))
                 .cursor_pointer()
                 .hover(|s| s.text_color(c(t.text)).border_color(c(t.border)))

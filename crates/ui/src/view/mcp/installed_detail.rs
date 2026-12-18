@@ -609,6 +609,8 @@ fn builtin_tool_description(name: &str) -> Option<&'static str> {
         "model_inspect" => Some("Inspect scene parts, geometry, or modeling operations."),
         "model_tx" => Some("Checkpoint, undo, roll back, or reset the 3D scene."),
         "model_export" => Some("Export the model as GLB, STL, STEP, PNG, or another supported format."),
+        "model_environment" => Some("Set the background, lights, shadows, ground, fog and grid."),
+        "model_animate" => Some("Animate named parts in the current 3D scene."),
         "model_preview" => Some("Render a read-only image of the current 3D scene."),
         _ => None,
     }

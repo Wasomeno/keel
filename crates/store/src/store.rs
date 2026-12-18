@@ -42,6 +42,17 @@ pub struct NativeSession {
     pub file_path: Option<String>,
 }
 
+/// Host-private ACP resume information. Not part of the transcript CRDT and
+/// never interpreted as a native session file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpBinding {
+    pub chat_id: String,
+    pub harness: String,
+    pub cwd: String,
+    pub session_id: String,
+    pub protocol_version: u32,
+}
+
 /// Hosts the in-memory mirrors and the `store.sqlite` file in a profile directory.
 pub struct DocsStore {
     path: PathBuf,
@@ -296,6 +307,45 @@ impl DocsStore {
         Ok(Some(row.get(0)?))
     }
 
+    /// Commit a new binding before an external agent receives a prompt.
+    /// Re-reporting the same binding is idempotent; a reassignment is not.
+    pub fn bind_acp_session(&self, row: &AcpBinding) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO acp_sessions (chat_id, harness, cwd, session_id, protocol_version)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+            params![
+                row.chat_id,
+                row.harness,
+                row.cwd,
+                row.session_id,
+                row.protocol_version
+            ],
+        )?;
+        if self.acp_binding(&row.chat_id)?.as_ref() == Some(row) {
+            Ok(())
+        } else {
+            Err(StoreError::AcpBindingConflict)
+        }
+    }
+
+    pub fn acp_binding(&self, chat_id: &str) -> Result<Option<AcpBinding>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chat_id, harness, cwd, session_id, protocol_version
+             FROM acp_sessions WHERE chat_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![chat_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(AcpBinding {
+            chat_id: row.get(0)?,
+            harness: row.get(1)?,
+            cwd: row.get(2)?,
+            session_id: row.get(3)?,
+            protocol_version: row.get(4)?,
+        }))
+    }
+
     pub fn put_native_session(&self, row: &NativeSession) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO native_sessions (chat_id, harness, native_id, file_path)
@@ -373,6 +423,14 @@ CREATE TABLE IF NOT EXISTS native_sessions (
   harness    TEXT NOT NULL,
   native_id  TEXT NOT NULL,
   file_path  TEXT
+);
+CREATE TABLE IF NOT EXISTS acp_sessions (
+  chat_id          TEXT PRIMARY KEY,
+  harness          TEXT NOT NULL,
+  cwd              TEXT NOT NULL,
+  session_id       TEXT NOT NULL,
+  protocol_version INTEGER NOT NULL,
+  UNIQUE (harness, session_id)
 );
 ";
 
@@ -723,6 +781,57 @@ mod tests {
         let native = store.native_session(chat_id).unwrap().unwrap();
         assert_eq!(native.native_id, "native");
         assert_eq!(native.file_path.as_deref(), Some("session.jsonl"));
+    }
+
+    #[test]
+    fn acp_binding_is_host_private_persistent_and_cannot_be_reassigned() {
+        let dir = TempDir::new();
+        let binding = AcpBinding {
+            chat_id: "external".into(),
+            harness: "acp_factory".into(),
+            cwd: "/tmp/work".into(),
+            session_id: "opaque-1".into(),
+            protocol_version: 1,
+        };
+        {
+            let store = DocsStore::open(&dir.0).unwrap();
+            store.bind_acp_session(&binding).unwrap();
+            store.bind_acp_session(&binding).unwrap();
+            for other in [
+                AcpBinding {
+                    chat_id: "other".into(),
+                    ..binding.clone()
+                },
+                AcpBinding {
+                    cwd: "/tmp/different".into(),
+                    ..binding.clone()
+                },
+                AcpBinding {
+                    harness: "acp_claude".into(),
+                    ..binding.clone()
+                },
+                AcpBinding {
+                    session_id: "opaque-2".into(),
+                    ..binding.clone()
+                },
+            ] {
+                assert!(matches!(
+                    store.bind_acp_session(&other),
+                    Err(StoreError::AcpBindingConflict)
+                ));
+            }
+            assert!(store.native_session("external").unwrap().is_none());
+            assert!(
+                !store
+                    .registry()
+                    .deep_json()
+                    .to_string()
+                    .contains("opaque-1")
+            );
+        }
+        let reopened = DocsStore::open(&dir.0).unwrap();
+        assert_eq!(reopened.acp_binding("external").unwrap(), Some(binding));
+        assert_eq!(reopened.acp_binding("other").unwrap(), None);
     }
 
     #[test]

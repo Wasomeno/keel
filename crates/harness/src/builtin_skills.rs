@@ -31,6 +31,50 @@ const KEEL_PPTX_CREATE_SKILL: &str = include_str!("../../../prompts/skills/keel-
 const KEEL_PPTX_EDIT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-edit/SKILL.md");
 const KEEL_PPTX_EXTRACT_SKILL: &str = include_str!("../../../prompts/skills/keel-pptx-extract/SKILL.md");
 
+// Only SKILL.md is listed in the catalog. These guides are read on demand.
+const MODELING_REFERENCES: &[(&str, &str)] = &[
+    (
+        "animation.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/animation.md"),
+    ),
+    (
+        "architecture.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/architecture.md"),
+    ),
+    (
+        "environment.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/environment.md"),
+    ),
+    (
+        "export.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/export.md"),
+    ),
+    (
+        "geometry-quality.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/geometry-quality.md"),
+    ),
+    (
+        "hard-surface.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/hard-surface.md"),
+    ),
+    (
+        "materials-and-color.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/materials-and-color.md"),
+    ),
+    (
+        "modeling-fundamentals.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/modeling-fundamentals.md"),
+    ),
+    (
+        "props-and-vehicles.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/props-and-vehicles.md"),
+    ),
+    (
+        "stylized-modeling.md",
+        include_str!("../../../prompts/skills/keel-modeling/references/stylized-modeling.md"),
+    ),
+];
+
 const DESIGN_FILES: &[(&str, &str)] = &[
     (
         "gallery.html",
@@ -152,6 +196,12 @@ pub fn ensure_builtin_skills(data_dir: &Path) {
             write_skill(&directory, skill.name, skill.source);
         }
     }
+    let references = design_skills_root(data_dir)
+        .join(MODELING_SKILL_NAME)
+        .join("references");
+    for &(name, source) in MODELING_REFERENCES {
+        write_skill_file(&references.join(name), source);
+    }
     let document_root = document_skills_root(data_dir);
     let design = document_root.join("keel-document-design");
     for &(name, source) in DESIGN_FILES {
@@ -179,6 +229,24 @@ fn write_skill_file(path: &Path, source: &str) {
             "builtin skill write failed"
         );
     }
+}
+
+/// Only compiled-in resources are addressable by external sessions. No file lookups.
+pub(crate) fn shared_skills(modeling: bool, frames: bool) -> std::collections::BTreeMap<String, &'static str> {
+    let mut entries = std::collections::BTreeMap::new();
+    for skill in BUILTIN_GROUPS.iter().filter(|group| group.visible).flat_map(|group| group.skills) {
+        if (skill.name == MODELING_SKILL_NAME && !modeling)
+            || (skill.name == DESIGN_FRAMES_SKILL_NAME && !frames) {
+            continue;
+        }
+        entries.insert(skill.name.to_owned(), skill.source);
+    }
+    if modeling {
+        for (name, text) in MODELING_REFERENCES {
+            entries.insert(format!("keel-modeling/references/{name}"), *text);
+        }
+    }
+    entries
 }
 
 #[cfg(test)]
@@ -300,6 +368,34 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn modeling_skill_installs_and_repairs_on_demand_references() {
+        let data = std::env::temp_dir().join(format!("keel-modeling-{}", uuid::Uuid::new_v4()));
+        ensure_builtin_skills(&data);
+        let root = design_skills_root(&data);
+        let catalog = keel_core::SkillCatalog::discover_roots([root.as_path()]);
+        let listing = catalog.listing().unwrap();
+        assert!(listing.contains(MODELING_SKILL_NAME));
+        let instructions = catalog.load(MODELING_SKILL_NAME).unwrap().instructions();
+        for term in ["model_preview", "quad", "iso", "model_inspect", "visual review was unavailable"] {
+            assert!(instructions.contains(term), "{term}");
+        }
+
+        let references = root.join(MODELING_SKILL_NAME).join("references");
+        assert_eq!(MODELING_REFERENCES.len(), 10);
+        assert_eq!(instructions.matches("](references/").count(), MODELING_REFERENCES.len());
+        for &(name, source) in MODELING_REFERENCES {
+            assert!(instructions.contains(&format!("](references/{name})")));
+            assert!(!listing.contains(name));
+            assert_eq!(fs::read_to_string(references.join(name)).unwrap(), source);
+        }
+        let (name, source) = MODELING_REFERENCES[0];
+        fs::write(references.join(name), "stale").unwrap();
+        ensure_builtin_skills(&data);
+        assert_eq!(fs::read_to_string(references.join(name)).unwrap(), source);
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]

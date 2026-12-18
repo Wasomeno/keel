@@ -614,6 +614,8 @@ impl KeelWindow {
         {
             let editor = open.editor.clone();
             self.files.pending_line = None;
+            self.files.selected = Some(rel);
+            self.files.viewer.reveal = None;
             editor.update(cx, |s, cx| {
                 s.set_cursor_position(
                     gpui_base::input::Position::new(target_line.saturating_sub(1), 0),
@@ -1245,6 +1247,9 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let stacked = width < STACK_BELOW;
+        let folder = self.mention_root().and_then(|root| {
+            std::path::Path::new(&root).file_name()?.to_str().map(str::to_owned)
+        }).unwrap_or_else(|| "Explorer".to_string());
         self.files.viewer.narrow = stacked;
         let showing =
             self.files.selected.is_some() && !(stacked && self.files.viewer.reveal.is_some());
@@ -1287,10 +1292,12 @@ impl KeelWindow {
                         .child(
                             div()
                                 .flex_1()
-                                .t_caption()
+                                .min_w_0()
+                                .truncate()
+                                .t_small()
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(t.text_muted))
-                                .child("Explorer"),
+                                .text_color(c(t.text))
+                                .child(folder.clone()),
                         )
                         .child(self.render_files_refresh_btn(t, cx)),
                 )
@@ -1315,7 +1322,7 @@ impl KeelWindow {
             animated_list_width.unwrap_or(if stacked { px(0.) } else { list_width });
         let content_w = width - f32::from(visible_list_width);
         let content = (!stacked || showing)
-            .then(|| self.render_files_content(content_w, stacked, t, window, cx));
+            .then(|| self.render_files_content(content_w, stacked, &folder, t, window, cx));
         div()
             .flex_1()
             .min_w_0()
@@ -1330,20 +1337,23 @@ impl KeelWindow {
     /// Placeholder rows while a list loads, shaped like the rows to come.
     fn render_list_skeleton(&self, prefix: &'static str, t: Tokens) -> AnyElement {
         let reduced = self.reduced();
+        let tree = prefix == "files-tree-skel";
+        let widths = [86., 64., 108., 76., 122., 94., 72.];
         div()
             .py_1p5()
             .flex()
             .flex_col()
-            .children((0..7usize).map(|i| {
+            .children(widths.into_iter().enumerate().map(|(i, width)| {
                 let phase = i as f32 * 0.07;
                 div()
                     .h(zpx(ROW_H))
                     .mx_1p5()
-                    .px_2()
+                    .pl(zpx(if tree { 22. } else { 8. }))
+                    .pr_2()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(crate::motion::shimmer(
                         div()
                             .size(zpx(13.))
@@ -1357,7 +1367,7 @@ impl KeelWindow {
                     .child(crate::motion::shimmer(
                         div()
                             .h(zpx(8.))
-                            .w(zpx(64. + 22. * (i % 3) as f32))
+                            .w(zpx(width))
                             .rounded(px(3.))
                             .bg(c(t.text).opacity(0.06)),
                         (prefix, i * 3 + 1),
@@ -1365,18 +1375,19 @@ impl KeelWindow {
                         c(t.text).opacity(0.05),
                         reduced,
                     ))
-                    .child(div().flex_1())
-                    .child(crate::motion::shimmer(
-                        div()
-                            .h(zpx(8.))
-                            .w(zpx(22.))
-                            .rounded(px(3.))
-                            .bg(c(t.text).opacity(0.05)),
-                        (prefix, i * 3 + 2),
-                        phase,
-                        c(t.text).opacity(0.05),
-                        reduced,
-                    ))
+                    .when(!tree, |d| {
+                        d.child(div().flex_1()).child(crate::motion::shimmer(
+                            div()
+                                .h(zpx(8.))
+                                .w(zpx(22.))
+                                .rounded(px(3.))
+                                .bg(c(t.text).opacity(0.05)),
+                            (prefix, i * 3 + 2),
+                            phase,
+                            c(t.text).opacity(0.05),
+                            reduced,
+                        ))
+                    })
             }))
             .into_any_element()
     }
@@ -1506,7 +1517,15 @@ impl KeelWindow {
                     return self.render_list_skeleton("files-tree-skel", t);
                 }
                 Some(Load::Failed(err)) => {
-                    return empty_state(Icon::Alert, "Couldn't list files", err.clone(), t);
+                    let retry = text_button("files-retry-list", "Try again", t)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.files_load_dir(String::new(), cx);
+                            cx.notify();
+                        }));
+                    return empty_state_with_action(
+                        Icon::Folder, "Couldn’t load this folder", err.clone(), t,
+                        Some(retry.into_any_element()),
+                    );
                 }
                 Some(Load::Ready(entries)) if entries.is_empty() => {
                     return empty_state(
@@ -1660,12 +1679,6 @@ impl KeelWindow {
                 } else {
                     Icon::for_path(&name)
                 };
-                let dot = status.map(|s| match s {
-                    'A' | '?' => t.success,
-                    'D' => t.danger,
-                    '•' => t.text_faint,
-                    _ => t.warning,
-                });
                 div()
                     .id(("files-tree-row", ix))
                     .relative()
@@ -1724,9 +1737,13 @@ impl KeelWindow {
                             .when(on, |d| d.font_weight(gpui::FontWeight::MEDIUM))
                             .child(name),
                     )
-                    .children(
-                        dot.map(|col| div().flex_none().size(zpx(6.)).rounded_full().bg(c(col))),
-                    )
+                    .when_some(status, |d, state| {
+                        if dir {
+                            d.child(div().flex_none().size(zpx(5.)).rounded_full().bg(c(t.text_faint)))
+                        } else {
+                            d.child(status_chip(state, t))
+                        }
+                    })
                     .on_click(move |_, window, cx| {
                         let path = path.clone();
                         let _ = weak.update(cx, |this, cx| {
@@ -1766,6 +1783,7 @@ impl KeelWindow {
         &mut self,
         width: f32,
         stacked: bool,
+        folder: &str,
         t: Tokens,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1797,66 +1815,63 @@ impl KeelWindow {
             .is_some();
         let preview = markdown && loaded && !self.files.viewer.md_source;
         let quick_look = is_office_preview(std::path::Path::new(&path));
-        let (dir, name) = path
-            .rsplit_once('/')
-            .map_or(("", path.as_str()), |(d, n)| (d, n));
+        // The tab owns the filename. Keep the parent path flexible so that
+        // save, diff and preview actions stay reachable in a narrow panel.
+        let parent = path.rsplit_once('/').map_or(folder, |(dir, _)| dir);
+        let location = if parent.is_empty() {
+            "/".to_string()
+        } else {
+            parent.replace('/', "  ›  ")
+        };
+        let full_path = path.clone();
+        let copy_path = path.clone();
         let header = div()
-            .h(HEADER_HEIGHT)
+            .h(zpx(34.))
             .flex_none()
             .pl(zpx(if stacked { 6. } else { 12. }))
             .pr_2()
             .flex()
-            .flex_row()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .border_b_1()
-            .border_color(c(t.border))
+            .border_color(c(t.border).opacity(0.7))
             .when(stacked, |d| {
                 d.child(
-                    icon_button("files-back", Icon::Back, t).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
+                    icon_button("files-back", Icon::Back, t)
+                        .size(zpx(24.))
+                        .aria_label("Back to files")
+                        .keel_tooltip(move |_, cx| cx.new(|_| super::tooltip::Tip::new("Back to files", t)).into())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.files.viewer.clear_quick_look(cx);
                             this.files.selected = None;
                             cx.notify();
-                        },
-                    )),
+                        })),
                 )
             })
             .child(
                 div()
-                    .flex_none()
-                    .text_color(c(t.text_faint))
-                    .child(Icon::for_path(name).el(zpx(14.))),
-            )
-            // Name first and strong, its folder after it and faint: the eye
-            // lands on the file, the path is there when wanted.
-            .child(
-                div()
+                    .id("files-location")
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_baseline()
-                    .gap_1p5()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_none()
-                            .t_small()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(t.text))
-                            .child(name.to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .t_caption()
-                            .text_color(c(t.text_faint))
-                            .child(dir.to_string()),
-                    ),
+                    .truncate()
+                    .t_small()
+                    .text_color(c(t.text_muted))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| super::tooltip::Tip::new(full_path.clone(), t)).into()
+                    })
+                    .child(location),
             )
+            .when(!dirty, |d| {
+                d.child(
+                    icon_button("files-copy-path", Icon::Copy, t)
+                        .size(zpx(24.))
+                        .aria_label("Copy file path")
+                        .keel_tooltip(move |_, cx| cx.new(|_| super::tooltip::Tip::new("Copy file path", t)).into())
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
+                        }),
+                )
+            })
             // A quiet confirmation after a save, gone on its own.
             .when(just_saved && !dirty, |d| {
                 d.child(appear(
@@ -2110,8 +2125,9 @@ impl KeelWindow {
                                 .min_h_0()
                                 .size_full()
                                 .pt_2()
-                                .pl_1()
+                                .px_2()
                                 .t_code()
+                                .line_height(zpx(20.))
                                 .child(file.editor.clone()),
                         )
                         .child(
@@ -2122,18 +2138,19 @@ impl KeelWindow {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
+                                .whitespace_nowrap()
                                 .border_t_1()
                                 .border_color(c(t.border).opacity(0.7))
                                 .t_caption()
                                 .text_color(c(t.text_faint))
-                                .child(div().child(if lines == 1 {
+                                .child(div().tabular_figures().child(if lines == 1 {
                                     "1 line".to_string()
                                 } else {
                                     format!("{} lines", grouped(lines as u32))
                                 }))
                                 .child(div().flex_1())
-                                .child(div().child(lang))
+                                .child(div().min_w_0().truncate().child(lang))
                                 .child(div().child(eol))
                                 .child(div().child("UTF-8")),
                         )
@@ -2154,7 +2171,22 @@ impl KeelWindow {
                         self.files_open_file(path.to_string(), window, cx);
                     }
                     match failed {
-                        Some(err) => empty_state(Icon::Alert, "Can't show this file", err, t),
+                        Some(err) => {
+                            let path = path.to_string();
+                            let retry = text_button("files-retry-open", "Try again", t)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.files_select(path.clone(), window, cx);
+                                }));
+                            let message = if err.contains("binary, missing, or outside the folder") {
+                                "Check that the file is in this folder and contains readable text.".to_string()
+                            } else {
+                                err
+                            };
+                            empty_state_with_action(
+                                Icon::File, "File unavailable", message, t,
+                                Some(retry.into_any_element()),
+                            )
+                        }
                         None => self.render_code_skeleton("files-open-skel", t),
                     }
                 }
@@ -2257,7 +2289,7 @@ fn seg_item(
         .children(badge.map(|n| {
             div()
                 .t_caption()
-                .font_family(MONO)
+                .tabular_figures()
                 .text_color(c(if on { t.text_muted } else { t.text_faint }))
                 .child(grouped(n as u32))
         }))
@@ -2398,7 +2430,6 @@ pub(super) fn kbd(keys: impl Into<SharedString>, on_solid: bool, t: Tokens) -> g
         .bg(c(ink).opacity(0.12))
         .text_color(c(ink).opacity(0.75))
         .t_caption()
-        .font_family(MONO)
         .child(keys.into())
 }
 

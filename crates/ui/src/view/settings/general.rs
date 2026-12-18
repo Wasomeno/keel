@@ -7,64 +7,13 @@ use keel_theme::Tokens;
 
 use super::super::KeelWindow;
 use super::controls::{
-    ButtonKind, SegmentedGroup, button, card_group_header, labeled_toggle, setting_row_info,
-    settings_card,
+    SegmentedGroup, card_group_header, focus_ring, labeled_toggle, setting_row_info, settings_card,
 };
+use crate::background::{COLUMNS, GRAPHITE, IVORY, MIDNIGHT, SILK, bank_choice};
 use crate::icons::Icon;
 use crate::style::{KeelStyled, c, r_md, zpx};
 
 impl KeelWindow {
-    pub(super) fn choose_background(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Use picture".into()),
-        });
-        let data_dir = self.state.data_dir.clone();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let result = cx
-                .background_spawn(
-                    async move { crate::background::import_background(&data_dir, &path) },
-                )
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(name) => {
-                        this.import_error = None;
-                        this.state.ui_settings.background = Some(name);
-                        this.state.save_settings();
-                        this.forget_hero_path();
-                    }
-                    Err(err) => {
-                        this.import_error = Some(format!("Couldn't use that picture: {err}"))
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn reset_background(&mut self, cx: &mut Context<Self>) {
-        crate::background::reset_background(&self.state.data_dir);
-        self.state.ui_settings.background = None;
-        self.state.save_settings();
-        self.import_error = None;
-        self.forget_hero_path();
-        cx.notify();
-    }
-
-    fn forget_hero_path(&mut self) {
-        *self.hero_path.borrow_mut() = None;
-    }
-
     pub(super) fn render_general_tab(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
@@ -132,10 +81,7 @@ impl KeelWindow {
     }
 
     fn render_background_card(&mut self, t: Tokens, cx: &mut Context<Self>) -> gpui::Div {
-        let custom = crate::background::background_path(
-            &self.state.data_dir,
-            self.state.ui_settings.background.as_deref(),
-        );
+        let selected = bank_choice(self.state.ui_settings.background.as_deref());
         let dim = self.state.ui_settings.background_dim.unwrap_or(0.);
         let steps = [
             (0.0_f32, "Off"),
@@ -150,86 +96,63 @@ impl KeelWindow {
             .map(|s| s.0)
             .unwrap_or(0.);
 
-        let thumb = div()
-            .w(zpx(96.))
-            .h(zpx(54.))
-            .flex_none()
-            .relative()
-            .overflow_hidden()
-            .rounded(r_md())
-            .border_1()
-            .border_color(c(t.border))
-            .child(
-                custom
-                    .clone()
-                    .map_or_else(|| gpui::img(crate::icons::HERO_IMAGE), gpui::img)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Cover),
-            )
-            .when(dim > 0., |d| {
-                d.child(div().absolute().inset_0().bg(gpui::hsla(0., 0., 0., dim)))
-            });
-
-        let error = self.import_error.clone();
-
-        let picture_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(zpx(16.))
-            .py(zpx(10.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(zpx(12.))
-                    .min_w_0()
-                    .child(thumb)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(zpx(2.))
-                            .child(div().t_body().text_color(c(t.text)).child(
-                                if custom.is_some() {
-                                    "Custom image"
-                                } else {
-                                    "Default landscape"
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .t_small()
-                                    .text_color(c(t.text_muted))
-                                    .child("Behind new chats. PNG, JPEG, HEIC or WebP."),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(zpx(6.))
-                    .flex_none()
-                    .when(custom.is_some(), |d| {
-                        d.child(
-                            button("bg-reset-btn", "Reset", ButtonKind::Ghost, true, t).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.reset_background(cx)
-                                }),
-                            ),
-                        )
-                    })
-                    .child(
-                        button("bg-choose-btn", "Choose…", ButtonKind::Primary, true, t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.choose_background(cx)),
-                        ),
-                    ),
-            );
+        let choices = [
+            ("Auto", None),
+            ("Ivory", Some(IVORY)),
+            ("Graphite", Some(GRAPHITE)),
+            ("Columns", Some(COLUMNS)),
+            ("Silk", Some(SILK)),
+            ("Midnight", Some(MIDNIGHT)),
+        ];
+        let picture_row = div().child(
+            div()
+                .id("chat-background-options")
+                .role(gpui::Role::Group)
+                .aria_label("New chat background")
+                .w_full()
+                .flex()
+                .gap(zpx(10.))
+                .py(zpx(14.))
+                .children(choices.into_iter().map(|(label, choice)| {
+                    let active = choice == selected;
+                    div()
+                        .id(gpui::ElementId::Name(
+                            format!("chat-background-{label}").into(),
+                        ))
+                        .role(gpui::Role::Button)
+                        .aria_label(if choice.is_none() {
+                            "Auto follows your theme"
+                        } else {
+                            label
+                        })
+                        .aria_toggled(if active {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |style| style.shadow(focus_ring(t)))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(r_md())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(zpx(6.))
+                        .t_small()
+                        .text_color(c(if active { t.text } else { t.text_muted }))
+                        .hover(|style| style.text_color(c(t.text)))
+                        .child(background_thumbnail(choice, active, dim, t))
+                        .child(label)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.state.ui_settings.background = choice.map(str::to_owned);
+                            this.state.save_settings();
+                            cx.notify();
+                        }))
+                })),
+        );
 
         let dim_row = setting_row_info(
             t,
@@ -256,43 +179,70 @@ impl KeelWindow {
             .into_any_element(),
         );
 
-        let glow_on = !self.state.ui_settings.chat_glow_off;
-        let glow_row = setting_row_info(
-            t,
-            "Chat glow",
-            Some("A soft glow from the background under the composer."),
-            labeled_toggle(
-                "settings-chat-glow".into(),
-                "Chat glow",
-                glow_on,
-                t,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.state.ui_settings.chat_glow_off = !this.state.ui_settings.chat_glow_off;
-                    this.state.save_settings();
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
-
         div()
             .flex()
             .flex_col()
-            .child(card_group_header("Background", None, None, t))
-            .child(settings_card(vec![picture_row, dim_row, glow_row], t))
-            .when_some(error, |d, err| {
-                d.child(
-                    div()
-                        .pt(zpx(8.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(zpx(6.))
-                        .t_small()
-                        .text_color(c(t.danger))
-                        .child(Icon::Alert.el(zpx(12.)))
-                        .child(err),
-                )
-            })
+            .child(card_group_header(
+                "Background",
+                Some("Shown on the new chat screen. Auto follows your theme."),
+                None,
+                t,
+            ))
+            .child(settings_card(vec![picture_row, dim_row], t))
     }
+}
+
+/// Auto previews the two textures used for light and dark appearance.
+fn background_thumbnail(
+    choice: Option<&'static str>,
+    active: bool,
+    dim: f32,
+    t: Tokens,
+) -> gpui::Div {
+    let image = |asset: &'static str| {
+        div().flex_1().min_w_0().h_full().overflow_hidden().child(
+            gpui::img(asset)
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover),
+        )
+    };
+    let preview = div()
+        .relative()
+        .flex()
+        .w_full()
+        .aspect_ratio(16. / 9.)
+        .overflow_hidden()
+        .rounded(r_md());
+    let preview = match choice {
+        Some(asset) => preview.child(image(asset)),
+        None => preview.child(image(IVORY)).child(image(GRAPHITE)),
+    };
+    preview
+        .when(dim > 0., |d| {
+            d.child(div().absolute().inset_0().bg(gpui::hsla(0., 0., 0., dim)))
+        })
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(r_md())
+                .border_1()
+                .when(active, |d| d.border_2())
+                .border_color(c(if active { t.accent } else { t.border })),
+        )
+        .when(active, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(zpx(6.))
+                    .right(zpx(6.))
+                    .size(zpx(18.))
+                    .rounded_full()
+                    .bg(c(t.accent))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::Check.el(zpx(12.)).text_color(c(t.text_on_accent))),
+            )
+        })
 }

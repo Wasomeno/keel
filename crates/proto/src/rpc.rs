@@ -164,3 +164,12 @@ mod tests {
         assert_eq!(serde_json::to_string(&parsed).unwrap(), live);
     }
 }
+
+/// Account allowance reported by a provider, independent of chat token counts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageWindow {
+    pub label: String,
+    pub used_percent: f64,
+    /// Unix seconds. An idle window may not have started yet.
+    pub resets_at: Option<u64>,
+}
