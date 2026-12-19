@@ -411,21 +411,14 @@ pub struct KeelWindow {
     dev_motion_override: dev_motion::MotionOverride,
     /// A drag on the sidebar's edge is in progress.
     resizing_sidebar: bool,
-    /// Sidebar motion: last frame's y per item (chat id, `h:`/`m:` + space
-    /// id for headers and "Show more"), and the filter it was computed
-    /// under; each moved item's start offset, and each newly shown item's
-    /// place in its entering batch, with the generation naming the animation.
+    // Logical positions, offsets and shared entrance times for visible sidebar rows.
     row_order: HashMap<String, f32>,
     row_order_filter: Option<Option<String>>,
-    /// Each entry also notes when it was planned: it is dropped once played,
-    /// or a row re-wrapped later (after the open cascade) would replay it.
-    /// A moved item's glide: its start offset (px from its new slot) and
-    /// start time; drawn as a plain `top` offset, never a wrapper.
     row_glide: HashMap<String, (f32, std::time::Instant)>,
-    row_enter: HashMap<String, (usize, u64, std::time::Instant)>,
-    /// Per space: the generation of its last fold toggle, for the chevron's turn.
-    space_fold_gen: HashMap<String, u64>,
-    glide_gen: u64,
+    row_enter: HashMap<String, std::time::Instant>,
+    sidebar_folds: HashMap<String, crate::motion::FoldMotion>,
+    sidebar_chat_menu: Option<String>,
+    peek_motion: Option<crate::motion::FoldMotion>,
     timeline_view: Entity<chat_timeline::ChatTimelineView>,
     timeline_sync_key: Option<chat_timeline::TimelineSyncKey>,
     timeline_scroll_until: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
@@ -713,7 +706,7 @@ pub struct KeelWindow {
     /// number replays the row's open when the first chip arrives.
     /// Folded rows toggled lately, for their open/close motion: row id →
     /// (toggle number, when). Old entries are dropped on the next toggle.
-    fold_toggles: HashMap<String, (u64, std::time::Instant)>,
+    fold_toggles: HashMap<String, crate::trace_view::ToggleStamp>,
     fold_gen: u64,
     /// Folded rows (tool groups, thinking) the user opened, by row id.
     expanded_tools: HashSet<String>,
@@ -1835,8 +1828,9 @@ impl KeelWindow {
             row_order_filter: None,
             row_glide: HashMap::new(),
             row_enter: HashMap::new(),
-            space_fold_gen: HashMap::new(),
-            glide_gen: 0,
+            sidebar_folds: HashMap::new(),
+            sidebar_chat_menu: None,
+            peek_motion: None,
             timeline_view,
             timeline_sync_key: None,
             timeline_scroll_until,
@@ -2420,6 +2414,8 @@ impl KeelWindow {
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_peek = false;
         self.peek_closing = false;
+        self.peek_motion = None;
+        self.sidebar_chat_menu = None;
         self.peek_close = None;
         let open_now = if self.sidebar_toggling() {
             self.sidebar_open_now()
@@ -3632,6 +3628,14 @@ impl KeelWindow {
     /// driver may split around tool calls) is one block: its thinking, tool
     /// groups and text interleaved in stream order, then file/result chips.
     fn publish_rows(&mut self, id: &str) {
+        self.publish_rows_with_transition(id, crate::transcript::RowTransition::Automatic);
+    }
+
+    fn publish_rows_with_transition(
+        &mut self,
+        id: &str,
+        transition: crate::transcript::RowTransition,
+    ) {
         if self.dev_plan_lock {
             return;
         }
@@ -3760,9 +3764,14 @@ impl KeelWindow {
             file_changes.extend(chip);
         }
         // Steps fold into one line. While the turn runs that line names the
-        // current step; afterwards it is the "N steps completed" byline.
+        // current step; afterwards it summarizes the calls.
         let summary_id = format!("{head}#worked");
-        let open = !is_bot_turn && (self.expand_steps || self.expanded_tools.contains(&summary_id));
+        let open = !is_bot_turn
+            && if self.expand_steps {
+                !self.expanded_tools.contains(&format!("{summary_id}=0"))
+            } else {
+                self.expanded_tools.contains(&summary_id)
+            };
         // Only the last turn owns the live line: republishing an older turn
         // (opening its steps) must not cut a swap in flight.
         let mut summary = worked_summary(&rows, summary_id, open, streaming);
@@ -3785,6 +3794,9 @@ impl KeelWindow {
         }
         rows.extend(document_rows(file_changes));
         rows = present_turn_rows(&head, rows, summary, is_bot_turn, open, streaming);
+        if open {
+            group_trace_notes(&mut rows, &head, &self.expanded_tools);
+        }
         let immediate_reply =
             !is_bot_turn && last_turn && (streaming || self.streaming_turns.contains(&head));
         if streaming {
@@ -3793,12 +3805,13 @@ impl KeelWindow {
             self.streaming_turns.remove(&head);
         }
         let later = self.later_messages(&head);
-        self.transcript.upsert_message_before_with_reply_motion(
+        self.transcript.publish_message(
             &head,
             "assistant",
             rows,
             &later,
             immediate_reply,
+            transition,
         );
         self.settle_prior_streaming_turns(Some(&head));
     }
@@ -4032,6 +4045,10 @@ impl KeelWindow {
 
     /// Open or close a folded row (`{message_id}#tools` / `#reasoning`).
     pub(super) fn toggle_row(&mut self, row_id: &str, cx: &mut Context<Self>) {
+        self.toggle_row_with_motion(row_id, true, cx);
+    }
+
+    fn toggle_row_with_motion(&mut self, row_id: &str, animate: bool, cx: &mut Context<Self>) {
         let explicit = row_id
             .rsplit_once('=')
             .filter(|(_, state)| matches!(*state, "0" | "1"))
@@ -4043,11 +4060,18 @@ impl KeelWindow {
                 && ((group_id.is_some_and(|group| item.row_id() == group)
                     && matches!(&item.block, TranscriptBlock::ToolGroup { tools, .. } if tools.iter().any(|tool| !tool.is_receipt())))
                     || (explicit.is_none() && item.row_id() == row_id
-                        && matches!(item.block, TranscriptBlock::TurnSummary { .. })))
+                        && matches!(item.block, TranscriptBlock::TurnSummary { .. } | TranscriptBlock::TraceNotes { .. } | TranscriptBlock::Reasoning { .. })))
         });
         let anchor = trace_ix.and_then(|_| self.transcript.hold_inline_disclosure());
         // A trace line sends the state the user chose: `{line}=1` or `=0`.
         let base = match row_id.rsplit_once('=') {
+            _ if self.expand_steps && row_id.ends_with("#worked") => {
+                let closed = format!("{row_id}=0");
+                if !self.expanded_tools.remove(&closed) {
+                    self.expanded_tools.insert(closed);
+                }
+                row_id
+            }
             Some((base, "0" | "1")) => {
                 self.expanded_tools.remove(&format!("{base}=0"));
                 self.expanded_tools.remove(&format!("{base}=1"));
@@ -4064,18 +4088,39 @@ impl KeelWindow {
         self.open_lines_cache = None;
         self.fold_gen += 1;
         self.fold_toggles
-            .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1));
-        self.fold_toggles
-            .insert(base.to_string(), (self.fold_gen, std::time::Instant::now()));
+            .retain(|_, stamp| stamp.at.elapsed() < Duration::from_secs(1));
+        let opening = if explicit.is_some() {
+            row_id.ends_with("=1")
+        } else if self.expand_steps && base.ends_with("#worked") {
+            !self.expanded_tools.contains(&format!("{base}=0"))
+        } else {
+            self.expanded_tools.contains(base)
+        };
+        let stamp = (animate && !self.reduced()).then(|| {
+            crate::trace_view::ToggleStamp::new(
+                self.fold_gen,
+                std::time::Instant::now(),
+                opening,
+                self.fold_toggles.get(base),
+            )
+        });
+        if let Some(stamp) = stamp {
+            self.fold_toggles.insert(base.to_string(), stamp);
+        } else {
+            self.fold_toggles.remove(base);
+        }
         // Line ids are `{message}#{n}~{tool}`: the message is before the row's `#`.
         let row = base.split_once('~').map_or(base, |(row, _)| row);
         if let Some((message_id, _)) = row.rsplit_once('#') {
             let message_id = message_id.to_string();
-            // Opening or closing "Worked for …": its steps glide in or fade
-            // out, even with the chat idle.
-            self.row_motion_once = row.ends_with("#worked");
-            self.publish_rows(&message_id);
-            self.row_motion_once = false;
+            // A single reversible clock drives all rows inside a disclosure.
+            use crate::transcript::RowTransition;
+            let transition = if row.ends_with("#worked") || row.ends_with("#trace-notes") {
+                stamp.map_or(RowTransition::Instant, RowTransition::Disclosure)
+            } else {
+                RowTransition::Automatic
+            };
+            self.publish_rows_with_transition(&message_id, transition);
         }
         // Nested script rows live inside a virtual ToolGroup. Their change
         // may not appear in the top-level override vector and must still be
@@ -4116,6 +4161,9 @@ impl KeelWindow {
     /// ⌘⌥E: show or hide the steps of every turn.
     pub(super) fn toggle_expand_steps(&mut self, cx: &mut Context<Self>) {
         self.expand_steps = !self.expand_steps;
+        self.expanded_tools.retain(|id| !id.ends_with("#worked=0"));
+        self.open_lines_cache = None;
+        self.fold_toggles.retain(|id, _| !id.ends_with("#worked"));
         let heads: Vec<String> = self.msg_order.clone();
         for id in heads {
             if self
@@ -4123,9 +4171,7 @@ impl KeelWindow {
                 .get(&id)
                 .is_some_and(|e| e.role == "assistant")
             {
-                self.row_motion_once = true;
-                self.publish_rows(&id);
-                self.row_motion_once = false;
+                self.publish_rows_with_transition(&id, crate::transcript::RowTransition::Instant);
             }
         }
         self.kick_motion(cx);
@@ -4148,7 +4194,7 @@ impl KeelWindow {
                         && this
                             .fold_toggles
                             .values()
-                            .any(|(_, at)| at.elapsed() < Duration::from_millis(360));
+                            .any(|stamp| stamp.at.elapsed() < Duration::from_millis(360));
                     let running = !this.reduced()
                         && (this.running_subagent_count() > 0
                             || this.transcript.row_motion.traces_active(
@@ -6514,6 +6560,7 @@ impl KeelWindow {
             self.peek_close = None;
             if !self.sidebar_peek {
                 // Also catches it mid-exit: it slides back in.
+                self.peek_motion = sidebar::retarget_fold(self.peek_motion, true, self.reduced());
                 self.sidebar_peek = true;
                 self.peek_closing = false;
                 self.peek_gen += 1;
@@ -6528,7 +6575,8 @@ impl KeelWindow {
             let _ = this.update(cx, |this, cx| {
                 this.peek_close = None;
                 // A menu or prompt opened from the panel keeps it up.
-                let busy = this.state.space_menu.is_some()
+                let busy = this.sidebar_chat_menu.is_some()
+                    || this.state.space_menu.is_some()
                     || this.state.show_overflow_menu
                     || this.confirming_delete_chats.is_some()
                     || this.delete_confirm_leaving.is_some()
@@ -6540,6 +6588,7 @@ impl KeelWindow {
                 // Keep the pointer grace period above, but cut the visual exit
                 // without retaining an outgoing surface under Reduce Motion.
                 this.sidebar_peek = false;
+                this.peek_motion = sidebar::retarget_fold(this.peek_motion, false, this.reduced());
                 this.peek_closing = !this.reduced();
                 this.peek_gen += 1;
                 cx.notify();
@@ -8394,6 +8443,79 @@ mod turn_tests {
     }
 
     #[test]
+    fn trace_counts_leaf_calls_and_restores_notes_without_moving_the_reply() {
+        use crate::markdown::{ToolEntry, TranscriptBlock};
+        let tool = |id: &str, name: &str, state: &str| ToolEntry {
+            tool_id: id.into(),
+            name: name.into(),
+            state: state.into(),
+            ..Default::default()
+        };
+        let note = |id: &str| TranscriptBlock::Reasoning {
+            id: id.into(),
+            content: "Note".into(),
+            expanded: true,
+        };
+        let rows = vec![
+            note("a#first"),
+            TranscriptBlock::ToolGroup {
+                id: "a#tools".into(),
+                expanded: false,
+                overrides: vec![],
+                tools: vec![
+                    tool("s", "script", "done"),
+                    tool("s/script/1", "read", "done"),
+                    tool("s/script/1", "read", "done"),
+                    tool("s/script/2", "edit", "error"),
+                    tool("other", "script", "done"),
+                ],
+            },
+            note("b#last"),
+            TranscriptBlock::Paragraph {
+                id: "b#reply".into(),
+                content: "Result".into(),
+                spans: vec![],
+            },
+        ];
+        let summary = super::worked_summary(&rows, "a#worked".into(), true, false).unwrap();
+        assert!(
+            matches!(&summary, TranscriptBlock::TurnSummary { label, failed: false, .. }
+            if label == "3 tool calls · 1 failed")
+        );
+        let mut full = super::fold_turn_rows(rows, summary, true, false);
+        let mut short = full.clone();
+        super::group_trace_notes(&mut short, "a", &Default::default());
+        assert!(matches!(
+            short[1],
+            TranscriptBlock::TraceNotes {
+                count: 2,
+                expanded: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            short.iter().map(TranscriptBlock::id).collect::<Vec<_>>(),
+            ["a#worked", "a#trace-notes", "a#tools", "b#reply"]
+        );
+        super::group_trace_notes(&mut full, "a", &["a#trace-notes".to_string()].into());
+        assert_eq!(
+            full.iter().map(TranscriptBlock::id).collect::<Vec<_>>(),
+            [
+                "a#worked",
+                "a#trace-notes",
+                "a#first",
+                "a#tools",
+                "b#last",
+                "b#reply"
+            ]
+        );
+        assert!(matches!(
+            full[2],
+            TranscriptBlock::Reasoning { expanded: true, .. }
+        ));
+    }
+
+    #[test]
     fn worked_summary_collapses_to_show_and_hide_works() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let done_tool = ToolEntry {
@@ -8436,7 +8558,7 @@ mod turn_tests {
         else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed");
+        assert_eq!(label, "1 tool call");
         assert!(!failed);
         assert!(!expanded);
 
@@ -8451,7 +8573,7 @@ mod turn_tests {
         else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed");
+        assert_eq!(label, "1 tool call");
         assert!(!failed);
         assert!(expanded);
 
@@ -8480,6 +8602,7 @@ mod turn_tests {
             ..done_tool.clone()
         };
         let timed_tool2 = ToolEntry {
+            tool_id: "t2".into(),
             started_ms: Some(2000),
             ended_ms: Some(3400),
             ..done_tool.clone()
@@ -8495,11 +8618,12 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, failed, .. } = timed_summary else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed in 2.4s");
+        assert_eq!(label, "2 tool calls · 2.4s");
         assert!(!failed);
 
         // > 60 seconds formats in minutes (e.g. 158.1s -> 2m 38s)
         let min_tool2 = ToolEntry {
+            tool_id: "t2".into(),
             started_ms: Some(2000),
             ended_ms: Some(1000 + 158_100),
             ..done_tool.clone()
@@ -8515,10 +8639,11 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, .. } = min_summary else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed in 2m 38s");
+        assert_eq!(label, "2 tool calls · 2m 38s");
 
         // > 60 minutes formats in hours
         let hour_tool2 = ToolEntry {
+            tool_id: "t2".into(),
             started_ms: Some(2000),
             ended_ms: Some(1000 + 3_665_000),
             ..done_tool.clone()
@@ -8534,7 +8659,7 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, .. } = hour_summary else {
             panic!()
         };
-        assert_eq!(label, "2 steps completed in 1h 1m 5s");
+        assert_eq!(label, "2 tool calls · 1h 1m 5s");
 
         // Even when tools encountered errors, the turn summary stays regular and non-misleading
         let failed_tool = ToolEntry {
@@ -8552,7 +8677,7 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, failed, .. } = failed_summary else {
             panic!()
         };
-        assert_eq!(label, "1 step completed");
+        assert_eq!(label, "1 tool call · 1 failed");
         assert!(!failed);
     }
 
@@ -9160,7 +9285,7 @@ mod turn_tests {
         // steps folds with them.
         assert_eq!(folded_closed.len(), 2);
         assert!(
-            matches!(&folded_closed[0], TranscriptBlock::TurnSummary { label, .. } if label == "3 steps completed")
+            matches!(&folded_closed[0], TranscriptBlock::TurnSummary { label, .. } if label == "1 tool call")
         );
         assert!(
             matches!(&folded_closed[1], TranscriptBlock::Paragraph { content, .. } if content == "Here are the figures from the original reports.")
@@ -9172,7 +9297,7 @@ mod turn_tests {
         // narration muted (same row id), then the answer as prose.
         assert_eq!(folded_open.len(), 6);
         assert!(
-            matches!(&folded_open[0], TranscriptBlock::TurnSummary { label, .. } if label == "3 steps completed")
+            matches!(&folded_open[0], TranscriptBlock::TurnSummary { label, .. } if label == "1 tool call")
         );
         assert!(matches!(&folded_open[1], TranscriptBlock::Reasoning { .. }));
         assert!(
@@ -10488,6 +10613,25 @@ fn worked_summary_at(
         })
         .collect();
 
+    // A script with recorded children is a container, not an extra invocation.
+    let wrappers: HashSet<_> = tools
+        .iter()
+        .filter_map(|t| t.tool_id.rsplit_once("/script/").map(|(id, _)| id))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut calls = 0;
+    let mut errors = 0;
+    for tool in tools.iter().rev() {
+        if tool.is_receipt() || (tool.name == "script" && wrappers.contains(tool.tool_id.as_str()))
+        {
+            continue;
+        }
+        if !tool.tool_id.is_empty() && !seen.insert(tool.tool_id.as_str()) {
+            continue;
+        }
+        calls += 1;
+        errors += usize::from(tool.state == "error");
+    }
     let other_steps = rows
         .iter()
         .filter(|r| {
@@ -10526,15 +10670,26 @@ fn worked_summary_at(
             } else {
                 crate::trace::format_duration(ms)
             };
-            format!(" in {formatted}")
+            Some(formatted)
         }
-        _ => String::new(),
+        _ => None,
     };
 
-    let label = format!(
-        "{count} step{} completed{duration}",
-        if count == 1 { "" } else { "s" }
-    );
+    let label = if calls > 0 {
+        let mut text = format!("{calls} tool call{}", if calls == 1 { "" } else { "s" });
+        if errors > 0 {
+            text.push_str(&format!(" · {errors} failed"));
+        }
+        if let Some(time) = duration {
+            text.push_str(&format!(" · {time}"));
+        }
+        text
+    } else {
+        format!(
+            "{count} step{} completed",
+            if count == 1 { "" } else { "s" }
+        )
+    };
 
     Some(TranscriptBlock::TurnSummary {
         id,
@@ -11029,6 +11184,41 @@ fn fold_turn_rows(
         }
     }
     out
+}
+
+/// Group notes only after the answer boundary has been determined. The
+/// original reasoning IDs carry each note's independent expansion state.
+fn group_trace_notes(rows: &mut Vec<TranscriptBlock>, head: &str, expanded: &HashSet<String>) {
+    let count = rows
+        .iter()
+        .filter(|r| matches!(r, TranscriptBlock::Reasoning { .. }))
+        .count();
+    if count == 0
+        || !rows
+            .iter()
+            .any(|r| matches!(r, TranscriptBlock::ToolGroup { .. }) && is_step_row(r))
+    {
+        return;
+    }
+    let Some(index) = rows
+        .iter()
+        .position(|r| matches!(r, TranscriptBlock::TurnSummary { .. }))
+    else {
+        return;
+    };
+    let id = format!("{head}#trace-notes");
+    let show = expanded.contains(&id);
+    if !show {
+        rows.retain(|r| !matches!(r, TranscriptBlock::Reasoning { .. }));
+    }
+    rows.insert(
+        index + 1,
+        TranscriptBlock::TraceNotes {
+            id,
+            count,
+            expanded: show,
+        },
+    );
 }
 
 /// A stepless live turn whose text is still one short paragraph: likely the

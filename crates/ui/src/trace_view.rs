@@ -35,6 +35,9 @@ pub const INSET: f32 = 8.;
 pub const OPEN_MS: f32 = crate::motion::FOLD_OPEN.as_millis() as f32;
 /// Closing is quicker than opening.
 pub const CLOSE_MS: f32 = crate::motion::FOLD_CLOSE.as_millis() as f32;
+/// Direct manipulation has a shorter budget than automatic reveals.
+pub const TRACE_OPEN: std::time::Duration = std::time::Duration::from_millis(180);
+pub const TRACE_CLOSE: std::time::Duration = std::time::Duration::from_millis(120);
 /// A live line arriving: fade and a 5 px rise on (0.2, 0.8, 0.2, 1), while
 /// its height glides open so what's below slides rather than jumps.
 pub const ENTER_MS: f32 = 220.;
@@ -106,6 +109,33 @@ impl Fold {
         }
     }
 
+    fn towards(self, open: bool, ms: f32) -> Self {
+        let target = if open { 1. } else { 0. };
+        let sample = |from: f32, duration| {
+            let t = crate::motion::ease_out_strong(progress(ms, duration));
+            from + (target - from) * t
+        };
+        Self {
+            open,
+            height: sample(
+                self.height,
+                if open { TRACE_OPEN } else { TRACE_CLOSE }.as_millis() as f32,
+            ),
+            opacity: sample(self.opacity, if open { 160. } else { 100. }),
+            chevron: sample(
+                self.chevron,
+                crate::motion::fold_duration(open, true).as_millis() as f32,
+            ),
+        }
+    }
+
+    fn manual(id: &str, open: bool, rc: &RowContext) -> Self {
+        rc.toggles
+            .get(id)
+            .filter(|stamp| !rc.reduced && stamp.open == open)
+            .map_or_else(|| Self::rest(open), |stamp| stamp.sample(rc.now))
+    }
+
     /// Body painted this frame (fully closed paints nothing).
     pub fn visible(&self) -> bool {
         self.height > 0.001 || self.open
@@ -113,6 +143,39 @@ impl Fold {
 
     pub fn settled(&self) -> bool {
         (self.height - if self.open { 1. } else { 0. }).abs() < 0.001
+    }
+}
+
+/// Preserve all three channels when a pointer reverses a disclosure.
+#[derive(Clone, Copy, Debug)]
+pub struct ToggleStamp {
+    pub generation: u64,
+    pub at: std::time::Instant,
+    pub open: bool,
+    from: Fold,
+}
+
+impl ToggleStamp {
+    pub fn new(
+        generation: u64,
+        at: std::time::Instant,
+        open: bool,
+        previous: Option<&Self>,
+    ) -> Self {
+        let from = previous.map_or_else(|| Fold::rest(!open), |stamp| stamp.sample(at));
+        Self {
+            generation,
+            at,
+            open,
+            from,
+        }
+    }
+
+    pub fn sample(&self, now: std::time::Instant) -> Fold {
+        self.from.towards(
+            self.open,
+            now.saturating_duration_since(self.at).as_secs_f32() * 1000.,
+        )
     }
 }
 
@@ -212,6 +275,29 @@ fn icon_for(step: &TraceStep, name: &str) -> Icon {
     if let Some(icon) = shared_builtin_icon(step) {
         return icon;
     }
+    if name == "script" && !step.children.is_empty() {
+        if step
+            .children
+            .iter()
+            .any(|child| child.kind == StepKind::Edit)
+        {
+            return Icon::FilePen;
+        }
+        if step
+            .children
+            .iter()
+            .all(|child| child.kind == StepKind::Read)
+        {
+            return Icon::FileText;
+        }
+        if step
+            .children
+            .iter()
+            .all(|child| matches!(child.kind, StepKind::Read | StepKind::Search))
+        {
+            return Icon::Search;
+        }
+    }
     if step.status == StepStatus::Pending && step.kind == StepKind::Plan {
         return Icon::Circle;
     }
@@ -287,6 +373,8 @@ pub struct LineCtx<'a> {
     /// The row's own `expanded` is the open state: a click sends the plain
     /// row id (thinking, plans) instead of a `{line}=0/1` choice.
     pub row_toggle: bool,
+    /// Lookups retain their original IDs when a third call creates a group.
+    pub lookup_group: Option<&'a str>,
 }
 
 impl<'a> LineCtx<'a> {
@@ -299,21 +387,110 @@ impl<'a> LineCtx<'a> {
             command: None,
             title: None,
             row_toggle: false,
+            lookup_group: None,
         }
     }
 }
 
-/// One trace line, and its body when open.
+/// Shared pointer, keyboard and accessibility behavior for trace disclosures.
+fn disclosure_button(
+    button: gpui::Stateful<gpui::Div>,
+    label: String,
+    row_id: String,
+    expanded: bool,
+    rc: &RowContext,
+) -> gpui::Stateful<gpui::Div> {
+    let t = rc.tokens;
+    let click = rc.on_action.clone();
+    let accessible = click.clone();
+    let accessible_id = row_id.clone();
+    button
+        .cursor_pointer()
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .aria_expanded(expanded)
+        .when(cfg!(target_os = "macos"), |d| {
+            d.aria_value(if expanded { "Expanded" } else { "Collapsed" })
+        })
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |style| {
+            style.shadow(vec![gpui::BoxShadow {
+                color: c(t.focus),
+                offset: gpui::point(zpx(0.), zpx(0.)),
+                blur_radius: zpx(0.),
+                spread_radius: zpx(1.),
+                inset: true,
+            }])
+        })
+        .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+            accessible(
+                RowAction::ToggleInstant {
+                    row_id: accessible_id.clone(),
+                },
+                cx,
+            );
+        })
+        // GPUI emits a click on Enter/Space release. A separate key-down
+        // listener would risk toggling twice on a single press.
+        .on_click(move |event, _, cx| {
+            let row_id = row_id.clone();
+            let action = match event {
+                gpui::ClickEvent::Keyboard(_) => RowAction::ToggleInstant { row_id },
+                _ => RowAction::Toggle { row_id },
+            };
+            click(action, cx);
+        })
+}
+
+fn trace_track(t: keel_theme::Tokens) -> gpui::Div {
+    div().w_full().pl(zpx(20.)).relative().child(
+        div()
+            .absolute()
+            .left(zpx(11.))
+            .top_0()
+            .bottom_0()
+            .w(zpx(1.))
+            .bg(c(t.border)),
+    )
+}
+
+pub fn render_notes(
+    item: &TranscriptRowItem,
+    count: usize,
+    expanded: bool,
+    rc: &RowContext,
+) -> gpui::Div {
+    let label = format!(
+        "{} {count} note{} in context",
+        if expanded { "Hide" } else { "Show" },
+        if count == 1 { "" } else { "s" }
+    );
+    let id = item.row_id().to_owned();
+    let button = div()
+        .id(ElementId::Name(id.clone().into()))
+        .w_full()
+        .h(zpx(LINE_H))
+        .flex()
+        .items_center()
+        .px(zpx(INSET))
+        .rounded(crate::style::r_sm())
+        .hover_fade(c(rc.tokens.hover), None)
+        .t_small()
+        .text_color(c(rc.tokens.text_muted))
+        .child(label.clone());
+    trace_track(rc.tokens).child(disclosure_button(button, label, id, expanded, rc))
+}
+
 pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext) -> AnyElement {
     let t = rc.tokens;
     let now_ms = rc.now_ms;
-    let toggled_ms = rc
-        .toggles
-        .get(&lc.line_id)
-        .map(|(_, at)| rc.now.saturating_duration_since(*at).as_secs_f32() * 1000.);
     let expandable = has_body(step);
     let fold = if expandable {
-        line_fold(step, lc.over, toggled_ms, now_ms, rc.reduced)
+        lc.over.map_or_else(
+            || line_fold(step, None, None, now_ms, rc.reduced),
+            |open| Fold::manual(&lc.line_id, open, rc),
+        )
     } else {
         Fold::rest(false)
     };
@@ -342,7 +519,22 @@ pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext)
     } else {
         ease_out(progress(since_end, STATUS_FADE_MS))
     };
-    let description = step.description.clone();
+    let duration = step
+        .started_ms
+        .zip(step.ended_ms)
+        .filter(|_| expandable && !matches!(step.status, StepStatus::Pending | StepStatus::Running))
+        .map(|(start, end)| crate::trace::format_duration(end.saturating_sub(start).max(0) as u64));
+    let description = step.description.clone().and_then(|text| {
+        if Some(&text) == duration.as_ref() {
+            return None;
+        }
+        if let Some(time) = &duration
+            && let Some(prefix) = text.strip_suffix(&format!(" · {time}"))
+        {
+            return Some(prefix.to_owned());
+        }
+        Some(text)
+    });
 
     // Running to done: the old title and indicator fade out
     // over the new ones in STATUS_FADE_MS, instead of a swap.
@@ -476,8 +668,8 @@ pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext)
         let diffstat = matches!(step.body, StepBody::Diff { .. }) && text.starts_with('+');
         let el = div()
             .flex_none()
-            .t_caption()
-            .text_color(c(t.text_faint))
+            .t_small()
+            .text_color(c(t.text_muted))
             .whitespace_nowrap();
         if diffstat {
             let (add, del) = text.split_once(' ').unwrap_or((&text, ""));
@@ -510,16 +702,17 @@ pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext)
     });
 
     let line_id = lc.line_id.clone();
-    let on_action = rc.on_action.clone();
     let open_now = fold.open;
     let row_toggle = lc.row_toggle;
-    let tool_trigger = expandable && line_id.contains('~');
     let trigger_title = lc.title.clone().unwrap_or_else(|| step.title());
-    let choice = if row_toggle { line_id } else {
+    let choice = if row_toggle {
+        line_id
+    } else {
         format!("{line_id}={}", if open_now { 0 } else { 1 })
     };
     let line = div()
         .id(ElementId::Name(format!("trace-{}", lc.line_id).into()))
+        .w_full()
         .h(zpx(LINE_H))
         .px(zpx(INSET))
         .flex()
@@ -532,42 +725,20 @@ pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext)
         })
         .child(icon)
         .child(title)
+        .child(div().flex_1())
         .children(desc)
         .children(chevron)
-        .when(tool_trigger, |d| {
-            let keyboard = on_action.clone();
-            let a11y = on_action.clone();
-            let key_choice = choice.clone();
-            let a11y_choice = choice.clone();
-            d.role(gpui::Role::Button)
-                .aria_label(trigger_title)
-                .aria_expanded(open_now)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |style| style.shadow(vec![gpui::BoxShadow {
-                    color: c(t.focus), offset: gpui::point(zpx(0.), zpx(0.)),
-                    blur_radius: zpx(0.), spread_radius: zpx(1.), inset: true,
-                }]))
-                .on_key_down(move |event, _, cx| {
-                    if !event.keystroke.modifiers.modified()
-                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                    {
-                        keyboard(RowAction::Toggle { row_id: key_choice.clone() }, cx);
-                        cx.stop_propagation();
-                    }
-                })
-                .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
-                    a11y(RowAction::Toggle { row_id: a11y_choice.clone() }, cx);
-                })
-        })
         .when(expandable, |d| {
-            d.cursor_pointer().on_click(move |_, _, cx| {
-                on_action(RowAction::Toggle { row_id: choice.clone() }, cx);
-            })
+            disclosure_button(d, trigger_title, choice, open_now, rc)
         });
 
     let body = (expandable && fold.visible()).then(|| {
         let content = render_body(step, &lc, depth, rc);
+        let timing_h = if duration.is_some() {
+            crate::style::CAPTION.line + 4.
+        } else {
+            0.
+        };
         let el = div()
             .ml(zpx(15.))
             .pl(zpx(12.))
@@ -577,8 +748,11 @@ pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext)
             .flex()
             .flex_col()
             .gap(zpx(4.))
-            .child(content);
-        fold_clip(el, &lc.line_id, body_height(step), fold, rc)
+            .child(content)
+            .children(
+                duration.map(|time| div().t_caption().text_color(c(t.text_muted)).child(time)),
+            );
+        fold_clip(el, &lc.line_id, body_height(step) + timing_h, fold, rc)
     });
 
     let age = step
@@ -618,30 +792,11 @@ pub fn render_line(step: &TraceStep, lc: LineCtx, depth: usize, rc: &RowContext)
 fn fold_clip(el: gpui::Div, line_id: &str, est: f32, fold: Fold, rc: &RowContext) -> AnyElement {
     let key = format!("fold:{line_id}");
     let heights = rc.row_heights.clone();
-    let already_measured = heights.borrow().contains_key(&key);
     let natural = heights
         .borrow()
         .get(&key)
         .copied()
         .map_or(zpx(est), gpui::px);
-    if fold.settled() && fold.open {
-        if already_measured {
-            return div().relative().child(el).into_any_element();
-        }
-        let measure = gpui::canvas(
-            move |bounds, _, _| {
-                heights
-                    .borrow_mut()
-                    .insert(key, f32::from(bounds.size.height));
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
-        return div().relative().child(el).child(measure).into_any_element();
-    }
     let measure = gpui::canvas(
         move |bounds, _, _| {
             heights
@@ -654,23 +809,15 @@ fn fold_clip(el: gpui::Div, line_id: &str, est: f32, fold: Fold, rc: &RowContext
     .top_0()
     .left_0()
     .size_full();
-    let nudge = if fold.open {
-        4. * (1. - fold.height)
-    } else {
-        0.
-    };
+    // Refresh the measurement even at rest after wrapping or streaming changes.
+    if fold.settled() && fold.open {
+        return div().relative().child(el).child(measure).into_any_element();
+    }
     div()
         .overflow_hidden()
         .h(natural * fold.height)
         .opacity(fold.opacity)
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .top(zpx(nudge))
-                .child(el)
-                .child(measure),
-        )
+        .child(div().relative().flex_none().child(el).child(measure))
         .into_any_element()
 }
 
@@ -788,7 +935,10 @@ fn render_body(step: &TraceStep, lc: &LineCtx, depth: usize, rc: &RowContext) ->
         .flex()
         .flex_col()
         .children(step.children.iter().enumerate().map(|(k, child)| {
-            let line_id = format!("{}/{}", lc.line_id, child.id);
+            let line_id = match lc.lookup_group {
+                Some(group_id) => crate::turn::line_id(group_id, &child.id),
+                None => format!("{}/{}", lc.line_id, child.id),
+            };
             let over = rc.open_lines.get(&line_id).copied();
             let mut child_lc = LineCtx::new(line_id, "");
             // Opening a single-call script should reveal its result in one click.
@@ -1042,11 +1192,7 @@ fn browser_body(
     let t = rc.tokens;
     let raw_id = format!("{line_id}~raw");
     let raw_open = rc.open_lines.get(&raw_id).copied().unwrap_or(false);
-    let toggled_ms = rc
-        .toggles
-        .get(&raw_id)
-        .map(|(_, at)| rc.now.saturating_duration_since(*at).as_secs_f32() * 1000.);
-    let fold = Fold::at(raw_open, toggled_ms, rc.reduced);
+    let fold = Fold::manual(&raw_id, raw_open, rc);
     let rows = b.rows.iter().map(|(label, value)| {
         let error = *label == "Error";
         div()
@@ -1075,10 +1221,8 @@ fn browser_body(
                     .child(value.clone()),
             )
     });
-    let on_action = rc.on_action.clone();
-    let toggle_id = raw_id.clone();
     let toggle = (!b.raw.trim().is_empty()).then(|| {
-        div()
+        let button = div()
             .id(ElementId::Name(format!("trace-{raw_id}").into()))
             .mt(zpx(2.))
             .px(zpx(4.))
@@ -1097,15 +1241,14 @@ fn browser_body(
                     -std::f32::consts::FRAC_PI_2 * (1. - fold.chevron),
                 )),
             ))
-            .child("Raw")
-            .on_click(move |_, _, cx| {
-                on_action(
-                    RowAction::Toggle {
-                        row_id: format!("{toggle_id}={}", if raw_open { 0 } else { 1 }),
-                    },
-                    cx,
-                );
-            })
+            .child("Raw");
+        disclosure_button(
+            button,
+            "Raw output".into(),
+            format!("{raw_id}={}", usize::from(!raw_open)),
+            raw_open,
+            rc,
+        )
     });
     let raw = (fold.visible() && !b.raw.trim().is_empty()).then(|| {
         let est = (b.raw.lines().count().max(1) as f32 * 16. + 18.)
@@ -1279,18 +1422,14 @@ fn build_tool_steps(tools: &[ToolEntry]) -> Vec<(TraceStep, String)> {
                     .filter(|c| c.status == StepStatus::Error)
                     .count();
                 let count = children.len();
-                let mut parts = vec![if count == 1 {
-                    "1 call".to_string()
-                } else {
-                    format!("{count} calls")
-                }];
+                let mut parts = Vec::new();
+                if count > 1 {
+                    parts.push(format!("{count} calls"));
+                }
                 if failed > 0 {
                     parts.push(format!("{failed} failed"));
                 }
-                if let Some(dur) = step.description.take() {
-                    parts.push(dur);
-                }
-                step.description = Some(parts.join(" · "));
+                step.description = (!parts.is_empty()).then(|| parts.join(" · "));
                 // A script often returns just the exit line or echoes the
                 // entire command result. Keep any distinct script summary.
                 if let [child] = children.as_slice()
@@ -1398,7 +1537,7 @@ pub fn render_tool_group(
                 parent.body = StepBody::None;
                 parent.started_ms = group.steps.iter().filter_map(|s| s.started_ms).min();
                 parent.ended_ms = group.steps.iter().filter_map(|s| s.ended_ms).max();
-                parent.children = group.steps.clone();
+                parent.children = group.steps;
                 let b = next_burst(parent.started_ms);
                 let mut lc = LineCtx::new(line_id.clone(), "");
                 lc.over = over(&line_id);
@@ -1420,19 +1559,26 @@ pub fn render_tool_group(
                 parent.body = StepBody::None;
                 parent.started_ms = group.steps.iter().filter_map(|s| s.started_ms).min();
                 parent.ended_ms = group.steps.iter().filter_map(|s| s.ended_ms).max();
-                parent.children = group.steps.clone();
+                parent.children = group.steps;
                 let b = next_burst(parent.started_ms);
                 let mut lc = LineCtx::new(line_id.clone(), "");
-                lc.over = over(&line_id);
+                lc.lookup_group = Some(&group_id);
+                lc.over = over(&line_id).or_else(|| {
+                    parent
+                        .children
+                        .iter()
+                        .any(|child| {
+                            over(&crate::turn::line_id(&group_id, &child.id)) == Some(true)
+                        })
+                        .then_some(true)
+                });
                 lc.burst = b;
-                lc.title = Some(group.title.clone());
+                lc.title = Some(group.title);
                 lines.push(render_line(&parent, lc, 0, rc));
             }
         }
     }
-    div()
-        .w_full()
-        .ml(zpx(-INSET))
+    trace_track(rc.tokens)
         .py(zpx(2.))
         .flex()
         .flex_col()
@@ -1454,10 +1600,7 @@ pub fn render_reasoning(
     let mut lc = LineCtx::new(item.row_id().to_string(), "think");
     lc.over = Some(expanded);
     lc.row_toggle = true;
-    div()
-        .w_full()
-        .ml(zpx(-INSET))
-        .child(render_line(&step, lc, 0, rc))
+    trace_track(rc.tokens).child(render_line(&step, lc, 0, rc))
 }
 
 /// The agent's plan. Open while any entry is in progress.
@@ -1766,7 +1909,8 @@ impl Element for QuietLabel {
         window: &mut gpui::Window,
         cx: &mut gpui::App,
     ) {
-        self.plain.prepaint(id, inspector, bounds, state, window, cx);
+        self.plain
+            .prepaint(id, inspector, bounds, state, window, cx);
     }
 
     fn paint(
@@ -1846,79 +1990,64 @@ pub fn render_turn_summary(
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
-    let toggled_ms = rc
-        .toggles
-        .get(item.row_id())
-        .map(|(_, at)| rc.now.saturating_duration_since(*at).as_secs_f32() * 1000.);
-    let fold = Fold::at(expanded, toggled_ms, rc.reduced);
+    let fold = Fold::manual(item.row_id(), expanded, rc);
     let row_id = item.row_id().to_string();
-    let on_action = rc.on_action.clone();
     let group: gpui::SharedString = format!("worked-{row_id}").into();
-    let transition = item.activity_paint.as_ref().and_then(|m| {
-        m.fraction(rc.now, rc.reduced).map(|p| (m, p))
-    });
+    let transition = item
+        .activity_paint
+        .as_ref()
+        .and_then(|m| m.fraction(rc.now, rc.reduced).map(|p| (m, p)));
     if live {
         let elapsed = rc.now.saturating_duration_since(rc.clock_epoch);
         let muted = c(t.text_muted);
-        let swapping = rc.step_from.as_ref().is_some_and(|swap| {
-            swap.from != label && swap.running(rc.now)
-        });
-        let label_elapsed = rc.now.saturating_duration_since(rc.run_at.unwrap_or(rc.clock_epoch));
+        let swapping = rc
+            .step_from
+            .as_ref()
+            .is_some_and(|swap| swap.from != label && swap.running(rc.now));
+        let label_elapsed = rc
+            .now
+            .saturating_duration_since(rc.run_at.unwrap_or(rc.clock_epoch));
         let words = fading_content(label, rc.step_from.as_ref(), rc, |text| {
             div().whitespace_nowrap().child(live_activity_word(
-                text, label_elapsed, muted, c(t.text), rc.reduced || swapping || text != label,
+                text,
+                label_elapsed,
+                muted,
+                c(t.text),
+                rc.reduced || swapping || text != label,
             ))
         });
-        let keyboard_toggle = on_action.clone();
-        let keyboard_row = row_id.clone();
-        let a11y_toggle = on_action.clone();
-        let a11y_row = row_id.clone();
-        return div().w_full().h(zpx(LINE_H)).flex().items_center().child(
-            live_status_chrome_with_indicator(
-                words,
-                Some(fold.chevron),
-                t,
-                activity_dots(muted, elapsed, rc.reduced),
-            )
-            .opacity(transition.map_or(1., |(_, p)| 0.85 + 0.15 * p))
-            .id(ElementId::Name(group.clone()))
-            .group(group)
-            .rounded(crate::style::r_sm())
-            .cursor_pointer()
-            .role(gpui::Role::Button)
-            .aria_label(label.to_owned())
-            .aria_expanded(expanded)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |style| style.shadow(vec![gpui::BoxShadow {
-                color: c(t.focus),
-                offset: gpui::point(zpx(0.), zpx(0.)),
-                blur_radius: zpx(0.),
-                spread_radius: zpx(1.),
-                inset: true,
-            }]))
-            .on_key_down(move |event, _, cx| {
-                if !event.keystroke.modifiers.modified()
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                {
-                    keyboard_toggle(RowAction::Toggle { row_id: keyboard_row.clone() }, cx);
-                    cx.stop_propagation();
-                }
-            })
-            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
-                a11y_toggle(RowAction::Toggle { row_id: a11y_row.clone() }, cx);
-            })
-            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-            .on_click(move |_, _, cx| {
-                on_action(
-                    RowAction::Toggle {
-                        row_id: row_id.clone(),
-                    },
-                    cx,
+        return div()
+            .w_full()
+            .h(zpx(LINE_H))
+            .flex()
+            .items_center()
+            .child(disclosure_button(
+                live_status_chrome_with_indicator(
+                    words,
+                    Some(fold.chevron),
+                    t,
+                    activity_dots(muted, elapsed, rc.reduced),
                 )
-            }),
-        );
+                .opacity(transition.map_or(1., |(_, p)| 0.85 + 0.15 * p))
+                .id(ElementId::Name(group.clone()))
+                .group(group)
+                .w_full()
+                .rounded(crate::style::r_sm())
+                .hover_fade(c(t.hover), None)
+                .active(|s| s.opacity(crate::style::PRESS_OPACITY)),
+                label.to_owned(),
+                row_id,
+                expanded,
+                rc,
+            ));
     }
+    let has_errors = label.contains(" failed");
+    let (title, timing) = label
+        .rsplit_once(" · ")
+        .filter(|(_, tail)| {
+            tail.starts_with(|ch: char| ch.is_ascii_digit()) && !tail.ends_with("failed")
+        })
+        .map_or((label, None), |(title, time)| (title, Some(time)));
     let label_color = if expanded { t.text } else { t.text_muted };
     let settled = transition.and_then(|(motion, p)| match motion {
         crate::transcript::ActivityPaint::Settling { label, at } => Some((label, *at, p)),
@@ -1926,8 +2055,8 @@ pub fn render_turn_summary(
     });
     let mark = div()
         .flex_none()
-        .text_color(c(t.success))
-        .child(Icon::Check.el(zpx(10.5)))
+        .text_color(c(if has_errors { t.danger } else { t.success }))
+        .child(if has_errors { Icon::Alert } else { Icon::Check }.el(zpx(12.)))
         .into_any_element();
     div()
         .w_full()
@@ -1937,93 +2066,88 @@ pub fn render_turn_summary(
         .flex_row()
         .items_center()
         .child(
-            div()
-                .id(ElementId::Name(group.clone()))
-                .group(group.clone())
-                .opacity(settled.map_or(1., |(_, _, p)| 0.78 + 0.22 * p))
-                .role(gpui::Role::Button)
-                .aria_label(label.to_owned())
-                .aria_expanded(expanded)
-                // The macOS bridge exposes value but not expanded.
-                .when(cfg!(target_os = "macos"), |d| {
-                    d.aria_value(if expanded { "Expanded" } else { "Collapsed" })
-                })
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |style| {
-                    style.shadow(vec![gpui::BoxShadow {
-                        color: c(t.focus),
-                        offset: gpui::point(zpx(0.), zpx(0.)),
-                        blur_radius: zpx(0.),
-                        spread_radius: zpx(1.),
-                        inset: true,
-                    }])
-                })
-                .h(zpx(LINE_H))
-                .max_w_full()
-                .px(zpx(4.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(6.))
-                .rounded(crate::style::r_sm())
-                .cursor_pointer()
-                .hover_fade(c(t.hover), None)
-                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-                .on_click(move |_, _, cx| {
-                    on_action(
-                        RowAction::Toggle {
-                            row_id: row_id.clone(),
-                        },
-                        cx,
-                    )
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .size(zpx(14.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(mark),
-                )
-                .child(div().min_w_0().overflow_hidden().child(fading_label(
-                    label,
-                    label_color,
-                    &group,
-                    live.then_some(rc.step_from.as_ref()).flatten(),
-                    rc,
-                )))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(c(t.text_faint))
-                        .group_hover(group, |s| s.text_color(c(t.text_muted)))
-                        .child(Icon::ChevronDown.el(zpx(9.5)).with_transformation(
-                            gpui::Transformation::rotate(gpui::radians(
-                                -std::f32::consts::FRAC_PI_2 * (1. - fold.chevron),
-                            )),
+            disclosure_button(
+                div()
+                    .id(ElementId::Name(group.clone()))
+                    .group(group.clone())
+                    .opacity(settled.map_or(1., |(_, _, p)| 0.78 + 0.22 * p))
+                    .w_full()
+                    .h(zpx(LINE_H))
+                    .max_w_full()
+                    .px(zpx(4.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .rounded(crate::style::r_sm())
+                    .cursor_pointer()
+                    .hover_fade(c(t.hover), None)
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY)),
+                label.to_owned(),
+                row_id,
+                expanded,
+                rc,
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .size(zpx(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(mark),
+            )
+            .child(div().min_w_0().overflow_hidden().child(fading_label(
+                title,
+                label_color,
+                &group,
+                None,
+                rc,
+            )))
+            .children(timing.map(|time| {
+                div()
+                    .flex_none()
+                    .t_small()
+                    .text_color(c(t.text_muted))
+                    .child(time.to_owned())
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(c(t.text_faint))
+                    .group_hover(group, |s| s.text_color(c(t.text_muted)))
+                    .child(Icon::ChevronDown.el(zpx(9.5)).with_transformation(
+                        gpui::Transformation::rotate(gpui::radians(
+                            -std::f32::consts::FRAC_PI_2 * (1. - fold.chevron),
                         )),
-                ),
-    )
-    .when_some(settled, |d, (outgoing, at, p)| {
-        d.child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(zpx(LINE_H))
-                .overflow_hidden()
-                .opacity((1. - p) * 0.40)
-                .child(live_status_chrome_with_indicator(
-                    div().whitespace_nowrap().child(outgoing.to_owned()).into_any_element(),
-                    None,
-                    t,
-                    activity_dots(c(t.text_muted), at.saturating_duration_since(rc.clock_epoch), false),
-                )),
+                    )),
+            ),
         )
-    })
+        .when_some(settled, |d, (outgoing, at, p)| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(zpx(LINE_H))
+                    .overflow_hidden()
+                    .opacity((1. - p) * 0.40)
+                    .child(live_status_chrome_with_indicator(
+                        div()
+                            .whitespace_nowrap()
+                            .child(outgoing.to_owned())
+                            .into_any_element(),
+                        None,
+                        t,
+                        activity_dots(
+                            c(t.text_muted),
+                            at.saturating_duration_since(rc.clock_epoch),
+                            false,
+                        ),
+                    )),
+            )
+        })
 }
 
 /// Which models use the ordinary, non-interstitial loader.
@@ -2478,11 +2602,7 @@ pub fn render_subagent_group(
 ) -> gpui::Div {
     let t = rc.tokens;
     let row_id = item.row_id().to_string();
-    let toggled_ms = rc
-        .toggles
-        .get(&row_id)
-        .map(|(_, at)| rc.now.saturating_duration_since(*at).as_secs_f32() * 1000.);
-    let fold = Fold::at(expanded, toggled_ms, rc.reduced);
+    let fold = Fold::manual(&row_id, expanded, rc);
     let mut label = if running {
         format!("Running {count} subagents")
     } else {
@@ -2675,6 +2795,37 @@ mod tests {
         assert_eq!(icon_for(&step, "memory_read"), Icon::BookOpen);
         assert_eq!(icon_for(&step, "memory_write"), Icon::PenLine);
         assert_eq!(icon_for(&step, "mcp__keel__memory_write"), Icon::PenLine);
+    }
+
+    #[test]
+    fn trace_reversals_retarget_every_channel_without_a_jump() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        for ms in [45, 90, 135] {
+            let opening = ToggleStamp::new(1, start, true, None);
+            let reverse = start + Duration::from_millis(ms);
+            let closing = ToggleStamp::new(2, reverse, false, Some(&opening));
+            let again = reverse + Duration::from_millis(30);
+            let reopening = ToggleStamp::new(3, again, true, Some(&closing));
+            for (before, after, at) in [(opening, closing, reverse), (closing, reopening, again)] {
+                let a = before.sample(at);
+                let b = after.sample(at);
+                assert_eq!(
+                    (a.height, a.opacity, a.chevron),
+                    (b.height, b.opacity, b.chevron)
+                );
+                assert_ne!(a.open, b.open);
+            }
+            assert!(closing.sample(again).height < opening.sample(reverse).height);
+            assert_eq!(
+                reopening.sample(again + Duration::from_millis(180)),
+                Fold::rest(true)
+            );
+            assert_eq!(
+                closing.sample(reverse + Duration::from_millis(120)),
+                Fold::rest(false)
+            );
+        }
     }
 
     #[test]
@@ -2987,10 +3138,7 @@ mod tests {
             if tail.contains("didn’t save"))
         );
         assert_eq!(parent.children[1].id, "call_1/script/2");
-        assert_eq!(
-            parent.description.as_deref(),
-            Some("2 calls · 1 failed · 150ms")
-        );
+        assert_eq!(parent.description.as_deref(), Some("2 calls · 1 failed"));
         assert!(has_body(parent));
         assert_eq!(steps[1].0.id, "orphan/script/1");
     }

@@ -1147,9 +1147,9 @@ impl KeelWindow {
                                 hover_nav_icon(
                                     ElementId::Name(format!("{row_id}-icon").into()),
                                     row_id.clone(),
-                                    icon,
+                                    icon.selection_outline(),
                                     zpx(16.),
-                                    c(t.text_faint),
+                                    c(t.text_muted),
                                     c(t.text),
                                     is_selected,
                                 )
@@ -1159,7 +1159,7 @@ impl KeelWindow {
                                     hover_nav_icon(
                                         ElementId::Name(format!("{row_id}-icon").into()),
                                         row_id.clone(),
-                                        Icon::NavSkillsActive,
+                                        Icon::NavSkills,
                                         zpx(15.),
                                         c(t.text_faint),
                                         c(t.text),

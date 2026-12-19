@@ -610,6 +610,10 @@ impl KeelWindow {
                 self.open_bot_info(arg, cx);
                 "ok"
             }
+            "sidebar_section" if matches!(arg, "tools" | "projects" | "spaces" | "chats") => {
+                self.toggle_section_fold(arg, cx);
+                "ok"
+            }
             "sidebar" => {
                 self.toggle_sidebar(cx);
                 "ok"

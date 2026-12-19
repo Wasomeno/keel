@@ -96,6 +96,14 @@ impl KeelWindow {
 
     pub(super) fn enter_main_page(&mut self, destination: MainPage) {
         self.close_pages();
+        if matches!(
+            destination,
+            MainPage::Skills | MainPage::Mcp | MainPage::Automations
+        ) && self.state.is_section_collapsed("tools")
+        {
+            self.animate_sidebar_fold("sec:tools".into(), true);
+            self.state.toggle_section_collapsed("tools");
+        }
         self.main_page = destination;
     }
 

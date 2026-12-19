@@ -342,6 +342,7 @@ impl KeelWindow {
             || self.delete_projects_confirm_leaving.is_some()
             || self.project_select_mode
             || !self.selected_projects.is_empty()
+            || self.sidebar_chat_menu.is_some()
             || self.show_projects_menu;
         // Escape backs out of modals/selection in orderly fashion.
         if self.bots.customize_open {
@@ -376,6 +377,7 @@ impl KeelWindow {
         } else if self.project_select_mode || !self.selected_projects.is_empty() {
             self.exit_project_select_mode(cx);
         }
+        self.sidebar_chat_menu = None;
         self.show_projects_menu = false;
         if self.confirming_delete_chats.is_some() {
             self.dismiss_delete_confirm(cx);

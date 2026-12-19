@@ -51,7 +51,7 @@ struct Pane {
     /// Expanded state derived from `expanded`, handed to row rendering.
     open_lines: Rc<HashMap<String, bool>>,
     /// Fold animation identity per row, for glides on open/close.
-    toggles: HashMap<String, (u64, Instant)>,
+    toggles: HashMap<String, crate::trace_view::ToggleStamp>,
     fold_gen: u64,
     /// Natural row heights while a fold glides.
     row_heights: Rc<std::cell::RefCell<HashMap<String, f32>>>,
@@ -141,7 +141,7 @@ impl Pane {
     }
 
     /// Main chat's `toggle_row`, scoped to this pane.
-    fn toggle_row(&mut self, row_id: &str) {
+    fn toggle_row(&mut self, row_id: &str, animate: bool) {
         let base = match row_id.rsplit_once('=') {
             Some((base, "0" | "1")) => {
                 self.expanded.remove(&format!("{base}=0"));
@@ -159,9 +159,19 @@ impl Pane {
         self.refresh_open_lines();
         self.fold_gen += 1;
         self.toggles
-            .retain(|_, (_, at)| at.elapsed() < std::time::Duration::from_secs(1));
-        self.toggles
-            .insert(base.to_string(), (self.fold_gen, Instant::now()));
+            .retain(|_, stamp| stamp.at.elapsed() < std::time::Duration::from_secs(1));
+        if animate {
+            let open = self.open_lines.get(base).copied().unwrap_or(false);
+            let stamp = crate::trace_view::ToggleStamp::new(
+                self.fold_gen,
+                Instant::now(),
+                open,
+                self.toggles.get(base),
+            );
+            self.toggles.insert(base.to_owned(), stamp);
+        } else {
+            self.toggles.remove(base);
+        }
     }
 
     fn note_live_step(&mut self, label: &str, now: Instant) {
@@ -376,6 +386,9 @@ impl Pane {
                     self.note_live_step(&cleaned, now);
                 }
                 rows = super::fold_turn_rows(rows, summary, open, streaming);
+                if open {
+                    super::group_trace_notes(&mut rows, &head_id, &self.expanded);
+                }
             } else if streaming && super::opening_is_provisional(&rows) {
                 rows.retain(|row| !super::is_trace_text(row));
             }
@@ -1405,24 +1418,27 @@ impl KeelWindow {
             toggles,
             copied: None,
             copied_at: None,
-            on_action: Rc::new(move |action, cx| match action {
-                RowAction::OpenDesignFrame { frame } => {
-                    Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
+            on_action: Rc::new(move |action, cx| {
+                let animate = matches!(action, RowAction::Toggle { .. });
+                match action {
+                    RowAction::OpenDesignFrame { frame } => {
+                        Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
+                    }
+                    RowAction::OpenUrl { url } => cx.open_url(&url),
+                    RowAction::Copy { content, .. } => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(content))
+                    }
+                    RowAction::Toggle { row_id } | RowAction::ToggleInstant { row_id } => {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(pane) = this.sidechats.panes.get_mut(&pane_id) {
+                                pane.toggle_row(&row_id, animate);
+                                this.kick_motion(cx);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    _ => {}
                 }
-                RowAction::OpenUrl { url } => cx.open_url(&url),
-                RowAction::Copy { content, .. } => {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(content))
-                }
-                RowAction::Toggle { row_id } => {
-                    let _ = weak.update(cx, |this, cx| {
-                        if let Some(pane) = this.sidechats.panes.get_mut(&pane_id) {
-                            pane.toggle_row(&row_id);
-                            this.kick_motion(cx);
-                            cx.notify();
-                        }
-                    });
-                }
-                _ => {}
             }),
             order: 0,
             choice_turn: None,
@@ -1459,6 +1475,10 @@ impl KeelWindow {
             running && pane.question.is_none() && !trace_status && !prepared.visible_reply;
         let animate = !reduced
             && (show_loader
+                || pane
+                    .toggles
+                    .values()
+                    .any(|stamp| stamp.at.elapsed() < crate::trace_view::TRACE_OPEN)
                 || tool_lines_running
                 || (trace_status && any_step_line)
                 || self.motion_ticker.is_some());

@@ -699,6 +699,7 @@ pub(super) fn render_projects_label(t: Tokens) -> gpui::Stateful<gpui::Div> {
 
 /// A project collapsible chevron's turn: pointing down (0 rad) when open,
 /// right (-π/2 rad) when folded.
+#[cfg(test)]
 pub(super) fn chevron_turn_radians(folded: bool) -> f32 {
     crate::motion::chevron_radians(if folded { 0. } else { 1. })
 }
@@ -896,6 +897,9 @@ impl KeelWindow {
             folders,
             created_at: AppState::now_ms().max(0) as u64,
         });
+        if self.state.is_section_collapsed("projects") {
+            self.state.toggle_section_collapsed("projects");
+        }
         self.projects.picked = Some(id);
         self.projects.save();
         self.projects.sheet = None;
@@ -1232,9 +1236,7 @@ impl KeelWindow {
         } else {
             self.projects.unfolded.remove(&id);
         }
-        self.glide_gen += 1;
-        self.space_fold_gen
-            .insert(format!("p:{id}"), self.glide_gen);
+        self.sidebar_folds.remove(&format!("p:{id}"));
         "ok".into()
     }
 
@@ -2059,29 +2061,7 @@ impl KeelWindow {
                 .map(|(_, status)| status),
         );
         let collapsed = !open;
-        let turn = chevron_turn_radians;
-        let chevron = Icon::ChevronDown.el(zpx(12.));
-        let chevron: AnyElement = match self.space_fold_gen.get(&format!("p:{id}")) {
-            Some(&generation) if !reduced => {
-                use gpui::AnimationExt as _;
-                let (from, to) = (turn(!collapsed), turn(collapsed));
-                chevron
-                    .with_animation(
-                        ElementId::Name(format!("project-side-chevron-{id}-{generation}").into()),
-                        gpui::Animation::new(crate::motion::fold_duration(open, true))
-                            .with_easing(move |t| crate::motion::fold_easing(open, t)),
-                        move |icon, delta| {
-                            icon.with_transformation(gpui::Transformation::rotate(gpui::radians(
-                                from + (to - from) * delta,
-                            )))
-                        },
-                    )
-                    .into_any_element()
-            }
-            _ => chevron
-                .with_transformation(gpui::Transformation::rotate(gpui::radians(turn(collapsed))))
-                .into_any_element(),
-        };
+        let chevron = self.render_fold_chevron(&format!("p:{id}"), collapsed);
         div()
             .id(ElementId::Name(format!("project-header-{id}").into()))
             .flex_none()
@@ -2090,6 +2070,12 @@ impl KeelWindow {
                     .id(ElementId::Name(group.clone().into()))
                     .hover_probe(group.clone())
                     .group(group.clone())
+                    .role(gpui::Role::Button)
+                    .aria_label(project.name.clone())
+                    .aria_expanded(open)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
                     .h(zpx(super::sidebar::SECTION_HEADER_HEIGHT))
                     .px(zpx(8.))
                     .flex()
@@ -2596,10 +2582,9 @@ impl KeelWindow {
         }
         let fold_key = format!("p:{id}");
         if from_pointer && !self.reduced() {
-            self.glide_gen += 1;
-            self.space_fold_gen.insert(fold_key, self.glide_gen);
+            self.animate_sidebar_fold(fold_key, !open);
         } else {
-            self.space_fold_gen.remove(&fold_key);
+            self.sidebar_folds.remove(&fold_key);
         }
         cx.notify();
     }

@@ -1,8 +1,10 @@
 //! Sidebar: chats grouped into foldable space sections, attention-ordered inside.
 
 use crate::hover_fade::{HoverFadeExt, hover_nav_icon, hover_nudge, reveal_on_hover};
+use crate::motion::FoldMotion;
 use crate::style::zpx;
 use std::collections::HashMap;
+use std::time::Instant;
 
 use gpui::{AnyElement, ClickEvent, Context, ElementId, IntoElement, div, prelude::*, px};
 use keel_theme::Tokens;
@@ -16,15 +18,14 @@ use crate::state::{AppState, SPACE_ROW_CAP, SpaceSection};
 use crate::style::{HEADER_HEIGHT, KeelStyled, c};
 use keel_proto::AttentionChat;
 
-/// Height of one chat row plus the list gap: 5 + 1 + 18 + 2 + 15 + 1 + 5, + 1.
-/// Rows never wrap (ellipsis), so the pitch is constant.
-const CHAT_ROW_PITCH: f32 = 48.;
+// 43 logical pixels for the row, plus the one-pixel list gap.
+const CHAT_ROW_PITCH: f32 = 44.;
 pub(super) const SECTION_HEADER_HEIGHT: f32 = 28.;
 /// Air above a major section (Spaces, Chats) when the previous section is open.
-const SECTION_GAP: f32 = 16.;
+const SECTION_GAP: f32 = 10.;
 /// Breathing room when the previous major section is folded so collapsed
 /// headers stack comfortably without feeling cramped.
-const COLLAPSED_SECTION_GAP: f32 = 8.;
+const COLLAPSED_SECTION_GAP: f32 = 6.;
 const MORE_ROW_HEIGHT: f32 = 26.;
 const MORE_ROW_PITCH: f32 = MORE_ROW_HEIGHT + 1.;
 const EMPTY_ROW_HEIGHT: f32 = 28.;
@@ -41,6 +42,58 @@ fn major_section_gap(has_prev: bool, prev_collapsed: bool) -> f32 {
 
 fn section_header_pitch(gap: f32) -> f32 {
     SECTION_HEADER_HEIGHT + gap + 1.
+}
+
+pub(super) fn retarget_fold(
+    previous: Option<FoldMotion>,
+    open: bool,
+    reduced: bool,
+) -> Option<FoldMotion> {
+    if reduced {
+        return None;
+    }
+    let now = Instant::now();
+    let mut fold = previous
+        .filter(|m| !m.done(now))
+        .unwrap_or_else(|| FoldMotion::new(open));
+    if fold.opening() != open {
+        fold.reverse(now);
+    }
+    fold.start(now);
+    Some(fold)
+}
+
+/// Use only the parent components needed to tell same-named folders apart.
+fn folder_hint(path: &str, peers: &[&str]) -> Option<String> {
+    use std::path::Path;
+    let parent = Path::new(path).parent()?;
+    let mut suffix = std::path::PathBuf::new();
+    for component in parent.components().rev() {
+        suffix = if suffix.as_os_str().is_empty() {
+            component.as_os_str().into()
+        } else {
+            Path::new(component.as_os_str()).join(suffix)
+        };
+        if peers
+            .iter()
+            .filter(|other| {
+                Path::new(other)
+                    .parent()
+                    .is_some_and(|p| p.ends_with(&suffix))
+            })
+            .count()
+            == 1
+        {
+            return Some(suffix.display().to_string());
+        }
+    }
+    None
+}
+
+// Only duplicate folder names need the extra line. Use the same breakpoint
+// for the row and its logical pitch, including while zoomed.
+fn stack_folder_hint(width: f32, has_hint: bool) -> bool {
+    has_hint && px(width) < zpx(280.)
 }
 
 /// One entry of the sidebar list, in draw order.
@@ -75,8 +128,8 @@ fn section_title(
         .flex_row()
         .items_center()
         .gap(zpx(6.))
-        .t_body()
-        .font_weight(gpui::FontWeight::MEDIUM);
+        .text_size(zpx(12.))
+        .font_weight(gpui::FontWeight::SEMIBOLD);
     let chevron_box = div()
         .size(zpx(14.))
         .flex_none()
@@ -88,7 +141,7 @@ fn section_title(
         base.child(hover_nudge(
             ElementId::Name(format!("{g}-title").into()),
             g,
-            c(t.text_muted).opacity(0.85),
+            c(t.text_muted),
             c(t.text),
             0.,
             false,
@@ -104,13 +157,13 @@ fn section_title(
             chevron_box,
         ))
     } else {
-        base.text_color(c(t.text_muted).opacity(0.85))
+        base.text_color(c(t.text_muted))
             .child(label)
             .child(chevron_box.text_color(c(t.text_faint).opacity(0.85)))
     }
 }
 
-/// A quiet placeholder under an empty sidebar group ("No projects", "No spaces", "No chats").
+/// An empty group or its creation action.
 /// Top-level groups align with their section label (8 px); nested folders align with the folder title (32 px).
 fn empty_row(
     id: String,
@@ -119,10 +172,9 @@ fn empty_row(
     actionable: bool,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
-    let group = format!("empty-g-{id}");
     let left_pad = if nested { 32. } else { 8. };
     div()
-        .id(ElementId::Name(id.clone().into()))
+        .id(ElementId::Name(id.into()))
         .h(zpx(EMPTY_ROW_HEIGHT))
         .flex_none()
         .pl(zpx(left_pad))
@@ -135,12 +187,15 @@ fn empty_row(
         .gap_2()
         .text_size(zpx(12.5))
         .line_height(zpx(16.))
-        .text_color(c(t.text_faint).opacity(0.8))
+        .text_color(c(t.text_muted))
         .when(actionable, |d| {
-            d.hover_probe(group.clone())
-                .group(group.clone())
+            d.role(gpui::Role::Button)
+                .aria_label(label)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|d| d.shadow(super::controls::settings_focus_outline(t)))
                 .cursor_pointer()
-                .hover(|s| s.text_color(c(t.text_muted)))
+                .hover(|s| s.text_color(c(t.text)))
                 .hover_fade(c(t.hover), None)
                 .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
@@ -152,22 +207,7 @@ fn empty_row(
                 .text_ellipsis()
                 .child(label),
         )
-        .when(actionable, |d| {
-            d.child(reveal_on_hover(
-                ElementId::Name(format!("empty-act-{id}").into()),
-                group,
-                0.,
-                1.,
-                div()
-                    .size(zpx(18.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(c(t.text_muted))
-                    .child(Icon::Plus.el(zpx(12.))),
-            ))
-        })
+        .when(actionable, |d| d.child(Icon::Plus.el(zpx(13.))))
 }
 
 /// A small hover action in a space header.
@@ -212,7 +252,6 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        use gpui::AnimationExt as _;
         let reduced = self.reduced();
         let leaving = self.peek_closing;
         if !self.state.ui_settings.sidebar_collapsed
@@ -235,21 +274,14 @@ impl KeelWindow {
             .pt_1()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.peek_hover(*hovered, cx)))
             .child(self.render_sidebar_body(t, cx));
-        if reduced {
-            return Some(panel.left(px(8.)).into_any_element());
-        }
-        // A quick ease-out in both directions; exiting takes less time.
-        let duration = if leaving { crate::motion::FAST } else { crate::motion::BASE };
+        let shown = self
+            .peek_motion
+            .filter(|_| !reduced)
+            .map_or(if leaving { 0. } else { 1. }, |m| m.chevron(Instant::now()));
         Some(
             panel
-                .with_animation(
-                    ("sidebar-peek", self.peek_gen as usize),
-                    gpui::Animation::new(duration).with_easing(crate::motion::ease_out),
-                    move |el, delta| {
-                        let shown = if leaving { 1. - delta } else { delta };
-                        el.left(px(8. - 16. * (1. - shown))).opacity(shown)
-                    },
-                )
+                .left(px(8. - 16. * (1. - shown)))
+                .opacity(shown)
                 .into_any_element(),
         )
     }
@@ -276,8 +308,30 @@ impl KeelWindow {
             && !self.settings_surface.is_open();
         let skills_active = route == MainRoute::Skills && !self.settings_surface.is_open();
         let mcp_active = route == MainRoute::Mcp && !self.settings_surface.is_open();
-        let automations_active = route == MainRoute::Automations && !self.settings_surface.is_open();
+        let automations_active =
+            route == MainRoute::Automations && !self.settings_surface.is_open();
         let auto_unread = self.state.automation_unread_count();
+        let tools_closed = self.state.is_section_collapsed("tools");
+        let tools_active = skills_active || mcp_active || automations_active;
+        let reveal = self
+            .sidebar_folds
+            .get("sec:tools")
+            .filter(|_| !self.reduced())
+            .map_or(if tools_closed { 0. } else { 1. }, |m| {
+                m.content(Instant::now())
+            });
+        let count = || {
+            div()
+                .flex_none()
+                .px(zpx(6.))
+                .py(zpx(1.))
+                .rounded_full()
+                .bg(c(t.accent).opacity(0.16))
+                .text_size(zpx(11.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(c(t.accent))
+                .child(auto_unread.to_string())
+        };
         let reduced = self.reduced();
         let (_coworkers, running, awaiting) = self.bots_fleet_counts();
         let bots_indicator = if awaiting > 0 {
@@ -301,6 +355,11 @@ impl KeelWindow {
         let nav_row_base = |id: &'static str, icon: Icon, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|d| d.shadow(super::controls::settings_focus_outline(t)))
                 .hover_probe(id)
                 .h(zpx(crate::style::NAV_ITEM_H))
                 .px(zpx(8.))
@@ -336,7 +395,11 @@ impl KeelWindow {
                             id,
                             icon,
                             zpx(16.),
-                            c(t.text_faint),
+                            c(if id == "sidebar-new-chat-btn" {
+                                t.accent
+                            } else {
+                                t.text_muted
+                            }),
                             c(t.text),
                             active,
                         )),
@@ -344,7 +407,11 @@ impl KeelWindow {
                 .child(hover_nudge(
                     ElementId::Name(format!("{id}-label").into()),
                     id,
-                    c(t.text_muted),
+                    c(if id == "sidebar-new-chat-btn" {
+                        t.text
+                    } else {
+                        t.text_muted
+                    }),
                     c(t.text),
                     0.,
                     active,
@@ -359,7 +426,7 @@ impl KeelWindow {
 
         div()
             .flex_none()
-            .px(zpx(12.))
+            .px(zpx(10.))
             .pt(zpx(2.))
             .flex()
             .flex_col()
@@ -367,101 +434,137 @@ impl KeelWindow {
             .child(
                 nav_row(
                     "sidebar-new-chat-btn",
-                    Icon::NavNewChatActive,
+                    Icon::NavNewChat,
                     "New Chat",
                     false,
                 )
+                .bg(c(t.hover))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.start_new_chat(cx);
                     this.composer.update(cx, |s, cx| s.focus(window, cx));
                 })),
             )
             .child(
-                nav_row(
-                    "sidebar-bots-btn",
-                    Icon::NavBotsActive,
-                    "Team",
-                    bots_active,
-                )
-                .children(bots_indicator)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if this.main_page() == crate::view::main_route::MainPage::Bots
-                        && !this.settings_surface.is_open()
-                    {
-                        if this.bots.selected_bot.is_some() {
-                            this.bots.selected_bot = None;
-                            this.bots.show_header_menu = false;
-                            this.bots.right_pane_gen = this.bots.right_pane_gen.wrapping_add(1);
-                            cx.notify();
-                        } else if this.active_bot().is_none() {
-                            this.close_pages();
-                            cx.notify();
-                        }
-                    } else {
-                        this.open_bots_page(cx);
-                    }
-                })),
-            )
-            .child(
-                nav_row(
-                    "sidebar-skills-btn",
-                    Icon::NavSkillsActive,
-                    "Skills",
-                    skills_active,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if this.main_page() == crate::view::main_route::MainPage::Skills
-                        && !this.settings_surface.is_open()
-                    {
-                        this.close_pages();
-                        cx.notify();
-                    } else {
-                        this.open_skills(cx);
-                    }
-                })),
-            )
-            .child(
-                nav_row("sidebar-mcp-btn", Icon::NavMcpActive, "MCP", mcp_active)
+                nav_row("sidebar-bots-btn", Icon::NavBots, "Team", bots_active)
+                    .children(bots_indicator)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if this.main_page() == crate::view::main_route::MainPage::Mcp
+                        if this.main_page() == crate::view::main_route::MainPage::Bots
                             && !this.settings_surface.is_open()
                         {
-                            this.close_pages();
-                            cx.notify();
+                            if this.bots.selected_bot.is_some() {
+                                this.bots.selected_bot = None;
+                                this.bots.show_header_menu = false;
+                                this.bots.right_pane_gen = this.bots.right_pane_gen.wrapping_add(1);
+                                cx.notify();
+                            } else if this.active_bot().is_none() {
+                                this.close_pages();
+                                cx.notify();
+                            }
                         } else {
-                            this.open_mcp_page(cx);
+                            this.open_bots_page(cx);
                         }
                     })),
             )
             .child(
                 nav_row(
-                    "sidebar-automations",
-                    Icon::NavAutomationsActive,
-                    "Automations",
-                    automations_active,
+                    "sidebar-tools",
+                    Icon::NavTools,
+                    "Tools",
+                    tools_closed && tools_active,
                 )
-                .when(auto_unread > 0, |d| {
-                    d.child(
-                        div()
-                            .px(zpx(6.))
-                            .py(zpx(1.))
-                            .rounded_full()
-                            .bg(c(t.accent).opacity(0.16))
-                            .text_size(zpx(11.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.accent))
-                            .child(auto_unread.to_string()),
-                    )
+                .aria_expanded(!tools_closed)
+                .when(tools_closed && auto_unread > 0, |d| {
+                    d.aria_description(format!("{auto_unread} unread automations"))
                 })
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if this.main_page() == crate::view::main_route::MainPage::Automations && !this.settings_surface.is_open() {
-                        this.close_pages();
-                        cx.notify();
-                    } else {
-                        this.open_automations_page(cx);
-                    }
-                })),
+                .when(tools_closed && auto_unread > 0, |d| d.child(count()))
+                .child(self.render_fold_chevron("sec:tools", tools_closed))
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.toggle_section_fold("tools", cx)
+                    }),
+                ),
             )
+            .when(reveal > 0., |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .overflow_hidden()
+                        .h(zpx((crate::style::NAV_ITEM_H * 3. + 4.) * reveal))
+                        .pl(zpx(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(zpx(2.))
+                                .opacity(reveal)
+                                .child(
+                                    nav_row(
+                                        "sidebar-skills-btn",
+                                        Icon::NavSkills,
+                                        "Skills",
+                                        skills_active,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| {
+                                            if this.main_page()
+                                                == crate::view::main_route::MainPage::Skills
+                                                && !this.settings_surface.is_open()
+                                            {
+                                                this.close_pages();
+                                                cx.notify();
+                                            } else {
+                                                this.open_skills(cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    nav_row(
+                                        "sidebar-mcp-btn",
+                                        Icon::NavMcp,
+                                        "MCP",
+                                        mcp_active,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| {
+                                            if this.main_page()
+                                                == crate::view::main_route::MainPage::Mcp
+                                                && !this.settings_surface.is_open()
+                                            {
+                                                this.close_pages();
+                                                cx.notify();
+                                            } else {
+                                                this.open_mcp_page(cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    nav_row(
+                                        "sidebar-automations",
+                                        Icon::NavAutomations,
+                                        "Automations",
+                                        automations_active,
+                                    )
+                                    .when(auto_unread > 0 && !tools_closed, |d| d.child(count()))
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _, cx| {
+                                            if this.main_page()
+                                                == crate::view::main_route::MainPage::Automations
+                                                && !this.settings_surface.is_open()
+                                            {
+                                                this.close_pages();
+                                                cx.notify();
+                                            } else {
+                                                this.open_automations_page(cx);
+                                            }
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .pt(zpx(6.))
@@ -475,7 +578,7 @@ impl KeelWindow {
         let settings_active = self.settings_surface.is_open();
         div()
             .flex_none()
-            .px(zpx(12.))
+            .px(zpx(10.))
             .pb(zpx(8.))
             .flex()
             .flex_col()
@@ -489,6 +592,11 @@ impl KeelWindow {
             .child(
                 div()
                     .id("sidebar-settings-btn")
+                    .role(gpui::Role::Button)
+                    .aria_label("Settings")
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
                     .hover_probe("sidebar-settings-btn")
                     .h(zpx(crate::style::NAV_ITEM_H))
                     .px(zpx(8.))
@@ -524,9 +632,9 @@ impl KeelWindow {
                             .child(hover_nav_icon(
                                 "sidebar-settings-btn-icon",
                                 "sidebar-settings-btn",
-                                Icon::NavSettingsActive,
+                                Icon::NavSettings,
                                 zpx(16.),
-                                c(t.text_faint),
+                                c(t.text_muted),
                                 c(t.text),
                                 settings_active,
                             )),
@@ -595,43 +703,33 @@ impl KeelWindow {
             )
     }
 
-    fn render_fold_chevron(
-        &self,
-        fold_key: &str,
-        anim_prefix: &str,
-        collapsed: bool,
-        _t: Tokens,
-    ) -> AnyElement {
-        let reduced = self.reduced();
-        let turn = |folded: bool| crate::motion::chevron_radians(if folded { 0. } else { 1. });
-        let chevron = Icon::ChevronDown.el(zpx(12.));
-        match self.space_fold_gen.get(fold_key) {
-            Some(&generation) if !reduced => {
-                use gpui::AnimationExt as _;
-                let (from, to) = (turn(!collapsed), turn(collapsed));
-                chevron
-                    .with_animation(
-                        ElementId::Name(format!("{anim_prefix}-{generation}").into()),
-                        gpui::Animation::new(crate::motion::fold_duration(!collapsed, true))
-                            .with_easing(move |t| crate::motion::fold_easing(!collapsed, t)),
-                        move |icon, delta| {
-                            icon.with_transformation(gpui::Transformation::rotate(gpui::radians(
-                                from + (to - from) * delta,
-                            )))
-                        },
-                    )
-                    .into_any_element()
-            }
-            _ => chevron
-                .with_transformation(gpui::Transformation::rotate(gpui::radians(turn(collapsed))))
-                .into_any_element(),
+    pub(super) fn animate_sidebar_fold(&mut self, key: String, open: bool) {
+        if let Some(motion) = retarget_fold(self.sidebar_folds.remove(&key), open, self.reduced()) {
+            self.sidebar_folds.insert(key, motion);
         }
     }
 
-    fn toggle_section_fold(&mut self, section: &str, cx: &mut Context<Self>) {
-        self.glide_gen += 1;
-        self.space_fold_gen
-            .insert(format!("sec:{section}"), self.glide_gen);
+    pub(super) fn render_fold_chevron(&self, key: &str, collapsed: bool) -> AnyElement {
+        let fraction = self
+            .sidebar_folds
+            .get(key)
+            .filter(|m| !self.reduced() && m.opening() != collapsed)
+            .map_or(if collapsed { 0. } else { 1. }, |m| {
+                m.chevron(Instant::now())
+            });
+        Icon::ChevronDown
+            .el(zpx(12.))
+            .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                crate::motion::chevron_radians(fraction),
+            )))
+            .into_any_element()
+    }
+
+    pub(super) fn toggle_section_fold(&mut self, section: &str, cx: &mut Context<Self>) {
+        self.animate_sidebar_fold(
+            format!("sec:{section}"),
+            self.state.is_section_collapsed(section),
+        );
         self.state.toggle_section_collapsed(section);
         cx.notify();
     }
@@ -643,10 +741,15 @@ impl KeelWindow {
     ) -> gpui::Stateful<gpui::Div> {
         let menu_open = self.show_projects_menu;
         let collapsed = self.state.is_section_collapsed("projects");
-        let chevron =
-            self.render_fold_chevron("sec:projects", "sec-chevron-projects", collapsed, t);
+        let chevron = self.render_fold_chevron("sec:projects", collapsed);
         div()
             .id("projects-header-group")
+            .role(gpui::Role::Button)
+            .aria_label("Projects")
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+            .aria_expanded(!collapsed)
             .flex_none()
             .hover_probe("projects-header")
             .group("projects-header")
@@ -662,7 +765,12 @@ impl KeelWindow {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.toggle_section_fold("projects", cx);
             }))
-            .child(section_title("Projects", chevron, Some("projects-header"), t))
+            .child(section_title(
+                "Projects",
+                chevron,
+                Some("projects-header"),
+                t,
+            ))
             .child(reveal_on_hover(
                 "projects-overflow-reveal",
                 "projects-header",
@@ -751,7 +859,7 @@ impl KeelWindow {
     ) -> gpui::Stateful<gpui::Div> {
         let focused = self.state.space_filter.is_some();
         let collapsed = !focused && self.state.is_section_collapsed("spaces");
-        let chevron = self.render_fold_chevron("sec:spaces", "sec-chevron-spaces", collapsed, t);
+        let chevron = self.render_fold_chevron("sec:spaces", collapsed);
         div()
             .id("spaces-header-wrap")
             .flex_none()
@@ -759,6 +867,14 @@ impl KeelWindow {
             .child(
                 div()
                     .id("spaces-header-group")
+                    .when(!focused, |d| {
+                        d.role(gpui::Role::Button)
+                            .aria_label("Spaces")
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+                            .aria_expanded(!collapsed)
+                    })
                     .hover_probe("spaces-header")
                     .group("spaces-header")
                     .h(zpx(SECTION_HEADER_HEIGHT))
@@ -1227,58 +1343,70 @@ impl KeelWindow {
                 .iter()
                 .all(|p| self.project_chats(&p.id).is_empty());
         let focused = self.state.space_filter.is_some();
-        let order: std::rc::Rc<Vec<String>> = std::rc::Rc::new(self.sidebar_order(&sections));
+        let mut paths: HashMap<&str, Vec<&str>> = HashMap::new();
+        for section in &sections {
+            if !section.loose
+                && let Some(space) = self.state.spaces.get(&section.space_id)
+            {
+                paths.entry(&section.name).or_default().push(&space.path);
+            }
+        }
+        let hints: HashMap<_, _> = sections
+            .iter()
+            .filter_map(|section| {
+                let peers = paths.get(section.name.as_str()).filter(|v| v.len() > 1)?;
+                let space = self.state.spaces.get(&section.space_id)?;
+                Some((section.space_id.clone(), folder_hint(&space.path, peers)?))
+            })
+            .collect();
 
         // Lay the list out as keyed items with known heights, so a fold or a
         // re-sort can glide everything below from where it was drawn.
         let mut items: Vec<(String, f32, SidebarItem)> = Vec::new();
         let show_projects = !focused;
         let projects_collapsed = self.state.is_section_collapsed("projects");
-        if show_projects {
+        if show_projects && self.projects.store.projects.is_empty() {
+            items.push((
+                "e:projects".into(),
+                EMPTY_ROW_HEIGHT + 1.,
+                SidebarItem::NoProjects,
+            ));
+        } else if show_projects {
             items.push((
                 "l:projects".into(),
                 SECTION_HEADER_HEIGHT + 1.,
                 SidebarItem::ProjectsLabel,
             ));
             if !projects_collapsed {
-                if self.projects.store.projects.is_empty() {
+                for (p_ix, project) in self.projects.store.projects.clone().into_iter().enumerate()
+                {
+                    let p_id = project.id.clone();
+                    let open = self.projects.unfolded.contains(&p_id);
+                    let first = p_ix == 0;
+                    let pitch = SECTION_HEADER_HEIGHT + 1.;
                     items.push((
-                        "e:projects".into(),
-                        EMPTY_ROW_HEIGHT + 1.,
-                        SidebarItem::NoProjects,
+                        format!("p:{p_id}"),
+                        pitch,
+                        SidebarItem::ProjectHeader(project, open, first),
                     ));
-                } else {
-                    for (p_ix, project) in
-                        self.projects.store.projects.clone().into_iter().enumerate()
-                    {
-                        let p_id = project.id.clone();
-                        let open = self.projects.unfolded.contains(&p_id);
-                        let first = p_ix == 0;
-                        let pitch = SECTION_HEADER_HEIGHT + 1.;
-                        items.push((
-                            format!("p:{p_id}"),
-                            pitch,
-                            SidebarItem::ProjectHeader(project, open, first),
-                        ));
-                        if open {
-                            let project_chats = self.visible_project_chats(&p_id);
-                            if project_chats.is_empty() {
+                    if open {
+                        let project_chats = self.visible_project_chats(&p_id);
+                        if project_chats.is_empty() {
+                            items.push((
+                                format!("e:project-{p_id}"),
+                                EMPTY_ROW_HEIGHT + 1.,
+                                SidebarItem::Empty {
+                                    id: p_id.clone(),
+                                    nested: true,
+                                },
+                            ));
+                        } else {
+                            for (chat, status) in project_chats {
                                 items.push((
-                                    format!("e:project-{p_id}"),
-                                    EMPTY_ROW_HEIGHT + 1.,
-                                    SidebarItem::Empty {
-                                        id: p_id.clone(),
-                                        nested: true,
-                                    },
+                                    chat.id.clone(),
+                                    CHAT_ROW_PITCH,
+                                    SidebarItem::Row(chat, status, true),
                                 ));
-                            } else {
-                                for (chat, status) in project_chats {
-                                    items.push((
-                                        chat.id.clone(),
-                                        CHAT_ROW_PITCH,
-                                        SidebarItem::Row(chat, status, true),
-                                    ));
-                                }
                             }
                         }
                     }
@@ -1304,7 +1432,7 @@ impl KeelWindow {
                 SidebarItem::NoSpaces,
             ));
         }
-        for (ix, section) in sections.into_iter().enumerate() {
+        for section in sections {
             let space_id = section.space_id.clone();
             let nested = !section.loose;
             if nested && spaces_collapsed {
@@ -1313,12 +1441,15 @@ impl KeelWindow {
             let gap = if section.loose {
                 major_section_gap(!focused, spaces_collapsed)
             } else {
-                let _ = ix;
                 0.
             };
             items.push((
                 format!("h:{space_id}"),
-                section_header_pitch(gap),
+                if stack_folder_hint(self.state.sidebar_width(), hints.contains_key(&space_id)) {
+                    CHAT_ROW_PITCH + gap
+                } else {
+                    section_header_pitch(gap)
+                },
                 SidebarItem::Header(section.clone(), gap),
             ));
             if section.loose && chats_collapsed {
@@ -1352,6 +1483,15 @@ impl KeelWindow {
                 ));
             }
         }
+        // Shift selection follows exactly the rendered rows, excluding folded sections.
+        let order: std::rc::Rc<Vec<String>> = std::rc::Rc::new(
+            items
+                .iter()
+                .filter_map(|(key, _, item)| {
+                    matches!(item, SidebarItem::Row(..)).then(|| key.clone())
+                })
+                .collect(),
+        );
         let mut y = 0.;
         let positions: Vec<(String, f32)> = items
             .iter()
@@ -1368,28 +1508,25 @@ impl KeelWindow {
         let select_leaving = self.select_leaving.is_some();
         let select_gen = self.select_mode_gen;
         let exit_gen = self.rows_exit_gen;
-        // While the docked sidebar is opening, rows cascade in. Collapse fades
-        // the whole panel in `render_sidebar_animated`, so no per-row exit here.
-        let expanding = !self.state.ui_settings.sidebar_collapsed
-            && self.sidebar_from == 0.
-            && self
-                .sidebar_anim
-                .as_ref()
-                .is_some_and(|(at, _)| at.elapsed() < crate::motion::SHEET_OPEN);
-        let enter_gen = self.sidebar_anim.map(|(_, n)| n).unwrap_or(0);
-        if expanding {
-            // The open cascade is the entrance; nothing else should play after it.
+        if self.sidebar_toggling() {
             self.row_glide.clear();
             self.row_enter.clear();
         }
+        if selecting
+            || self
+                .sidebar_chat_menu
+                .as_ref()
+                .is_some_and(|id| !self.row_order.contains_key(id))
+        {
+            self.sidebar_chat_menu = None;
+        }
         let reduced = self.reduced();
         let glide_now = std::time::Instant::now();
-        let gliding = !reduced && !self.row_glide.is_empty();
+        let gliding = !reduced && (!self.row_glide.is_empty() || !self.row_enter.is_empty());
         let mut row_ix = 0;
         let children: Vec<AnyElement> = items
             .into_iter()
-            .enumerate()
-            .map(|(item_ix, (key, _, item))| {
+            .map(|(key, _, item)| {
                 // A moved item is drawn offset from its slot, easing to 0. A
                 // style, not an animation wrapper: the row keeps its identity
                 // (hover, clicks) and a second move retargets smoothly.
@@ -1402,19 +1539,29 @@ impl KeelWindow {
                 });
                 let el = match item {
                     SidebarItem::ProjectsLabel => self.render_projects_header(t, cx),
-                    SidebarItem::NoProjects => {
-                        empty_row("projects-empty-row".into(), "No projects", false, true, t)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.open_project_modal(window, cx);
-                            }))
-                    }
+                    SidebarItem::NoProjects => empty_row(
+                        "projects-empty-row".into(),
+                        "Create project",
+                        false,
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.open_project_modal(window, cx);
+                        },
+                    )),
                     SidebarItem::ProjectHeader(project, open, first) => {
                         self.render_project_header(project, open, first, t, cx)
                     }
                     SidebarItem::SpacesHeader(gap) => self.render_sidebar_header(gap, t, cx),
-                    SidebarItem::Header(section, gap) => {
-                        self.render_space_header(section, gap, t, cx)
-                    }
+                    SidebarItem::Header(section, gap) => self.render_space_header(
+                        hints.get(&section.space_id).cloned(),
+                        section,
+                        gap,
+                        t,
+                        cx,
+                    ),
                     SidebarItem::More(space_id, hidden, nested) => {
                         self.render_more_row(space_id, hidden, nested, t, cx)
                     }
@@ -1435,7 +1582,7 @@ impl KeelWindow {
                         }
                     }
                     SidebarItem::NoSpaces => {
-                        empty_row("spaces-empty-row".into(), "No spaces", false, true, t).on_click(
+                        empty_row("spaces-empty-row".into(), "Add folder", false, true, t).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.pick_folder_for_new_chat(cx);
                             }),
@@ -1466,20 +1613,11 @@ impl KeelWindow {
                         reduced,
                     )
                     .into_any_element()
-                } else if expanding {
-                    crate::motion::stagger_in_light(
-                        el,
-                        ElementId::Name(format!("sidebar-enter-{enter_gen}-{key}").into()),
-                        item_ix,
-                        reduced,
-                    )
-                } else if let Some(&(batch_ix, generation, _)) = self.row_enter.get(&key) {
-                    crate::motion::stagger_in(
-                        el,
-                        ElementId::Name(format!("row-in-{key}-{generation}").into()),
-                        batch_ix,
-                        reduced,
-                    )
+                } else if let Some(at) = self.row_enter.get(&key) {
+                    let fraction = glide_now.saturating_duration_since(*at).as_secs_f32()
+                        / crate::motion::BASE.as_secs_f32();
+                    el.opacity(crate::motion::ease_out(fraction.min(1.)))
+                        .into_any_element()
                 } else {
                     el.into_any_element()
                 }
@@ -1489,18 +1627,21 @@ impl KeelWindow {
         div()
             .id("chat-list")
             .flex_1()
+            .min_h_0()
+            .mb(zpx(5.))
             .overflow_y_scroll()
             .on_scroll(cx.listener(|this, _, _, cx| {
+                this.sidebar_chat_menu = None;
                 this.summary_hover.clear();
                 this.projects.folder_card = None;
                 cx.notify();
             }))
-            .px(zpx(12.))
+            .px(zpx(10.))
             .pb_2()
             .flex()
             .flex_col()
             .gap_px()
-            // The "No spaces" placeholder alone still leaves the list empty.
+            // The "Add folder" action alone still leaves the list empty.
             .when(
                 !show_projects && empty && children.len() <= usize::from(no_spaces) + 1,
                 |d| {
@@ -1534,6 +1675,7 @@ impl KeelWindow {
     /// this space. `+` and `⋯` appear on hover.
     fn render_space_header(
         &mut self,
+        hint: Option<String>,
         section: SpaceSection,
         gap: f32,
         t: Tokens,
@@ -1554,8 +1696,7 @@ impl KeelWindow {
 
         if loose {
             let chats_collapsed = !focused && self.state.is_section_collapsed("chats");
-            let chats_chevron =
-                self.render_fold_chevron("sec:chats", "sec-chevron-chats", chats_collapsed, t);
+            let chats_chevron = self.render_fold_chevron("sec:chats", chats_collapsed);
             return div()
                 .id(ElementId::Name(format!("space-header-{space_id}").into()))
                 .flex_none()
@@ -1563,6 +1704,16 @@ impl KeelWindow {
                 .child(
                     div()
                         .id("chats-header-group")
+                        .when(!focused, |d| {
+                            d.role(gpui::Role::Button)
+                                .aria_label("Chats")
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| {
+                                    s.shadow(super::controls::settings_focus_outline(t))
+                                })
+                                .aria_expanded(!chats_collapsed)
+                        })
                         .hover_probe("chats-header")
                         .group("chats-header")
                         .h(zpx(SECTION_HEADER_HEIGHT))
@@ -1588,10 +1739,10 @@ impl KeelWindow {
                 );
         }
 
+        let stacked = stack_folder_hint(self.state.sidebar_width(), hint.is_some());
         let group = format!("space-h-{space_id}");
         let menu_open = self.state.space_menu.as_deref() == Some(&space_id);
-        let chevron =
-            self.render_fold_chevron(&space_id, &format!("chevron-{space_id}"), collapsed, t);
+        let chevron = self.render_fold_chevron(&space_id, collapsed);
         let (toggle_id, new_id, menu_id) = (space_id.clone(), space_id.clone(), space_id.clone());
         div()
             .id(ElementId::Name(format!("space-header-{space_id}").into()))
@@ -1602,7 +1753,11 @@ impl KeelWindow {
                     .id(ElementId::Name(group.clone().into()))
                     .hover_probe(group.clone())
                     .group(group.clone())
-                    .h(zpx(SECTION_HEADER_HEIGHT))
+                    .h(zpx(if stacked {
+                        CHAT_ROW_PITCH - 1.
+                    } else {
+                        SECTION_HEADER_HEIGHT
+                    }))
                     .px(zpx(8.))
                     .flex()
                     .flex_row()
@@ -1610,7 +1765,17 @@ impl KeelWindow {
                     .gap(zpx(8.))
                     .rounded(zpx(8.))
                     .when(!focused, |d| {
-                        d.cursor_pointer().hover_fade(c(t.hover), None)
+                        d.role(gpui::Role::Button)
+                            .aria_label(name.clone())
+                            .aria_expanded(!collapsed)
+                            .when_some(self.state.spaces.get(&space_id), |d, space| {
+                                d.aria_description(space.path.clone())
+                            })
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+                            .cursor_pointer()
+                            .hover_fade(c(t.hover), None)
                     })
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if this.state.space_filter.is_some() {
@@ -1620,9 +1785,7 @@ impl KeelWindow {
                             this.state.new_chat_no_project = false;
                             this.state.space_filter = Some(toggle_id.clone());
                         } else {
-                            this.glide_gen += 1;
-                            this.space_fold_gen
-                                .insert(toggle_id.clone(), this.glide_gen);
+                            this.animate_sidebar_fold(toggle_id.clone(), collapsed);
                             this.state.toggle_space_collapsed(&toggle_id);
                         }
                         cx.notify();
@@ -1641,15 +1804,37 @@ impl KeelWindow {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(zpx(13.5))
-                            .line_height(zpx(18.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(t.text_muted))
-                            .group_hover(group.clone(), |s| s.text_color(c(t.text)))
-                            .child(name),
+                            .flex()
+                            .when(stacked, |d| d.flex_col())
+                            .when(!stacked, |d| d.flex_row().items_center().gap(zpx(6.)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .when(!stacked, |d| d.flex_1())
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(zpx(13.5))
+                                    .line_height(zpx(18.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(c(t.text_muted))
+                                    .group_hover(group.clone(), |s| s.text_color(c(t.text)))
+                                    .child(name),
+                            )
+                            .when_some(hint, |d, hint| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .when(!stacked, |d| d.max_w(gpui::relative(0.5)))
+                                        .text_size(zpx(12.))
+                                        .line_height(zpx(16.))
+                                        .text_color(c(t.text_muted))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(hint),
+                                )
+                            }),
                     )
                     .when(collapsed && show_mark, |d| {
                         d.children(status_dot(urgent, &format!("space-{space_id}"), t, reduced))
@@ -1707,6 +1892,10 @@ impl KeelWindow {
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(ElementId::Name(format!("space-more-row-{space_id}").into()))
+            .role(gpui::Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
             .h(zpx(MORE_ROW_HEIGHT))
             .flex_none()
             // Lines up with the group's chat titles (8 px top-level, 32 px nested).
@@ -1746,12 +1935,10 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (open_id, archive_id, delete_id, right_click_id) = (
-            chat.id.clone(),
-            chat.id.clone(),
-            chat.id.clone(),
-            chat.id.clone(),
-        );
+        let open_id = chat.id.clone();
+        let right_click_id = chat.id.clone();
+        let menu_id = chat.id.clone();
+        let menu_open = self.sidebar_chat_menu.as_ref() == Some(&chat.id);
         let active = self.state.active_tab.as_deref() == Some(&chat.id);
         let selected = self.selected_chats.contains(&chat.id);
         let title = self
@@ -1761,6 +1948,7 @@ impl KeelWindow {
             .map(|c| c.title.clone())
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "New chat".to_string());
+        let action_label = format!("Actions for {title}");
         let model = self
             .state
             .chats
@@ -1777,25 +1965,33 @@ impl KeelWindow {
             });
         let git = self.git_badge(&chat.id);
         let has_git = git.is_some();
+        let compact_meta = has_git && px(self.state.sidebar_width()) < zpx(240.);
         let group = format!("chat-row-{}", chat.id);
         let chat_id = chat.id.clone();
         div()
             .id(ElementId::Name(group.clone().into()))
+            .role(gpui::Role::Button)
+            .aria_label(title.clone())
+            .aria_selected(if selecting { selected } else { active })
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
             .flex_none()
             .hover_probe(group.clone())
             .group(group.clone())
-            .when(!selecting, |d| {
+            .when(!selecting && self.sidebar_chat_menu.is_none(), |d| {
                 let cid = chat_id.clone();
                 let probe = gpui::SharedString::from(group.clone());
                 d.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    let y = crate::hover_fade::probe_top(&probe).unwrap_or(window.mouse_position().y);
+                    let y =
+                        crate::hover_fade::probe_top(&probe).unwrap_or(window.mouse_position().y);
                     this.chat_summary_hover(cid.clone(), f32::from(y), *hovered, cx);
                 }))
             })
             .pl(zpx(if nested { 32. } else { 8. }))
             .pr(zpx(8.))
-            .py(zpx(5.))
-            .rounded(zpx(8.))
+            .h(zpx(CHAT_ROW_PITCH - 1.))
+            .rounded(zpx(7.))
             .border_1()
             .border_color(if selected && !active {
                 c(t.border).opacity(0.35)
@@ -1805,7 +2001,7 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap(zpx(4.))
             .cursor_pointer()
             .when(active || selected, |s| s.bg(c(t.selected)))
             .when(!active && !selected, |s| s.hover_fade(c(t.hover), None))
@@ -1869,7 +2065,7 @@ impl KeelWindow {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .gap(zpx(1.))
                     .child(
                         div()
                             .flex()
@@ -1904,79 +2100,40 @@ impl KeelWindow {
                                     .text_color(c(if active { t.text } else { t.text_muted }))
                                     .child(title),
                             )
-                            .children(self.unread_mark(&chat.id, t))
-                            .child(reveal_on_hover(
-                                "archive-reveal",
-                                group.clone(),
-                                0.,
-                                1.,
-                                div()
-                                    .id(ElementId::Name(format!("archive-btn-{}", chat.id).into()))
-                                    .size(zpx(18.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(crate::style::r_sm())
-                                    .text_color(c(t.text_faint))
-                                    .hover(|s| s.text_color(c(t.text)))
-                                    .hover_fade(c(t.hover), None)
-                                    .child(Icon::Archive.el(zpx(12.)))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        // Don't let the row's click reopen the tab.
-                                        cx.stop_propagation();
-                                        this.chat_summary_press(&archive_id, cx);
-                                        this.archive_chat(archive_id.clone(), cx);
-                                    })),
-                            ))
-                            .child(reveal_on_hover(
-                                "delete-reveal",
-                                group,
-                                0.,
-                                1.,
-                                div()
-                                    .id(ElementId::Name(format!("delete-btn-{}", chat.id).into()))
-                                    .size(zpx(18.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(crate::style::r_sm())
-                                    .text_color(c(t.text_faint))
-                                    .hover(|s| s.text_color(c(t.danger)))
-                                    .hover_fade(c(t.hover), None)
-                                    .child(Icon::Trash.el(zpx(12.)))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.chat_summary_press(&delete_id, cx);
-                                        this.ask_delete_chats(vec![delete_id.clone()], cx);
-                                    })),
-                            )),
+                            .children(self.unread_mark(&chat.id, t)),
                     )
                     .child(
                         div()
                             // Fixed, so the row pitch holds with an empty line.
-                            .h(zpx(15.))
+                            .h(zpx(16.))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .text_size(zpx(11.5))
-                            .line_height(zpx(15.))
-                            .text_color(c(t.text_faint))
+                            .text_size(zpx(12.))
+                            .line_height(zpx(16.))
+                            .text_color(c(t.text_muted))
                             .children(model.map(|(provider, name)| {
                                 div()
                                     .flex_initial()
                                     .min_w_0()
-                                    .when(has_git, |d| d.max_w(zpx(140.)))
+                                    .when(has_git, |d| {
+                                        d.max_w(gpui::relative(if compact_meta {
+                                            0.68
+                                        } else {
+                                            0.58
+                                        }))
+                                    })
                                     .overflow_hidden()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(zpx(4.5))
-                                    .when_some(provider, |d, p| {
+                                    .when_some(provider.filter(|_| !compact_meta), |d, p| {
                                         d.child(super::model_picker::provider_mark(
                                             &p,
                                             11.,
-                                            c(t.text_faint).opacity(0.9),
+                                            c(t.text_muted),
                                             t,
                                         ))
                                     })
@@ -2003,16 +2160,100 @@ impl KeelWindow {
                     ),
             )
             .children(session_indicator(status, &chat.id, t, self.reduced()))
+            .when(!selecting, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(
+                            div()
+                                .id(ElementId::Name(format!("chat-actions-{menu_id}").into()))
+                                .role(gpui::Role::Button)
+                                .aria_label(action_label)
+                                .focusable()
+                                .tab_stop(true)
+                                .size(zpx(24.))
+                                .rounded(crate::style::r_sm())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(c(t.text_muted))
+                                .hover_fade(c(t.hover), None)
+                                .when(!active && !menu_open, |b| {
+                                    b.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                                })
+                                .focus_visible(|s| {
+                                    s.opacity(1.)
+                                        .shadow(super::controls::settings_focus_outline(t))
+                                })
+                                .child(Icon::Ellipsis.el(zpx(14.)))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.menu_just_dismissed("sidebar-chat-actions") {
+                                        return;
+                                    }
+                                    this.chat_summary_press(&menu_id, cx);
+                                    this.sidebar_chat_menu = Some(menu_id.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .when(menu_open, |d| {
+                            d.child(self.render_sidebar_chat_menu(&chat.id, t, cx))
+                        }),
+                )
+            })
+    }
+
+    fn render_sidebar_chat_menu(&self, id: &str, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let archive = id.to_owned();
+        let delete = id.to_owned();
+        let items = vec![
+            menu_action("sidebar-archive", Icon::Archive.el(zpx(14.)), false, t)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(c(t.selected)))
+                .child("Archive chat")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.sidebar_chat_menu = None;
+                    this.archive_chat(archive.clone(), cx);
+                }))
+                .into_any_element(),
+            menu_action("sidebar-delete", Icon::Trash.el(zpx(14.)), true, t)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.bg(c(t.selected)))
+                .child("Delete chat…")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.sidebar_chat_menu = None;
+                    this.ask_delete_chats(vec![delete.clone()], cx);
+                }))
+                .into_any_element(),
+        ];
+        super::floating_menu(
+            "sidebar-chat-actions",
+            t,
+            164.,
+            None,
+            self.reduced(),
+            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                this.note_menu_dismissed("sidebar-chat-actions");
+                this.sidebar_chat_menu = None;
+                cx.notify();
+            }),
+            items,
+        )
     }
 
     /// Compare this frame's layout with the last one. An item that moved
     /// glides from where it was drawn; an item that just appeared (a space
-    /// or project unfolding, "Show more", a new chat) fades in, cascading.
+    /// or project unfolding, "Show more", a new chat) fades in with its siblings.
     /// A filter change redraws the list without motion.
     fn plan_glides(&mut self, items: &[(String, f32)]) {
         let filter = Some(self.state.space_filter.clone());
         let filter_matches = self.row_order_filter.as_ref() == filter.as_ref();
-        let reduced = self.reduced();
+        let reduced = self.reduced() || self.resizing_sidebar;
         plan_glides_map(
             items,
             filter_matches,
@@ -2020,7 +2261,6 @@ impl KeelWindow {
             &mut self.row_order,
             &mut self.row_glide,
             &mut self.row_enter,
-            &mut self.glide_gen,
         );
         self.row_order_filter = filter;
     }
@@ -2032,12 +2272,10 @@ pub(super) fn plan_glides_map(
     reduced: bool,
     row_order: &mut HashMap<String, f32>,
     row_glide: &mut HashMap<String, (f32, std::time::Instant)>,
-    row_enter: &mut HashMap<String, (usize, u64, std::time::Instant)>,
-    glide_gen: &mut u64,
+    row_enter: &mut HashMap<String, Instant>,
 ) {
     let now = std::time::Instant::now();
-    if filter_matches && !row_order.is_empty() {
-        let mut entering = 0;
+    if !reduced && filter_matches && !row_order.is_empty() {
         for (key, y) in items {
             match row_order.get(key) {
                 Some(&old) if (old - y).abs() > 0.5 => {
@@ -2056,10 +2294,8 @@ pub(super) fn plan_glides_map(
                 }
                 Some(_) => {}
                 None => {
-                    *glide_gen += 1;
-                    row_enter.insert(key.clone(), (entering, *glide_gen, now));
+                    row_enter.insert(key.clone(), now);
                     row_glide.remove(key);
-                    entering += 1;
                 }
             }
         }
@@ -2068,12 +2304,12 @@ pub(super) fn plan_glides_map(
         row_enter.clear();
     }
     let order: HashMap<String, f32> = items.iter().cloned().collect();
-    // Forget motion that has played (stagger: 35 ms apart, capped at 10).
-    let enter_done = crate::motion::BASE + std::time::Duration::from_millis(350);
     row_glide.retain(|id, (_, at)| {
         order.contains_key(id) && now.saturating_duration_since(*at) < crate::motion::REORDER
     });
-    row_enter.retain(|id, (.., at)| order.contains_key(id) && at.elapsed() < enter_done);
+    row_enter.retain(|id, at| {
+        order.contains_key(id) && now.saturating_duration_since(*at) < crate::motion::BASE
+    });
     *row_order = order;
 }
 
@@ -2342,6 +2578,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sidebar_folder_hints_use_shortest_distinct_parent() {
+        let paths = [
+            "/one/dev/workspace",
+            "/two/dev/workspace",
+            "/two/docs/workspace",
+        ];
+        assert_eq!(folder_hint(paths[0], &paths).as_deref(), Some("one/dev"));
+        assert_eq!(folder_hint(paths[2], &paths).as_deref(), Some("docs"));
+        assert_eq!(folder_hint("", &paths), None);
+        assert_eq!(folder_hint(paths[1], &[paths[1]; 2]), None);
+    }
+
+    #[test]
+    fn sidebar_fold_reverses_and_respects_reduced_motion() {
+        let first = retarget_fold(None, true, false).unwrap();
+        let reverse = retarget_fold(Some(first), false, false).unwrap();
+        assert!(!reverse.opening());
+        assert!(reverse.chevron(Instant::now()) < 0.5);
+        assert!(retarget_fold(Some(reverse), true, true).is_none());
+    }
+
+    #[test]
+    fn sidebar_reduced_motion_clears_in_flight_rows() {
+        let mut order = HashMap::from([("a".to_string(), 10.)]);
+        let mut glide = HashMap::from([("a".to_string(), (10., Instant::now()))]);
+        let mut entering = HashMap::from([("b".to_string(), Instant::now())]);
+        plan_glides_map(
+            &[("a".into(), 0.), ("b".into(), 44.)],
+            true,
+            true,
+            &mut order,
+            &mut glide,
+            &mut entering,
+        );
+        assert!(glide.is_empty() && entering.is_empty());
+        assert_eq!(order["b"], CHAT_ROW_PITCH);
+    }
+
+    #[test]
     fn folded_header_hides_a_mark_the_row_already_shows() {
         use keel_proto::DisplayStatus;
         assert!(!header_shows_status(
@@ -2404,7 +2679,6 @@ mod tests {
         let mut row_order = HashMap::new();
         let mut row_glide = HashMap::new();
         let mut row_enter = HashMap::new();
-        let mut glide_gen = 0u64;
 
         // Frame 1: Project 1 open with 2 chats, followed by Spaces header and a space chat
         let initial_items = vec![
@@ -2423,7 +2697,6 @@ mod tests {
             &mut row_order,
             &mut row_glide,
             &mut row_enter,
-            &mut glide_gen,
         );
         assert!(row_glide.is_empty());
         assert!(row_enter.is_empty());
@@ -2446,7 +2719,6 @@ mod tests {
             &mut row_order,
             &mut row_glide,
             &mut row_enter,
-            &mut glide_gen,
         );
         assert!(!row_order.contains_key("c1"));
         assert!(!row_order.contains_key("c2"));
@@ -2469,10 +2741,9 @@ mod tests {
             &mut row_order,
             &mut row_glide,
             &mut row_enter,
-            &mut glide_gen,
         );
-        assert_eq!(row_enter.get("c1").map(|&(ix, ..)| ix), Some(0));
-        assert_eq!(row_enter.get("c2").map(|&(ix, ..)| ix), Some(1));
+        assert!(row_enter.contains_key("c1"));
+        assert_eq!(row_enter.get("c1"), row_enter.get("c2"));
 
         let (spaces_header_offset_down, _) = *row_glide.get("h:spaces-header").unwrap();
         assert!((spaces_header_offset_down - (-94.0)).abs() < 1e-4);

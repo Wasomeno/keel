@@ -14,7 +14,7 @@ use keel_theme::Tokens;
 use super::browser_panel::{expand_duration, expand_progress};
 use super::files_panel::FilesTab;
 use super::{KeelWindow, drag_region, icon_button};
-use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
+use crate::hover_fade::{HoverFadeExt, hover_nav_icon, reveal_on_hover};
 use crate::icons::Icon;
 use crate::motion::{panel_slide_geometry, stagger_in};
 use crate::style::{HEADER_HEIGHT, KeelStyled, c, zpx};
@@ -1918,7 +1918,7 @@ impl KeelWindow {
                             }
                         }
                         RightTabKind::DesignFrames => (
-                            Some(Icon::LayoutTemplate),
+                            Some(Icon::DesignFramesOutline),
                             "Design Frames".into(),
                             None,
                             None,
@@ -1935,7 +1935,7 @@ impl KeelWindow {
                                 None
                             };
                             (
-                                None,
+                                Some(Icon::Network),
                                 "Subagents".into(),
                                 (running > 0).then_some(t.accent),
                                 badge,
@@ -1947,7 +1947,7 @@ impl KeelWindow {
                                 self.browser.tab_ix(*bid).map(|bix| &self.browser.tabs[bix])
                             {
                                 (
-                                    Some(if bt.modeling_chat.is_some() { Icon::LayoutTemplate } else { Icon::Globe }),
+                                    Some(if bt.modeling_chat.is_some() { Icon::ModelingOutline } else { Icon::BrowserOutline }),
                                     bt.label().into(),
                                     (bt.agent_in_control(Instant::now())
                                         || bt
@@ -1959,7 +1959,7 @@ impl KeelWindow {
                                     bt.page.loading,
                                 )
                             } else {
-                                (Some(Icon::Globe), "Browser".into(), None, None, false)
+                                (Some(Icon::BrowserOutline), "Browser".into(), None, None, false)
                             }
                         }
                         RightTabKind::Sidechat(_) => {
@@ -2016,11 +2016,16 @@ impl KeelWindow {
                         )
                     } else {
                         icon.map(|icon| {
-                            div()
-                                .flex_none()
-                                .text_color(c(if active { t.text_muted } else { t.text_faint }))
-                                .child(icon.el(zpx(13.)))
-                                .into_any_element()
+                            hover_nav_icon(
+                                "right-tab-icon",
+                                group.clone(),
+                                icon,
+                                zpx(13.),
+                                c(t.text_muted),
+                                c(t.text),
+                                active && !matches!(&tab.kind, RightTabKind::Launcher),
+                            )
+                            .into_any_element()
                         })
                     };
 
@@ -2197,16 +2202,16 @@ impl KeelWindow {
     fn render_right_launcher(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let actions = [
             (LauncherAction::Changes, Icon::GitCompare, "Changes"),
-            (LauncherAction::Browser, Icon::Globe, "Browser"),
+            (LauncherAction::Browser, Icon::BrowserOutline, "Browser"),
             (LauncherAction::Terminal, Icon::Tool, "Terminal"),
             (LauncherAction::File, Icon::File, "File"),
-            (LauncherAction::Modeling, Icon::LayoutTemplate, "3D canvas"),
+            (LauncherAction::Modeling, Icon::ModelingOutline, "3D canvas"),
             (
                 LauncherAction::DesignFrames,
-                Icon::LayoutTemplate,
+                Icon::DesignFramesOutline,
                 "Design Frames",
             ),
-            (LauncherAction::Sidechat, Icon::Branch, "Sidechat"),
+            (LauncherAction::Sidechat, Icon::Comment, "Sidechat"),
         ];
         let show_sidechats = self.sidechat_launcher_parent().is_some();
 
@@ -2735,6 +2740,9 @@ impl KeelWindow {
                 }
                 let _ = weak.update(cx, |view, cx| match action {
                     RowAction::Toggle { row_id } => view.toggle_row(&row_id, cx),
+                    RowAction::ToggleInstant { row_id } => {
+                        view.toggle_row_with_motion(&row_id, false, cx)
+                    }
                     RowAction::Copy { row_id, content } => view.copy_code(row_id, content, cx),
                     RowAction::OpenImage { path } => {
                         view.open_inline_image(&path, cx);

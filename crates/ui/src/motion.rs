@@ -998,30 +998,6 @@ pub fn stagger_in<E: IntoElement + Styled + 'static>(
     .into_any_element()
 }
 
-/// [`stagger_in`] for rows riding in with the sidebar: after 20 ms, 20 ms
-/// apart (capped at 6) over 220 ms, so the cascade lands with [`SHEET_OPEN`].
-pub fn stagger_in_light<E: IntoElement + Styled + 'static>(
-    el: E,
-    id: impl Into<ElementId>,
-    index: usize,
-    reduced: bool,
-) -> gpui::AnyElement {
-    if reduced {
-        return el.into_any_element();
-    }
-    let delay = 20. + index.min(6) as f32 * 20.;
-    let length = 220.;
-    let total = Duration::from_millis((delay + length) as u64);
-    el.with_animation(
-        id,
-        Animation::new(total).with_easing(move |t| {
-            ease_out(((t * (delay + length) - delay) / length).clamp(0., 1.))
-        }),
-        |el, delta| el.opacity(delta).relative().top(zpx(4. * (1. - delta))),
-    )
-    .into_any_element()
-}
-
 /// Breathing opacity for "running" indicators. Static under reduced motion.
 pub fn pulse<E: IntoElement + Styled + 'static>(
     el: E,

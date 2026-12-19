@@ -1,4 +1,4 @@
-//! Lucide icons (ISC), embedded. `Assets` serves them to gpui's `svg()`.
+//! Keel chrome, Lucide-derived (ISC) controls, and brand marks, embedded for GPUI.
 //! Use the shared size scale for chrome. Filled transport symbols and active
 //! sparkle/star variants encode distinct states; DocumentSheet is a filled
 //! file-type mark. Keep these intentional exceptions distinct from outlines.
@@ -146,6 +146,8 @@ icons! {
     // Bespoke duotone/filled sidebar navigation glyphs.
     NavNewChat => "nav-new-chat",
     NavNewChatActive => "nav-new-chat-active",
+    NavTools => "nav-tools",
+    NavToolsActive => "nav-tools-active",
     NavBots => "nav-bots",
     NavBotsActive => "nav-bots-active",
     NavSkills => "nav-skills",
@@ -156,10 +158,34 @@ icons! {
     NavAutomationsActive => "nav-automations-active",
     NavSettings => "nav-settings",
     NavSettingsActive => "nav-settings-active",
+    // Outline/filled state pairs share a 24px viewport and optical anchor.
+    SettingsNotificationsOutline => "settings-notifications-outline",
+    SettingsShortcutsOutline => "settings-shortcuts-outline",
+    SettingsAccountsOutline => "settings-accounts-outline",
+    GitCompareActive => "git-compare-active",
+    ToolActive => "square-terminal-active",
+    FileActive => "file-active",
+    CommentActive => "message-square-active",
+    DesignFramesOutline => "design-frames-outline",
+    ModelingOutline => "modeling-outline",
+    GlobeActive => "globe-active",
+    BrowserOutline => "browser-outline",
+    DesignBankOutline => "design-bank-outline",
+    NetworkActive => "network-active",
+    PanelLeftActive => "panel-left-active",
+    PanelRightActive => "panel-right-active",
     SettingsNotifications => "settings-notifications",
     SettingsShortcuts => "settings-shortcuts",
     SettingsAccounts => "settings-accounts",
-    // Bespoke filled hierarchical glyphs for Built-in Skills and Built-in MCPs.
+    // Bespoke hierarchical glyphs for Built-in Skills and Built-in MCPs.
+    BuiltinWordOutline => "builtin-word-outline",
+    BuiltinPdfCreateOutline => "builtin-pdf-create-outline",
+    BuiltinPdfEditOutline => "builtin-pdf-edit-outline",
+    BuiltinPdfExtractOutline => "builtin-pdf-extract-outline",
+    BuiltinSlidesCreateOutline => "builtin-slides-create-outline",
+    BuiltinSlidesEditOutline => "builtin-slides-edit-outline",
+    BuiltinSlidesExtractOutline => "builtin-slides-extract-outline",
+    BuiltinDocDesignOutline => "builtin-doc-design-outline",
     BuiltinWord => "builtin-word",
     BuiltinPdfCreate => "builtin-pdf-create",
     BuiltinPdfEdit => "builtin-pdf-edit",
@@ -230,6 +256,26 @@ impl Icon {
 }
 
 impl Icon {
+    /// Built-in marks keep their solid style in detail views and switch to an
+    /// outline only in selectable rows, where the fill carries meaning.
+    pub fn selection_outline(self) -> Self {
+        match self {
+            Self::BuiltinWord => Self::BuiltinWordOutline,
+            Self::BuiltinPdfCreate => Self::BuiltinPdfCreateOutline,
+            Self::BuiltinPdfEdit => Self::BuiltinPdfEditOutline,
+            Self::BuiltinPdfExtract => Self::BuiltinPdfExtractOutline,
+            Self::BuiltinSlidesCreate => Self::BuiltinSlidesCreateOutline,
+            Self::BuiltinSlidesEdit => Self::BuiltinSlidesEditOutline,
+            Self::BuiltinSlidesExtract => Self::BuiltinSlidesExtractOutline,
+            Self::BuiltinDocDesign => Self::BuiltinDocDesignOutline,
+            Self::BuiltinBrowser => Self::BrowserOutline,
+            Self::BuiltinDesignBank => Self::DesignBankOutline,
+            Self::BuiltinDesignFrames => Self::DesignFramesOutline,
+            Self::BuiltinModeling => Self::ModelingOutline,
+            icon => icon,
+        }
+    }
+
     /// The logo for a model provider ID or display name, or `None` for custom/unknown providers.
     pub fn provider_logo(name_or_id: &str) -> Option<Icon> {
         match name_or_id.trim().to_ascii_lowercase().as_str() {

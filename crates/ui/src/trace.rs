@@ -1025,12 +1025,21 @@ pub struct TraceGroup {
     pub steps: Vec<TraceStep>,
 }
 
-/// Edits and executes stay top-level and break a run. A `needs_user` step
-/// is never folded. An error stays inside and lifts the parent, unless a
-/// child is still running.
+/// Bundle adjacent successful lookups. Preserve named actions, errors,
+/// live work, approval evidence and edits as independent rows.
 pub fn group_steps(steps: Vec<TraceStep>) -> Vec<TraceNode> {
-    // Each call stays on its own line so agent labels stay visible.
-    steps.into_iter().map(TraceNode::Step).collect()
+    let mut nodes = Vec::with_capacity(steps.len());
+    let mut run = Vec::new();
+    for step in steps {
+        if foldable(&step) {
+            run.push(step);
+        } else {
+            flush_run(&mut run, &mut nodes);
+            nodes.push(TraceNode::Step(step));
+        }
+    }
+    flush_run(&mut run, &mut nodes);
+    nodes
 }
 
 #[allow(dead_code)]
@@ -1097,16 +1106,21 @@ fn browsed_group(steps: Vec<TraceStep>) -> TraceGroup {
     }
 }
 
-#[allow(dead_code)]
 fn foldable(step: &TraceStep) -> bool {
     !step.needs_user
+        && step.status == StepStatus::Done
+        && step.label.is_empty()
+        && step.children.is_empty()
+        && !step
+            .description
+            .as_deref()
+            .is_some_and(|d| d.starts_with("Allowed") || d.starts_with("Always allowed"))
         && matches!(
             step.kind,
             StepKind::Read | StepKind::Search | StepKind::Fetch
         )
 }
 
-#[allow(dead_code)]
 fn flush_run(run: &mut Vec<TraceStep>, out: &mut Vec<TraceNode>) {
     let taken = std::mem::take(run);
     if taken.len() >= 3 {
@@ -1116,7 +1130,6 @@ fn flush_run(run: &mut Vec<TraceStep>, out: &mut Vec<TraceNode>) {
     }
 }
 
-#[allow(dead_code)]
 fn explored_group(steps: Vec<TraceStep>) -> TraceGroup {
     let files = steps
         .iter()
@@ -1130,44 +1143,14 @@ fn explored_group(steps: Vec<TraceStep>) -> TraceGroup {
         .iter()
         .filter(|step| step.kind == StepKind::Fetch)
         .count();
-    let failed = steps
-        .iter()
-        .filter(|step| step.status == StepStatus::Error)
-        .count();
-    let running = steps
-        .iter()
-        .rev()
-        .find(|step| step.status == StepStatus::Running);
-    let status = if running.is_some() {
-        StepStatus::Running
-    } else if failed > 0 {
-        StepStatus::Error
-    } else if steps
-        .iter()
-        .all(|step| step.status == StepStatus::Cancelled)
-    {
-        StepStatus::Cancelled
-    } else {
-        StepStatus::Done
-    };
     let counts = counts_label(files, searches, fetches);
-    let title = if let Some(live) = running {
-        format!("Exploring · {}", live.title())
-    } else if failed > 0 {
-        format!("Explored {counts} · {failed} failed")
-    } else if status == StepStatus::Cancelled {
-        format!("Stopped exploring {counts}")
-    } else {
-        format!("Explored {counts}")
-    };
     TraceGroup {
-        title,
-        status,
+        title: format!("Explored {counts}"),
+        status: StepStatus::Done,
         steps,
     }
 }
 
-#[allow(dead_code)]
 fn counts_label(files: usize, searches: usize, fetches: usize) -> String {
     let mut parts = Vec::new();
     if files > 0 {
@@ -1550,7 +1533,7 @@ mod tests {
     }
 
     #[test]
-    fn grouping_keeps_each_call_on_its_own_line() {
+    fn grouping_preserves_named_live_failed_and_pending_calls() {
         let five: Vec<_> = (0..5)
             .map(|i| read(&format!("f{i}.rs"), StepStatus::Done))
             .collect();
@@ -1561,8 +1544,20 @@ mod tests {
         let mut many = five;
         many.extend(two_searches);
         let grouped = group_steps(many);
-        assert_eq!(grouped.len(), 7);
-        assert!(grouped.iter().all(|n| matches!(n, TraceNode::Step(_))));
+        assert!(matches!(grouped.as_slice(), [TraceNode::Explored(group)]
+            if group.steps.len() == 7 && group.title == "Explored 5 files, 2 searches"));
+
+        let mut named = read("b", StepStatus::Done);
+        named.label = "Reading signup styles".into();
+        assert_eq!(
+            group_steps(vec![
+                read("a", StepStatus::Done),
+                named,
+                read("c", StepStatus::Done)
+            ])
+            .len(),
+            3
+        );
 
         assert!(matches!(
             group_steps(vec![
@@ -1582,8 +1577,8 @@ mod tests {
             read("e", StepStatus::Done),
             read("f", StepStatus::Done),
         ]);
-        assert_eq!(broken.len(), 7);
-        assert!(broken.iter().all(|n| matches!(n, TraceNode::Step(_))));
+        assert_eq!(broken.len(), 5);
+        assert!(matches!(&broken[4], TraceNode::Explored(group) if group.steps.len() == 3));
 
         let failed = group_steps(vec![
             read("a", StepStatus::Done),
@@ -1625,7 +1620,7 @@ mod tests {
             step(StepKind::Search, StepStatus::Done, "q"),
             step(StepKind::Fetch, StepStatus::Done, "example.com"),
         ]);
-        assert_eq!(mixed.len(), 3);
+        assert!(matches!(mixed.as_slice(), [TraceNode::Explored(group)] if group.steps.len() == 3));
 
         let top = group_steps(vec![
             step(StepKind::Delete, StepStatus::Done, "a"),

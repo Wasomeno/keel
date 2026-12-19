@@ -92,14 +92,19 @@ impl HeightMemo {
 /// A paint-only transition on the owning turn; never serialized.
 #[derive(Debug, Clone)]
 pub(crate) enum ActivityPaint {
+    Disclosure(crate::trace_view::ToggleStamp),
     Entered(std::time::Instant),
-    Settling { label: String, at: std::time::Instant },
+    Settling {
+        label: String,
+        at: std::time::Instant,
+    },
     Reply(std::time::Instant),
 }
 
 impl ActivityPaint {
     fn at(&self) -> std::time::Instant {
         match self {
+            Self::Disclosure(stamp) => stamp.at,
             Self::Entered(at) | Self::Reply(at) | Self::Settling { at, .. } => *at,
         }
     }
@@ -147,6 +152,17 @@ impl TranscriptRowItem {
     pub fn look(&self, now: std::time::Instant, reduced: bool) -> Option<crate::motion::RowLook> {
         if matches!(self.block, TranscriptBlock::ToolOutcomeSummary { .. }) {
             return None;
+        }
+        if let Some(ActivityPaint::Disclosure(stamp)) = self.activity_paint {
+            let fold = stamp.sample(now);
+            if stamp.open && (reduced || fold.settled()) {
+                return None;
+            }
+            return Some(crate::motion::RowLook {
+                height: if reduced { 0. } else { fold.height },
+                opacity: if reduced { 0. } else { fold.opacity },
+                dy: 0.,
+            });
         }
         if let Some(at) = self.leaving {
             return crate::motion::row_exit(now.saturating_duration_since(at), reduced);
@@ -250,6 +266,13 @@ impl RowMotion {
                     || r.activity_paint.as_ref().is_some_and(|motion| motion.fraction(now, false).is_some())
             })
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RowTransition {
+    Automatic,
+    Instant,
+    Disclosure(crate::trace_view::ToggleStamp),
 }
 
 /// Transcript component state and virtualized view logic.
@@ -715,8 +738,32 @@ impl TranscriptState {
         later: &[String],
         immediate_reply: bool,
     ) {
+        self.publish_message(
+            message_id,
+            role,
+            blocks,
+            later,
+            immediate_reply,
+            RowTransition::Automatic,
+        );
+    }
+
+    pub(crate) fn publish_message(
+        &mut self,
+        message_id: &str,
+        role: &str,
+        blocks: Vec<TranscriptBlock>,
+        later: &[String],
+        immediate_reply: bool,
+        transition: RowTransition,
+    ) {
         let now = std::time::Instant::now();
-        let live = self.live_motion(now);
+        let disclosure = match transition {
+            RowTransition::Disclosure(stamp) if !self.reduced_motion => Some(stamp),
+            _ => None,
+        };
+        let live = disclosure.is_some()
+            || (matches!(transition, RowTransition::Automatic) && self.live_motion(now));
         let start = self.items.iter().position(|r| r.message_id == message_id);
         let prior = start.map_or(&[][..], |start| &self.items[start..]);
         let mut prior = prior.iter().take_while(|row| row.message_id == message_id);
@@ -732,7 +779,9 @@ impl TranscriptState {
         });
         let fade_new_reply = immediate_reply && !existing_reply && (live || transferring);
         let paint_on_insert = |block: &TranscriptBlock| {
-            if matches!(block, TranscriptBlock::TurnSummary { live: true, .. }) {
+            if let Some(stamp) = disclosure {
+                Some(ActivityPaint::Disclosure(stamp))
+            } else if matches!(block, TranscriptBlock::TurnSummary { live: true, .. }) {
                 Some(ActivityPaint::Entered(now))
             } else if fade_new_reply && crate::view::is_trace_text(block) {
                 Some(ActivityPaint::Reply(now))
@@ -756,7 +805,7 @@ impl TranscriptState {
                     let animate = live && uses_row_entrance(&block, immediate_reply);
                     let mut row = TranscriptRowItem::new(message_id, role, block);
                     row.activity_paint = paint_on_insert(&row.block);
-                    row.enter = self.stamp_enter(animate, now);
+                    row.enter = self.stamp_enter(animate, now, disclosure);
                     row
                 })
                 .collect();
@@ -782,13 +831,28 @@ impl TranscriptState {
         let folding = blocks
             .iter()
             .any(|b| matches!(b, TranscriptBlock::TurnSummary { .. }));
-        let snaps = |row: &TranscriptRowItem| folding && is_folded_prose(&row.block);
+        let snaps = |row: &TranscriptRowItem| {
+            disclosure.is_none() && folding && is_folded_prose(&row.block)
+        };
         let mut ix = start;
         for block in blocks {
             loop {
+                // Reclaim a closing row before inserting a new copy of its ID.
+                if ix < end
+                    && self.items[ix].leaving.is_some()
+                    && self.items[ix].row_id() == block.id()
+                {
+                    self.has_motion |= disclosure.is_some();
+                    let row = &mut std::rc::Rc::make_mut(&mut self.items)[ix];
+                    row.leaving = None;
+                    row.enter = disclosure.map(|stamp| stamp.at);
+                    row.activity_paint = paint_on_insert(&block);
+                    self.bump_items();
+                    self.list_state.remeasure_items(ix..ix + 1);
+                }
                 if ix < end && self.items[ix].leaving.is_some() {
                     if snaps(&self.items[ix]) && !wanted.contains(self.items[ix].row_id()) {
-                        self.retire(ix, false, now);
+                        self.retire(ix, false, now, None);
                         end -= 1;
                     } else {
                         ix += 1;
@@ -827,7 +891,7 @@ impl TranscriptState {
                 }
                 if ix < end && !wanted.contains(self.items[ix].row_id()) {
                     let animate = live && !snaps(&self.items[ix]);
-                    if self.retire(ix, animate, now) {
+                    if self.retire(ix, animate, now, disclosure) {
                         ix += 1;
                     } else {
                         end -= 1;
@@ -837,7 +901,7 @@ impl TranscriptState {
                 let animate = live && uses_row_entrance(&block, immediate_reply);
                 let mut row = TranscriptRowItem::new(message_id, role, block);
                 row.activity_paint = paint_on_insert(&row.block);
-                row.enter = self.stamp_enter(animate, now);
+                row.enter = self.stamp_enter(animate, now, disclosure);
                 std::rc::Rc::make_mut(&mut self.items).insert(ix, row);
                 self.bump_items();
                 self.list_state.splice(ix..ix, 1);
@@ -852,7 +916,7 @@ impl TranscriptState {
         while ix < end {
             if self.items[ix].leaving.is_some() {
                 if snaps(&self.items[ix]) && !wanted.contains(self.items[ix].row_id()) {
-                    self.retire(ix, false, now);
+                    self.retire(ix, false, now, None);
                     end -= 1;
                 } else {
                     ix += 1;
@@ -861,7 +925,7 @@ impl TranscriptState {
             }
             let moved = wanted.contains(self.items[ix].row_id());
             let animate = live && !moved && !snaps(&self.items[ix]);
-            if self.retire(ix, animate, now) {
+            if self.retire(ix, animate, now, disclosure) {
                 ix += 1;
             } else {
                 end -= 1;
@@ -871,10 +935,18 @@ impl TranscriptState {
 
     /// Row `ix` is gone from its message: a ghost that fades out (true), or
     /// removed at once (false).
-    fn retire(&mut self, ix: usize, animate: bool, now: std::time::Instant) -> bool {
+    fn retire(
+        &mut self,
+        ix: usize,
+        animate: bool,
+        now: std::time::Instant,
+        disclosure: Option<crate::trace_view::ToggleStamp>,
+    ) -> bool {
         if animate {
             self.has_motion = true;
-            std::rc::Rc::make_mut(&mut self.items)[ix].leaving = Some(now);
+            let row = &mut std::rc::Rc::make_mut(&mut self.items)[ix];
+            row.leaving = Some(now);
+            row.activity_paint = disclosure.map(ActivityPaint::Disclosure);
             self.bump_items();
             return true;
         }
@@ -894,7 +966,16 @@ impl TranscriptState {
 
     /// The entrance start for a row arriving now: rows within ~100 ms of the
     /// burst's first step 30 ms apart, three at most.
-    fn stamp_enter(&mut self, live: bool, now: std::time::Instant) -> Option<std::time::Instant> {
+    fn stamp_enter(
+        &mut self,
+        live: bool,
+        now: std::time::Instant,
+        disclosure: Option<crate::trace_view::ToggleStamp>,
+    ) -> Option<std::time::Instant> {
+        if let Some(stamp) = disclosure {
+            self.has_motion = true;
+            return Some(stamp.at);
+        }
         if !live {
             return None;
         }
@@ -924,8 +1005,14 @@ impl TranscriptState {
             return false;
         }
         let done = |r: &TranscriptRowItem| {
-            r.leaving
-                .is_some_and(|at| now.saturating_duration_since(at) >= crate::motion::ROW_EXIT)
+            r.leaving.is_some_and(|at| {
+                let duration = if matches!(r.activity_paint, Some(ActivityPaint::Disclosure(_))) {
+                    crate::trace_view::TRACE_CLOSE
+                } else {
+                    crate::motion::ROW_EXIT
+                };
+                now.saturating_duration_since(at) >= duration
+            })
         };
         let mut removed = false;
         while let Some(ix) = self.items.iter().position(done) {
@@ -1036,7 +1123,9 @@ impl TranscriptState {
                         + 4.0,
                 )
             }
-            TranscriptBlock::TurnSummary { .. } => px(crate::trace_view::LINE_H),
+            TranscriptBlock::TraceNotes { .. } | TranscriptBlock::TurnSummary { .. } => {
+                px(crate::trace_view::LINE_H)
+            }
             TranscriptBlock::ToolOutcomeSummary { .. } => zpx(20.),
             TranscriptBlock::Images { .. } => px(THUMB_H + 8.0),
             TranscriptBlock::Shots { .. } => px(SHOT_SQ + 10.0),
@@ -1127,6 +1216,9 @@ pub enum RowAction {
     },
     /// Open or close a folded row (tool group, thinking), by row id.
     Toggle {
+        row_id: String,
+    },
+    ToggleInstant {
         row_id: String,
     },
     OpenImage {
@@ -1334,7 +1426,7 @@ pub struct RowContext {
     pub diagram_menu_keyboard: bool,
     /// Folded rows the user just opened or closed: row id → (toggle number,
     /// when). Recent ones animate; the number names the animation.
-    pub toggles: std::rc::Rc<HashMap<String, (u64, std::time::Instant)>>,
+    pub toggles: std::rc::Rc<HashMap<String, crate::trace_view::ToggleStamp>>,
     /// The code row whose copy button shows "Copied".
     pub copied: Option<String>,
     /// When it was copied: code blocks time their "Copied" feedback from it.
@@ -6176,6 +6268,7 @@ fn flow(block: &TranscriptBlock) -> Flow {
         TranscriptBlock::ToolGroup { .. }
         | TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
+        | TranscriptBlock::TraceNotes { .. }
         | TranscriptBlock::TurnSummary { .. }
         | TranscriptBlock::ToolOutcomeSummary { .. }
         | TranscriptBlock::Subagent { .. }
@@ -6510,6 +6603,27 @@ pub fn render_row(
         return row.into_any_element();
     }
     let Some(look) = item.look(rc.now, reduced) else {
+        // Nested disclosures and streamed output change the height after
+        // entry. A subsequent parent collapse must start at the current size.
+        if matches!(
+            item.block,
+            TranscriptBlock::ToolGroup { .. } | TranscriptBlock::Reasoning { .. }
+        ) {
+            let heights = rc.row_heights.clone();
+            let id = item.row_id().to_owned();
+            let measure = gpui::canvas(
+                move |bounds, _, _| {
+                    heights
+                        .borrow_mut()
+                        .insert(id, f32::from(bounds.size.height));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full();
+            return row.relative().child(measure).into_any_element();
+        }
         return row.into_any_element();
     };
     // Timestamp-driven, in plain wrappers (no animation ids), so the row
@@ -6561,7 +6675,9 @@ pub fn render_row(
                     }) as f32
                     + 4.0,
             ),
-            TranscriptBlock::TurnSummary { .. } => Some(crate::trace_view::LINE_H),
+            TranscriptBlock::TraceNotes { .. } | TranscriptBlock::TurnSummary { .. } => {
+                Some(crate::trace_view::LINE_H)
+            }
             TranscriptBlock::Paragraph { content, .. } => {
                 let lines = content.lines().count().max(1);
                 Some((lines as f32) * PROSE_LINE + PROSE_HEIGHT_FUDGE)
@@ -7294,6 +7410,9 @@ fn render_row_body_inner(
             expanded,
             ..
         } => crate::trace_view::render_plan(item, entries, *live, *expanded, rc),
+        TranscriptBlock::TraceNotes {
+            count, expanded, ..
+        } => crate::trace_view::render_notes(item, *count, *expanded, rc),
         TranscriptBlock::TurnSummary {
             label,
             failed,
@@ -7460,6 +7579,7 @@ fn render_row_body_inner(
         let is_trace_row = matches!(
             item.block,
             TranscriptBlock::ToolGroup { .. }
+                | TranscriptBlock::TraceNotes { .. }
                 | TranscriptBlock::TurnSummary { .. }
                 | TranscriptBlock::Reasoning { .. }
                 | TranscriptBlock::Plan { .. }
@@ -7557,7 +7677,8 @@ fn render_row_body_inner(
 /// creation cards visible!).
 pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
     match block {
-        TranscriptBlock::TurnSummary { .. }
+        TranscriptBlock::TraceNotes { .. }
+        | TranscriptBlock::TurnSummary { .. }
         | TranscriptBlock::Reasoning { .. }
         | TranscriptBlock::Plan { .. }
         | TranscriptBlock::Subagent { .. }
@@ -10789,8 +10910,8 @@ const FOLD_WINDOW: std::time::Duration = std::time::Duration::from_millis(260);
 fn recent_toggle(row_id: &str, rc: &RowContext) -> Option<u64> {
     rc.toggles
         .get(row_id)
-        .filter(|(_, at)| !rc.reduced && at.elapsed() < FOLD_WINDOW)
-        .map(|(n, _)| *n)
+        .filter(|stamp| !rc.reduced && stamp.at.elapsed() < FOLD_WINDOW)
+        .map(|stamp| stamp.generation)
 }
 
 /// Right when folded, down when open; turns between the two after a toggle.
@@ -12147,6 +12268,81 @@ mod tests {
     }
 
     #[test]
+    fn trace_reopening_reclaims_closing_rows_and_preserves_the_reply() {
+        use crate::trace_view::ToggleStamp;
+        use std::time::{Duration, Instant};
+        let mut t = live_transcript();
+        let rows = |expanded| {
+            let mut rows = vec![TranscriptBlock::TurnSummary {
+                id: "a#worked".into(),
+                label: "2 tool calls".into(),
+                expanded,
+                live: false,
+                failed: false,
+            }];
+            if expanded {
+                for id in ["a#tools1", "a#tools2"] {
+                    rows.push(TranscriptBlock::ToolGroup {
+                        id: id.into(),
+                        tools: vec![],
+                        overrides: vec![],
+                        expanded: false,
+                    });
+                }
+            }
+            rows.push(para("a#answer", "Done"));
+            rows
+        };
+        t.upsert_message("a", "assistant", rows(false));
+        let born = t.items[1].born;
+        let start = Instant::now();
+        let open = ToggleStamp::new(1, start, true, None);
+        let close = ToggleStamp::new(2, start + Duration::from_millis(45), false, Some(&open));
+        let reopen = ToggleStamp::new(3, start + Duration::from_millis(75), true, Some(&close));
+        for stamp in [open, close, reopen] {
+            t.publish_message(
+                "a",
+                "assistant",
+                rows(stamp.open),
+                &[],
+                false,
+                RowTransition::Disclosure(stamp),
+            );
+            assert_eq!(t.items.len(), 4);
+            assert_eq!(t.items[3].born, born);
+            assert!(t.items[3].look(stamp.at, false).is_none());
+            assert_eq!(
+                t.items[1].look(stamp.at, false),
+                t.items[2].look(stamp.at, false)
+            );
+            assert_eq!(t.items[1].leaving.is_some(), !stamp.open);
+        }
+        t.reap(start + Duration::from_secs(1));
+        assert_eq!(t.items.len(), 4);
+        assert!(!t.has_motion());
+        t.animate_new = true;
+        t.publish_message(
+            "a",
+            "assistant",
+            rows(false),
+            &[],
+            false,
+            RowTransition::Instant,
+        );
+        assert_eq!(t.items.len(), 2);
+        t.reduced_motion = true;
+        t.publish_message(
+            "a",
+            "assistant",
+            rows(true),
+            &[],
+            false,
+            RowTransition::Disclosure(open),
+        );
+        assert!(t.items.iter().all(|row| row.enter.is_none()));
+    }
+
+    #[test]
     fn live_status_handoff_publishes_answer_at_rest_and_preserves_the_status_row() {
         let mut t = TranscriptState::new(false);
         t.opened_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
@@ -12270,7 +12466,7 @@ fn fence_props(
     props.expanded = more;
     props.copied = rc.copied.as_deref() == Some(row);
     props.copied_at = rc.copied_at.filter(|_| props.copied);
-    props.toggled_at = rc.toggles.get(&format!("{row}~more")).map(|(_, at)| *at);
+    props.toggled_at = rc.toggles.get(&format!("{row}~more")).map(|stamp| stamp.at);
     props.reduced = rc.reduced;
     props.runnable = runnable;
     props

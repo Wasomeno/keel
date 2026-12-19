@@ -111,6 +111,28 @@ pub(crate) fn icon_button(
     icon_button_at_size(id, icon, IconSize::Sm, t)
 }
 
+/// A persistent panel toggle uses the same outline/filled language as navigation.
+pub(crate) fn toggle_icon_button(
+    id: &'static str,
+    icon: Icon,
+    active: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    icon_button_surface(id.into(), t)
+        .role(gpui::Role::Button)
+        .aria_expanded(active)
+        .hover_probe(id)
+        .child(crate::hover_fade::hover_nav_icon(
+            "toggle-icon",
+            id,
+            icon,
+            IconSize::Sm.px(),
+            c(t.text_muted),
+            c(t.text),
+            active,
+        ))
+}
+
 /// A dialog's Close glyph is 12 pt without shrinking its hit area.
 pub(crate) fn close_icon_button(
     id: impl Into<SharedString>,
@@ -125,8 +147,12 @@ fn icon_button_at_size(
     glyph_size: IconSize,
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
+    icon_button_surface(id.into(), t).child(icon.sized(glyph_size))
+}
+
+fn icon_button_surface(id: SharedString, t: Tokens) -> gpui::Stateful<gpui::Div> {
     div()
-        .id(ElementId::Name(id.into()))
+        .id(ElementId::Name(id))
         .size(zpx(CONTROL_H))
         .flex_none()
         .flex()
@@ -138,7 +164,6 @@ fn icon_button_at_size(
         .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), None)
         .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-        .child(icon.sized(glyph_size))
 }
 
 /// Sentence-case group label, 8px above its card. `info` is a one-line

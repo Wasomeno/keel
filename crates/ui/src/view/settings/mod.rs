@@ -68,10 +68,10 @@ impl SettingsTab {
 
     pub(super) fn icon(self) -> Icon {
         match self {
-            Self::General => Icon::NavSettingsActive,
-            Self::Notifications => Icon::SettingsNotifications,
-            Self::Shortcuts => Icon::SettingsShortcuts,
-            Self::Accounts => Icon::SettingsAccounts,
+            Self::General => Icon::NavSettings,
+            Self::Notifications => Icon::SettingsNotificationsOutline,
+            Self::Shortcuts => Icon::SettingsShortcutsOutline,
+            Self::Accounts => Icon::SettingsAccountsOutline,
             Self::Memory => Icon::Brain,
             Self::Integrations => Icon::Globe,
         }
@@ -670,7 +670,7 @@ impl KeelWindow {
                                     tab_id.clone(),
                                     tab.icon(),
                                     zpx(15.5),
-                                    c(t.text_faint),
+                                    c(t.text_muted),
                                     c(t.text),
                                     is_active,
                                 )),

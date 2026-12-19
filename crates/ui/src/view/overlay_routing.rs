@@ -650,6 +650,7 @@ impl KeelWindow {
             || std::mem::take(&mut self.bots.show_header_menu)
             || self.projects.close_scope()
             || self.projects.close_sheet()
+            || self.sidebar_chat_menu.take().is_some()
             || self.state.space_menu.take().is_some()
             || std::mem::take(&mut self.state.show_overflow_menu)
             || std::mem::take(&mut self.show_permission_menu)

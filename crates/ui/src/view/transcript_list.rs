@@ -212,7 +212,7 @@ impl TranscriptListView {
         if rc
             .toggles
             .values()
-            .any(|(_, at)| now.saturating_duration_since(*at) < fold_window)
+            .any(|stamp| now.saturating_duration_since(stamp.at) < fold_window)
         {
             return true;
         }
@@ -604,7 +604,10 @@ mod tests {
 
         let t0 = std::time::Instant::now();
         let mut toggles = HashMap::new();
-        toggles.insert("m1#reasoning0".to_string(), (1_u64, t0));
+        toggles.insert(
+            "m1#reasoning0".to_string(),
+            crate::trace_view::ToggleStamp::new(1, t0, true, None),
+        );
 
         let rc = std::rc::Rc::new(crate::transcript::RowContext {
             tokens: keel_theme::Tokens::dark(),
@@ -673,7 +676,7 @@ mod tests {
             mid_rc
                 .toggles
                 .get("m1#reasoning0")
-                .map(|(_, at)| mid_rc.now.saturating_duration_since(*at).as_secs_f32() * 1000.),
+                .map(|stamp| mid_rc.now.saturating_duration_since(stamp.at).as_secs_f32() * 1000.),
             false,
         );
         assert!(mid_fold.height > 0.1 && mid_fold.height < 1.0);
@@ -690,7 +693,7 @@ mod tests {
             end_rc
                 .toggles
                 .get("m1#reasoning0")
-                .map(|(_, at)| end_rc.now.saturating_duration_since(*at).as_secs_f32() * 1000.),
+                .map(|stamp| end_rc.now.saturating_duration_since(stamp.at).as_secs_f32() * 1000.),
             false,
         );
         assert!(end_fold.settled());

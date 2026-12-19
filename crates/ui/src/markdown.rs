@@ -452,9 +452,15 @@ pub enum TranscriptBlock {
         live: bool,
         expanded: Option<bool>,
     },
+    /// Switch for restoring reasoning rows at their original positions.
+    TraceNotes {
+        id: String,
+        count: usize,
+        expanded: bool,
+    },
     /// A turn's steps folded into one expandable line. While `live`, `label`
-    /// is the step in progress. Once the turn settles it is the "N steps
-    /// completed" byline.
+    /// is the step in progress. Once settled, it summarizes the tool calls
+    /// or falls back to the other steps for turns without tools.
     TurnSummary {
         id: String,
         label: String,
@@ -561,6 +567,7 @@ impl TranscriptBlock {
             | Self::List { id, .. }
             | Self::ToolGroup { id, .. }
             | Self::Plan { id, .. }
+            | Self::TraceNotes { id, .. }
             | Self::TurnSummary { id, .. }
             | Self::ToolOutcomeSummary { id, .. }
             | Self::Reasoning { id, .. }
@@ -597,6 +604,7 @@ impl TranscriptBlock {
             | Self::List { id, .. }
             | Self::ToolGroup { id, .. }
             | Self::Plan { id, .. }
+            | Self::TraceNotes { id, .. }
             | Self::TurnSummary { id, .. }
             | Self::ToolOutcomeSummary { id, .. }
             | Self::Reasoning { id, .. }
@@ -677,6 +685,9 @@ impl TranscriptBlock {
                     .sum::<usize>()
                     + expanded.map_or(0, |o| 1 + usize::from(o))
             }
+            Self::TraceNotes {
+                count, expanded, ..
+            } => count * 2 + usize::from(*expanded),
             Self::TurnSummary {
                 label, expanded, ..
             } => label.len() + usize::from(*expanded),

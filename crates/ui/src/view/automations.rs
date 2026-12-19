@@ -2250,6 +2250,9 @@ impl KeelWindow {
             on_action: Rc::new(move |action, cx| {
                 let _ = weak.update(cx, |view, cx| match action {
                     crate::transcript::RowAction::Toggle { row_id } => view.toggle_row(&row_id, cx),
+                    crate::transcript::RowAction::ToggleInstant { row_id } => {
+                        view.toggle_row_with_motion(&row_id, false, cx)
+                    }
                     crate::transcript::RowAction::Copy { row_id, content } => {
                         view.copy_code(row_id, content, cx)
                     }

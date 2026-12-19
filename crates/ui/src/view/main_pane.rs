@@ -70,7 +70,7 @@ pub(super) struct TranscriptSyncKey {
     plain_thinking: bool,
 }
 
-use super::{KeelWindow, drag_region, editor_style, icon_button};
+use super::{KeelWindow, drag_region, editor_style};
 use crate::icons::Icon;
 use crate::style::{HEADER_HEIGHT, KeelStyled, SANS, apply_base_theme, c};
 use crate::transcript::{RowAction, RowContext};
@@ -261,9 +261,16 @@ impl Render for KeelWindow {
         let floating_chat = self.floating_chat_full_view();
         let question_dock = self.prepare_question_dock(show_question, exiting, window);
         let card_moving = question_dock.moving;
-        let sliding = self.sidebar_anim.is_some_and(|(at, _)| {
-            at.elapsed() < crate::motion::SHEET_OPEN + std::time::Duration::from_millis(400)
-        });
+        let sliding = self.sidebar_toggling();
+        let now = std::time::Instant::now();
+        self.sidebar_folds
+            .retain(|_, fold| !reduced && !fold.done(now));
+        if self.peek_motion.is_some_and(|m| reduced || m.done(now)) {
+            self.peek_motion = None;
+        }
+        if !self.sidebar_folds.is_empty() || self.peek_motion.is_some() {
+            window.request_animation_frame();
+        }
         let right_sliding = self.right_panel_toggling();
         let expanding = self.right_panel_expanding();
         if sliding || right_sliding || expanding {
@@ -1077,16 +1084,9 @@ impl KeelWindow {
         }
         // The sidebar pushes the pane: its in-flow width follows the same
         // clock as the reading column (`sidebar_open_now`), so the chat moves
-        // 1:1 with its edge. Its content stays put under the traffic lights
-        // (a short drift in) and the moving edge reveals it.
+        // 1:1 with its edge. Clip a stationary list in both directions.
         let width = self.state.sidebar_width();
         let open = crate::motion::unit(self.sidebar_open_now());
-        let cascade = self.sidebar_from == 0.;
-        let opacity = if collapsed || !cascade {
-            1.0 - 0.85 * crate::motion::ease_out(((1.0 - open) / 0.6).min(1.0))
-        } else {
-            1.0
-        };
         Some(
             div()
                 .relative()
@@ -1094,7 +1094,6 @@ impl KeelWindow {
                 .flex_none()
                 .overflow_hidden()
                 .w(px(width * open))
-                .opacity(opacity.max(0.001))
                 .child(
                     div()
                         .absolute()
@@ -1138,7 +1137,13 @@ impl KeelWindow {
             (false, Some(k)) => format!("Expand sidebar ({k})"),
             (false, None) => "Expand sidebar".to_string(),
         };
-        let btn = icon_button("sidebar-toggle-btn", Icon::PanelLeft, t)
+        let btn = super::controls::toggle_icon_button(
+            "sidebar-toggle-btn",
+            Icon::PanelLeft,
+            !self.state.ui_settings.sidebar_collapsed,
+            t,
+        )
+            .aria_label(tip_text.clone())
             .keel_tooltip(move |_, cx| {
                 cx.new(|_| super::tooltip::Tip::new(tip_text.clone(), t))
                     .into()
@@ -1190,7 +1195,13 @@ impl KeelWindow {
                 .map(|(_, _, hint)| format!("Open side panel — {hint}{suffix}"))
                 .unwrap_or_else(|| format!("Open side panel{suffix}"))
         };
-        let btn = icon_button("toggle-right-panel-btn", Icon::PanelRight, t)
+        let btn = super::controls::toggle_icon_button(
+            "toggle-right-panel-btn",
+            Icon::PanelRight,
+            self.right_panel_open(),
+            t,
+        )
+            .aria_label(tip_text.clone())
             .relative()
             .when(vis > 0.25, |b| {
                 b.keel_tooltip(move |_, cx| {
@@ -2498,6 +2509,9 @@ impl KeelWindow {
                                     view.open_bubble_menu(position, &row_id, None, cx);
                                 }
                                 RowAction::Toggle { row_id } => view.toggle_row(&row_id, cx),
+                                RowAction::ToggleInstant { row_id } => {
+                                    view.toggle_row_with_motion(&row_id, false, cx)
+                                }
                                 RowAction::Copy { row_id, content } => {
                                     view.close_diagram_menu_from_pointer(cx);
                                     view.copy_code(row_id, content, cx);

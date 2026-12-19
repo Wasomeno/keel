@@ -609,8 +609,8 @@ impl<E: IntoElement + Styled + 'static> Element for RevealOnHover<E> {
     }
 }
 
-/// A filled nav icon that stays pixel-locked at 1× scale (no raster shimmer or
-/// click snap) while smoothly easing luminance on `cubic-bezier(0.23, 1, 0.32, 1)`.
+/// A navigation icon with independent hover brightness and selection fill.
+/// Both glyphs stay at the same pixel origin throughout the transition.
 pub struct HoverIcon {
     id: ElementId,
     group: SharedString,
@@ -641,6 +641,43 @@ pub fn hover_nav_icon(
         active,
         instant: in_list(),
     }
+}
+
+// Only explicitly paired glyphs change shape. Actions stay outlined.
+fn selected_glyph(icon: crate::icons::Icon) -> Option<crate::icons::Icon> {
+    use crate::icons::Icon;
+    Some(match icon {
+        Icon::NavBots => Icon::NavBotsActive,
+        Icon::NavTools => Icon::NavToolsActive,
+        Icon::NavSkills => Icon::NavSkillsActive,
+        Icon::NavMcp => Icon::NavMcpActive,
+        Icon::NavAutomations => Icon::NavAutomationsActive,
+        Icon::NavSettings => Icon::NavSettingsActive,
+        Icon::SettingsNotificationsOutline => Icon::SettingsNotifications,
+        Icon::SettingsShortcutsOutline => Icon::SettingsShortcuts,
+        Icon::SettingsAccountsOutline => Icon::SettingsAccounts,
+        Icon::GitCompare => Icon::GitCompareActive,
+        Icon::Tool => Icon::ToolActive,
+        Icon::File => Icon::FileActive,
+        Icon::Comment => Icon::CommentActive,
+        Icon::DesignFramesOutline => Icon::BuiltinDesignFrames,
+        Icon::ModelingOutline => Icon::BuiltinModeling,
+        Icon::Globe => Icon::GlobeActive,
+        Icon::BrowserOutline => Icon::BuiltinBrowser,
+        Icon::DesignBankOutline => Icon::BuiltinDesignBank,
+        Icon::Network => Icon::NetworkActive,
+        Icon::BuiltinWordOutline => Icon::BuiltinWord,
+        Icon::BuiltinPdfCreateOutline => Icon::BuiltinPdfCreate,
+        Icon::BuiltinPdfEditOutline => Icon::BuiltinPdfEdit,
+        Icon::BuiltinPdfExtractOutline => Icon::BuiltinPdfExtract,
+        Icon::BuiltinSlidesCreateOutline => Icon::BuiltinSlidesCreate,
+        Icon::BuiltinSlidesEditOutline => Icon::BuiltinSlidesEdit,
+        Icon::BuiltinSlidesExtractOutline => Icon::BuiltinSlidesExtract,
+        Icon::BuiltinDocDesignOutline => Icon::BuiltinDocDesign,
+        Icon::PanelLeft => Icon::PanelLeftActive,
+        Icon::PanelRight => Icon::PanelRightActive,
+        _ => return None,
+    })
 }
 
 impl IntoElement for HoverIcon {
@@ -691,7 +728,54 @@ impl Element for HoverIcon {
             window.request_animation_frame();
         }
         let color = self.rest_color.blend(self.hover_color.opacity(v));
-        let mut el = self.icon.el(self.size).text_color(color).into_any_element();
+        let mut el = if let Some(filled) = selected_glyph(self.icon) {
+            // Hover can already be fully lit when the click lands. Track the
+            // active flag separately so that click still animates the glyph.
+            let reduced = self.instant || cx.reduce_motion();
+            let now = Instant::now();
+            let (mix, moving) =
+                window.with_element_state(id.unwrap(), |previous: Option<Fade>, _| {
+                    let settled = || {
+                        Fade::new_with(self.active, crate::motion::FAST, crate::motion::FAST, false)
+                    };
+                    let mut fill = if reduced {
+                        settled()
+                    } else {
+                        previous.unwrap_or_else(settled)
+                    };
+                    fill.set(self.active, now, reduced);
+                    (fill.value(now), fill)
+                });
+            if moving {
+                window.request_animation_frame();
+                gpui::div()
+                    .relative()
+                    .size(self.size)
+                    .flex_none()
+                    .child(
+                        self.icon
+                            .el(self.size)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .text_color(color.opacity(1. - mix)),
+                    )
+                    .child(
+                        filled
+                            .el(self.size)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .text_color(color.opacity(mix)),
+                    )
+                    .into_any_element()
+            } else {
+                let glyph = if self.active { filled } else { self.icon };
+                glyph.el(self.size).text_color(color).into_any_element()
+            }
+        } else {
+            self.icon.el(self.size).text_color(color).into_any_element()
+        };
         (el.request_layout(window, cx), (el, state))
     }
 
@@ -1153,6 +1237,33 @@ mod tests {
         let (rev_x, rev_v) = step_critically_damped(mid_x, mid_v, 0.0, 1.0 / 60.0, 26.0);
         assert!(rev_v < mid_v, "velocity should smoothly decelerate toward reversal");
         assert!((rev_x - mid_x).abs() < 30.0, "reversal must stay continuous");
+    }
+
+    #[test]
+    fn navigation_glyphs_have_state_pairs_without_filling_actions_or_brands() {
+        use crate::icons::Icon;
+
+        for icon in [
+            Icon::SettingsNotifications,
+            Icon::BuiltinWord,
+            Icon::BuiltinPdfEdit,
+            Icon::BuiltinBrowser,
+            Icon::BuiltinDesignBank,
+            Icon::BuiltinDesignFrames,
+            Icon::BuiltinModeling,
+        ] {
+            let outline = match icon {
+                Icon::SettingsNotifications => Icon::SettingsNotificationsOutline,
+                icon => icon.selection_outline(),
+            };
+            assert_ne!(outline, icon);
+            assert_eq!(selected_glyph(outline), Some(icon));
+        }
+        assert_eq!(selected_glyph(Icon::PanelLeft), Some(Icon::PanelLeftActive));
+        assert_eq!(selected_glyph(Icon::Tool), Some(Icon::ToolActive));
+        for icon in [Icon::NavNewChat, Icon::Plus, Icon::Close, Icon::Trash, Icon::LogoKeel] {
+            assert_eq!(selected_glyph(icon), None);
+        }
     }
 
     #[test]
