@@ -2688,6 +2688,8 @@ impl KeelWindow {
                                     (
                                         id.clone(),
                                         crate::transcript::SubagentInlineInfo {
+                                            can_stop: self.can_stop_subagent(sub),
+                                            stop_requested: self.subagent_stops.contains(id),
                                             description: sub
                                                 .get("description")
                                                 .and_then(|v| v.as_str())
@@ -4890,14 +4892,14 @@ impl InlineLoader {
 /// A subagent status's color and label, shared by the indicator row, the
 /// side panel, and the session header.
 pub(super) fn subagent_status(status: &str, t: Tokens) -> (u32, String) {
-    match status {
-        "running" => (t.accent, "running".to_string()),
-        "done" | "completed" => (t.success, "done".to_string()),
-        "blocked" => (t.warning, "waiting for input".to_string()),
-        "error" => (t.danger, "failed".to_string()),
-        "interrupted" => (t.text_muted, "stopped".to_string()),
-        other => (t.text_muted, other.to_string()),
-    }
+    use crate::subagent_state::ChildState;
+    let state = ChildState::parse(status);
+    let color = match state {
+        ChildState::Running => t.accent, ChildState::Done => t.success,
+        ChildState::Waiting | ChildState::NotStarted => t.warning, ChildState::Failed => t.danger,
+        ChildState::Interrupted | ChildState::Stopped | ChildState::Unknown => t.text_muted,
+    };
+    (color, state.label().to_string())
 }
 
 pub(super) fn format_subagent_duration(ms: u64) -> String {

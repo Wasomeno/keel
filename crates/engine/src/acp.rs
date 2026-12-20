@@ -749,6 +749,7 @@ impl Engine {
                 pending_bot_reply: None,
                 assistant_id: None,
                 segments: Segments::default(),
+                open_children: Default::default(),
                 turn_messages: Vec::new(),
                 pending_frame_refs: frame_agent::PendingFrameRefs::default(),
                 tool_outcome_summary: None,
@@ -968,6 +969,7 @@ pub(super) fn filter_event(event: &mut AgentEvent, interrupted: bool) -> bool {
         | AgentEvent::ModelRetry { .. }
         | AgentEvent::ToolOutcomeSummary { .. }
         | AgentEvent::SubagentStarted { .. }
+        | AgentEvent::SubagentRejected { .. }
         | AgentEvent::SubagentDone { .. }
         | AgentEvent::SubagentMeta { .. } => return false,
         _ => {}

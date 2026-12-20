@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "scope": "Deterministic actual-binary harness contracts; not live model reasoning or a production quality multiplier.",
+  "model": "openai/gpt-4.1",
+  "wire_model": "gpt-4.1",
+  "invalid_model": "openai/not-a-real-keel-qa-model",
+  "unsupported_effort": "ultra",
+  "valid_result": "12",
+  "partial_result": "WAITING_RECOVERY",
+  "history_results": {"A": "EVIDENCE-A", "B": "EVIDENCE-B"},
+  "recovery_before_delay_seconds": 1.5,
+  "recovery_after_delay_seconds": 6.5,
+  "cases": {
+    "history": "history_integrity",
+    "mixed_valid_first": "admission",
+    "mixed_invalid_first": "admission",
+    "unsupported_effort": "effort_validation",
+    "crash_before_snapshot": "crash_recovery",
+    "crash_after_snapshot": "crash_recovery",
+    "crash_after_child_done": "crash_recovery"
+  }
+}

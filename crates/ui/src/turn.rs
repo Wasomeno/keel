@@ -712,26 +712,16 @@ fn subagent_group(
         return None;
     };
     let id = format!("{message_id}#subs-{subagent_id}");
-    let running = states.iter().any(|s| matches!(*s, "" | "running"));
-    let failed = states
-        .iter()
-        .filter(|s| matches!(**s, "error" | "failed" | "errored"))
-        .count();
-    let stopped = states
-        .iter()
-        .filter(|s| matches!(**s, "cancelled" | "interrupted" | "stopped" | "aborted"))
-        .count();
+    let mut counts = crate::subagent_state::ChildCounts::default();
+    for state in states { counts.add(crate::subagent_state::ChildState::parse(state)); }
     let open = match (expanded(&format!("{id}=1")), expanded(&format!("{id}=0"))) {
         (true, _) => true,
         (_, true) => false,
-        _ => running,
+        _ => counts.live(),
     };
     Some(TranscriptBlock::SubagentGroup {
         id,
-        count: states.len(),
-        failed,
-        stopped,
-        running,
+        counts,
         expanded: open,
     })
 }
@@ -1819,12 +1809,8 @@ mod tests {
             rows.iter()
                 .map(|r| match r {
                     TranscriptBlock::SubagentGroup {
-                        count,
-                        failed,
-                        running,
-                        expanded,
-                        ..
-                    } => format!("group {count} failed={failed} running={running} open={expanded}"),
+                        counts, expanded, ..
+                    } => format!("group {} failed={} running={} open={expanded}", counts.total(), counts.failed, counts.live()),
                     TranscriptBlock::Subagent { subagent_id, .. } => format!("sub {subagent_id}"),
                     _ => "other".into(),
                 })

@@ -1523,6 +1523,8 @@ pub struct BotChatTheme {
 /// Compact per-subagent live metadata surfaced on inline trace rows.
 #[derive(Clone, Debug, Default)]
 pub struct SubagentInlineInfo {
+    pub can_stop: bool,
+    pub stop_requested: bool,
     pub description: String,
     pub active_tool: String,
     pub turns: u32,
@@ -7407,15 +7409,8 @@ fn render_row_body_inner(
             ..
         } => crate::trace_view::render_subagent(item, subagent_id, name, state, summary, rc),
         TranscriptBlock::SubagentGroup {
-            count,
-            failed,
-            stopped,
-            running,
-            expanded,
-            ..
-        } => crate::trace_view::render_subagent_group(
-            item, *count, *failed, *stopped, *running, *expanded, rc,
-        ),
+            counts, expanded, ..
+        } => crate::trace_view::render_subagent_group(item, *counts, *expanded, rc),
         TranscriptBlock::Reasoning {
             content, expanded, ..
         } => crate::trace_view::render_reasoning(item, content, *expanded, rc),

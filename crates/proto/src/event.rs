@@ -218,6 +218,14 @@ pub enum AgentEvent {
         name: String,
         description: String,
     },
+    /// This task was refused before execution. This is a parent-side receipt,
+    /// not a child lifecycle start or a completed model turn.
+    SubagentRejected {
+        tool_id: String,
+        subagent_id: String,
+        description: String,
+        reason: String,
+    },
     /// The subagent's spawn tool call finished. `status` says how it ended.
     SubagentDone {
         subagent_id: String,

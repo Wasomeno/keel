@@ -2402,7 +2402,7 @@ impl KeelWindow {
                 let status = sub
                     .get("status")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("running")
+                    .unwrap_or_default()
                     .to_string();
                 let description = sub
                     .get("description")
@@ -2460,7 +2460,7 @@ impl KeelWindow {
                     } else {
                         format!("{}m {:02}s", secs / 60, secs % 60)
                     }
-                } else if let Some(ms) = duration_ms {
+                } else if let Some(ms) = duration_ms.filter(|_| status != "not_started") {
                     super::main_pane::format_subagent_duration(ms)
                 } else {
                     String::new()
@@ -2598,7 +2598,7 @@ impl KeelWindow {
         let status = record
             .get("status")
             .and_then(|v| v.as_str())
-            .unwrap_or("running")
+            .unwrap_or_default()
             .to_string();
         let blocked = record
             .get("blocked_question")
@@ -2813,6 +2813,7 @@ impl KeelWindow {
         };
 
         let mut meta_items: Vec<String> = Vec::new();
+        if !model.is_empty() { meta_items.push(model); }
         if let Some(branch) = &worktree_branch {
             meta_items.push(format!("worktree {branch}"));
         } else if read_only {
@@ -2839,7 +2840,7 @@ impl KeelWindow {
             } else {
                 format!("{}m {:02}s", secs / 60, secs % 60)
             });
-        } else if let Some(ms) = duration_ms {
+        } else if let Some(ms) = duration_ms.filter(|_| status != "not_started") {
             meta_items.push(super::main_pane::format_subagent_duration(ms));
         }
 
@@ -2880,7 +2881,29 @@ impl KeelWindow {
                 .into_any_element()
         });
 
-        let empty_done = (!is_running && rows.is_empty()).then(|| {
+        let state = crate::subagent_state::ChildState::parse(&status);
+        let reason = matches!(state, crate::subagent_state::ChildState::NotStarted | crate::subagent_state::ChildState::Failed | crate::subagent_state::ChildState::Interrupted | crate::subagent_state::ChildState::Unknown)
+            .then(|| record["last_summary"].as_str().unwrap_or_default().trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let stopping = self.can_stop_subagent(&record) && self.subagent_stops.contains(subagent_id);
+        let stop = (self.can_stop_subagent(&record) && !stopping).then(|| {
+            let id = subagent_id.to_owned();
+            let accessible_id = id.clone();
+            let weak = cx.entity().downgrade();
+            div().id("right-stop-subagent").role(gpui::Role::Button)
+                .aria_label("Stop this subagent").focusable().tab_stop(true)
+                .focus_visible(move |s| s.shadow(super::controls::settings_focus_outline(t)))
+                .cursor_pointer().px_2().h(zpx(24.)).flex().items_center()
+                .rounded(crate::style::r_sm()).t_caption().text_color(c(t.text_muted))
+                .hover_fade(c(t.hover), Some(c(t.selected)))
+                .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.stop_subagent(&accessible_id, cx));
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.stop_subagent(&id, cx)))
+                .child("Stop")
+        });
+        let empty_done = (!state.live() && rows.is_empty() && reason.is_none()).then(|| {
             div()
                 .w_full()
                 .px_4()
@@ -2943,7 +2966,8 @@ impl KeelWindow {
                             .t_caption()
                             .text_color(c(color))
                             .child(div().size(zpx(5.)).rounded_full().bg(c(color)))
-                            .child(label),
+                            .child(if stopping { "stopping".to_owned() } else { label })
+                            .children(stop),
                     ),
             )
             .child(
@@ -2962,6 +2986,7 @@ impl KeelWindow {
                     .children(assignment)
                     .children(rows)
                     .children(empty_done)
+                    .when_some(reason, |d, reason| d.child(div().px_4().pt_2().t_small().text_color(c(t.text_muted)).child(reason)))
                     .children(live_footer)
                     .when(!meta_items.is_empty(), |d| {
                         d.child(

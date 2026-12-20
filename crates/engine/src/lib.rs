@@ -250,6 +250,8 @@ struct Live {
     assistant_id: Option<String>,
     /// Splits text and thinking into one part per run between other events.
     segments: Segments,
+    /// Outstanding child invocations, owned by this run; never route a control by chat alone.
+    open_children: HashSet<String>,
     /// The turn's assistant messages, in the order they began. A harness
     /// may start one after each tool call.
     turn_messages: Vec<String>,
@@ -1662,6 +1664,15 @@ impl Engine {
             let Some(live) = state.live_run_mut(chat_id, run_id) else {
                 return Vec::new();
             };
+            match &event {
+                AgentEvent::SubagentStarted { subagent_id, .. } => {
+                    live.open_children.insert(subagent_id.clone());
+                }
+                AgentEvent::SubagentDone { subagent_id, .. } => {
+                    live.open_children.remove(subagent_id);
+                }
+                _ => {}
+            }
             match live.journal.append_event(now, &event) {
                 Ok(seq) => {
                     live.last_seq = seq;
@@ -1726,6 +1737,7 @@ impl Engine {
                 | AgentEvent::ToolLabel { .. }
                 | AgentEvent::Plan { .. }
                 | AgentEvent::SubagentStarted { .. }
+                | AgentEvent::SubagentRejected { .. }
                 | AgentEvent::Question { .. }
         ) {
             self.flush_folds(state, chat_id, now, true);
@@ -1999,6 +2011,16 @@ impl Engine {
                 self.push_subagent(state, chat_id, &subagent_id);
                 Vec::new()
             }
+            AgentEvent::SubagentRejected { tool_id, subagent_id, description, reason } => {
+                let message_id = self.assistant_message(state, chat_id, run_id, now);
+                if let Some(doc) = state.store.session(chat_id) {
+                    persist_child_rejection(doc, &message_id, &tool_id, &subagent_id, &description, &reason, now);
+                }
+                state.dirty = true;
+                self.push_message(state, chat_id, &message_id);
+                self.push_subagent(state, chat_id, &subagent_id);
+                Vec::new()
+            }
             AgentEvent::SubagentMeta {
                 subagent_id,
                 model,
@@ -2055,7 +2077,7 @@ impl Engine {
                 subagent_id,
                 status,
             } => {
-                self.end_subagent(state, chat_id, &subagent_id, &status, now);
+                self.settle_subagent(state, chat_id, run_id, &subagent_id, Some(&status), now);
                 Vec::new()
             }
             AgentEvent::ToolOutcomeSummary { .. } => Vec::new(),
@@ -2076,47 +2098,23 @@ impl Engine {
 
     /// End one subagent: its record, its parent-transcript row, and both
     /// pushes (the row lives in a parent message, so that message too).
-    fn end_subagent(
+    fn settle_subagent(
         &self,
         state: &mut State,
         chat_id: &str,
+        run_id: &str,
         subagent_id: &str,
-        status: &TurnStatus,
+        status: Option<&TurnStatus>,
         now: i64,
     ) {
-        let (state_str, note) = match status {
-            TurnStatus::Completed {} => ("done", None),
-            TurnStatus::Interrupted {} | TurnStatus::Aborted {} => ("interrupted", None),
-            TurnStatus::Errored { message } => ("error", Some(message.clone())),
-        };
         let Some(doc) = state.store.session(chat_id) else {
             return;
         };
         let view = doc.view();
-        let mut record = view
-            .subagents
-            .iter()
-            .find(|sub| sub.id == subagent_id)
-            .cloned()
-            .unwrap_or(keel_doc::SubagentView {
-                id: subagent_id.to_string(),
-                ..Default::default()
-            });
-        record.status = state_str.to_string();
-        record.ended_at = Some(now);
-        record.active_tool.clear();
-        if let Some(note) = note {
-            record.last_summary = keel_doc::tool_summary(&note);
+        if !child_indicator_belongs_to(&view.messages, subagent_id, run_id) {
+            return;
         }
-        let inline_summary = if state_str == "error" && !record.last_summary.is_empty() {
-            record.last_summary.clone()
-        } else if !record.description.is_empty() {
-            record.description.clone()
-        } else {
-            record.last_summary.clone()
-        };
-        let _ = doc.upsert_subagent(&record);
-        let _ = doc.set_subagent_part(subagent_id, state_str, &inline_summary);
+        persist_child_terminal(doc, &view, subagent_id, status, now);
         let message_id = view
             .messages
             .iter()
@@ -2469,35 +2467,12 @@ impl Engine {
             // Errored turns can already have provisional tool-label rows
             // even when the provider never confirmed a call. Settle only this
             // run's message rows, not children of another parallel run.
-            let include_subagents = !matches!(status, TurnStatus::Errored { .. });
-            self.cancel_open_tools(state, chat_id, &messages, include_subagents, now);
+            self.cancel_open_tools(state, chat_id, &messages, now);
         }
         if let Some(live) = state.live_run_mut(chat_id, run_id) {
             live.turn_messages.clear();
         }
-        // Drivers whose wire has no end signal for a subagent (async spawns,
-        // a crashed run) leave it running; the turn's end ends it too.
-        let other_runs_active = state
-            .live
-            .get(chat_id)
-            .is_some_and(|runs| runs.iter().any(|r| r.run_id != run_id));
-        if !other_runs_active {
-            let open: Vec<String> = state
-                .store
-                .session(chat_id)
-                .map(|doc| {
-                    doc.view()
-                        .subagents
-                        .into_iter()
-                        .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
-                        .map(|sub| sub.id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for id in open {
-                self.end_subagent(state, chat_id, &id, &status, now);
-            }
-        }
+        self.interrupt_unfinished_children(state, chat_id, run_id, now);
         let stopped = state
             .live_run(chat_id, run_id)
             .is_some_and(|live| live.interrupt_sent);
@@ -2677,29 +2652,12 @@ impl Engine {
         state: &mut State,
         chat_id: &str,
         messages: &[String],
-        include_subagents: bool,
         now: i64,
     ) {
-        let subs: Vec<String> = if include_subagents {
-            state
-                .store
-                .session(chat_id)
-                .map(|doc| {
-                    doc.view()
-                        .subagents
-                        .into_iter()
-                        .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
-                        .map(|sub| sub.id)
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let Some(doc) = state.store.session(chat_id) else {
             return;
         };
-        let Ok((messages, subs)) = doc.cancel_running_tools(messages, &subs, now) else {
+        let Ok((messages, subs)) = doc.cancel_running_tools(messages, &[], now) else {
             return;
         };
         if messages.is_empty() && subs.is_empty() {
@@ -2711,6 +2669,31 @@ impl Engine {
         }
         for id in &subs {
             self.push_subagent(state, chat_id, id);
+        }
+    }
+
+    fn interrupt_unfinished_children(
+        &self,
+        state: &mut State,
+        chat_id: &str,
+        run_id: &str,
+        now: i64,
+    ) {
+        let open = state
+            .live_run_mut(chat_id, run_id)
+            .map(|run| std::mem::take(&mut run.open_children))
+            .unwrap_or_default();
+        for id in open {
+            // Old drivers may have emitted the same ID in two overlapping runs. Neither
+            // can safely update the shared record on behalf of its sibling.
+            if state
+                .live
+                .get(chat_id)
+                .is_some_and(|runs| runs.iter().any(|r| r.open_children.contains(&id)))
+            {
+                continue;
+            }
+            self.settle_subagent(state, chat_id, run_id, &id, None, now);
         }
     }
 
@@ -2781,28 +2764,8 @@ impl Engine {
             .live_run(chat_id, run_id)
             .map(|live| live.turn_messages.clone())
             .unwrap_or_default();
-        self.cancel_open_tools(state, chat_id, &messages, true, now);
-        let other_runs_active = state
-            .live
-            .get(chat_id)
-            .is_some_and(|runs| runs.iter().any(|r| r.run_id != run_id));
-        if !other_runs_active {
-            let open_subs: Vec<String> = state
-                .store
-                .session(chat_id)
-                .map(|doc| {
-                    doc.view()
-                        .subagents
-                        .into_iter()
-                        .filter(|sub| matches!(sub.status.as_str(), "running" | "blocked"))
-                        .map(|sub| sub.id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for sub_id in open_subs {
-                self.end_subagent(state, chat_id, &sub_id, &journal_status, now);
-            }
-        }
+        self.cancel_open_tools(state, chat_id, &messages, now);
+        self.interrupt_unfinished_children(state, chat_id, run_id, now);
         let mut carry = Vec::new();
         self.inner.browser.finish_frame_run(chat_id, run_id);
         if let Some(mut live) = state.remove_live_run(chat_id, run_id) {
@@ -3418,19 +3381,35 @@ impl Engine {
                     self.refresh_questions(state, chat_id);
                     status = QueueStatus::Processed;
                 }
-                // One subagent's stop control: every run of the chat gets it;
-                // the one that owns the subagent stops it, the rest ignore it.
+                // Dispatch is not a stop acknowledgement; only SubagentDone proves the outcome.
                 "stop_subagent" if live => {
-                    self.mark_committed(state, chat_id, command_id, Outcome::Processed, now);
-                    let id = command.text.trim().to_string();
-                    if let Some(runs) = state.live.get_mut(chat_id) {
-                        for run in runs.iter_mut() {
-                            let _ = run
-                                .control
-                                .send(ControlMsg::StopSubagent { id: id.clone() });
-                        }
-                    }
-                    status = QueueStatus::Processed;
+                    let id = command.text.trim();
+                    let mut owners = state
+                        .live
+                        .get(chat_id)
+                        .into_iter()
+                        .flatten()
+                        .filter(|run| run.open_children.contains(id));
+                    let target = owners
+                        .next()
+                        .filter(|run| owners.next().is_none() && child_indicator_belongs_to(&view.messages, id, &run.run_id))
+                        .map(|run| run.control.clone());
+                    let delivered = target.is_some_and(|control| {
+                        control
+                            .send(ControlMsg::StopSubagent { id: id.to_owned() })
+                            .is_ok()
+                    });
+                    let outcome = if delivered {
+                        Outcome::Processed
+                    } else {
+                        Outcome::Rejected
+                    };
+                    self.mark_committed(state, chat_id, command_id, outcome, now);
+                    status = if delivered {
+                        QueueStatus::Processed
+                    } else {
+                        QueueStatus::Rejected
+                    };
                 }
                 "interrupt" | "stop_subagent" => {
                     self.mark(state, chat_id, command_id, Outcome::Rejected, now);
@@ -3656,7 +3635,7 @@ impl Engine {
         let _ = save(state, now, false, self.inner.compaction_bytes);
         let run_id = Uuid::new_v4().to_string();
         let path = journal_path(&self.inner.profile, chat_id, &run_id);
-        let journal = Journal::create(&path, &command.command_id.to_string(), now)?;
+        let journal = Journal::create_attributed(&path, &command.command_id.to_string(), now, tagged_bot_id.as_deref())?;
         let (control, inbound) = mpsc::unbounded_channel();
         state.push_live_run(
             chat_id,
@@ -3681,6 +3660,7 @@ impl Engine {
                 pending_bot_reply: tagged_bot_id.as_ref().map(|_| PendingBotReply::default()),
                 assistant_id: None,
                 segments: Segments::default(),
+                open_children: HashSet::new(),
                 turn_messages: Vec::new(),
                 pending_frame_refs: frame_agent::PendingFrameRefs::default(),
                 tool_outcome_summary: None,
@@ -9137,7 +9117,8 @@ impl Segments {
             AgentEvent::ToolStarted { subagent: None, .. }
             | AgentEvent::Plan { subagent: None, .. }
             | AgentEvent::Question { subagent: None, .. }
-            | AgentEvent::SubagentStarted { .. } => {
+            | AgentEvent::SubagentStarted { .. }
+            | AgentEvent::SubagentRejected { .. } => {
                 self.last = None;
                 return;
             }
@@ -9155,10 +9136,405 @@ impl Segments {
     }
 }
 
+/// Distinguish an absent indicator from a conflicting one; absence is repairable
+/// for globally unique native IDs, whereas ownership conflicts are never guessed.
+fn assistant_owned_by(message_id: &str, owner: &str) -> bool {
+    message_id.strip_prefix("a-") == Some(owner)
+        || message_id
+            .split_once(':')
+            .is_some_and(|(run, _)| run == owner)
+}
+
+fn child_indicator_belongs_to(
+    messages: &[Arc<keel_doc::MessageView>],
+    child: &str,
+    owner: &str,
+) -> bool {
+    let mut matches = messages.iter().flat_map(|message| {
+        message.parts.iter().filter_map(move |part| match part {
+            keel_doc::PartView::Subagent { subagent_id, .. } if subagent_id == child => Some(message),
+            _ => None,
+        })
+    });
+    matches.next().is_some_and(|msg| msg.role == "assistant" && assistant_owned_by(&msg.id, owner))
+        && matches.next().is_none()
+}
+
+fn global_child_id(child: &str) -> bool {
+    child.strip_prefix("sa-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// One terminal record for an assignment that never ran. Do not use
+/// ensure_subagent here: that would commit an intermediate running state.
+fn persist_child_rejection(
+    doc: &keel_doc::SessionDoc,
+    message_id: &str,
+    tool_id: &str,
+    subagent_id: &str,
+    description: &str,
+    reason: &str,
+    now: i64,
+) {
+    let reason = keel_doc::tool_summary(reason);
+    let _ = doc.upsert_subagent(&keel_doc::SubagentView {
+        id: subagent_id.into(),
+        parent_tool_id: tool_id.into(),
+        name: "subagent".into(),
+        description: description.into(),
+        status: "not_started".into(),
+        created_at: now,
+        ended_at: Some(now),
+        last_summary: reason.clone(),
+        ..Default::default()
+    });
+    let _ = doc.upsert_subagent_part(message_id, &keel_doc::SubagentRow {
+        subagent_id: subagent_id.into(),
+        name: "subagent".into(),
+        state: "not_started".into(),
+        summary: reason,
+    });
+}
+
+/// Project witnessed child completion only. A missing receipt never inherits a parent success.
+fn persist_child_terminal(
+    doc: &keel_doc::SessionDoc,
+    view: &keel_doc::SessionView,
+    subagent_id: &str,
+    status: Option<&TurnStatus>,
+    now: i64,
+) {
+    let (state_str, note) = match status {
+        Some(TurnStatus::Completed {}) => ("done", None),
+        Some(TurnStatus::Interrupted {} | TurnStatus::Aborted {}) => ("interrupted", None),
+        Some(TurnStatus::Errored { message }) => ("error", Some(message.clone())),
+        None => (
+            "interrupted",
+            Some("No final result was received. Any in-flight changes are unconfirmed.".to_owned()),
+        ),
+    };
+    let mut record = view
+        .subagents
+        .iter()
+        .find(|sub| sub.id == subagent_id)
+        .cloned()
+        .unwrap_or(keel_doc::SubagentView {
+            id: subagent_id.to_string(),
+            ..Default::default()
+        });
+    record.status = state_str.to_string();
+    record.ended_at = Some(now);
+    record.active_tool.clear();
+    if let Some(note) = note {
+        record.last_summary = keel_doc::tool_summary(&note);
+    }
+    // An unacknowledged tool may already have made a change. Preserve that uncertainty
+    // rather than leaving a spinner or implying that interruption rolled the change back.
+    if let Ok(parts) = doc.sub_parts(subagent_id) {
+        for part in parts {
+            if let keel_doc::PartView::Tool(mut row) = part
+                && row.state == "running"
+            {
+                row.state = "cancelled".into();
+                row.summary = "Interrupted before confirmation; the effect is unknown.".into();
+                row.ended_ms = Some(now);
+                let _ = doc.upsert_sub_tool(subagent_id, &row);
+            }
+        }
+    }
+    let inline_summary =
+        if (status.is_none() || state_str == "error") && !record.last_summary.is_empty() {
+            record.last_summary.clone()
+        } else if !record.description.is_empty() {
+            record.description.clone()
+        } else {
+            record.last_summary.clone()
+        };
+    let _ = doc.upsert_subagent(&record);
+    let _ = doc.set_subagent_part(subagent_id, state_str, &inline_summary);
+}
+
+struct RecoveryClaim {
+    owner: String,
+    bot: Option<String>,
+    witness: journal::ChildWitness,
+}
+
+struct RecoverText {
+    start_seq: u64,
+    terminal: Option<(i64, u64, TurnStatus)>,
+    tools: HashMap<String, keel_doc::ToolRow>,
+    // Only the snapshot's existing text is indexed. Do not accumulate journal
+    // deltas, raw tool inputs, or model reasoning during boot.
+    existing: Vec<(String, String)>,
+    offsets: HashMap<String, Option<usize>>,
+}
+
+impl RecoverText {
+    fn apply(&mut self, doc: &keel_doc::SessionDoc, child: &str, part: &str, delta: &str) {
+        let cursor = self.offsets.entry(part.into()).or_insert(Some(0));
+        let Some(mut offset) = *cursor else {
+            return;
+        };
+        let mut tail = delta;
+        for (id, body) in &self.existing {
+            // SessionDoc splits oversized text parts as "part:1", "part:2", ...
+            if !(id == part
+                || id
+                    .strip_prefix(part)
+                    .and_then(|s| s.strip_prefix(':'))
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())))
+            {
+                continue;
+            }
+            if offset >= body.len() {
+                offset -= body.len();
+                continue;
+            }
+            let Some(prefix) = body.get(offset..) else {
+                *cursor = None;
+                return;
+            };
+            let count = prefix.len().min(tail.len());
+            if !prefix.as_bytes()[..count].eq(&tail.as_bytes()[..count]) {
+                // Divergent snapshot: do not guess which text was committed.
+                *cursor = None;
+                return;
+            }
+            *cursor = cursor.map(|n| n + count);
+            tail = &tail[count..];
+            if tail.is_empty() {
+                return;
+            }
+            offset = 0;
+        }
+        if !tail.is_empty() {
+            let _ = doc.append_sub_text(child, part, tail);
+        }
+    }
+}
+
+fn recover_children(
+    doc: &keel_doc::SessionDoc,
+    claims: HashMap<String, Option<RecoveryClaim>>,
+    profile: &Path,
+    chat_id: &str,
+    now: i64,
+) {
+    let view = doc.view();
+    let mut claims: Vec<_> = claims
+        .into_iter()
+        .filter_map(|(id, claim)| claim.map(|c| (id, c)))
+        .collect();
+    claims.sort_by(|a, b| {
+        (a.1.witness.at, &a.1.owner, a.1.witness.seq).cmp(&(
+            b.1.witness.at,
+            &b.1.owner,
+            b.1.witness.seq,
+        ))
+    });
+    let mut runs: HashMap<String, HashMap<String, RecoverText>> = HashMap::new();
+    for (id, claim) in claims {
+        let witness = claim.witness;
+        let record = view.subagents.iter().find(|sub| sub.id == id);
+        let mut indicators = view.messages.iter().filter(|msg| {
+            msg.parts.iter().any(|part|
+            matches!(part, keel_doc::PartView::Subagent { subagent_id, .. } if subagent_id == &id))
+        });
+        let first = indicators.next();
+        if indicators.next().is_some()
+            || first.is_some_and(|msg| {
+                msg.role != "assistant" || !assistant_owned_by(&msg.id, &claim.owner)
+            })
+            || (first.is_none() && !global_child_id(&id))
+        {
+            continue;
+        }
+        let terminal_record =
+            record.filter(|sub| !matches!(sub.status.as_str(), "running" | "blocked"));
+        if terminal_record.is_some() && first.is_some() {
+            continue;
+        }
+        let parent_id = witness
+            .parent_message
+            .clone()
+            .unwrap_or_else(|| format!("a-{}", claim.owner));
+        if !assistant_owned_by(&parent_id, &claim.owner) {
+            continue;
+        }
+        let parent_id = first.map_or(parent_id.as_str(), |m| m.id.as_str());
+        if let Some(parent) = doc.view().messages.iter().find(|m| m.id == parent_id) {
+            if parent.role != "assistant" {
+                continue;
+            }
+        } else if doc
+            .append_message_attributed(parent_id, "assistant", claim.bot.as_deref(), witness.at)
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(record) = terminal_record {
+            // An incomplete projection may already contain the authoritative
+            // terminal record without its indicator. Never regress it to Running.
+            let _ = doc.upsert_subagent_part(
+                parent_id,
+                &keel_doc::SubagentRow {
+                    subagent_id: id,
+                    name: record.name.clone(),
+                    state: record.status.clone(),
+                    summary: if record.last_summary.is_empty() {
+                        record.description.clone()
+                    } else {
+                        record.last_summary.clone()
+                    },
+                },
+            );
+            continue;
+        }
+        if let Some(reason) = witness.rejected {
+            persist_child_rejection(
+                doc,
+                parent_id,
+                &witness.parent_tool,
+                &id,
+                &witness.description,
+                &reason,
+                witness.at,
+            );
+            continue;
+        }
+        if record.is_none() || first.is_none() {
+            let mut row = record.cloned().unwrap_or_default();
+            row.id.clone_from(&id);
+            row.parent_tool_id = witness.parent_tool;
+            row.name = witness.name.clone();
+            row.description = witness.description.clone();
+            row.created_at = witness.at;
+            row.status = "running".into();
+            if doc.upsert_subagent(&row).is_err() {
+                continue;
+            }
+            if first.is_none()
+                && doc
+                    .upsert_subagent_part(
+                        parent_id,
+                        &keel_doc::SubagentRow {
+                            subagent_id: id.clone(),
+                            name: witness.name,
+                            state: row.status,
+                            summary: witness.description,
+                        },
+                    )
+                    .is_err()
+            {
+                continue;
+            }
+        }
+        let mut existing = Vec::new();
+        let mut tools = HashMap::new();
+        for part in doc.sub_parts(&id).unwrap_or_default() {
+            match part {
+                keel_doc::PartView::Text { id, body } => existing.push((id, body)),
+                keel_doc::PartView::Tool(row) => {
+                    tools.insert(row.tool_id.clone(), row);
+                }
+                _ => {}
+            }
+        }
+        runs.entry(claim.owner).or_default().insert(
+            id,
+            RecoverText {
+                start_seq: witness.seq,
+                terminal: witness.terminal,
+                tools,
+                existing,
+                offsets: HashMap::new(),
+            },
+        );
+    }
+    for (owner, mut repairs) in runs {
+        let path = journal_path(profile, chat_id, &owner);
+        let progress = journal::visit_child_progress(&path, |seq, at, id, observation| {
+            let Some(repair) = repairs.get_mut(id) else {
+                return;
+            };
+            if seq <= repair.start_seq || repair.terminal.as_ref().is_some_and(|t| seq >= t.1) {
+                return;
+            }
+            match observation {
+                journal::Progress::Text { part, delta } => repair.apply(doc, id, &part, &delta),
+                journal::Progress::ToolStarted { tool, name } => {
+                    // Never revive a snapshotted terminal tool. Capture only its identity.
+                    if !repair.tools.contains_key(&tool) {
+                        let row = keel_doc::ToolRow {
+                            tool_id: tool.clone(),
+                            name,
+                            started_ms: Some(at),
+                            state: "running".into(),
+                            ..Default::default()
+                        };
+                        let _ = doc.upsert_sub_tool(id, &row);
+                        repair.tools.insert(tool, row);
+                    }
+                }
+                journal::Progress::ToolFinished {
+                    tool,
+                    summary,
+                    bytes,
+                    failed,
+                } => {
+                    let row =
+                        repair
+                            .tools
+                            .entry(tool.clone())
+                            .or_insert_with(|| keel_doc::ToolRow {
+                                tool_id: tool,
+                                state: "running".into(),
+                                ..Default::default()
+                            });
+                    if row.state == "running" {
+                        apply_finish(
+                            row,
+                            keel_doc::tool_summary(&summary),
+                            bytes,
+                            failed,
+                            Vec::new(),
+                            None,
+                            None,
+                            at,
+                        );
+                        let _ = doc.upsert_sub_tool(id, row);
+                    }
+                }
+            }
+        });
+        if let Err(err) = progress {
+            // Leave the record provisional so a later reopen retries progress repair.
+            tracing::warn!(target: "keel_engine", chat_id, error = %err, "child progress recovery");
+            continue;
+        }
+        for (id, repair) in repairs {
+            let (at, status) = repair
+                .terminal
+                .as_ref()
+                .map_or((now, None), |(at, _, s)| (*at, Some(s)));
+            persist_child_terminal(doc, &doc.view(), &id, status, at);
+        }
+    }
+}
+
 fn recover(state: &mut State, profile: &Path, device_id: &str, now: i64) {
     let root = profile.join("journals");
     let mut started = HashSet::new();
     let mut open_chats = HashSet::new();
+    // Reconcile only when the journal and all matching inline indicators agree on one
+    // owner. Legacy local IDs may repeat; do not guess ownership or edit ambiguous history.
+    let mut witnesses: HashMap<String, HashMap<String, Option<RecoveryClaim>>> = HashMap::new();
+    let mut ambiguous_chats = HashSet::new();
     for chat_dir in fs_read_dirs(&root) {
         let chat_id = chat_dir
             .file_name()
@@ -9178,6 +9554,25 @@ fn recover(state: &mut State, profile: &Path, device_id: &str, now: i64) {
             let Ok(info) = replay(&file) else {
                 continue;
             };
+            if info.ambiguous_history {
+                ambiguous_chats.insert(chat_id.clone());
+            }
+            if let Some(owner) = file.file_stem().and_then(|name| name.to_str()) {
+                for (child, receipt) in info.children {
+                    witnesses
+                        .entry(chat_id.clone())
+                        .or_default()
+                        .entry(child)
+                        .and_modify(|claim| *claim = None)
+                        .or_insert_with(|| {
+                            receipt.map(|witness| RecoveryClaim {
+                                owner: owner.to_owned(),
+                                bot: info.bot_id.clone(),
+                                witness,
+                            })
+                        });
+                }
+            }
             if let Some(command_id) = info.command_id {
                 started.insert(command_id);
             }
@@ -9200,11 +9595,18 @@ fn recover(state: &mut State, profile: &Path, device_id: &str, now: i64) {
             open_chats.insert(chat.id);
         }
     }
-    for chat_id in &open_chats {
-        let _ = state.store.load_session(chat_id);
+    // A terminal journal can reach disk before the session checkpoint too.
+    // Load local chats with retained child receipts, not just currently Running chats.
+    let registry = state.store.registry().view();
+    for chat_id in open_chats.iter().chain(witnesses.keys()) {
+        if registry
+            .chats
+            .iter()
+            .any(|chat| &chat.id == chat_id && chat.device_id == device_id)
+        {
+            let _ = state.store.load_session(chat_id);
+        }
     }
-    // Loaded sessions only: with a lazy store that is the warm set plus the
-    // chats above; a crash lands on a chat that was just active, hence warm.
     for chat_id in state.store.session_ids() {
         let Some(doc) = state.store.session(&chat_id) else {
             continue;
@@ -9212,6 +9614,11 @@ fn recover(state: &mut State, profile: &Path, device_id: &str, now: i64) {
         let view = doc.view();
         if view.meta.host_device != device_id {
             continue;
+        }
+        if let Some(claims) = witnesses.remove(&chat_id)
+            && !ambiguous_chats.contains(&chat_id)
+        {
+            recover_children(doc, claims, profile, &chat_id, now);
         }
         for command in &view.commands {
             if command.outcome.as_deref() != Some("processed")

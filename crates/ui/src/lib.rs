@@ -39,6 +39,7 @@ pub mod runnable;
 pub mod state;
 pub mod steps;
 pub mod style;
+pub mod subagent_state;
 pub mod syntax;
 pub mod terminal;
 pub mod test_run;

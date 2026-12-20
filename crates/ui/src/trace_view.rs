@@ -2360,11 +2360,14 @@ pub fn render_subagent(
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
-    let status = match state {
-        "running" | "" => StepStatus::Running,
-        "error" | "failed" | "errored" => StepStatus::Error,
-        "cancelled" | "interrupted" => StepStatus::Cancelled,
-        _ => StepStatus::Done,
+    use crate::subagent_state::ChildState;
+    let child_state = ChildState::parse(state);
+    let status = match child_state {
+        ChildState::Running => StepStatus::Running,
+        ChildState::Waiting => StepStatus::Pending,
+        ChildState::Done => StepStatus::Done,
+        ChildState::NotStarted | ChildState::Failed => StepStatus::Error,
+        ChildState::Stopped | ChildState::Interrupted | ChildState::Unknown => StepStatus::Cancelled,
     };
     let mut step = TraceStep::plan(item.row_id().to_string(), Vec::new(), status);
     step.kind = StepKind::Subagent;
@@ -2392,7 +2395,13 @@ pub fn render_subagent(
             format!("{head}…")
         }
     };
-    step.description = if fresh {
+    step.description = if child_state.live() && live.is_some_and(|i| i.stop_requested) {
+        Some("stopping".to_owned())
+    } else if child_state == ChildState::NotStarted {
+        Some(child_state.label().into())
+    } else if matches!(child_state, ChildState::Waiting | ChildState::Interrupted | ChildState::Unknown) {
+        Some(child_state.label().to_string())
+    } else if fresh {
         Some(fresh_stats(status, live, summary, rc.now_ms))
     } else {
         match status {
@@ -2456,8 +2465,11 @@ pub fn render_subagent(
             compact(title, 60)
         });
     }
+    if !fresh && matches!(child_state, ChildState::NotStarted | ChildState::Waiting | ChildState::Interrupted | ChildState::Unknown) {
+        lc.title = Some(step.subject.clone());
+    }
     let line = render_line(&step, lc, 0, rc);
-    let stop = (fresh && status == StepStatus::Running).then(|| {
+    let stop = (child_state.live() && live.is_some_and(|i| i.can_stop && !i.stop_requested)).then(|| {
         let on_stop = rc.on_action.clone();
         let stop_id = id.clone();
         div()
@@ -2485,9 +2497,18 @@ pub fn render_subagent(
             .child(Icon::Stop.el(zpx(10.)))
     });
     let group: gpui::SharedString = format!("sub-{id}").into();
+    let open = rc.on_action.clone();
+    let accessible_id = id.clone();
     div().w_full().ml(zpx(-INSET)).child(
         div()
             .id(ElementId::Name(format!("subagent-{id}").into()))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Open subagent: {}", live.map_or(summary, |info| info.description.as_str())))
+            .focusable().tab_stop(true)
+            .focus_visible(move |s| s.bg(c(t.hover)))
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                open(RowAction::OpenSubagent { subagent_id: accessible_id.clone() }, cx)
+            })
             .hover_probe(group.clone())
             .group(group.clone())
             .relative()
@@ -2593,29 +2614,19 @@ fn format_elapsed(ms: u64) -> String {
 /// click opens or closes the member rows (`{id}=1` / `=0`).
 pub fn render_subagent_group(
     item: &TranscriptRowItem,
-    count: usize,
-    failed: usize,
-    stopped: usize,
-    running: bool,
+    counts: crate::subagent_state::ChildCounts,
     expanded: bool,
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
     let row_id = item.row_id().to_string();
     let fold = Fold::manual(&row_id, expanded, rc);
-    let mut label = if running {
-        format!("Running {count} subagents")
-    } else {
-        format!("{count} subagents done")
-    };
-    if failed > 0 {
-        label.push_str(&format!(" · {failed} failed"));
-    }
-    if stopped > 0 {
-        label.push_str(&format!(" · {stopped} stopped"));
-    }
+    let running = counts.live();
+    let label = counts.label();
     let on_action = rc.on_action.clone();
     let choice = format!("{row_id}={}", if expanded { 0 } else { 1 });
+    let ax_action = on_action.clone();
+    let ax_choice = choice.clone();
     let group: gpui::SharedString = format!("subs-{row_id}").into();
     let mark = if running {
         activity_dots(
@@ -2624,8 +2635,12 @@ pub fn render_subagent_group(
             rc.reduced,
         )
     } else {
-        let (icon, color) = if failed > 0 {
+        let (icon, color) = if counts.failed > 0 {
             (Icon::Alert, t.danger)
+        } else if counts.not_started > 0 {
+            (Icon::Alert, t.warning)
+        } else if counts.done != counts.total() {
+            (Icon::Stop, t.text_muted)
         } else {
             (Icon::Check, t.success)
         };
@@ -2644,6 +2659,12 @@ pub fn render_subagent_group(
     div().w_full().h(zpx(LINE_H)).flex().items_center().child(
         div()
             .id(ElementId::Name(group.clone()))
+            .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
+            .focusable().tab_stop(true)
+            .focus_visible(move |s| s.bg(c(t.hover)))
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                ax_action(RowAction::ToggleInstant { row_id: ax_choice.clone() }, cx)
+            })
             .group(group.clone())
             .h(zpx(LINE_H))
             .max_w_full()
@@ -2709,7 +2730,7 @@ pub fn row_animating_at(item: &TranscriptRowItem, now_ms: i64) -> bool {
         TranscriptBlock::ToolGroup { tools, .. } => tools_animating(tools, now_ms),
         TranscriptBlock::Plan { live, .. } => *live,
         TranscriptBlock::Subagent { state, .. } => state == "running",
-        TranscriptBlock::SubagentGroup { running, .. } => *running,
+        TranscriptBlock::SubagentGroup { counts, .. } => counts.running > 0,
         TranscriptBlock::TurnSummary { live: true, .. } => true,
         _ => false,
     }

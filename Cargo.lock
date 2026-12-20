@@ -4245,6 +4245,7 @@ dependencies = [
  "keel-llm-types",
  "keel-tools",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

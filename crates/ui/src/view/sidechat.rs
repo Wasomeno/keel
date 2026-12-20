@@ -363,7 +363,7 @@ impl Pane {
                 );
             }
             if !streaming {
-                super::settle_stale_live_rows(&mut rows);
+                super::settle_stale_live_rows(&mut rows, !running);
             }
             let now = Instant::now();
             self.observe_tool_lines(&rows, now);

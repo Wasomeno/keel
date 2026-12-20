@@ -1617,7 +1617,7 @@ struct EventTranslator {
     labels: LabelStream,
     tool_results: ToolResultCounts,
     pending_agent_calls: HashSet<String>,
-    spawned_agent_calls: HashSet<String>,
+    represented_agent_calls: HashSet<String>,
     subagent_turns: HashMap<String, u32>,
 }
 
@@ -1638,7 +1638,7 @@ impl EventTranslator {
             labels: LabelStream::default(),
             tool_results: ToolResultCounts::default(),
             pending_agent_calls: HashSet::new(),
-            spawned_agent_calls: HashSet::new(),
+            represented_agent_calls: HashSet::new(),
             subagent_turns: HashMap::new(),
         }
     }
@@ -1782,10 +1782,10 @@ impl EventTranslator {
                         .finished(call_id, name, output, is_error, effect_unknown);
                 }
                 if self.pending_agent_calls.remove(call_id) {
-                    let spawned = self.spawned_agent_calls.remove(call_id);
-                    // Only surface a raw tool error row if the `agent` tool failed
-                    // before spawning a child (e.g. invalid arguments / unknown role).
-                    if !is_error || spawned {
+                    let represented = self.represented_agent_calls.remove(call_id);
+                    // Individual start/refusal rows represent the batch. Preserve the raw
+                    // error for malformed calls which emitted no per-task receipts.
+                    if !is_error || represented {
                         return;
                     }
                     self.emit(AgentEvent::ToolStarted {
@@ -1864,7 +1864,7 @@ impl EventTranslator {
                 worktree_branch,
             } => {
                 let tool_id = if let Some(cid) = parent_call_id {
-                    self.spawned_agent_calls.insert(cid.clone());
+                    self.represented_agent_calls.insert(cid.clone());
                     cid.clone()
                 } else {
                     id.clone()
@@ -1886,6 +1886,17 @@ impl EventTranslator {
                     duration_ms: None,
                     worktree_branch: worktree_branch.clone(),
                     active_tool: Some(String::new()),
+                });
+            }
+            SubagentEvent::Rejected { id, parent_call_id, description, reason } => {
+                if let Some(call) = parent_call_id {
+                    self.represented_agent_calls.insert(call.clone());
+                }
+                self.emit(AgentEvent::SubagentRejected {
+                    tool_id: parent_call_id.as_ref().unwrap_or(id).clone(),
+                    subagent_id: id.clone(),
+                    description: description.clone(),
+                    reason: reason.clone(),
                 });
             }
             SubagentEvent::TextDelta {
@@ -1959,14 +1970,23 @@ impl EventTranslator {
                 call_id,
                 tool: _,
                 is_error,
+                effect_unknown,
                 output,
                 duration_ms,
             } => {
+                let summary = if *effect_unknown {
+                    // Preserve uncertainty through the desktop bridge. It is
+                    // not evidence that the action failed or was rolled back.
+                    self.tool_results.record(*is_error, true);
+                    "Outcome unknown. Check for changes before retrying.".to_owned()
+                } else {
+                    summary_line(output, *is_error)
+                };
                 self.emit(AgentEvent::ToolFinished {
                     tool_id: call_id.clone(),
-                    summary: summary_line(output, *is_error),
+                    summary,
                     output_bytes: output.len() as u64,
-                    is_error: *is_error,
+                    is_error: *is_error || *effect_unknown,
                     images: Vec::new(),
                     output_tail: keel_proto::output_tail(output),
                     subagent: Some(SubagentRef { id: id.clone() }),
@@ -9845,6 +9865,7 @@ mod tests {
             call_id: "c-tool-1".into(),
             tool: "search".into(),
             is_error: false,
+            effect_unknown: false,
             output: "Cargo.toml:1: keel-core".into(),
             duration_ms: Some(42),
         }));
@@ -9911,6 +9932,78 @@ mod tests {
             AgentEvent::SubagentDone { subagent_id, status: TurnStatus::Completed {} }
             if subagent_id == "sa-001"
         )));
+    }
+
+    #[test]
+    fn rejected_tasks_have_individual_receipts_without_fake_lifecycle_or_wrapper() {
+        for include_started in [false, true] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut tr = EventTranslator::new(tx, "fixture".into(), 100);
+            tr.on_event(RunEvent::ToolStarted {
+                call_id: "batch", name: SPAWN_TOOL_NAME, summary: "", arguments: "{}",
+            });
+            if include_started {
+                tr.on_event(RunEvent::Subagent(&SubagentEvent::Started {
+                    id: "good".into(), parent_call_id: Some("batch".into()), agent: "subagent".into(),
+                    description: "Check valid task".into(), depth: 1, model: "fixture".into(),
+                    read_only: true, resumed: false, worktree: None, worktree_branch: None,
+                }));
+            }
+            for (id, title, reason) in [("bad-a", "One", "Unrecognized model"), ("bad-b", "Two", "Unsupported effort")] {
+                tr.on_event(RunEvent::Subagent(&SubagentEvent::Rejected {
+                    id: id.into(), parent_call_id: Some("batch".into()),
+                    description: title.into(), reason: reason.into(),
+                }));
+            }
+            tr.on_event(RunEvent::ToolFinished {
+                call_id: "batch", name: SPAWN_TOOL_NAME, is_error: !include_started,
+                effect_unknown: false, summarizes_children: true, observed_file_change: None,
+                preview: "", output: "", images: &[], duration_ms: None,
+            });
+            let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).map(Result::unwrap).collect();
+            let mut receipts = Vec::new();
+            for event in &events {
+                match event {
+                    AgentEvent::SubagentRejected { tool_id, subagent_id, description, reason } => {
+                        assert_eq!(tool_id, "batch");
+                        receipts.push((subagent_id.as_str(), description.as_str(), reason.as_str()));
+                        let bytes = serde_json::to_vec(event).unwrap();
+                        assert_eq!(&serde_json::from_slice::<AgentEvent>(&bytes).unwrap(), event);
+                    }
+                    AgentEvent::SubagentStarted { subagent_id, .. } | AgentEvent::SubagentMeta { subagent_id, .. }
+                        if include_started && subagent_id == "good" => {}
+                    other => panic!("unexpected lifecycle, spend, or duplicate parent tool event: {other:?}"),
+                }
+            }
+            assert_eq!(receipts, [("bad-a", "One", "Unrecognized model"), ("bad-b", "Two", "Unsupported effort")]);
+            assert_eq!(tr.subagent_turns.len(), usize::from(include_started));
+            assert!(tr.represented_agent_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn child_tool_uncertainty_survives_desktop_translation() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tr = EventTranslator::new(tx, "openai/example".into(), 100);
+        tr.on_event(RunEvent::Subagent(&SubagentEvent::ToolFinished {
+            id: "worker-1".into(),
+            agent: "worker".into(),
+            call_id: "edit".into(),
+            tool: "write".into(),
+            is_error: false,
+            effect_unknown: true,
+            output: "Interrupted while writing".into(),
+            duration_ms: Some(10),
+        }));
+        assert!(matches!(
+            rx.try_recv().unwrap().unwrap(),
+            AgentEvent::ToolFinished { summary, is_error: true, subagent: Some(sub), .. }
+                if sub.id == "worker-1" && summary.starts_with("Outcome unknown.")
+        ));
+        assert!(matches!(
+            tr.tool_results.summary(),
+            Some(AgentEvent::ToolOutcomeSummary { unknown: 1, completed: 0, .. })
+        ));
     }
 
     #[test]

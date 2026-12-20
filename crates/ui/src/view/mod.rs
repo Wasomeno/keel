@@ -306,6 +306,8 @@ pub struct KeelWindow {
     // the one whose session replaces the transcript, and what the harness
     // shows of them.
     subagents: BTreeMap<String, serde_json::Value>,
+    /// Local intent only; successful dispatch is not proof of termination.
+    subagent_stops: HashSet<String>,
     // The transcript needs to know when inline metadata changes without
     // copying and comparing entire subagent conversations on every frame.
     subagents_gen: u64,
@@ -1799,6 +1801,7 @@ impl KeelWindow {
             mr_auto_hydrated: HashSet::new(),
             armed_runs: Default::default(),
             subagents: BTreeMap::new(),
+            subagent_stops: HashSet::new(),
             subagents_gen: 0,
             subagent_open: None,
             subagent_drill: None,
@@ -2781,6 +2784,7 @@ impl KeelWindow {
         self.reply_presence.cut();
         self.invalidate_suggestion();
         self.subagents.clear();
+        self.subagent_stops.clear();
         self.subagents_gen = self.subagents_gen.wrapping_add(1);
         self.subagent_open = None;
         self.subagent_drill = None;
@@ -3478,6 +3482,9 @@ impl KeelWindow {
             }
             SubscribeEvent::MirrorDiff { path, view, .. } if path.starts_with("subagents.") => {
                 if let Some(id) = path.strip_prefix("subagents.") {
+                    if !crate::subagent_state::ChildState::parse(view["status"].as_str().unwrap_or_default()).live() {
+                        self.subagent_stops.remove(id);
+                    }
                     self.subagents.insert(id.to_string(), view);
                     self.subagents_gen = self.subagents_gen.wrapping_add(1);
                 }
@@ -3593,6 +3600,12 @@ impl KeelWindow {
                         true => main_pane::tool_verbs("", "subagent"),
                         false => main_pane::WORKING_VERBS,
                     };
+                }
+                AgentEvent::SubagentRejected { .. } => {
+                    self.step_break = true;
+                    self.awaiting_first_output = false;
+                    // A refusal is not a worker transition; leave any running sibling's
+                    // activity alone. The engine pushes the terminal receipt separately.
                 }
                 AgentEvent::SubagentMeta { .. } => {}
                 // The registry row carries the totals; its diff redraws the meter.
@@ -3804,7 +3817,10 @@ impl KeelWindow {
             crate::turn::push_rows(m, &entry.steps, &expanded, &mut rows);
         }
         if !streaming {
-            settle_stale_live_rows(&mut rows);
+            // A sibling can be running in another participant's turn. Likewise a
+            // parent approval wait does not terminate its children.
+            let no_live_owner = !matches!(status, Some(ChatStatus::Running | ChatStatus::AwaitingInput));
+            settle_stale_live_rows(&mut rows, no_live_owner);
         }
         if last_turn
             && matches!(
@@ -6038,17 +6054,40 @@ impl KeelWindow {
         cx.notify();
     }
 
+    fn can_stop_subagent(&self, record: &serde_json::Value) -> bool {
+        self.client.is_some()
+            && self.current_chat.as_ref().and_then(|id| self.state.chats.get(id)).is_some_and(|chat|
+                chat.harness == "keel" && matches!(chat.status, ChatStatus::Running | ChatStatus::AwaitingInput))
+            && crate::subagent_state::ChildState::parse(record["status"].as_str().unwrap_or_default()).live()
+    }
+
     /// Stop one running subagent; the turn and its other subagents go on.
     pub(super) fn stop_subagent(&mut self, subagent_id: &str, cx: &mut Context<Self>) {
         let (Some(chat_id), Some(client)) = (self.current_chat.clone(), self.client.clone()) else {
             return;
         };
+        if !self.subagents.get(subagent_id).is_some_and(|r| self.can_stop_subagent(r))
+            || !self.subagent_stops.insert(subagent_id.to_owned()) { return; }
+        let worker = subagent_id.to_owned();
         let cmd = keel_proto::UserCommand::StopSubagent {
             command_id: new_command_id(),
             subagent_id: subagent_id.to_string(),
         };
-        cx.spawn(async move |_, _| {
-            let _ = client.queue_command(&chat_id, cmd).await;
+        cx.spawn(async move |this, cx| {
+            let error = match client.queue_command(&chat_id, cmd).await {
+                Ok(status) if status == "rejected" => Some("The worker is no longer available to stop.".to_owned()),
+                Ok(status) if status == "queued" => Some("Stop is queued for the host. The worker has not confirmed it.".to_owned()),
+                Err(e) => Some(format!("Couldn’t send Stop: {e}")),
+                _ => None,
+            };
+            if let Some(message) = error {
+                let _ = this.update(cx, |this, cx| {
+                    if this.current_chat.as_deref() == Some(chat_id.as_str()) {
+                        this.subagent_stops.remove(&worker);
+                        this.stage_notice(message); cx.notify();
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -8376,6 +8415,18 @@ fn turn_span(order: &[String], pos: usize, same: impl Fn(&String) -> bool) -> (u
 #[cfg(test)]
 mod turn_tests {
     use super::turn_span;
+
+    #[test]
+    fn subagent_projection_preserves_live_siblings_and_never_settles_to_done() {
+        let mut rows = vec![super::TranscriptBlock::Subagent {
+            id: "record".into(), subagent_id: "a".into(), name: "subagent".into(),
+            state: "running".into(), summary: "read".into(),
+        }];
+        super::settle_stale_live_rows(&mut rows, false);
+        assert!(matches!(&rows[0], super::TranscriptBlock::Subagent { state, .. } if state == "running"));
+        super::settle_stale_live_rows(&mut rows, true);
+        assert!(matches!(&rows[0], super::TranscriptBlock::Subagent { state, .. } if state == "interrupted"));
+    }
 
     #[test]
     fn live_status_names_fresh_subagents_by_count_not_as_a_bot() {
@@ -10804,10 +10855,8 @@ fn worked_summary_at(
             .iter()
             .map(|r| match r {
                 TranscriptBlock::SubagentGroup {
-                    count,
-                    expanded: false,
-                    ..
-                } => *count,
+                    counts, expanded: false, ..
+                } => counts.total(),
                 _ => 0,
             })
             .sum::<usize>();
@@ -10964,7 +11013,7 @@ fn next_step_line(line: Option<StepLine>, label: &str, now: std::time::Instant) 
 /// When a turn is no longer running (e.g. after an abrupt app close or restart),
 /// settle any orphaned in-progress tools, plans, or subagents so the transcript
 /// never displays a stuck live loader forever.
-pub(super) fn settle_stale_live_rows(rows: &mut [TranscriptBlock]) {
+pub(super) fn settle_stale_live_rows(rows: &mut [TranscriptBlock], settle_children: bool) {
     for row in rows {
         match row {
             TranscriptBlock::ToolGroup { tools, .. } => {
@@ -10975,10 +11024,10 @@ pub(super) fn settle_stale_live_rows(rows: &mut [TranscriptBlock]) {
                 }
             }
             TranscriptBlock::Plan { live, .. } => *live = false,
-            TranscriptBlock::Subagent { state, .. } if state == "running" => {
-                *state = "stopped".into();
+            TranscriptBlock::Subagent { state, .. } if settle_children && crate::subagent_state::ChildState::parse(state).live() => {
+                *state = "interrupted".into();
             }
-            TranscriptBlock::SubagentGroup { running, .. } => *running = false,
+            TranscriptBlock::SubagentGroup { counts, .. } if settle_children => counts.settle(),
             _ => {}
         }
     }
@@ -10991,7 +11040,7 @@ fn turn_is_busy(rows: &[TranscriptBlock]) -> bool {
             .any(|tool| tool.is_live() && !tool.is_receipt()),
         TranscriptBlock::Plan { live, .. } => *live,
         TranscriptBlock::Subagent { state, .. } => state == "running",
-        TranscriptBlock::SubagentGroup { running, .. } => *running,
+        TranscriptBlock::SubagentGroup { counts, .. } => counts.live(),
         _ => false,
     })
 }

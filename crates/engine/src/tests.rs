@@ -733,7 +733,11 @@ async fn watchdog_interrupts_once_and_logs_the_stall() {
 async fn stopping_one_subagent_reaches_the_run_and_keeps_it_going() {
     let tmp = Tmp::new("stop-subagent");
     let clock = Arc::new(ManualClock::new(8_000));
-    let harness = Arc::new(MockHarness::silent());
+    let harness = Arc::new(MockHarness::script(vec![
+        sub_started("sa-002"),
+        Step::Wait,
+        Step::Wait,
+    ]));
     let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
     let id = chat(&engine);
     let idle_stop = UserCommand::StopSubagent {
@@ -746,7 +750,22 @@ async fn stopping_one_subagent_reaches_the_run_and_keeps_it_going() {
         "nothing to stop without a run"
     );
     engine.queue_command(&id, send("first")).expect("start");
-    until(&engine, || harness.runs() == 1).await;
+    until(&engine, || {
+        engine.lock().live[&id][0].open_children.contains("sa-002")
+    })
+    .await;
+    assert_eq!(
+        engine
+            .queue_command(
+                &id,
+                UserCommand::StopSubagent {
+                    command_id: Uuid::new_v4(),
+                    subagent_id: "not-running".into(),
+                }
+            )
+            .unwrap(),
+        QueueStatus::Rejected
+    );
     let stop = UserCommand::StopSubagent {
         command_id: Uuid::new_v4(),
         subagent_id: "sa-002".into(),
@@ -3846,6 +3865,500 @@ fn block_on_timeout_works_from_every_context() {
     );
 }
 
+fn sub_started(id: &str) -> Step {
+    Step::Emit(AgentEvent::SubagentStarted {
+        tool_id: format!("batch-{id}"),
+        subagent_id: id.into(),
+        name: "explorer".into(),
+        description: "inspect fixture".into(),
+    })
+}
+
+#[tokio::test]
+async fn stop_and_parent_completion_are_scoped_to_the_owning_subagent_run() {
+    let tmp = Tmp::new("subagent-owner");
+    let clock = Arc::new(ManualClock::new(6_000));
+    let script = |id: &str| {
+        vec![
+            sub_started(id),
+            sub_started("duplicate-legacy-id"),
+            Step::Wait,
+            Step::Emit(AgentEvent::Done {
+                status: TurnStatus::Completed {},
+            }),
+        ]
+    };
+    let harness = Arc::new(
+        MockHarness::script(vec![Step::Wait])
+            .with_bot_script("scout", script("child-scout"))
+            .with_bot_script("rivet", script("child-rivet")),
+    );
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    write_bots(
+        &tmp.path().join("profile"),
+        &[("scout", "Scout", None), ("rivet", "Rivet", None)],
+    );
+    engine
+        .queue_command(&chat, send("@Scout @Rivet go"))
+        .unwrap();
+    until(&engine, || {
+        engine.lock().live[&chat]
+            .iter()
+            .map(|r| r.open_children.len())
+            .sum::<usize>()
+            == 4
+    })
+    .await;
+    let stop = |id: &str| {
+        engine
+            .queue_command(
+                &chat,
+                UserCommand::StopSubagent {
+                    command_id: Uuid::new_v4(),
+                    subagent_id: id.into(),
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(stop("duplicate-legacy-id"), QueueStatus::Rejected);
+    assert!(harness.observed().is_empty());
+    assert_eq!(stop("child-scout"), QueueStatus::Processed);
+    until(&engine, || engine.live_runs() == 1).await;
+    let child_status = |id: &str| {
+        engine
+            .lock()
+            .store
+            .session(&chat)
+            .unwrap()
+            .view()
+            .subagents
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .status
+    };
+    assert_eq!(child_status("child-scout"), "interrupted");
+    assert_eq!(child_status("child-rivet"), "running");
+    assert_eq!(stop("duplicate-legacy-id"), QueueStatus::Rejected);
+    assert_eq!(stop("child-scout"), QueueStatus::Rejected);
+    assert_eq!(stop("child-rivet"), QueueStatus::Processed);
+    until(&engine, || engine.live_runs() == 0).await;
+    assert_eq!(harness.observed().len(), 2);
+    assert_eq!(child_status("child-rivet"), "interrupted");
+}
+
+const COLD_CHILD: &str = "sa-00000000000000000000000000000001";
+const COLD_ACK: &str = "sa-00000000000000000000000000000002";
+const COLD_REJECT: &str = "sa-00000000000000000000000000000003";
+
+fn recovery_start(j: &mut Journal, child: &str) {
+    let Step::Emit(event) = sub_started(child) else {
+        unreachable!()
+    };
+    j.append_event(5_001, &event).unwrap();
+    assert_eq!(j.pending(), 0);
+}
+
+fn recovery_text(j: &mut Journal, child: &str, part: &str, text: &str) {
+    j.append_event(
+        5_002,
+        &AgentEvent::Text {
+            message_id: format!("run:{child}:projected"),
+            part_id: part.into(),
+            delta: text.into(),
+            subagent: Some(SubagentRef::new(child)),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn recovery_before_first_snapshot_restores_owned_children_and_never_reissues_work() {
+    let tmp = Tmp::new("cold-child");
+    let profile = tmp.path().join("profile");
+    let chat = "pre-snapshot";
+    let harness = Arc::new(MockHarness::silent());
+    let clock = Arc::new(ManualClock::new(9_000));
+    let mut store = DocsStore::open(&profile).unwrap();
+    put_chat(&mut store, DEVICE, chat, DEVICE, 5_000, false, "idle");
+    store
+        .session(chat)
+        .unwrap()
+        .append_message("user", "user", 5_000)
+        .unwrap();
+    store.commit(5_000).unwrap();
+    drop(store);
+    let path = super::journal::journal_path(&profile, chat, "run");
+    let mut j =
+        Journal::create_attributed(&path, &Uuid::new_v4().to_string(), 5_000, Some("scout"))
+            .unwrap();
+    j.append_event(
+        5_000,
+        &AgentEvent::Text {
+            message_id: "run:intro".into(),
+            part_id: "body".into(),
+            delta: "Parent context".into(),
+            subagent: None,
+        },
+    )
+    .unwrap();
+    for id in [COLD_CHILD, COLD_ACK] {
+        recovery_start(&mut j, id);
+        recovery_text(&mut j, id, "body", "WAITING_RECOVERY");
+    }
+    j.append_event(
+        5_003,
+        &AgentEvent::ToolStarted {
+            tool_id: "unconfirmed".into(),
+            name: "write".into(),
+            input_bytes: 1,
+            detail: "raw input deliberately not restored".into(),
+            label: String::new(),
+            kind: None,
+            subagent: Some(SubagentRef::new(COLD_CHILD)),
+        },
+    )
+    .unwrap();
+    j.append_event(
+        5_004,
+        &AgentEvent::SubagentDone {
+            subagent_id: COLD_ACK.into(),
+            status: TurnStatus::Completed {},
+        },
+    )
+    .unwrap();
+    j.append_event(
+        5_005,
+        &AgentEvent::SubagentRejected {
+            subagent_id: COLD_REJECT.into(),
+            tool_id: "batch".into(),
+            description: "Other task".into(),
+            reason: "Unavailable".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(j.pending(), 0);
+    // Even when the parent terminal is durable, a different child without a
+    // receipt must not inherit that success.
+    j.append_event(
+        5_006,
+        &AgentEvent::Done {
+            status: TurnStatus::Completed {},
+        },
+    )
+    .unwrap();
+    drop(j);
+    for _ in 0..2 {
+        let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+        let doc = engine.ensure_session(chat).unwrap();
+        let view = doc.view();
+        assert_eq!(view.subagents.len(), 3);
+        let status = |id: &str| {
+            view.subagents
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .status
+                .as_str()
+        };
+        assert_eq!(status(COLD_CHILD), "interrupted");
+        assert_eq!(status(COLD_ACK), "done");
+        assert_eq!(status(COLD_REJECT), "not_started");
+        assert_eq!(view.messages.len(), 2);
+        let parent = &view.messages[1];
+        assert_eq!(parent.id, "run:intro");
+        assert_eq!(parent.bot_id.as_deref(), Some("scout"));
+        assert_eq!(
+            parent
+                .parts
+                .iter()
+                .filter(|p| matches!(p, PartView::Subagent { .. }))
+                .count(),
+            3
+        );
+        for id in [COLD_ACK, COLD_CHILD] {
+            let parts = doc.sub_parts(id).unwrap();
+            assert_eq!(
+                parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        PartView::Text { body, .. } => Some(body.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+                "WAITING_RECOVERY"
+            );
+        }
+        assert!(doc.sub_parts(COLD_CHILD).unwrap().iter().any(|p| matches!(p, PartView::Tool(row)
+            if row.tool_id == "unconfirmed" && row.state != "done" && row.summary.contains("effect is unknown") && row.detail.is_empty())));
+        assert!(doc.sub_parts(COLD_REJECT).unwrap().is_empty());
+        assert_eq!(harness.runs(), 0);
+    }
+}
+
+#[test]
+fn recovery_matches_snapshot_utf8_prefix_and_fails_closed_on_ambiguous_owners() {
+    let tmp = Tmp::new("cut-child");
+    let profile = tmp.path().join("profile");
+    let chat = "torn-snapshot";
+    let harness = Arc::new(MockHarness::silent());
+    let clock = Arc::new(ManualClock::new(9_000));
+    let mut store = DocsStore::open(&profile).unwrap();
+    put_chat(&mut store, DEVICE, chat, DEVICE, 5_000, false, "running");
+    let doc = store.session(chat).unwrap();
+    doc.append_message("a-run", "assistant", 5_000).unwrap();
+    doc.append_message("a-other", "assistant", 5_000).unwrap();
+    for (id, parent) in [(COLD_CHILD, "a-run"), (COLD_ACK, "a-other")] {
+        doc.ensure_subagent(id, 5_001).unwrap();
+        doc.upsert_subagent_part(
+            parent,
+            &keel_doc::SubagentRow {
+                subagent_id: id.into(),
+                name: "worker".into(),
+                state: "running".into(),
+                summary: String::new(),
+            },
+        )
+        .unwrap();
+    }
+    doc.append_sub_text(COLD_CHILD, "body", "A雪").unwrap();
+    doc.append_sub_text(COLD_CHILD, "edited", "already persisted")
+        .unwrap();
+    store.commit(5_001).unwrap();
+    drop(store);
+    let path = super::journal::journal_path(&profile, chat, "run");
+    let mut j = Journal::create(&path, &Uuid::new_v4().to_string(), 5_000).unwrap();
+    for id in [COLD_CHILD, COLD_ACK, "sa-001", COLD_REJECT] {
+        recovery_start(&mut j, id);
+    }
+    recovery_text(&mut j, COLD_CHILD, "body", "A");
+    recovery_text(&mut j, COLD_CHILD, "body", "雪☀");
+    recovery_text(&mut j, COLD_CHILD, "body", "台");
+    recovery_text(&mut j, COLD_CHILD, "edited", "different");
+    recovery_text(&mut j, COLD_CHILD, "edited", "tail");
+    drop(j);
+    let mut j = Journal::create(
+        &super::journal::journal_path(&profile, chat, "second"),
+        &Uuid::new_v4().to_string(),
+        5_000,
+    )
+    .unwrap();
+    recovery_start(&mut j, COLD_REJECT);
+    drop(j);
+    File::options()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(br#"{"seq":"#)
+        .unwrap();
+    for _ in 0..2 {
+        let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+        let doc = engine.ensure_session(chat).unwrap();
+        let view = doc.view();
+        assert_eq!(
+            view.subagents.len(),
+            2,
+            "missing legacy ID and duplicate modern ID are not reconstructed"
+        );
+        assert_eq!(
+            view.subagents
+                .iter()
+                .find(|s| s.id == COLD_ACK)
+                .unwrap()
+                .status,
+            "running",
+            "foreign inline indicator untouched"
+        );
+        assert_eq!(
+            view.subagents
+                .iter()
+                .find(|s| s.id == COLD_CHILD)
+                .unwrap()
+                .status,
+            "interrupted"
+        );
+        let parts = doc.sub_parts(COLD_CHILD).unwrap();
+        assert!(
+            parts.iter().any(
+                |p| matches!(p, PartView::Text { id, body } if id == "body" && body == "A雪☀台")
+            )
+        );
+        assert!(parts.iter().any(|p| matches!(p, PartView::Text { id, body } if id == "edited" && body == "already persisted")));
+        assert_eq!(harness.runs(), 0);
+        assert!(
+            !replay(&path).unwrap().ambiguous_history,
+            "sealed torn tail remains a valid prefix"
+        );
+    }
+}
+
+#[test]
+fn recovery_rejects_interior_holes_and_duplicate_sequences() {
+    let tmp = Tmp::new("corrupt-child");
+    for (i, bad) in ["not-json", r#"{"seq":2,"kind":"start"}"#]
+        .iter()
+        .enumerate()
+    {
+        let path = tmp.path().join(format!("journal{i}.jsonl"));
+        let mut j = Journal::create(&path, "command", 100).unwrap();
+        recovery_start(&mut j, COLD_CHILD);
+        drop(j);
+        let mut file = File::options().append(true).open(&path).unwrap();
+        writeln!(file, "{bad}").unwrap();
+        writeln!(file, r#"{{"seq":3,"kind":"event","event":{{"type":"done","status":{{"type":"completed"}}}}}}"#).unwrap();
+        assert!(replay(&path).unwrap().ambiguous_history);
+    }
+}
+
+#[test]
+fn recovery_reconciles_only_witnessed_subagent_owners_without_replaying_work() {
+    let tmp = Tmp::new("child-recover");
+    let clock = Arc::new(ManualClock::new(8_000));
+    let chat = "chat-ledger";
+    let mut store = DocsStore::open(tmp.path().join("profile")).unwrap();
+    put_chat(&mut store, DEVICE, chat, DEVICE, 5_000, false, "running");
+    let doc = store.session(chat).unwrap();
+    let harness = Arc::new(MockHarness::silent());
+    for (run, children) in [
+        (
+            "first",
+            vec![("ack", true), ("cut", false), ("ambiguous", false)],
+        ),
+        ("second", vec![("ambiguous", true)]),
+    ] {
+        let path = super::journal::journal_path(&tmp.path().join("profile"), chat, run);
+        let mut journal = Journal::create(&path, &Uuid::new_v4().to_string(), 5_000).unwrap();
+        let message = format!("a-{run}");
+        doc.append_message(&message, "assistant", 5_000).unwrap();
+        for (child, done) in children {
+            let Step::Emit(ev) = sub_started(child) else {
+                unreachable!()
+            };
+            journal.append_event(5_001, &ev).unwrap();
+            assert_eq!(journal.pending(), 0, "admission must be durable before projection");
+            doc.ensure_subagent(child, 5_001).unwrap();
+            doc.upsert_subagent_part(
+                &message,
+                &keel_doc::SubagentRow {
+                    subagent_id: child.into(),
+                    name: "worker".into(),
+                    state: "running".into(),
+                    summary: String::new(),
+                },
+            )
+            .unwrap();
+            if done {
+                journal
+                    .append_event(
+                        5_002,
+                        &AgentEvent::SubagentDone {
+                            subagent_id: child.into(),
+                            status: TurnStatus::Completed {},
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(journal.pending(), 0, "terminal receipt must be durable before projection");
+            } else {
+                doc.upsert_sub_tool(
+                    child,
+                    &keel_doc::ToolRow {
+                        tool_id: "pending".into(),
+                        name: "write".into(),
+                        state: "running".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+    }
+    store.commit(5_003).unwrap();
+    drop(store);
+    for _ in 0..2 {
+        let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+        let doc = engine.ensure_session(chat).unwrap();
+        let child_status = |id: &str| {
+            doc.view()
+                .subagents
+                .into_iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .status
+        };
+        assert_eq!(child_status("ack"), "done");
+        assert_eq!(child_status("cut"), "interrupted");
+        assert_eq!(
+            child_status("ambiguous"),
+            "running",
+            "never guess between legacy owners"
+        );
+        assert!(
+            doc.sub_parts("cut")
+                .unwrap()
+                .iter()
+                .any(|p| matches!(p, keel_doc::PartView::Tool(r)
+            if r.summary.contains("effect is unknown") && r.state != "done"))
+        );
+        assert_eq!(harness.runs(), 0);
+        engine.lock().store.commit(8_000).unwrap();
+    }
+}
+
+/// A refused assignment stays visible without acquiring a live-worker slot.
+#[tokio::test]
+async fn mixed_admission_keeps_a_not_started_receipt_and_never_routes_stop_to_it() {
+    let tmp = Tmp::new("mixed-admission");
+    let clock = Arc::new(ManualClock::new(6_000));
+    let harness = Arc::new(MockHarness::script(vec![
+        Step::Emit(AgentEvent::SubagentRejected {
+            tool_id: "batch-good".into(), subagent_id: "refused".into(),
+            description: "Check alternate model".into(), reason: "Unsupported model".into(),
+        }),
+        sub_started("good"),
+        Step::Wait,
+        Step::Emit(AgentEvent::SubagentDone { subagent_id: "good".into(), status: TurnStatus::Completed {} }),
+        Step::Emit(AgentEvent::Done { status: TurnStatus::Completed {} }),
+    ]));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let chat = chat(&engine);
+    engine.queue_command(&chat, send("delegate both")).unwrap();
+    until(&engine, || {
+        engine.lock().live.get(&chat).is_some_and(|runs| runs.iter().any(|r| r.open_children.contains("good")))
+    }).await;
+    assert_eq!(engine.queue_command(&chat, UserCommand::StopSubagent {
+        command_id: Uuid::new_v4(), subagent_id: "refused".into(),
+    }).unwrap(), QueueStatus::Rejected);
+    assert!(harness.observed().is_empty());
+    {
+        let state = engine.lock();
+        let doc = state.store.session(&chat).unwrap();
+        let view = doc.view();
+        let row = view.subagents.iter().find(|s| s.id == "refused").unwrap();
+        assert_eq!(row.status, "not_started");
+        assert_eq!(row.parent_tool_id, "batch-good");
+        assert_eq!(row.description, "Check alternate model");
+        assert_eq!(row.last_summary, "Unsupported model");
+        assert_eq!(row.ended_at, Some(row.created_at));
+        assert_eq!((row.turns, row.input_tokens, row.output_tokens), (0, 0, 0));
+        assert!(doc.sub_parts("refused").unwrap().is_empty());
+        assert_eq!(view.messages.iter().flat_map(|m| &m.parts).filter(|p| matches!(p,
+            PartView::Subagent { subagent_id, state, summary, .. }
+                if subagent_id == "refused" && state == "not_started" && summary == "Unsupported model"
+        )).count(), 1);
+        assert!(state.live[&chat].iter().all(|r| !r.open_children.contains("refused")));
+    }
+    // Release the fixture's control gate and prove the sibling can finish normally.
+    engine.queue_command(&chat, UserCommand::StopSubagent {
+        command_id: Uuid::new_v4(), subagent_id: "good".into(),
+    }).unwrap();
+    until(&engine, || engine.live_runs() == 0).await;
+    let state = engine.lock();
+    let view = state.store.session(&chat).unwrap().view();
+    assert!(view.subagents.iter().any(|s| s.id == "refused" && s.status == "not_started"));
+    assert!(view.subagents.iter().any(|s| s.id == "good" && s.status == "done"));
+}
+
 /// A full subagent turn: the spawn, the child's text, thinking and tools, and
 /// the child's end all land in the subagent's own record and transcript, and
 /// the parent transcript gets only the indicator row.
@@ -3987,7 +4500,7 @@ async fn turn_end_closes_open_subagents() {
 
     let state = engine.lock();
     let view = state.store.session(&id).expect("session").view();
-    assert_eq!(view.subagents[0].status, "done");
+    assert_eq!(view.subagents[0].status, "interrupted");
     let row = view
         .messages
         .iter()
@@ -3996,7 +4509,7 @@ async fn turn_end_closes_open_subagents() {
             PartView::Subagent { state, .. } => Some(state.clone()),
             _ => None,
         });
-    assert_eq!(row.as_deref(), Some("done"));
+    assert_eq!(row.as_deref(), Some("interrupted"));
 }
 
 /// Suggestions read as the user's own words: em dashes become commas.

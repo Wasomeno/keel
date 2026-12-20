@@ -475,10 +475,7 @@ pub enum TranscriptBlock {
     /// rows only while `expanded`.
     SubagentGroup {
         id: String,
-        count: usize,
-        failed: usize,
-        stopped: usize,
-        running: bool,
+        counts: crate::subagent_state::ChildCounts,
         expanded: bool,
     },
     /// A spawned subagent: one clickable indicator row.
@@ -699,13 +696,8 @@ impl TranscriptBlock {
                 ..
             } => name.len() + summary.len() + state.len(),
             Self::SubagentGroup {
-                count,
-                failed,
-                stopped,
-                running,
-                expanded,
-                ..
-            } => count + failed + stopped + usize::from(*running) * 2 + usize::from(*expanded) * 4 + 1,
+                counts, expanded, ..
+            } => counts.label().len() + usize::from(*expanded),
             Self::Rich { spec, .. } => spec["rows"].as_array().map_or(0, Vec::len) + spec["metrics"].as_array().map_or(0, Vec::len) + spec["sections"].as_array().map_or(0, Vec::len),
             Self::Chart { chart, .. } => chart.content_len(),
             Self::Choices { choices, .. } => choices.content_len(),

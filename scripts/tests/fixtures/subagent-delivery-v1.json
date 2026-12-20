@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "scope": "Offline actual-binary read-only source-evidence delivery and one-repair pilot. Not live model quality or a quality multiplier.",
+  "model": "openai/gpt-4.1",
+  "wire_model": "gpt-4.1",
+  "task": "Find the exact DEFAULT_PORT declaration in src/settings.rs and MAX_RETRIES declaration in src/retry.rs. Return only a JSON evidence array containing each criterion id, relative path, 1-based line, and complete exact source line. Never change files. If evidence is invalid, at most one repair is allowed. No execution or network is needed.",
+  "contract": {
+    "criteria": [
+      {
+        "id": "port",
+        "path": "src/settings.rs",
+        "contains": "DEFAULT_PORT"
+      },
+      {
+        "id": "retry",
+        "path": "src/retry.rs",
+        "contains": "MAX_RETRIES"
+      }
+    ]
+  },
+  "files": {
+    "src/settings.rs": "// Local read-only fixture\nconst DEFAULT_PORT: u16 = 4100;\n",
+    "src/retry.rs": "// Local read-only fixture\nconst MAX_RETRIES: usize = 3;\n"
+  },
+  "correct": {
+    "evidence": [
+      {
+        "id": "port",
+        "path": "src/settings.rs",
+        "line": 2,
+        "quote": "const DEFAULT_PORT: u16 = 4100;"
+      },
+      {
+        "id": "retry",
+        "path": "src/retry.rs",
+        "line": 2,
+        "quote": "const MAX_RETRIES: usize = 3;"
+      }
+    ]
+  },
+  "cases": {
+    "correct_first": "valid evidence without repair",
+    "wrong_quote_repair": "incorrect source quote must be repaired once",
+    "missing_row_repair": "missing required evidence must be repaired once",
+    "stubborn_wrong": "persistently wrong evidence must never be accepted",
+    "stale_scope": "file changes after frozen admission must not be verified",
+    "unsafe_scope": "parent-directory escape is refused before worker starts",
+    "cancel_worker": "cancel an in-flight incomplete evidence response",
+    "read_through": "derive evidence through the actual bounded read tool, not a canned answer"
+  }
+}
