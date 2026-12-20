@@ -499,10 +499,16 @@ mod tests {
         let platform = Arc::new(gpui_apple::AppleTextSystem::new()) as Arc<dyn PlatformTextSystem>;
         #[cfg(not(target_os = "macos"))]
         let platform = Arc::new(gpui::NoopTextSystem::new()) as Arc<dyn PlatformTextSystem>;
-        ExportFonts {
-            text: Arc::new(gpui::TextSystem::new(platform.clone())),
-            platform,
-        }
+        let text = Arc::new(gpui::TextSystem::new(platform.clone()));
+        // These tests bypass app startup, where style::load_fonts registers Geist.
+        #[cfg(target_os = "macos")]
+        text.add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/Geist-Regular.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/Geist-SemiBold.ttf")),
+            std::borrow::Cow::Borrowed(include_bytes!("../../../assets/fonts/Geist-Bold.ttf")),
+        ])
+        .expect("register bundled export fonts");
+        ExportFonts { text, platform }
     }
 
     #[cfg(target_os = "macos")]
