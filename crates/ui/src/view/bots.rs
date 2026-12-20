@@ -2,7 +2,6 @@
 //! header and empty thread, the built-in Dr. Keelee creator, and the split-studio Bot
 //! Customizer modal (name, color, attire, eyes, hair, mustache, size).
 
-use crate::view::tooltip::TooltipExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -27,10 +26,9 @@ use crate::hover_fade::{Fade, HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
 use crate::style::{KeelStyled, c, r_md, r_xl, zpx};
 
-const DM_DIVIDER_Y: f32 = 54.;
-const DM_AVATAR_SIZE: f32 = 52.;
-const DM_NAME_GAP: f32 = 4.;
-const DM_NAME_HEIGHT: f32 = 17.;
+const DM_AVATAR_SIZE: f32 = 54.;
+const DM_NAME_GAP: f32 = 5.;
+const DM_NAME_HEIGHT: f32 = 19.;
 const TEAM_AVATAR_TINT: f32 = 0.12;
 
 // Leave room for the shoulders at the narrow lower edge of a circular frame.
@@ -38,13 +36,12 @@ fn framed_avatar_size(diameter: f32, custom_image: bool) -> f32 {
     if custom_image {
         diameter
     } else {
-        (diameter * 0.70).round()
+        (diameter * 0.84).round()
     }
 }
 
-/// Include the part of the portrait and name below the divider when reserving space.
 pub(super) fn dm_header_height() -> gpui::Pixels {
-    zpx(DM_DIVIDER_Y + DM_AVATAR_SIZE * 0.5 + DM_NAME_GAP + DM_NAME_HEIGHT)
+    crate::style::HEADER_HEIGHT + zpx(DM_AVATAR_SIZE * 0.5 + DM_NAME_GAP + DM_NAME_HEIGHT)
 }
 
 /// Filter tabs on the Bots directory page.
@@ -246,14 +243,14 @@ pub(super) struct CustomizeDraft {
     pub(super) rand_seed: u64,
 }
 
-pub(super) const BOTS_LIST_WIDTH: f32 = 304.;
-
 /// Window-local state for Keel Bots.
 pub(super) struct BotsUi {
     data_dir: PathBuf,
     pub(super) store: BotsStore,
     /// Shared chat -> participating teammate IDs and pending approval state.
     pub(super) active: HashMap<String, Vec<(String, bool)>>,
+    pub(super) pending_starter: Option<String>,
+    open_failed: bool,
     pub(super) selected_bot: Option<String>,
     pub(super) right_pane_gen: u64,
     pub(super) page_scroll: ScrollHandle,
@@ -293,6 +290,8 @@ impl BotsUi {
             data_dir: data_dir.to_path_buf(),
             store,
             active: HashMap::new(),
+            pending_starter: None,
+            open_failed: false,
             selected_bot: None,
             right_pane_gen: 0,
             page_scroll: ScrollHandle::new(),
@@ -792,49 +791,48 @@ impl KeelWindow {
         })
     }
 
-    /// Available width for the active conversation pane (accounting for the left Bots split list).
-    pub(super) fn chat_pane_width(&self, window: &Window) -> Option<f32> {
-        let pane = self.pane_width(window)?;
-        let list_w = if self.main_page() == crate::view::main_route::MainPage::Bots {
-            BOTS_LIST_WIDTH
-        } else {
-            0.
-        };
-        Some((pane - list_w).max(240.))
+    pub(super) fn open_bots_page(&mut self, cx: &mut Context<Self>) {
+        let id = self
+            .sidebar_history
+            .last_bot
+            .as_deref()
+            .and_then(|id| self.bots.store.by_id(id))
+            .map(|bot| bot.id.clone())
+            .unwrap_or_else(|| DR_KEELEE_ID.to_owned());
+        self.open_bot(&id, cx);
     }
 
-    /// Open the WhatsApp-style split Bots workspace (list on left, calm empty state until picked).
-    pub(super) fn open_bots_page(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn show_teammate_starters(&mut self, cx: &mut Context<Self>) {
         self.close_menus(cx);
-        self.enter_main_page(crate::view::main_route::MainPage::Bots);
-        self.bots.selected_bot = None;
-        self.bots.show_header_menu = false;
-        self.bots.card_menu_bot = None;
-        self.bots.card_menu_owner = None;
-        self.bots
-            .page_scroll
-            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        self.enter_main_page(super::main_route::MainPage::Bots);
+        self.bots.right_pane_gen = self.bots.right_pane_gen.wrapping_add(1);
         cx.notify();
     }
 
-    /// Open a bot's DM and prefill + focus the composer with a starter prompt.
-    pub(super) fn open_bot_with_prompt(
-        &mut self,
-        bot_id: &str,
-        prompt: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_bot(bot_id, cx);
-        self.composer.update(cx, |s, cx| {
-            s.set_value(&prompt, window, cx);
-            let end = s.value().len();
-            s.set_selected_range(end..end, cx);
-            s.focus(window, cx);
-        });
+    // Only apply a template once Dr. Keelee's own composer has been restored.
+    pub(super) fn apply_teammate_starter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bots.pending_starter.is_none() || !self.active_bot().is_some_and(Bot::is_creator) {
+            return;
+        }
+        if let Some(prompt) = self.bots.pending_starter.take() {
+            self.composer.update(cx, |s, cx| {
+                let end = s.value().len();
+                s.set_selected_range(end..end, cx);
+                s.insert(
+                    if end == 0 {
+                        prompt
+                    } else {
+                        format!("\n{prompt}")
+                    },
+                    window,
+                    cx,
+                );
+                s.focus(window, cx);
+            });
+        }
     }
 
-    /// Select and open a bot's continuous 1:1 DM thread inside the Bots split workspace.
+    /// Select and open a bot's continuous 1:1 DM thread in the main pane.
     pub(super) fn open_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         let prev_selected = self.bots.selected_bot.clone();
         self.close_menus(cx);
@@ -843,6 +841,7 @@ impl KeelWindow {
             self.bots.right_pane_gen = self.bots.right_pane_gen.wrapping_add(1);
         }
         self.bots.selected_bot = Some(bot_id.to_string());
+        self.bots.open_failed = false;
         self.bots.show_header_menu = false;
 
         if let Some(bot) = self.bots.store.by_id(bot_id).cloned()
@@ -859,6 +858,7 @@ impl KeelWindow {
         }
 
         let Some(client) = self.client.clone() else {
+            self.bots.open_failed = true;
             cx.notify();
             return;
         };
@@ -878,20 +878,23 @@ impl KeelWindow {
                 )
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(val) = res {
-                    if let Ok(bot) = serde_json::from_value::<Bot>(val["bot"].clone()) {
-                        if let Some(slot) = this.bots.store.by_id_mut(&bot.id) {
-                            *slot = bot;
-                        }
-                    }
-                    if this.main_page() == crate::view::main_route::MainPage::Bots
-                        && this.bots.selected_bot.as_deref() == Some(id.as_str())
-                        && let Some(cid) = val["chat_id"].as_str()
-                    {
+                let selected = this.main_page() == super::main_route::MainPage::Bots
+                    && this.bots.selected_bot.as_deref() == Some(id.as_str());
+                if let Ok(val) = res
+                    && let Ok(bot) = serde_json::from_value::<Bot>(val["bot"].clone())
+                    && bot.id == id
+                    && let Some(cid) = val["chat_id"].as_str()
+                    && bot.chat_id.as_deref() == Some(cid)
+                    && let Some(slot) = this.bots.store.by_id_mut(&id)
+                {
+                    *slot = bot;
+                    if selected {
                         this.state.open_or_focus_tab(cid);
                     }
-                    cx.notify();
+                } else if selected {
+                    this.bots.open_failed = true;
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -920,16 +923,22 @@ impl KeelWindow {
                 )
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let still_open = match this.main_route() {
+                    super::main_route::MainRoute::Bots => {
+                        this.bots.selected_bot.as_ref() == Some(&id)
+                    }
+                    super::main_route::MainRoute::BotChat => {
+                        this.active_bot().is_some_and(|bot| bot.id == id)
+                    }
+                    _ => false,
+                };
                 if let Ok(val) = res {
                     if let Ok(bot) = serde_json::from_value::<Bot>(val["bot"].clone()) {
                         if let Some(slot) = this.bots.store.by_id_mut(&bot.id) {
                             *slot = bot;
                         }
                     }
-                    if (this.main_page() != crate::view::main_route::MainPage::Bots
-                        || this.bots.selected_bot.as_deref() == Some(id.as_str()))
-                        && let Some(cid) = val["chat_id"].as_str()
-                    {
+                    if still_open && let Some(cid) = val["chat_id"].as_str() {
                         this.state.open_or_focus_tab(cid);
                     }
                     cx.notify();
@@ -1257,22 +1266,10 @@ impl KeelWindow {
         &mut self,
         bot: Bot,
         t: Tokens,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let in_split = self.main_page() == crate::view::main_route::MainPage::Bots;
-        let left_pad = if in_split {
-            f32::from(zpx(16.))
-        } else {
-            self.workspace_titlebar_left(14.)
-        };
-
-        // Keep the contact centered independently of the back and menu controls.
-        let pane_w = self.chat_pane_width(window).unwrap_or(1100.);
-        let col_w = f32::from(self.column_max()).min(pane_w);
-        let right_pad = (pane_w - col_w) * 0.5 + f32::from(zpx(16.));
-        let side = px(left_pad.max(right_pad)) + zpx(34.);
-        let control_top = (zpx(DM_DIVIDER_Y) - zpx(26.)) * 0.5;
+        let divider = crate::style::HEADER_HEIGHT;
+        let control_top = (divider - zpx(26.)) * 0.5;
         let reduced = self.reduced();
         let mood = match self.bot_display_status(&bot) {
             DisplayStatus::Running => BotMood::Working,
@@ -1281,7 +1278,6 @@ impl KeelWindow {
         };
         let avatar_path = self.bot_avatar_path(&bot);
         let accent = c(bot.appearance.color.accent_rgba());
-        // Back the translucent tint with a solid circle to mask the divider.
         let portrait = div()
             .flex_none()
             .size(zpx(DM_AVATAR_SIZE))
@@ -1398,15 +1394,15 @@ impl KeelWindow {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(zpx(DM_DIVIDER_Y))
+                    .h(divider)
                     .bg(c(t.floating))
                     .border_b_1()
                     .border_color(c(t.border).opacity(0.72)),
             )
             .child(
                 drag_region("bot-header-drag")
-                    .px(side)
-                    .pt(zpx(DM_DIVIDER_Y - DM_AVATAR_SIZE * 0.5))
+                    .px(zpx(48.))
+                    .pt(divider - zpx(DM_AVATAR_SIZE * 0.5))
                     .min_w_0()
                     .flex()
                     .flex_col()
@@ -1416,7 +1412,7 @@ impl KeelWindow {
                     .child(
                         div()
                             .max_w(relative(1.))
-                            .text_size(zpx(13.5))
+                            .text_size(zpx(14.))
                             .line_height(zpx(DM_NAME_HEIGHT))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
@@ -1424,26 +1420,11 @@ impl KeelWindow {
                             .child(bot.name.clone()),
                     ),
             )
-            .when(!in_split, |d| {
-                d.child(
-                    icon_button("bot-header-back-btn", Icon::Back, t)
-                        .absolute()
-                        .left(px(left_pad))
-                        .top(control_top)
-                        .keel_tooltip(move |_, cx| {
-                            cx.new(|_| crate::view::tooltip::Tip::new("Back to Team", t))
-                                .into()
-                        })
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.open_bots_page(cx);
-                        })),
-                )
-            })
             .child(
                 div()
                     .absolute()
                     .top(control_top)
-                    .right(px(right_pad))
+                    .right(zpx(14.))
                     .child(
                         icon_button("bot-header-more-btn", Icon::Ellipsis, t).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2797,8 +2778,7 @@ impl KeelWindow {
         cx.notify();
     }
 
-    /// WhatsApp-style split Bots workspace: conversation list on the left,
-    /// active 1:1 bot chat session (or calm empty stage) on the right.
+    /// The roster lives in the shared sidebar, leaving the whole pane for the DM.
     pub(super) fn render_bots_page(
         &mut self,
         t: Tokens,
@@ -2806,113 +2786,36 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let creator = self
-            .bots
-            .store
-            .bots
-            .iter()
-            .find(|b| b.is_creator())
-            .cloned()
-            .unwrap_or_else(Bot::dr_keelee);
-        let teammates: Vec<Bot> = self
-            .bots
-            .store
-            .bots
-            .iter()
-            .filter(|b| !b.is_creator())
-            .cloned()
-            .collect();
-        let selected_bot = self
+        if let Some(bot) = self
             .bots
             .selected_bot
             .as_deref()
-            .and_then(|id| self.bots.store.by_id(id).cloned());
-
-        let left_pane = self.render_bots_list_pane(creator.clone(), &teammates, t, cx);
-        let right_pane = match selected_bot {
-            Some(bot) => self.render_bots_split_chat(bot, question_dock, t, window, cx),
-            None => self.render_bots_split_empty(creator, &teammates, t, cx),
-        };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .bg(c(t.window))
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .overflow_hidden()
-            .child(left_pane)
-            .child(right_pane)
-            .into_any_element()
+            .and_then(|id| self.bots.store.by_id(id).cloned())
+        {
+            return self.render_teammate_chat(bot, question_dock, t, window, cx);
+        }
+        self.render_teammate_creation(t, cx)
     }
 
-    /// Left conversation master list (`BOTS_LIST_WIDTH` px wide).
-    fn render_bots_list_pane(
-        &mut self,
-        creator: Bot,
-        teammates: &[Bot],
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (coworkers, running, awaiting) = self.bots_fleet_counts();
-        let active_total = running + awaiting;
+    pub(super) fn render_team_sidebar(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let mut coworkers = 0usize;
+        let mut active_total = 0usize;
+        for bot in self.bots.store.bots.iter().filter(|bot| !bot.is_creator()) {
+            coworkers += 1;
+            if matches!(
+                self.bot_display_status(bot),
+                DisplayStatus::Running | DisplayStatus::AwaitingInput
+            ) {
+                active_total += 1;
+            }
+        }
         let ready_count = coworkers.saturating_sub(active_total);
-
-        let left_pad = self.workspace_titlebar_left(14.);
 
         let query = self.bots_filter.read(cx).value().to_string();
         let has_query = !query.trim().is_empty();
-        let search = div()
-            .w_full()
-            .h(zpx(32.))
-            .px(zpx(10.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(zpx(7.))
-            .rounded_full()
-            .bg(c(t.input))
-            .border_1()
-            .border_color(c(t.border).opacity(0.55))
-            .t_small()
-            .text_color(c(t.text_muted))
-            .child(Icon::Search.el(zpx(13.)).text_color(c(t.text_faint)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.bots_filter.clone().into_any_element()),
-            )
-            .when(has_query, |d| {
-                d.child(
-                    div()
-                        .id("bots-search-clear-btn")
-                        .size(zpx(18.))
-                        .flex_none()
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(c(t.text_faint))
-                        .hover(|s| s.text_color(c(t.text)))
-                        .hover_fade(c(t.hover), None)
-                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-                        .child(Icon::Close.sized(crate::icons::IconSize::Xs))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.bots_filter
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.bots.filter_gen = this.bots.filter_gen.wrapping_add(1);
-                            this.bots.filter_at = Some(std::time::Instant::now());
-                            cx.notify();
-                        })),
-                )
-            });
-
         let filter = self.bots.filter;
         let show_filters = active_total > 0 || filter != BotStatusFilter::All;
+        let compact = px(self.state.sidebar_width()) < zpx(260.);
         let make_filter =
             |id: &'static str, label: &'static str, count: usize, target: BotStatusFilter| {
                 let selected = filter == target;
@@ -2920,7 +2823,7 @@ impl KeelWindow {
                     .id(id)
                     .flex_1()
                     .h(zpx(24.))
-                    .px(zpx(8.))
+                    .px(zpx(3.))
                     .rounded_full()
                     .when(selected, |d| d.bg(c(t.surface)))
                     .flex()
@@ -2942,12 +2845,14 @@ impl KeelWindow {
                         this.set_bot_filter(target, cx);
                     }))
                     .child(label)
-                    .child(
-                        div()
-                            .t_caption()
-                            .text_color(c(if selected { t.text_muted } else { t.text_faint }))
-                            .child(count.to_string()),
-                    )
+                    .when(!compact, |d| {
+                        d.child(
+                            div()
+                                .t_caption()
+                                .text_color(c(if selected { t.text_muted } else { t.text_faint }))
+                                .child(count.to_string()),
+                        )
+                    })
             };
         let filter_bar = show_filters.then(|| {
             div()
@@ -2979,39 +2884,6 @@ impl KeelWindow {
                 ))
         });
 
-        let title_bar = div()
-            .w_full()
-            .h(crate::style::HEADER_HEIGHT)
-            .flex_none()
-            .pl(px(left_pad))
-            .pr(zpx(10.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(zpx(8.))
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(zpx(16.))
-                    .line_height(zpx(20.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(c(t.text))
-                    .child("Team"),
-            )
-            .child(drag_region("bots-list-drag"))
-            .child(
-                icon_button("bots-new-btn", Icon::Plus, t)
-                    .aria_label("Add teammate")
-                    .keel_tooltip(move |_, cx| {
-                        cx.new(|_| crate::view::tooltip::Tip::new("Add teammate", t))
-                            .into()
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_bot(DR_KEELEE_ID, cx);
-                        this.composer.update(cx, |s, cx| s.focus(window, cx));
-                    })),
-            );
-
         let controls_bar = div()
             .w_full()
             .flex_none()
@@ -3022,31 +2894,27 @@ impl KeelWindow {
             .gap(zpx(8.))
             .border_b_1()
             .border_color(c(t.border).opacity(0.6))
-            .child(search)
             .children(filter_bar);
 
-        let creator_room = self.render_bot_room(creator, true, t, cx);
-        let directory = self.render_bots_directory(teammates, t, cx);
-        let hairline = || {
-            div()
-                .h(px(1.))
-                .ml(zpx(58.))
-                .mr(zpx(8.))
-                .bg(c(t.border).opacity(0.5))
-        };
-
+        let creator_room = (!has_query && filter == BotStatusFilter::All).then(|| {
+            let creator = self
+                .bots
+                .store
+                .by_id(DR_KEELEE_ID)
+                .cloned()
+                .unwrap_or_else(Bot::dr_keelee);
+            self.render_bot_room(creator, true, t, cx)
+        });
+        let directory = (coworkers > 0 || has_query || filter != BotStatusFilter::All)
+            .then(|| self.render_bots_directory(t, cx));
         div()
-            .w(zpx(BOTS_LIST_WIDTH))
-            .flex_none()
-            .h_full()
-            .bg(c(t.window))
-            .border_r_1()
-            .border_color(c(t.border).opacity(0.72))
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(title_bar)
-            .child(controls_bar)
+            .when(show_filters, |d| d.child(controls_bar))
             .child(
                 div()
                     .id("bots-page-scroll")
@@ -3059,34 +2927,46 @@ impl KeelWindow {
                     .py(zpx(8.))
                     .flex()
                     .flex_col()
-                    .child(creator_room)
-                    .child(div().py(zpx(6.)).child(hairline()))
-                    .child(directory),
+                    .children(creator_room)
+                    .when_some(directory, |d, list| {
+                        d.child(
+                            div()
+                                .px(zpx(9.))
+                                .pt(zpx(14.))
+                                .pb(zpx(6.))
+                                .t_caption()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(t.text_muted))
+                                .child("Teammates"),
+                        )
+                        .child(list)
+                    }),
             )
             .into_any_element()
     }
 
-    /// Calm WhatsApp-style resting view in the right pane before a bot conversation is chosen.
-    fn render_bots_split_empty(
-        &mut self,
-        creator: Bot,
-        teammates: &[Bot],
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_teammate_creation(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
         let reduced = self.reduced();
-        let mut cluster: Vec<Bot> = Vec::with_capacity(4);
-        cluster.push(creator.clone());
-        for bot in teammates.iter().take(3) {
-            cluster.push(bot.clone());
-        }
-
+        let creator = self
+            .bots
+            .store
+            .by_id(DR_KEELEE_ID)
+            .cloned()
+            .unwrap_or_else(Bot::dr_keelee);
+        let cluster = std::iter::once(&creator).chain(
+            self.bots
+                .store
+                .bots
+                .iter()
+                .filter(|bot| !bot.is_creator())
+                .take(3),
+        );
         let avatars = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
-            .children(cluster.iter().enumerate().map(|(ix, bot)| {
+            .children(cluster.enumerate().map(|(ix, bot)| {
                 let avatar_path = self.bot_avatar_path(bot);
                 let accent = c(bot.appearance.color.accent_rgba());
                 div()
@@ -3121,7 +3001,9 @@ impl KeelWindow {
             }));
 
         let center = div()
+            .w_full()
             .max_w(zpx(380.))
+            .flex_none()
             .flex()
             .flex_col()
             .items_center()
@@ -3140,16 +3022,14 @@ impl KeelWindow {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(c(t.text))
                             .text_center()
-                            .child("Choose a teammate to start chatting"),
+                            .child("Add a teammate"),
                     )
                     .child(
                         div()
                             .t_small()
                             .text_color(c(t.text_muted))
                             .text_center()
-                            .child(
-                                "Direct conversations have full local access. Choose a teammate on the left, or ask Dr. Keelee to add one.",
-                            ),
+                            .child("Describe a role to Dr. Keelee or start with a template."),
                     ),
             )
             .child(
@@ -3177,7 +3057,8 @@ impl KeelWindow {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.open_bot(DR_KEELEE_ID, cx);
                     })),
-            );
+            )
+            .child(self.render_teammate_templates(t, cx));
 
         let pane_gen = self.bots.right_pane_gen as usize;
         div()
@@ -3201,6 +3082,8 @@ impl KeelWindow {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .id("team-creation-scroll")
+                    .overflow_y_scroll()
                     .px(zpx(24.))
                     .pb(zpx(32.))
                     .flex()
@@ -3217,9 +3100,7 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    /// Right pane in the split Bots workspace: full 1:1 DM header, transcript/welcome,
-    /// and composer docked inside the split column.
-    fn render_bots_split_chat(
+    fn render_teammate_chat(
         &mut self,
         bot: Bot,
         question_dock: super::question::DockFrame,
@@ -3233,23 +3114,44 @@ impl KeelWindow {
             && self.chat_stream.is_some()
             && !self.parse_in_flight
             && self.dirty.is_empty();
-        let empty_dm = (chat_bound
-            && hydrated
+        let empty_dm = hydrated
             && self.messages.is_empty()
             && self.transcript.items.is_empty()
             && !self.awaiting_first_output
             && !self.dev_live
             && !self.bot_loader_presence.mounted(std::time::Instant::now())
-            && self.active_status() != Some(ChatStatus::Running))
-            || (!chat_bound && bot.chat_id.is_none());
+            && self.active_status() != Some(ChatStatus::Running);
 
         let body: AnyElement = if empty_dm {
             self.render_bot_welcome(bot.clone(), t, cx)
         } else if chat_bound {
             self.render_transcript(t, window, cx).into_any_element()
         } else {
-            // Brief frame while switching to a populated bot chat — hold steady without flashing welcome.
-            div().flex_1().min_h_0().into_any_element()
+            // Never expose the previous conversation's draft while the DM resolves.
+            let id = bot.id.clone();
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(zpx(8.))
+                .t_small()
+                .text_color(c(t.text_muted))
+                .when(self.bots.open_failed, |d| {
+                    d.child("Couldn’t open this conversation").child(
+                        text_button("bot-open-retry", "Try again", t).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                let starter = this.bots.pending_starter.take();
+                                this.open_bot(&id, cx);
+                                this.bots.pending_starter = starter;
+                            },
+                        )),
+                    )
+                })
+                .when(!self.bots.open_failed, |d| d.child("Opening conversation…"))
+                .into_any_element()
         };
 
         let mut pane = div()
@@ -3266,35 +3168,23 @@ impl KeelWindow {
             .when(chat_bound && self.transcript.items.is_empty(), |d| {
                 d.children(self.render_thinking(t, window))
             })
-            .child(self.render_bot_header(bot.clone(), t, window, cx));
+            .child(self.render_bot_header(bot.clone(), t, cx));
 
-        if chat_bound || bot.chat_id.is_none() {
+        if chat_bound {
             self.sync_chat_timeline(t, cx);
             let composer =
-                (!chat_bound || !question_dock.show_card || question_dock.moving).then(|| {
+                (!question_dock.show_card || question_dock.moving).then(|| {
                     self.render_bot_composer(&bot, t, window, cx)
                         .into_any_element()
                 });
-            if chat_bound {
-                pane = pane.child(self.render_chat_dock(
-                    question_dock,
-                    composer,
-                    false,
-                    t,
-                    window,
-                    cx,
-                ));
-            } else {
-                pane = pane.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .children(composer),
-                )
-                .child(self.timeline_view.clone());
-            }
+            pane = pane.child(self.render_chat_dock(
+                question_dock,
+                composer,
+                false,
+                t,
+                window,
+                cx,
+            ));
         }
 
         pane.into_any_element()
@@ -3421,7 +3311,7 @@ impl KeelWindow {
         };
 
         let has_unread = unread.is_some();
-        let avatar_size = 38.;
+        let avatar_size = 44.;
         let group = format!("bot-room-{}", bot.id);
         let room_id = format!("bot-room-row-{}", bot.id);
         let (presence_run, presence_fading) = self.bot_presence_run(&bot.id, working, reduced);
@@ -3435,10 +3325,17 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_center()
-            .gap(zpx(11.))
-            .px(zpx(10.))
-            .py(zpx(9.))
-            .min_h(zpx(60.))
+            .gap(zpx(9.))
+            .px(zpx(8.))
+            .py(zpx(7.))
+            .min_h(zpx(58.))
+            .flex_none()
+            .role(gpui::Role::Button)
+            .aria_label(bot.name.clone())
+            .aria_selected(active)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|d| d.shadow(super::controls::settings_focus_outline(t)))
             .cursor_pointer()
             .rounded(zpx(10.))
             .when(active, |d| d.bg(c(t.selected)))
@@ -3602,18 +3499,20 @@ impl KeelWindow {
         row.into_any_element()
     }
 
-    fn render_bots_directory(
-        &mut self,
-        teammates: &[Bot],
-        t: Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    // The directory, search Enter and previous/next shortcuts share one order.
+    pub(super) fn team_rooms(&self, cx: &gpui::App) -> Vec<Bot> {
         let query = self.bots_filter.read(cx).value().to_string();
         let needle = query.trim().to_lowercase();
         let filter = self.bots.filter;
 
-        let mut rooms: Vec<(Bot, DisplayStatus, i64)> = teammates
+        let mut rooms: Vec<(Bot, DisplayStatus, i64)> = self
+            .bots
+            .store
+            .bots
             .iter()
+            .filter(|bot| {
+                !bot.is_creator() || (!needle.is_empty() && filter == BotStatusFilter::All)
+            })
             .filter(|bot| {
                 let status = self.bot_display_status(bot);
                 let is_active = matches!(
@@ -3661,9 +3560,12 @@ impl KeelWindow {
                 .then_with(|| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()))
         });
 
-        let content: AnyElement = if teammates.is_empty() {
-            self.render_bots_empty(t, cx)
-        } else if rooms.is_empty() {
+        rooms.into_iter().map(|(bot, _, _)| bot).collect()
+    }
+
+    fn render_bots_directory(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let rooms = self.team_rooms(cx);
+        let content: AnyElement = if rooms.is_empty() {
             div()
                 .w_full()
                 .py(zpx(28.))
@@ -3707,8 +3609,9 @@ impl KeelWindow {
                 .into_any_element()
         } else {
             let mut list = div().w_full().flex().flex_col().gap(zpx(2.));
-            for (bot, _, _) in &rooms {
-                list = list.child(self.render_bot_room(bot.clone(), false, t, cx));
+            for bot in rooms {
+                let creator = bot.is_creator();
+                list = list.child(self.render_bot_room(bot, creator, t, cx));
             }
             let filter_gen = self.bots.filter_gen as usize;
             let filter_anim = self.recent_bot_filter_nav();
@@ -3726,21 +3629,21 @@ impl KeelWindow {
         content
     }
 
-    fn render_bots_empty(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_teammate_templates(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
         let starters: [(&'static str, &'static str, &'static str); 3] = [
             (
                 "Code Reviewer",
-                "Catches bugs and edge cases. Skips formatting debates.",
+                "Finds bugs and missed edge cases.",
                 "Create a PR reviewer teammate who catches bugs, edge cases, and overengineering. Keep reviews concise and skip formatting debates.",
             ),
             (
                 "Writing Editor",
-                "Tightens docs and changelogs. Keeps your voice.",
+                "Edits docs while keeping your voice.",
                 "Create a technical writing teammate who tightens prose and cuts filler while keeping my voice.",
             ),
             (
                 "Release Buddy",
-                "Checks notes, migrations, and the ship list.",
+                "Checks release notes and migrations.",
                 "Create a release checklist teammate who verifies diffs, migrations, and readiness to ship.",
             ),
         ];
@@ -3806,12 +3709,9 @@ impl KeelWindow {
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.open_bot_with_prompt(
-                                        DR_KEELEE_ID,
-                                        prompt.clone(),
-                                        window,
-                                        cx,
-                                    );
+                                    this.open_bot(DR_KEELEE_ID, cx);
+                                    this.bots.pending_starter = Some(prompt.clone());
+                                    this.apply_teammate_starter(window, cx);
                                 })),
                         )
                     }),

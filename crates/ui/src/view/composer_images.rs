@@ -478,7 +478,7 @@ impl KeelWindow {
         let mut jobs: Vec<_> = self
             .image_jobs
             .iter()
-            .filter(|(_, job)| job.owner == self.current_chat)
+            .filter(|(_, job)| job.owner == self.draft_owner())
             .collect();
         jobs.sort_unstable_by_key(|(id, job)| (job.queued_at, **id));
         jobs.into_iter()
@@ -490,7 +490,7 @@ impl KeelWindow {
         if self
             .image_jobs
             .get(&id)
-            .is_some_and(|job| job.owner == self.current_chat)
+            .is_some_and(|job| job.owner == self.draft_owner())
         {
             if let Some(job) = self.image_jobs.remove(&id) {
                 job.cancel.store(true, Ordering::Release);
@@ -537,14 +537,14 @@ impl KeelWindow {
         self.attaching = self
             .image_jobs
             .values()
-            .filter(|j| j.owner == self.current_chat)
+            .filter(|j| j.owner == self.draft_owner())
             .count();
     }
     pub(super) fn restore_images(&mut self, owner: Option<String>, images: Vec<PendingImage>) {
         if images.is_empty() {
             return;
         }
-        let ready = if owner == self.current_chat {
+        let ready = if owner == self.draft_owner() {
             &mut self.pending_images
         } else {
             self.image_drafts.entry(owner).or_default()
@@ -557,8 +557,9 @@ impl KeelWindow {
         ready.sort_unstable_by_key(|image| (image.visual.queued_at, image.visual.id));
     }
     pub(super) fn cancel_image_prep(&mut self, cx: &mut Context<Self>) {
+        let owner = self.draft_owner();
         self.image_jobs.retain(|_, job| {
-            if job.owner == self.current_chat {
+            if job.owner == owner {
                 job.cancel.store(true, Ordering::Release);
                 false
             } else {
@@ -594,7 +595,7 @@ impl KeelWindow {
         }
         for source in sources {
             let id = uuid::Uuid::new_v4();
-            let owner = self.current_chat.clone();
+            let owner = self.draft_owner();
             let job = Job::new(owner.clone());
             let queued_at = job.queued_at;
             let cancel = job.cancel.clone();
@@ -677,8 +678,8 @@ impl KeelWindow {
                     this.refresh_attaching();
                     match result {
                         Ok(mut img) => {
-                            if owner == this.current_chat
-                                && owner == this.state.active_tab
+                            if owner == this.draft_owner()
+                                && this.current_chat == this.state.active_tab
                                 && !this.reduced()
                                 && img.visual.sharp.is_some()
                             {
@@ -726,11 +727,11 @@ impl KeelWindow {
             if self
                 .image_jobs
                 .get(&fixture_id)
-                .is_some_and(|job| job.owner != self.current_chat)
+                .is_some_and(|job| job.owner != self.draft_owner())
             {
                 return "busy: the fixture belongs to another draft".into();
             }
-            let mut job = Job::new(self.current_chat.clone());
+            let mut job = Job::new(self.draft_owner());
             if arg.ends_with("preview") {
                 let colors = [[181, 130, 99], [50, 83, 75], [51, 70, 87], [218, 190, 136]];
                 let bitmap = image::RgbImage::from_fn(112, 112, |x, y| {

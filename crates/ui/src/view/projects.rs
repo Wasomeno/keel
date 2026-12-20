@@ -4,15 +4,17 @@
 //! a Projects section and a create sheet in the folder picker, sidebar rows
 //! that unfold, a home page, and a composer scope chip.
 
-use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
+use crate::hover_fade::{
+    HOVER_IN, HOVER_OUT, HoverFadeExt, reveal_on_hover, reveal_on_hover_curved,
+};
 use crate::view::tooltip::TooltipExt;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, Entity, IntoElement, Window,
-    anchored, deferred, div, point, prelude::*, px,
+    AnyElement, ClickEvent, Context, ElementId, Entity, IntoElement, Window, anchored, deferred,
+    div, point, prelude::*, px,
 };
 use gpui_base::input::InputState;
 use keel_proto::projects::{self, Project, ProjectFolder};
@@ -28,25 +30,49 @@ use super::{
     KeelWindow, floating_menu_at, menu_action, menu_item, menu_label, menu_separator, status_dot,
 };
 use crate::icons::Icon;
-use crate::motion::{ease_out, ease_out_strong};
+use crate::motion::{FoldMotion, ease_out, ease_out_strong};
 use crate::state::AppState;
 use crate::style::{KeelStyled, c, zpx};
 
-const HOME_ROW_H: f32 = 54.;
+const HOME_ROW_H: f32 = 62.;
 /// Chats listed under an unfolded project. The rest stay on the project home.
 const SIDE_CHAT_CAP: usize = 3;
 const FOLDER_CARD_W: f32 = 300.;
 const FOLDER_CARD_LEAVE: Duration = Duration::from_millis(SUMMARY_EXIT_MS as u64);
 
+// Keep the ordinary new-chat destination paired with its draft while the
+// project home temporarily uses the same composer and branch picker.
+struct PreviousTarget {
+    space: Option<String>,
+    project: Option<String>,
+    branch: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) enum ProjectRemoval {
+    Projects(Vec<String>),
+    Folder {
+        id: String,
+        name: String,
+        folder: ProjectFolder,
+        next: Option<String>,
+    },
+}
+
 pub(super) struct Projects {
     data_dir: std::path::PathBuf,
     pub(super) store: projects::Projects,
     /// Project whose home page is up.
-    home: Option<String>,
+    pub(super) home: Option<String>,
+    previous_target: Option<PreviousTarget>,
     /// Sidebar rows currently unfolded.
     pub(super) unfolded: HashSet<String>,
+    title_edit: Option<(Entity<InputState>, gpui::Subscription)>,
+    home_search: Option<(Entity<InputState>, gpui::Subscription)>,
     home_folded: bool,
-    home_fold_gen: u64,
+    folder_preferences: HashMap<String, bool>,
+    home_motion: Option<FoldMotion>,
+    folder_menu: Option<String>,
     scope_open: bool,
     pub(super) sheet: Option<Sheet>,
     pub(super) sheet_close_gen: u64,
@@ -80,6 +106,8 @@ pub(super) struct FolderCard {
 pub(super) struct Sheet {
     pub(super) name: Entity<InputState>,
     pub(super) rows: Vec<SheetRow>,
+    suggestion: String,
+    editing: Option<String>,
     generation: u64,
     _subscription: Option<gpui::Subscription>,
 }
@@ -108,9 +136,14 @@ impl Projects {
             data_dir: data_dir.to_path_buf(),
             store,
             home: None,
+            previous_target: None,
             unfolded: HashSet::new(),
+            title_edit: None,
+            home_search: None,
             home_folded: false,
-            home_fold_gen: 0,
+            folder_preferences: HashMap::new(),
+            home_motion: None,
+            folder_menu: None,
             scope_open: false,
             sheet: None,
             sheet_close_gen: 0,
@@ -127,27 +160,47 @@ impl Projects {
     }
 
     pub(super) fn save(&self) {
+        let _ = self.write_store(&self.store);
+    }
+
+    fn write_store(&self, store: &projects::Projects) -> std::io::Result<()> {
         let path = self.data_dir.join(projects::FILE);
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, self.store.to_json())
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .is_err()
-        {
+        let result =
+            std::fs::write(&tmp, store.to_json()).and_then(|()| std::fs::rename(&tmp, &path));
+        if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        result
     }
 
     pub(super) fn sheet_open(&self) -> bool {
         self.sheet.is_some()
     }
 
-    pub(super) fn close_home(&mut self) {
+    pub(super) fn close_home(&mut self, state: &mut AppState) {
+        if let Some(previous) = self.previous_target.take()
+            && self.picked == self.home
+        {
+            self.picked = previous.project;
+            state.new_chat_space = previous.space;
+            state.new_chat_no_project = state.new_chat_space.is_none();
+            state.reset_branch_for_folder();
+            if let Some(branch) = previous.branch {
+                state.selected_branch = Some(branch);
+                state.branch_manual = true;
+            }
+        }
+        self.folder_menu = None;
+        self.title_edit = None;
         self.home = None;
+        self.home_search = None;
     }
 
-    /// True when a scope menu was open.
+    /// Dismiss project popovers on Escape, navigation or picker changes.
     pub(super) fn close_scope(&mut self) -> bool {
-        std::mem::take(&mut self.scope_open)
+        let folder = self.folder_menu.take();
+        std::mem::take(&mut self.scope_open) || folder.is_some()
     }
 
     /// True when the create sheet was open.
@@ -395,10 +448,74 @@ impl Projects {
             .skip(1)
             .map(|f| f.alias.clone())
             .collect();
+        // An empty stored scope means every folder, so primary-only needs
+        // an explicit entry even though the primary is always included.
+        if scope.is_empty()
+            && let Some(primary) = project.primary()
+        {
+            scope.push(primary.alias.clone());
+        }
         if !rest.is_empty() && rest.iter().all(|a| scope.iter().any(|s| s == a)) {
             scope.clear();
         }
         self.write_scope(id, chat, scope);
+    }
+
+    fn rename_project(&mut self, id: &str, name: &str) -> std::io::Result<()> {
+        let name = name.trim();
+        let Some(index) = self.store.projects.iter().position(|p| p.id == id) else {
+            return Ok(());
+        };
+        let project = &mut self.store.projects[index];
+        if name.is_empty() || name == project.name {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut project.name, name.to_owned());
+        if let Err(error) = self.write_store(&self.store) {
+            self.store.projects[index].name = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn remove_folder(&mut self, id: &str, alias: &str) -> Result<Option<String>, &'static str> {
+        let mut updated = self.store.clone();
+        let project = updated
+            .projects
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or("Project unavailable.")?;
+        let ix = project
+            .folders
+            .iter()
+            .position(|f| f.alias == alias)
+            .ok_or("Folder unavailable.")?;
+        if project.folders.len() <= 1 {
+            return Err("Keep at least one folder in the project.");
+        }
+        project.folders.remove(ix);
+        let primary = project.folders[0].clone();
+        let new_target = (ix == 0).then(|| primary.path.clone());
+        // An empty scope means all folders. Removing the last explicit alias
+        // must not silently expand access to previously excluded folders.
+        let prune = |scope: &mut Vec<String>| {
+            if !scope.is_empty() {
+                scope.retain(|a| a != alias);
+                if scope.is_empty() {
+                    scope.push(primary.alias.clone());
+                }
+            }
+        };
+        for link in updated.chats.values_mut().filter(|link| link.project == id) {
+            prune(&mut link.scope);
+        }
+        self.write_store(&updated)
+            .map_err(|_| "Couldn’t save the project. Try again.")?;
+        if let Some(scope) = self.draft_scope.get_mut(id) {
+            prune(scope);
+        }
+        self.store = updated;
+        Ok(new_target)
     }
 
     fn add_folder(&mut self, id: &str, path: String) {
@@ -502,7 +619,8 @@ fn folder_changes_text(changes: Option<u32>, repo: bool, exists: bool) -> String
     match (changes, repo, exists) {
         (_, _, false) => "missing".into(),
         (_, false, _) => "not a repo".into(),
-        (Some(0) | None, true, true) => "clean".into(),
+        (None, true, true) => "unknown".into(),
+        (Some(0), true, true) => "clean".into(),
         (Some(n), true, true) => format!("{n} changed"),
     }
 }
@@ -603,6 +721,35 @@ pub(super) fn mark(letter: impl Into<gpui::SharedString>, ix: usize, t: Tokens) 
         .child(letter.into())
 }
 
+fn project_action(
+    button: gpui::Stateful<gpui::Div>,
+    label: impl Into<String>,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
+    let label: String = label.into();
+    button
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.shadow(super::controls::settings_focus_outline(t)))
+}
+
+fn project_mark(t: Tokens, size: f32) -> gpui::Div {
+    div()
+        .size(zpx(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(zpx(size * 0.29))
+        .border_1()
+        .border_color(c(t.info).opacity(0.23))
+        .bg(c(t.info).opacity(0.14))
+        .text_color(c(t.info).blend(c(t.text).opacity(0.24)))
+        .child(Icon::ProjectLayers.el(zpx(size * 0.56)))
+}
+
 fn faint(text: impl Into<gpui::SharedString>, t: Tokens) -> gpui::Div {
     div()
         .min_w_0()
@@ -612,58 +759,6 @@ fn faint(text: impl Into<gpui::SharedString>, t: Tokens) -> gpui::Div {
         .t_small()
         .text_color(c(t.text_faint))
         .child(text.into())
-}
-
-fn ago(ms: i64) -> String {
-    if ms <= 0 {
-        return String::new();
-    }
-    let secs = ((AppState::now_ms() - ms) / 1000).max(0);
-    match secs {
-        s if s < 60 => "just now".into(),
-        s if s < 3600 => format!("{}m ago", s / 60),
-        s if s < 86_400 => format!("{}h ago", s / 3600),
-        s if s < 86_400 * 7 => format!("{}d ago", s / 86_400),
-        _ => String::new(),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Clock {
-    Rest,
-    Run,
-}
-
-fn timed<E: IntoElement + 'static>(
-    el: E,
-    id: String,
-    total: f32,
-    clock: Clock,
-    f: impl Fn(E, f32) -> E + 'static,
-) -> AnyElement {
-    use gpui::AnimationExt as _;
-    match clock {
-        Clock::Rest => f(el, f32::MAX).into_any_element(),
-        Clock::Run => el
-            .with_animation(
-                ElementId::Name(id.into()),
-                gpui::Animation::new(Duration::from_secs_f32(total / 1000.)),
-                move |el, d| f(el, d * total),
-            )
-            .into_any_element(),
-    }
-}
-
-fn step(ms: f32, delay: f32, dur: f32) -> f32 {
-    ((ms - delay) / dur).clamp(0., 1.)
-}
-
-fn fold_progress(ms: f32, opening: bool, open_ms: f32, close_ms: f32) -> f32 {
-    if opening {
-        ease_out_strong(step(ms, 0., open_ms))
-    } else {
-        1. - ease_out(step(ms, 0., close_ms))
-    }
 }
 
 fn input_text(input: &Entity<InputState>, cx: &Context<KeelWindow>) -> String {
@@ -705,14 +800,6 @@ pub(super) fn chevron_turn_radians(folded: bool) -> f32 {
 }
 
 impl KeelWindow {
-    fn project_clock(&self) -> Clock {
-        if self.reduced() || self.projects.instant {
-            Clock::Rest
-        } else {
-            Clock::Run
-        }
-    }
-
     fn sheet_row(
         &self,
         path: String,
@@ -741,7 +828,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Resona RIF"));
+        let name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Name your project"));
         if !name.is_empty() {
             name_in.update(cx, |s, cx| s.set_value(name.to_string(), window, cx));
         }
@@ -750,6 +837,10 @@ impl KeelWindow {
             &name_in,
             window,
             |this, _, event: &gpui_base::input::InputEvent, window, cx| {
+                if let gpui_base::input::InputEvent::Change = event {
+                    this.projects.sheet_error = None;
+                    cx.notify();
+                }
                 if let gpui_base::input::InputEvent::PressEnter { .. } = event {
                     let has_name = this
                         .projects
@@ -762,10 +853,7 @@ impl KeelWindow {
                         .as_ref()
                         .map_or(false, |s| !s.rows.is_empty());
                     if has_name && has_folders {
-                        if let Some(path) = this.commit_sheet(cx) {
-                            this.dismiss_project_modal(cx);
-                            this.use_folder_for_new_chat(path, cx);
-                        }
+                        this.commit_sheet(cx);
                     } else if !has_folders {
                         this.pick_sheet_folder(window, cx);
                     }
@@ -780,6 +868,8 @@ impl KeelWindow {
         let generation = self.projects.sheet.as_ref().map_or(0, |s| s.generation) + 1;
         self.projects.sheet = Some(Sheet {
             name: name_in,
+            suggestion: String::new(),
+            editing: None,
             rows,
             generation,
             _subscription: Some(sub),
@@ -787,21 +877,53 @@ impl KeelWindow {
         self.projects.sheet_error = None;
     }
 
-    fn remove_sheet_folder(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn suggest_project_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = &mut self.projects.sheet else {
+            return;
+        };
+        let value = input_text(&sheet.name, cx);
+        if !value.is_empty() && value != sheet.suggestion {
+            return;
+        }
+        sheet.suggestion = sheet
+            .rows
+            .first()
+            .map(|row| {
+                let name = base_name(&row.path).replace(['-', '_'], " ");
+                let mut chars = name.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .unwrap_or_default();
+        sheet.name.update(cx, |s, cx| {
+            s.set_value(sheet.suggestion.clone(), window, cx)
+        });
+    }
+
+    fn remove_sheet_folder(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(sheet) = &mut self.projects.sheet {
             if ix < sheet.rows.len() {
                 sheet.rows.remove(ix);
+                self.suggest_project_name(window, cx);
                 self.projects.sheet_error = None;
                 cx.notify();
             }
         }
     }
 
-    fn make_sheet_folder_primary(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn make_sheet_folder_primary(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(sheet) = &mut self.projects.sheet {
             if ix > 0 && ix < sheet.rows.len() {
                 let row = sheet.rows.remove(ix);
                 sheet.rows.insert(0, row);
+                self.suggest_project_name(window, cx);
                 cx.notify();
             }
         }
@@ -832,6 +954,7 @@ impl KeelWindow {
         self.projects.sheet_error = None;
         if let Some(sheet) = &mut self.projects.sheet {
             sheet.rows.push(row);
+            self.suggest_project_name(window, cx);
         }
     }
 
@@ -867,14 +990,22 @@ impl KeelWindow {
                 .next()
                 .map(|c| c.to_string())
                 .unwrap_or_default();
-            if !projects::valid_alias(&alias) {
-                self.projects.sheet_error = Some(format!(
-                    "\"{alias}\" can't be an alias. Use letters, digits, - and _."
-                ));
-                return None;
-            }
-            if taken.iter().any(|t| t == &alias) {
-                self.projects.sheet_error = Some(format!("{alias} is used twice."));
+            let error = if alias.len() > 24 {
+                Some("Shorten this alias to 24 bytes or less.".to_string())
+            } else if !projects::valid_alias(&alias) {
+                Some("Use letters, digits, hyphens or underscores for the alias.".to_string())
+            } else if taken.contains(&alias) {
+                Some(format!(
+                    "@{alias} is already in use. Choose a different alias."
+                ))
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                if let Some(sheet) = &mut self.projects.sheet {
+                    sheet.editing = Some(path);
+                }
+                self.projects.sheet_error = Some(error);
                 return None;
             }
             taken.push(alias.clone());
@@ -889,7 +1020,6 @@ impl KeelWindow {
             self.projects.sheet_error = Some("Add a folder.".into());
             return None;
         }
-        let primary = folders[0].path.clone();
         let id = uuid::Uuid::new_v4().to_string();
         self.projects.store.projects.push(Project {
             id: id.clone(),
@@ -900,11 +1030,12 @@ impl KeelWindow {
         if self.state.is_section_collapsed("projects") {
             self.state.toggle_section_collapsed("projects");
         }
-        self.projects.picked = Some(id);
+        self.dismiss_project_modal(cx);
+        self.open_project_home(&id, cx);
         self.projects.save();
         self.projects.sheet = None;
         self.projects.sheet_error = None;
-        Some(primary)
+        Some(id)
     }
 
     pub(super) fn project_chats(&self, id: &str) -> Vec<(String, String, i64)> {
@@ -940,6 +1071,18 @@ impl KeelWindow {
             "project_note" => self.dev_project_note(arg),
             "project_open" => self.dev_project_open(arg, cx),
             "project_home" => self.dev_project_home(arg, cx),
+            "project_add_folder" => {
+                let Some(id) = self.projects.home.clone() else {
+                    return "error: no project open".into();
+                };
+                self.projects.add_folder(&id, arg.to_owned());
+                self.refresh_folder_status(cx);
+                "ok".into()
+            }
+            "project_main" => match self.make_home_folder_primary(arg, cx) {
+                Ok(()) => "ok".into(),
+                Err(message) => format!("error: {message}"),
+            },
             "project_new" => {
                 self.open_project_modal(window, cx);
                 "ok".into()
@@ -980,9 +1123,8 @@ impl KeelWindow {
                 "ok".into()
             }
             "project_commit" => match self.commit_sheet(cx) {
-                Some(path) => {
+                Some(_) => {
                     self.set_picker(None, cx);
-                    self.use_folder_for_new_chat(path, cx);
                     "ok".into()
                 }
                 None => self
@@ -1020,8 +1162,7 @@ impl KeelWindow {
             "project_fold" => {
                 self.projects.instant = false;
                 if arg == "home" {
-                    self.projects.home_folded = !self.projects.home_folded;
-                    self.projects.home_fold_gen += 1;
+                    self.toggle_project_details(true);
                     "ok".into()
                 } else {
                     self.dev_project_unfold(arg, false)
@@ -1202,6 +1343,116 @@ impl KeelWindow {
         "ok".into()
     }
 
+    pub(super) fn project_target_ready(&self) -> bool {
+        let Some(id) = self.projects.home.as_deref() else {
+            return false;
+        };
+        let Some(primary) = self.projects.store.project(id).and_then(Project::primary) else {
+            return false;
+        };
+        self.client.is_some()
+            && self.projects.picked.as_deref() == Some(id)
+            && self.current_chat.is_none()
+            && self.state.target_space_for_new_session().is_some_and(|s| {
+                !self.state.is_scratch_space(&s) && paths_eq(&s.path, &primary.path)
+            })
+            && Path::new(&primary.path).is_dir()
+    }
+
+    fn open_project_home(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .projects
+            .store
+            .project(id)
+            .and_then(Project::primary)
+            .map(|f| f.path.clone())
+        else {
+            return;
+        };
+        self.enter_main_page(crate::view::main_route::MainPage::ProjectHome);
+        self.state.active_tab = None;
+        self.projects.previous_target = Some(PreviousTarget {
+            space: self.state.target_space_for_new_session().map(|s| s.id),
+            project: self.projects.picked.clone(),
+            branch: self
+                .state
+                .selected_branch
+                .clone()
+                .filter(|_| self.state.branch_manual),
+        });
+        self.projects.title_edit = None;
+        self.projects.home = Some(id.to_owned());
+        self.projects.picked = Some(id.to_owned());
+        self.projects.close_scope();
+        self.projects.home_motion = None;
+        self.projects.home_folded = self
+            .projects
+            .folder_preferences
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| !self.project_chats(id).is_empty());
+        self.projects.status.clear();
+        self.refresh_folder_status(cx);
+        self.set_project_home_target(path, cx);
+    }
+
+    fn make_home_folder_primary(
+        &mut self,
+        alias: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let id = self.projects.home.as_deref().ok_or("No project open.")?;
+        let index = self
+            .projects
+            .store
+            .projects
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or("Project unavailable.")?;
+        let folders = &mut self.projects.store.projects[index].folders;
+        let ix = folders
+            .iter()
+            .position(|f| f.alias == alias)
+            .ok_or("Folder unavailable.")?;
+        if ix == 0 {
+            return Ok(());
+        }
+        let path = folders[ix].path.clone();
+        if !Path::new(&path).is_dir() {
+            self.projects.status.remove(&norm_path(&path));
+            self.refresh_folder_status(cx);
+            return Err("That folder is no longer available.");
+        }
+        folders[..=ix].rotate_right(1);
+        if self.projects.write_store(&self.projects.store).is_err() {
+            self.projects.store.projects[index].folders[..=ix].rotate_left(1);
+            return Err("Couldn’t save the main folder. Try again.");
+        }
+        self.projects.close_scope();
+        self.set_project_home_target(path, cx);
+        Ok(())
+    }
+
+    fn set_project_home_target(&mut self, path: String, cx: &mut Context<Self>) {
+        self.create_error = None;
+        self.state.new_chat_space = self
+            .state
+            .spaces
+            .values()
+            .find(|s| {
+                !s.tombstoned
+                    && s.device_id == self.state.local_device_id
+                    && paths_eq(&s.path, &path)
+            })
+            .map(|s| s.id.clone());
+        self.state.new_chat_no_project = self.state.new_chat_space.is_none();
+        self.state.reset_branch_for_folder();
+        if self.state.new_chat_space.is_none() {
+            self.use_folder_for_new_chat(path, cx);
+        }
+        cx.notify();
+    }
+
     fn dev_project_home(&mut self, arg: &str, cx: &mut Context<Self>) -> String {
         if arg == "off" {
             self.leave_project_home();
@@ -1215,10 +1466,7 @@ impl KeelWindow {
         .cloned() else {
             return "error: no such project".into();
         };
-        self.enter_main_page(crate::view::main_route::MainPage::ProjectHome);
-        self.projects.home = Some(project.id);
-        self.projects.scope_open = false;
-        self.refresh_folder_status(cx);
+        self.open_project_home(&project.id, cx);
         "ok".into()
     }
 
@@ -1428,35 +1676,21 @@ impl KeelWindow {
         let name_str = input_text(&sheet.name, cx);
         let can_create = !name_str.trim().is_empty() && !sheet.rows.is_empty();
 
-        // Title and one muted line; the close sits on the title's line.
         let header = div()
             .flex()
-            .flex_row()
-            .items_start()
-            .justify_between()
+            .items_center()
             .gap_3()
+            .child(project_mark(t, 36.))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(zpx(15.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child("New project"),
-                    )
-                    .child(
-                        div()
-                            .t_small()
-                            .text_color(c(t.text_muted))
-                            .child("Group repositories and folders together."),
-                    ),
+                    .flex_1()
+                    .text_size(zpx(20.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child("New project"),
             )
             .child(
-                div()
-                    .id("project-modal-close-x")
+                project_action(div().id("project-modal-close-x"), "Close new project", t)
                     .size(zpx(22.))
                     .flex_none()
                     .flex()
@@ -1480,19 +1714,23 @@ impl KeelWindow {
                 .text_color(c(t.text_muted))
                 .child(text)
         };
-        let name_label = section_label("Name");
+        let name_label = section_label("Project name");
 
         let name_focused =
             gpui::Focusable::focus_handle(sheet.name.read(cx), cx).is_focused(window);
         let name_field = div()
-            .h(zpx(32.))
-            .px_2p5()
+            .h(zpx(40.))
+            .px_3()
             .flex()
             .flex_row()
             .items_center()
-            .rounded(crate::style::r_md())
+            .rounded(zpx(9.))
             .border_1()
-            .border_color(c(if name_focused { t.accent } else { t.border }))
+            .border_color(if name_focused {
+                c(t.info).blend(c(t.text).opacity(0.14))
+            } else {
+                c(t.border)
+            })
             .bg(c(t.surface))
             .when(!name_focused, |d| {
                 d.hover(|s| s.border_color(c(t.text_faint)))
@@ -1502,259 +1740,334 @@ impl KeelWindow {
             .text_color(c(t.text))
             .child(div().flex_1().min_w_0().child(sheet.name.clone()));
 
-        let folder_count = sheet.rows.len();
-        // "Folders 2": the count inline and faint, the help on hover.
+        let mut recent: Vec<_> = self
+            .state
+            .spaces
+            .values()
+            .filter(|space| {
+                !space.tombstoned
+                    && space.device_id == self.state.local_device_id
+                    && !self.state.is_scratch_space(space)
+                    && !sheet
+                        .rows
+                        .iter()
+                        .any(|row| paths_eq(&row.path, &space.path))
+            })
+            .collect();
+        recent.sort_by_key(|space| std::cmp::Reverse(space.created_at));
         let folders_header = div()
-            .id("project-modal-folders-tip")
             .flex()
-            .flex_row()
             .items_center()
-            .gap_1p5()
-            .keel_tooltip(move |_, cx| {
-                cx.new(|_| {
-                    super::tooltip::Tip::new(
-                        "Chats start in the primary folder. Mention others in your prompt using @alias/path."
-                            .to_string(),
-                        t,
-                    )
-                })
-                .into()
-            })
-            .child(section_label("Folders"))
-            .when(folder_count > 0, |d| {
-                d.child(
-                    div()
-                        .t_small()
-                        .text_color(c(t.text_faint))
-                        .child(folder_count.to_string()),
-                )
-            });
-
-        // One add row for both states, so the first folder lands without a jump.
-        let add_row = div()
-            .id(if sheet.rows.is_empty() {
-                "project-modal-add-folder-empty"
-            } else {
-                "project-modal-add-another"
-            })
-            .flex_none()
-            .h(zpx(32.))
-            .pl_2p5()
-            .pr_1p5()
-            .rounded(crate::style::r_md())
-            .border_1()
-            .border_dashed()
-            .border_color(c(t.border))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .cursor_pointer()
-            .t_small()
-            .text_color(c(t.text_muted))
-            .hover(|s| s.text_color(c(t.text)))
-            .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+            .justify_between()
+            .child(section_label(
+                if sheet.rows.is_empty() && recent.is_empty() {
+                    "Folders"
+                } else if sheet.rows.is_empty() {
+                    "Recent folders"
+                } else {
+                    "Included folders"
+                },
+            ))
             .child(
-                div()
-                    .w(zpx(14.))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .child(Icon::Plus.el(zpx(12.))),
-            )
-            .child(if sheet.rows.is_empty() {
-                "Add folder"
-            } else {
-                "Add another folder"
-            })
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.pick_sheet_folder(window, cx);
-            }))
-            .into_any_element();
-
-        let folders_content = if sheet.rows.is_empty() {
-            add_row
-        } else {
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for (ix, row) in sheet.rows.iter().enumerate() {
-                let alias = input_text(&row.alias, cx);
-                let letter = input_text(&row.letter, cx);
-                // No alias yet: a folder glyph, not a "?" placeholder.
-                let shown = letter
-                    .chars()
-                    .next()
-                    .or_else(|| alias.chars().next())
-                    .map(|c| c.to_uppercase().to_string());
-                let name = base_name(&row.path);
-                let is_primary = ix == 0;
-                let line = div()
-                    .id(ElementId::Name(format!("project-modal-folder-{ix}").into()))
-                    .flex_none()
-                    .h(zpx(32.))
-                    .pl_2p5()
-                    .pr_1p5()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .rounded(crate::style::r_md())
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(t.border))
-                    .hover(|s| s.border_color(c(t.text_faint)))
-                    .child(match shown {
-                        Some(letter) => mark(letter, ix, t),
-                        None => div()
-                            .w(zpx(14.))
-                            .flex_none()
+                project_action(
+                    div().id(if sheet.rows.is_empty() {
+                        "project-modal-add-folder-empty"
+                    } else {
+                        "project-modal-add-another"
+                    }),
+                    "Choose folders",
+                    t,
+                )
+                .flex()
+                .items_center()
+                .h(zpx(28.))
+                .px_2()
+                .gap_1()
+                .rounded(zpx(7.))
+                .cursor_pointer()
+                .text_color(c(t.text))
+                .t_small()
+                .bg(c(t.hover))
+                .hover(|s| s.bg(c(t.selected)))
+                .child(Icon::Plus.el(zpx(13.)))
+                .child("Add folders…")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.pick_sheet_folder(window, cx)
+                })),
+            );
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (ix, row) in sheet.rows.iter().enumerate() {
+            let path = row.path.clone();
+            let editing = sheet.editing.as_ref() == Some(&path);
+            let alias = input_text(&row.alias, cx);
+            let line = div()
+                .id(("project-modal-folder", ix))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py_2()
+                .rounded(zpx(9.))
+                .bg(c(t.surface))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Icon::Folder.el(zpx(16.)).text_color(c(if ix == 0 {
+                            t.info
+                        } else {
+                            t.text_muted
+                        })))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    faint(format!("@{alias}"), t)
+                                        .t_body()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(c(t.text)),
+                                )
+                                .child(faint(display_path(&row.path), t).t_caption()),
+                        )
+                        .when(ix == 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .t_caption()
+                                    .text_color(c(t.info).blend(c(t.text).opacity(0.25)))
+                                    .child("Chats start here"),
+                            )
+                        })
+                        .when(ix > 0, |d| {
+                            d.child(
+                                project_action(
+                                    div().id(("project-modal-primary", ix)),
+                                    format!("Start chats in {alias}"),
+                                    t,
+                                )
+                                .px_1p5()
+                                .py_1()
+                                .rounded(zpx(6.))
+                                .hover_fade(c(t.hover), None)
+                                .cursor_pointer()
+                                .t_small()
+                                .text_color(c(t.text_muted))
+                                .hover(|s| s.text_color(c(t.text)))
+                                .child("Start here")
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, window, cx| {
+                                        this.make_sheet_folder_primary(ix, window, cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            project_action(
+                                div().id(("project-modal-edit", ix)),
+                                format!("Edit alias for {alias}"),
+                                t,
+                            )
+                            .size(zpx(24.))
                             .flex()
+                            .items_center()
                             .justify_center()
-                            .text_color(c(t.text_faint))
-                            .child(Icon::Folder.el(zpx(14.))),
-                    })
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("project-modal-alias-{ix}").into()))
+                            .rounded(zpx(6.))
+                            .hover_fade(c(t.hover), None)
                             .keel_tooltip(move |_, cx| {
                                 cx.new(|_| {
                                     super::tooltip::Tip::new(
-                                        "Mention this folder in chats with @alias/path".to_string(),
+                                        if editing {
+                                            "Done"
+                                        } else {
+                                            "Edit alias and letter"
+                                        },
                                         t,
                                     )
                                 })
                                 .into()
                             })
-                            .flex_none()
-                            .h(zpx(24.))
-                            .w(zpx(84.))
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .rounded(crate::style::r_sm())
-                            .border_1()
-                            .border_color(c(t.border))
-                            .bg(c(t.input))
+                            .cursor_pointer()
                             .t_small()
-                            .child(div().flex_none().text_color(c(t.text_faint)).child("@"))
-                            .child(div().flex_1().min_w_0().child(row.alias.clone())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .t_body()
-                            .text_color(c(t.text))
-                            .child(name),
-                    )
-                    .when(is_primary, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .h(zpx(20.))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .rounded(crate::style::r_sm())
-                                .bg(c(t.hover))
-                                .t_caption()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(t.accent))
-                                .child("Primary"),
+                            .text_color(c(t.text_muted))
+                            .hover(|s| s.text_color(c(t.text)))
+                            .child((if editing { Icon::Check } else { Icon::PenLine }).el(zpx(14.)))
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    if let Some(sheet) = &mut this.projects.sheet {
+                                        sheet.editing = (!editing).then(|| path.clone());
+                                        if !editing && let Some(row) = sheet.rows.get(ix) {
+                                            row.alias.update(cx, |s, cx| s.focus(window, cx));
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            )),
                         )
-                    })
-                    .when(!is_primary, |d| {
-                        d.child(
-                            div()
-                                .id(ElementId::Name(
-                                    format!("project-modal-primary-{ix}").into(),
-                                ))
-                                .flex_none()
-                                .h(zpx(20.))
-                                .px_1p5()
-                                .flex()
-                                .items_center()
-                                .rounded(crate::style::r_sm())
-                                .cursor_pointer()
-                                .t_caption()
-                                .text_color(c(t.text_faint))
-                                .hover(|s| s.text_color(c(t.text)))
-                                .hover_fade(c(t.hover), None)
-                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-                                .child("Make primary")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.make_sheet_folder_primary(ix, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(ElementId::Name(format!("project-modal-remove-{ix}").into()))
-                            .size(zpx(24.))
+                        .child(
+                            project_action(
+                                div().id(("project-modal-remove", ix)),
+                                format!("Remove {alias}"),
+                                t,
+                            )
+                            .size(zpx(23.))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(crate::style::r_sm())
-                            .text_color(c(t.text_faint))
                             .cursor_pointer()
+                            .text_color(c(t.text_muted))
                             .hover(|s| s.text_color(c(t.danger)))
-                            .hover_fade(c(t.hover), None)
-                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-                            .child(Icon::Close.sized(crate::icons::IconSize::Xs))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.remove_sheet_folder(ix, cx);
-                            })),
-                    );
-                rows.push(line.into_any_element());
+                            .child(Icon::Close.el(zpx(12.)))
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.remove_sheet_folder(ix, window, cx);
+                                },
+                            )),
+                        ),
+                )
+                .when(editing, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(section_label("Alias"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(crate::style::r_sm())
+                                    .bg(c(t.input))
+                                    .child(row.alias.clone()),
+                            )
+                            .child(section_label("Letter"))
+                            .child(
+                                div()
+                                    .w(zpx(44.))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(crate::style::r_sm())
+                                    .bg(c(t.input))
+                                    .child(row.letter.clone()),
+                            ),
+                    )
+                });
+            rows.push(line.into_any_element());
+        }
+        if !recent.is_empty() {
+            if !sheet.rows.is_empty() {
+                rows.push(
+                    div()
+                        .mt_2()
+                        .mb_1()
+                        .child(section_label("Recent folders"))
+                        .into_any_element(),
+                );
             }
-            rows.push(add_row);
-            div()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .children(rows)
-                .into_any_element()
-        };
-
-        let cancel_btn = text_button("project-modal-cancel", "Cancel", t)
-            .h(zpx(28.))
-            .px_2p5()
-            .py_0()
+            for (ix, space) in recent.into_iter().take(3).enumerate() {
+                let path = space.path.clone();
+                rows.push(
+                    project_action(
+                        div().id(("project-recent", ix)),
+                        format!("Add {}", space.name),
+                        t,
+                    )
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(zpx(42.))
+                    .px_2()
+                    .rounded(zpx(9.))
+                    .cursor_pointer()
+                    .hover_fade(c(t.hover), Some(c(t.selected)))
+                    .child(
+                        div()
+                            .size(zpx(28.))
+                            .rounded(zpx(7.))
+                            .bg(c(t.hover))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::Folder.el(zpx(15.)).text_color(c(t.text_muted))),
+                    )
+                    .child(
+                        faint(space.name.clone(), t)
+                            .max_w(gpui::relative(0.42))
+                            .t_body()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(c(t.text)),
+                    )
+                    .child(faint(display_path(&path), t).flex_1().t_caption())
+                    .child(Icon::Plus.el(zpx(14.)).text_color(c(t.text_muted)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.push_sheet_folder(path.clone(), window, cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                );
+            }
+        } else if sheet.rows.is_empty() {
+            rows.push(
+                faint("Choose folders or drop them here to get started.", t).into_any_element(),
+            );
+        }
+        let folders_content = div()
+            .id("project-sheet-folders")
+            .max_h(
+                (window.viewport_size().height - zpx(326.))
+                    .max(zpx(88.))
+                    .min(zpx(316.)),
+            )
+            .overflow_y_scroll()
             .flex()
-            .items_center()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.dismiss_project_modal(cx);
-            }));
+            .flex_col()
+            .gap_1()
+            .children(rows);
+
+        let cancel_btn = project_action(
+            text_button("project-modal-cancel", "Cancel", t),
+            "Cancel",
+            t,
+        )
+        .h(zpx(33.))
+        .px_3()
+        .py_0()
+        .flex()
+        .items_center()
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.dismiss_project_modal(cx);
+        }));
 
         let create_base = div()
             .id("project-modal-create")
             .flex_none()
-            .h(zpx(28.))
+            .h(zpx(33.))
             .px_3()
             .flex()
             .items_center()
-            .rounded(crate::style::r_md())
+            .rounded(zpx(9.))
             .t_small()
             .font_weight(gpui::FontWeight::MEDIUM)
             .child("Create project");
         // Disabled reads as quiet text on a faint fill, not a grey block.
         let create_btn = if can_create {
-            create_base
+            project_action(create_base, "Create project", t)
                 .bg(c(t.accent))
                 .text_color(c(t.text_on_accent))
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.9))
                 .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(path) = this.commit_sheet(cx) {
-                        this.dismiss_project_modal(cx);
-                        this.use_folder_for_new_chat(path, cx);
-                    }
+                    this.commit_sheet(cx);
                     cx.notify();
                 }))
         } else {
@@ -1763,10 +2076,10 @@ impl KeelWindow {
 
         let card = div()
             .id(("project-modal-card", modal_gen as usize))
-            .w(zpx(416.))
+            .w(zpx(480.))
             .max_w(gpui::relative(0.92))
-            .p_4()
-            .rounded(crate::style::r_lg())
+            .p_5()
+            .rounded(zpx(18.))
             .bg(c(t.floating))
             .border_1()
             .border_color(c(t.border))
@@ -1774,9 +2087,18 @@ impl KeelWindow {
             .shadow(crate::style::elevation_modal(t))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .cursor_default()
+            .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| s.border_color(c(t.info)))
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
+            .on_drop(
+                cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                    for path in paths.paths() {
+                        this.push_sheet_folder(path.to_string_lossy().into_owned(), window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
             .child(header)
             .child(
                 div()
@@ -1797,7 +2119,7 @@ impl KeelWindow {
             .when_some(self.projects.sheet_error.clone(), |d, err| {
                 d.child(
                     div()
-                        .px_2p5()
+                        .px_3()
                         .py_1p5()
                         .rounded(crate::style::r_sm())
                         .bg(c(t.hover))
@@ -1813,7 +2135,9 @@ impl KeelWindow {
             })
             .child(
                 div()
-                    .pt_1()
+                    .border_t_1()
+                    .border_color(c(t.border))
+                    .pt_4()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1822,7 +2146,7 @@ impl KeelWindow {
                         div()
                             .t_caption()
                             .text_color(c(t.text_faint))
-                            .child("↵ to create · Esc to cancel"),
+                            .child("Drag folders here"),
                     )
                     .child(
                         div()
@@ -1886,30 +2210,45 @@ impl KeelWindow {
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let (ids, leaving, modal_gen) = match (
+        let (target, leaving, modal_gen) = match (
             &self.confirming_delete_projects,
             &self.delete_projects_confirm_leaving,
         ) {
-            (Some(ids), _) => (ids.clone(), false, self.delete_projects_confirm_gen),
-            (None, Some((n, ids))) => (ids.clone(), true, *n),
+            (Some(target), _) => (target, false, self.delete_projects_confirm_gen),
+            (None, Some((n, target))) => (target, true, *n),
             _ => return None,
         };
-        let heading = match ids.as_slice() {
-            [one] => {
-                let name = self
-                    .projects
-                    .store
-                    .projects
-                    .iter()
-                    .find(|p| &p.id == one)
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "project".into());
-                format!("Delete “{name}”?")
+        let (heading, detail, action) = match target {
+            ProjectRemoval::Projects(ids) => {
+                let heading = match ids.as_slice() {
+                    [one] => {
+                        let name = self
+                            .projects
+                            .store
+                            .project(one)
+                            .map(|p| p.name.as_str())
+                            .unwrap_or("project");
+                        format!("Delete “{name}”?")
+                    }
+                    many => format!("Delete {} projects?", many.len()),
+                };
+                (heading, "Chats and folders will stay in Keel. Only the project groupings will be removed.".to_string(), "Delete")
             }
-            many => format!("Delete {} projects?", many.len()),
+            ProjectRemoval::Folder {
+                name, folder, next, ..
+            } => {
+                let mut detail = "Your files and existing chats will stay in place.".to_string();
+                if let Some(next) = next {
+                    detail.push_str(&format!(" New chats will start in “{next}”."));
+                }
+                (
+                    format!("Remove “{}” from “{name}”?", folder.alias),
+                    detail,
+                    "Remove folder",
+                )
+            }
         };
         let reduced = self.reduced();
-        let delete_ids = ids;
         let card = div()
             .id(("delete-projects-modal-card", modal_gen as usize))
             .w(zpx(380.))
@@ -1931,12 +2270,7 @@ impl KeelWindow {
                     .text_color(c(t.text))
                     .child(heading),
             )
-            .child(
-                div()
-                    .t_body()
-                    .text_color(c(t.text_muted))
-                    .child("Their chats and folders stay; the project groupings are removed."),
-            )
+            .child(div().t_body().text_color(c(t.text_muted)).child(detail))
             .child(
                 div()
                     .flex()
@@ -1944,17 +2278,32 @@ impl KeelWindow {
                     .justify_end()
                     .gap_2()
                     .child(
-                        text_button("cancel-delete-projects-btn", "Cancel", t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.dismiss_delete_projects_confirm(cx)
-                            }),
-                        ),
+                        project_action(
+                            text_button("cancel-delete-projects-btn", "Cancel", t),
+                            "Cancel",
+                            t,
+                        )
+                        .px_3()
+                        .py_1p5()
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.dismiss_delete_projects_confirm(cx),
+                        )),
                     )
                     .child(
-                        filled_button("confirm-delete-projects-btn", "Delete", t.danger, t)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.delete_projects(delete_ids.clone(), cx);
-                            })),
+                        project_action(
+                            filled_button("confirm-delete-projects-btn", action, t.danger, t),
+                            action,
+                            t,
+                        )
+                        .px_3()
+                        .py_1p5()
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                if !leaving && this.delete_projects_confirm_gen == modal_gen {
+                                    this.confirm_project_removal(cx);
+                                }
+                            },
+                        )),
                     ),
             );
         let card = crate::motion::modal_card(
@@ -2037,7 +2386,6 @@ impl KeelWindow {
         let group = format!("project-h-{id}");
         let home_open = self.projects.home.as_deref() == Some(id.as_str());
         let toggle_id = id.clone();
-        let total = self.project_chats(&id).len();
         let in_select = self.project_select_mode || !self.selected_projects.is_empty();
         let selected = self.selected_projects.contains(&id);
         let select_gen = self.project_select_mode_gen;
@@ -2081,8 +2429,9 @@ impl KeelWindow {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(zpx(8.))
-                    .rounded(zpx(8.))
+                    .gap(zpx(6.))
+                    .rounded(zpx(7.))
+                    .when(home_open, |d| d.bg(c(t.selected)))
                     .cursor_pointer()
                     .hover_fade(c(t.hover), Some(c(t.selected)))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -2105,15 +2454,25 @@ impl KeelWindow {
                     } else {
                         div()
                             .id(ElementId::Name(format!("project-side-fold-{id}").into()))
-                            .size(zpx(16.))
+                            .size(zpx(14.))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(c(t.text_faint))
+                            .text_color(super::sidebar::sidebar_meta_color(t))
                             .child(chevron)
                             .into_any_element()
                     })
+                    .child(
+                        div()
+                            .size(zpx(14.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(super::sidebar::sidebar_space_color(t))
+                            .child(Icon::ProjectLayers.el(zpx(13.))),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2121,27 +2480,16 @@ impl KeelWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(zpx(13.5))
+                            .text_size(zpx(13.))
                             .line_height(zpx(18.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(c(t.text_muted))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(super::sidebar::sidebar_space_color(t))
                             .group_hover(group.clone(), |s| s.text_color(c(t.text)))
                             .child(project.name),
                     )
                     .when(!in_select, |d| {
                         d.when(collapsed && show_mark, |d| {
                             d.children(status_dot(urgent, &format!("project-{id}"), t, reduced))
-                        })
-                        .when(collapsed && total > 0, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .px_1()
-                                    .t_caption()
-                                    .tabular_figures()
-                                    .text_color(c(t.text_faint))
-                                    .child(total.to_string()),
-                            )
                         })
                         .child(reveal_on_hover(
                             "project-home-reveal",
@@ -2165,12 +2513,7 @@ impl KeelWindow {
                                         this.projects.instant = false;
                                         this.projects.folder_card = None;
                                         this.projects.folder_card_suppressed = Some(id.clone());
-                                        this.enter_main_page(
-                                            crate::view::main_route::MainPage::ProjectHome,
-                                        );
-                                        this.projects.home = Some(id.clone());
-                                        this.refresh_folder_status(cx);
-                                        cx.notify();
+                                        this.open_project_home(&id, cx);
                                     }
                                 })),
                             ),
@@ -2589,7 +2932,566 @@ impl KeelWindow {
         cx.notify();
     }
 
-    pub(super) fn render_project_home(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_project_history(
+        &mut self,
+        project: &Project,
+        t: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let chats = self.project_chats(&project.id);
+        if chats.is_empty() {
+            self.projects.home_search = None;
+            return None;
+        }
+        if chats.len() > 8 && self.projects.home_search.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                |_, _, _: &gpui_base::input::InputEvent, _, cx| cx.notify(),
+            );
+            self.projects.home_search = Some((input, sub));
+        }
+        let mut query = String::new();
+        let search = self.projects.home_search.as_ref().map(|(input, _)| {
+            input.update(cx, |s, _| s.set_editor_style(super::editor_style(t)));
+            query = input_text(input, cx).to_lowercase();
+            let focused = gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(window);
+            let field = input.clone();
+            div()
+                .id("project-chat-search")
+                .h(zpx(30.))
+                .w(zpx(196.))
+                .max_w(gpui::relative(0.55))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .rounded(zpx(8.))
+                .bg(c(t.surface))
+                .border_1()
+                .border_color(c(if focused { t.info } else { t.border }))
+                .child(Icon::Search.el(zpx(14.)).text_color(c(t.text_muted)))
+                .child(div().flex_1().min_w_0().t_small().child(input.clone()))
+                .when(!query.is_empty(), |d| {
+                    d.child(
+                        project_action(div().id("project-chat-clear"), "Clear search", t)
+                            .size(zpx(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_color(c(t.text_muted))
+                            .hover(|s| s.bg(c(t.hover)).text_color(c(t.text)))
+                            .child(Icon::Close.el(zpx(12.)))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                                field.update(cx, |s, cx| {
+                                    s.set_value("", window, cx);
+                                    s.focus(window, cx);
+                                });
+                                cx.notify();
+                            })),
+                    )
+                })
+        });
+
+        let now = AppState::now_ms();
+        let rows = chats
+            .into_iter()
+            .filter_map(|(chat_id, title, when)| {
+                let item = self.state.chats.get(&chat_id)?;
+                let status = keel_proto::display_status(item.status, item.last_seen_at, now);
+                let preview = self.preview_detail(item, status);
+                let scope = self.projects.scope_of(&project.id, Some(&chat_id));
+                let label = if scope.is_empty() {
+                    "All folders".to_string()
+                } else {
+                    let included = projects::in_scope(project, &scope);
+                    if included.len() == 1 {
+                        format!("@{}", included[0].alias)
+                    } else {
+                        format!("{} folders", included.len())
+                    }
+                };
+                if !query.is_empty()
+                    && !title.to_lowercase().contains(&query)
+                    && !preview
+                        .as_deref()
+                        .is_some_and(|text| text.to_lowercase().contains(&query))
+                    && !label.to_lowercase().contains(&query)
+                {
+                    return None;
+                }
+                let age = super::sidebar::compact_age(now, when).unwrap_or_default();
+                let indicator = super::sidebar::session_indicator(
+                    status,
+                    &format!("home-{chat_id}"),
+                    t,
+                    self.reduced(),
+                )
+                .unwrap_or_else(|| {
+                    div()
+                        .text_color(c(t.text_muted))
+                        .child(Icon::SidebarChats.el(zpx(15.)))
+                });
+                let tip = title.clone();
+                Some(
+                    project_action(
+                        div().id(ElementId::Name(
+                            format!("project-home-chat-{chat_id}").into(),
+                        )),
+                        title.clone(),
+                        t,
+                    )
+                    .h(zpx(if preview.is_some() { 60. } else { 46. }))
+                    .flex_none()
+                    .px_2()
+                    .ml(zpx(-8.))
+                    .mr(zpx(-8.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded(zpx(9.))
+                    .cursor_pointer()
+                    .hover_fade(c(t.hover), Some(c(t.selected)))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| super::tooltip::Tip::new(tip.clone(), t)).into()
+                    })
+                    .child(
+                        div()
+                            .size(zpx(16.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(indicator),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                faint(
+                                    if title.trim().is_empty() {
+                                        "Untitled chat".to_string()
+                                    } else {
+                                        title
+                                    },
+                                    t,
+                                )
+                                .t_body()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text)),
+                            )
+                            .when_some(preview, |d, text| {
+                                d.child(faint(text, t).text_color(c(t.text_muted)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(zpx(if project.folders.len() > 1 { 82. } else { 40. }))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .t_small()
+                                    .tabular_figures()
+                                    .text_color(c(t.text_muted))
+                                    .child(age),
+                            )
+                            .when(project.folders.len() > 1, |d| {
+                                d.child(faint(label, t).max_w_full().t_caption())
+                            }),
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.leave_project_home();
+                            this.state.open_or_focus_tab(&chat_id);
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .collect::<Vec<_>>();
+        Some(
+            div()
+                .mt(zpx(28.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(c(t.border).opacity(0.65))
+                        .child(
+                            div()
+                                .t_body()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child("Recent chats"),
+                        )
+                        .children(search),
+                )
+                .when(rows.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .py_4()
+                            .t_body()
+                            .text_color(c(t.text_muted))
+                            .child("No matching chats"),
+                    )
+                })
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    fn confirm_project_removal(&mut self, cx: &mut Context<Self>) {
+        match self.confirming_delete_projects.clone() {
+            Some(ProjectRemoval::Projects(ids)) => self.delete_projects(ids, cx),
+            Some(ProjectRemoval::Folder { id, folder, .. }) => {
+                self.dismiss_delete_projects_confirm(cx);
+                if self.projects.home.as_ref() != Some(&id)
+                    || self
+                        .projects
+                        .store
+                        .project(&id)
+                        .and_then(|p| p.folder(&folder.alias))
+                        != Some(&folder)
+                {
+                    return;
+                }
+                match self.projects.remove_folder(&id, &folder.alias) {
+                    Ok(Some(path)) => self.set_project_home_target(path, cx),
+                    Ok(None) => {}
+                    Err(message) => self.create_error = Some(message.into()),
+                }
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    fn home_folder_actions(
+        &self,
+        project: &Project,
+        ix: usize,
+        group: String,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        const MENU: &str = "project-folder-actions";
+        let f = &project.folders[ix];
+        let alias = f.alias.clone();
+        let open = self.projects.folder_menu.as_ref() == Some(&alias);
+        let icon = div()
+            .relative()
+            .size(zpx(32.))
+            .flex_none()
+            .rounded(zpx(9.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(c(t.hover))
+            .text_color(c(t.text_muted))
+            .child(Icon::Folder.el(zpx(16.)));
+        if project.folders.len() == 1 {
+            return icon;
+        }
+        let button = project_action(
+            div().id(("folder-actions", ix)),
+            format!("Actions for {alias}"),
+            t,
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .rounded(zpx(9.))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(c(t.text))
+        .bg(c(t.surface))
+        .child(
+            div()
+                .size_full()
+                .rounded(zpx(9.))
+                .bg(c(t.selected))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::Ellipsis.el(zpx(16.))),
+        )
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+        .focus_visible(|s| {
+            s.opacity(1.)
+                .shadow(super::controls::settings_focus_outline(t))
+        })
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if this.menu_just_dismissed(MENU) {
+                return;
+            }
+            this.set_picker(None, cx);
+            this.projects.folder_menu = (!open).then(|| alias.clone());
+            cx.notify();
+        }));
+        // Crossfade on the same fixed hit target. Hold the dots while the menu owns focus.
+        let icon = icon.child(reveal_on_hover_curved(
+            "folder-action-reveal",
+            group,
+            if open { 1. } else { 0. },
+            1.,
+            HOVER_IN,
+            HOVER_OUT,
+            button,
+        ));
+        if !open {
+            return icon;
+        }
+        let mut items = Vec::new();
+        if ix > 0
+            && self
+                .projects
+                .status
+                .get(&norm_path(&f.path))
+                .is_some_and(|s| s.exists)
+        {
+            let alias = f.alias.clone();
+            items.push(
+                project_action(
+                    menu_action("folder-main", Icon::Star.el(zpx(14.)), false, t),
+                    "Make main",
+                    t,
+                )
+                .child("Make main")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.projects.folder_menu = None;
+                    if let Err(message) = this.make_home_folder_primary(&alias, cx) {
+                        this.create_error = Some(message.into());
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+            );
+        }
+        let removal = ProjectRemoval::Folder {
+            id: project.id.clone(),
+            name: project.name.clone(),
+            folder: f.clone(),
+            next: (ix == 0).then(|| project.folders[1].alias.clone()),
+        };
+        items.push(
+            project_action(
+                menu_action("folder-remove", Icon::Minus.el(zpx(14.)), true, t),
+                "Remove folder",
+                t,
+            )
+            .child("Remove folder")
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.projects.folder_menu = None;
+                this.ask_project_removal(removal.clone(), cx);
+            }))
+            .into_any_element(),
+        );
+        let dismiss = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+            this.note_menu_dismissed(MENU);
+            this.projects.folder_menu = None;
+            cx.notify();
+        });
+        icon.child(
+            div()
+                .absolute()
+                .top(gpui::relative(1.))
+                .left_0()
+                .child(floating_menu_at(
+                    MENU,
+                    t,
+                    178.,
+                    false,
+                    None,
+                    self.reduced(),
+                    dismiss,
+                    items,
+                )),
+        )
+    }
+
+    fn edit_project_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_base::input::InputEvent;
+        let Some(project) = self
+            .projects
+            .home
+            .as_deref()
+            .and_then(|id| self.projects.store.project(id))
+        else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Project name"));
+        input.update(cx, |s, cx| {
+            s.set_value(project.name.clone(), window, cx);
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        let sub =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.save_project_title(cx);
+                        this.composer.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    InputEvent::Blur => this.save_project_title(cx),
+                    _ => {}
+                },
+            );
+        self.projects.title_edit = Some((input, sub));
+        cx.notify();
+    }
+
+    fn save_project_title(&mut self, cx: &mut Context<Self>) {
+        let Some((input, _)) = self.projects.title_edit.take() else {
+            return;
+        };
+        if let Some(id) = self.projects.home.clone()
+            && self
+                .projects
+                .rename_project(&id, &input_text(&input, cx))
+                .is_err()
+        {
+            self.create_error = Some("Couldn’t save the project name. Try again.".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_project_title_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.projects.title_edit.take().is_none() {
+            return false;
+        }
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+        true
+    }
+
+    fn project_title(&self, project: &Project, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let title = div()
+            .h(zpx(32.))
+            .min_w_0()
+            .flex()
+            .items_center()
+            .text_size(zpx(26.))
+            .line_height(zpx(32.))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(c(t.text));
+        if let Some((input, _)) = &self.projects.title_edit {
+            input.update(cx, |s, _| s.set_editor_style(super::editor_style(t)));
+            return title
+                .id("project-title-input")
+                .border_b_1()
+                .border_color(c(t.info))
+                .child(div().min_w_0().flex_1().child(input.clone()))
+                .on_mouse_down_out(
+                    cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                        this.save_project_title(cx)
+                    }),
+                )
+                .into_any_element();
+        }
+        let group = "project-title";
+        title
+            .child(
+                project_action(
+                    div().id(group),
+                    format!("Rename project {}", project.name),
+                    t,
+                )
+                .hover_probe(group)
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(zpx(5.))
+                .cursor_text()
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(project.name.clone()),
+                )
+                .child(reveal_on_hover(
+                    "project-title-pencil",
+                    group,
+                    0.,
+                    1.,
+                    div()
+                        .flex_none()
+                        .text_color(c(t.text_muted))
+                        .child(Icon::PenLine.el(zpx(14.))),
+                ))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.edit_project_title(window, cx)
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn toggle_project_details(&mut self, animate: bool) {
+        self.projects.folder_menu = None;
+        let opening = self.projects.home_folded;
+        self.projects.home_folded = !opening;
+        if let Some(id) = self.projects.home.clone() {
+            self.projects.folder_preferences.insert(id, !opening);
+        }
+        if !animate || self.reduced() {
+            self.projects.home_motion = None;
+        } else if let Some(motion) = &mut self.projects.home_motion {
+            motion.reverse(std::time::Instant::now());
+        } else {
+            self.projects.home_motion = Some(FoldMotion::new(opening));
+        }
+    }
+
+    fn project_details_progress(&mut self, window: &mut Window) -> (f32, f32) {
+        if !self.reduced()
+            && let Some(motion) = &mut self.projects.home_motion
+        {
+            let now = std::time::Instant::now();
+            motion.start(now);
+            if !motion.done(now) {
+                window.request_animation_frame();
+                return (motion.content(now), motion.chevron(now));
+            }
+        }
+        self.projects.home_motion = None;
+        let open = if self.projects.home_folded { 0. } else { 1. };
+        (open, open)
+    }
+
+    pub(super) fn render_project_home(
+        &mut self,
+        t: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.refresh_folder_status(cx);
         let Some(id) = self.projects.home.clone() else {
             return div().into_any_element();
@@ -2597,208 +3499,191 @@ impl KeelWindow {
         let Some(project) = self.projects.store.project(&id).cloned() else {
             return div().into_any_element();
         };
-        let (folded, fold_gen) = (self.projects.home_folded, self.projects.home_fold_gen);
-        let clock = if fold_gen == 0 || self.projects.instant || self.reduced() {
-            Clock::Rest
-        } else {
-            self.project_clock()
-        };
-        let (open_ms, close_ms) = (
-            fold::OPEN.as_secs_f32() * 1000.,
-            fold::CLOSE.as_secs_f32() * 1000.,
-        );
-        let total = if folded { close_ms } else { open_ms };
-        let opening = !folded;
-        let section = |label: &'static str, count: usize| {
+        let folded = self.projects.home_folded;
+        let (progress, turn) = self.project_details_progress(window);
+        let available =
+            window.viewport_size().width - px(self.state.sidebar_width() * self.sidebar_open_now());
+        let split = available >= zpx(944.);
+        let composer = self.render_composer(t, window, true, cx).into_any_element();
+        let branch_picker = self.project_branch_picker(t, window, cx);
+
+        let missing = project.primary().is_some_and(|f| {
+            self.projects
+                .status
+                .get(&norm_path(&f.path))
+                .is_some_and(|s| !s.exists)
+        });
+        let chevron =
+            Icon::ChevronDown
+                .el(zpx(12.))
+                .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                    fold::chevron_turn(turn),
+                )));
+        let folders_header = project_action(
+            div().id("project-home-folders-toggle"),
+            if folded {
+                "Show project folders"
+            } else {
+                "Hide project folders"
+            },
+            t,
+        )
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .h(zpx(32.))
+        .rounded(zpx(9.))
+        .border_1()
+        .border_color(c(t.border))
+        .cursor_pointer()
+        .text_color(c(t.text_muted).blend(c(t.text).opacity(progress)))
+        .bg(c(t.hover).opacity(progress))
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+        .hover(|s| s.bg(c(t.selected)).text_color(c(t.text)))
+        .child(
+            (if split && !folded {
+                Icon::PanelRightActive
+            } else {
+                Icon::PanelRight
+            })
+            .el(zpx(15.)),
+        )
+        .child(
             div()
-                .h(zpx(28.))
+                .t_small()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child("Details"),
+        )
+        .child(chevron)
+        .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+            this.projects.instant = false;
+            this.toggle_project_details(!event.is_keyboard());
+            cx.notify();
+        }));
+        let n = project.folders.len();
+        let stacked = split || available < zpx(570.);
+        let row_height = if stacked { 80. } else { HOME_ROW_H };
+        let rows = project.folders.iter().enumerate().map(|(ix, f)| {
+            let is_main = ix == 0; // Project::primary() is the first folder.
+            let key = norm_path(&f.path);
+            let status = self.projects.status.get(&key);
+            let branch = status.filter(|s| s.repo && s.exists).map(|s| {
+                if s.branch.is_empty() {
+                    "detached".to_string()
+                } else {
+                    s.branch.clone()
+                }
+            });
+            let changes = status
+                .map(|s| folder_changes_text(s.changes, s.repo, s.exists))
+                .unwrap_or_else(|| "Checking…".into());
+            let attention = status.is_some_and(|s| !s.exists || s.changes.unwrap_or_default() > 0);
+            let clean = status.is_some_and(|s| s.exists && s.repo && s.changes == Some(0));
+            let status_label = div()
+                .flex_none()
                 .flex()
-                .flex_row()
                 .items_center()
                 .gap_1()
                 .t_small()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(c(t.text_muted))
-                .child(label)
-                .child(
-                    div()
-                        .t_caption()
-                        .tabular_figures()
-                        .font_weight(gpui::FontWeight::NORMAL)
-                        .text_color(c(t.text_faint))
-                        .child(count.to_string()),
-                )
-        };
-        let chevron = timed(
-            Icon::ChevronDown.el(zpx(12.)),
-            format!("project-home-chevron-{fold_gen}"),
-            total,
-            clock,
-            move |el, ms| {
-                let open = if clock_is_rest(clock) {
-                    if opening { 1. } else { 0. }
-                } else {
-                    fold_progress(ms, opening, open_ms, close_ms)
-                };
-                el.with_transformation(gpui::Transformation::rotate(gpui::percentage(
-                    fold::chevron_turn(open),
-                )))
-            },
-        );
-        let folders_header = div()
-            .id("project-home-folders-toggle")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .ml(zpx(-20.))
-            .relative()
-            .rounded(crate::style::r_sm())
-            .cursor_pointer()
-            // The header has no padding of its own, so the tint reaches past it.
-            .hover_fade_outset(c(t.hover), Some(c(t.selected)), zpx(6.), zpx(3.))
-            .child(
+                .text_color(c(if attention { t.warning } else { t.text_muted }))
+                .when(clean, |d| {
+                    d.child(Icon::Check.el(zpx(12.)).text_color(c(t.success)))
+                })
+                .child(if clean { "Clean".to_string() } else { changes });
+            let mut branch_label = branch.map(|name| {
                 div()
-                    .size(zpx(16.))
                     .flex()
+                    .min_w_0()
                     .items_center()
-                    .justify_center()
-                    .text_color(c(t.text_faint))
-                    .child(chevron),
-            )
-            .child(section("Folders", project.folders.len()))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.projects.instant = false;
-                this.projects.home_folded = !this.projects.home_folded;
-                this.projects.home_fold_gen += 1;
-                cx.notify();
-            }));
-        let primary = project
-            .primary()
-            .map(|f| f.alias.clone())
-            .unwrap_or_default();
-        let n = project.folders.len();
-        let rows = project.folders.iter().enumerate().map(|(ix, f)| {
-            let key = norm_path(&f.path);
-            let status = self.projects.status.get(&key);
-            let branch = status
-                .map(|s| {
-                    if !s.branch.is_empty() {
-                        s.branch.clone()
-                    } else if !s.repo {
-                        "not a repo".into()
-                    } else {
-                        "detached".into()
-                    }
-                })
-                .unwrap_or_else(|| "…".into());
-            let changes = status
-                .map(|s| match s.changes {
-                    Some(0) | None if s.repo => "clean".into(),
-                    Some(n) => format!("{n} changed"),
-                    None if !s.exists => "missing".into(),
-                    None => "not a repo".into(),
-                })
-                .unwrap_or_else(|| "…".into());
-            let changed = status.and_then(|s| s.changes).unwrap_or(0) > 0;
-            div()
-                .id(ElementId::Name(format!("project-home-folder-{ix}").into()))
-                .h(zpx(HOME_ROW_H))
+                    .gap_1()
+                    .text_color(c(t.text_muted))
+                    .child(Icon::Branch.el(zpx(12.)).flex_none())
+                    .child(faint(name, t).text_color(c(t.text_muted)))
+            });
+            let full_path = display_path(&f.path);
+            let tooltip = if is_main {
+                format!("New chats start in {full_path}")
+            } else {
+                full_path
+            };
+            let group = format!("home-folder-{ix}");
+            let mut row = div()
+                .id(("project-home-folder", ix))
+                .hover_probe(group.clone())
+                .h(zpx(row_height))
                 .flex_none()
-                .px_2()
-                .ml(zpx(-8.))
-                .mr(zpx(-8.))
                 .flex()
-                .flex_col()
-                .justify_center()
-                .gap_0p5()
-                .rounded(crate::style::r_md())
-                .hover_fade(c(t.hover), None)
+                .items_center()
+                .gap_3()
+                .border_t_1()
+                .border_color(c(t.border).opacity(0.6))
+                .child(self.home_folder_actions(&project, ix, group, t, cx))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(mark(mark_letter(f), ix, t))
+                        .flex_col()
+                        .gap_0p5()
                         .child(
                             div()
-                                .flex_none()
-                                .t_body()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(t.text))
-                                .child(f.alias.clone()),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .flex_none()
                                 .flex()
-                                .flex_row()
                                 .items_center()
-                                .gap_1()
-                                .t_small()
-                                .text_color(c(t.text_faint))
-                                .child(Icon::Branch.el(zpx(12.)))
+                                .gap_2()
                                 .child(
-                                    div()
-                                        .max_w(zpx(170.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(branch),
-                                ),
+                                    faint(f.alias.clone(), t)
+                                        .t_body()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(c(t.text)),
+                                )
+                                .when(is_main, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .px_1p5()
+                                            .rounded(zpx(5.))
+                                            .bg(c(t.info).opacity(0.12))
+                                            .t_caption()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(c(t.info).blend(c(t.text).opacity(0.25)))
+                                            .child("Main"),
+                                    )
+                                })
+                                .when(!f.note.is_empty(), |d| {
+                                    d.child(faint(f.note.clone(), t).t_caption())
+                                }),
                         )
                         .child(
-                            div()
-                                .flex_none()
-                                .w(zpx(88.))
-                                .flex()
-                                .justify_end()
-                                .t_small()
-                                .text_color(c(if changed { t.text_muted } else { t.text_faint }))
-                                .child(changes),
-                        ),
-                )
-                .child(
-                    div()
-                        .pl(zpx(22.))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .t_small()
-                        .when(!f.note.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_color(c(t.text_muted))
-                                    .child(f.note.clone()),
-                            )
-                        })
-                        .child(faint(display_path(&f.path), t).t_caption()),
-                )
+                            faint(display_path(&f.path), t)
+                                .text_color(c(t.text_muted))
+                                .id(("project-folder-path", ix))
+                                .keel_tooltip(move |_, cx| {
+                                    cx.new(|_| super::tooltip::Tip::new(tooltip.clone(), t))
+                                        .into()
+                                }),
+                        )
+                        .when(stacked, |d| d.children(branch_label.take())),
+                );
+            if stacked {
+                row = row.child(status_label);
+            } else {
+                row = row
+                    .child(
+                        div()
+                            .flex()
+                            .w(gpui::relative(0.32))
+                            .min_w_0()
+                            .children(branch_label),
+                    )
+                    .child(div().w(zpx(94.)).flex().justify_end().child(status_label));
+            }
+            row
         });
-        let list_h = HOME_ROW_H * n as f32;
-        let list = timed(
-            div().flex().flex_col().children(rows),
-            format!("project-home-fold-{fold_gen}"),
-            total,
-            clock,
-            move |el, ms| {
-                let p = if clock_is_rest(clock) {
-                    if opening { 1. } else { 0. }
-                } else {
-                    fold_progress(ms, opening, open_ms, close_ms)
-                };
-                if p >= 1. {
-                    return el;
-                }
-                el.h(zpx(list_h * p)).overflow_hidden().opacity(p)
-            },
-        );
-        let add = div()
-            .id("project-home-add")
+        let list_h = row_height * n as f32;
+        let list = div().flex().flex_col().children(rows);
+        let add = project_action(div().id("project-home-add"), "Add folders", t)
             .h(zpx(30.))
             .px_2()
             .ml(zpx(-8.))
@@ -2809,9 +3694,9 @@ impl KeelWindow {
             .gap_2()
             .rounded(crate::style::r_md())
             .t_small()
-            .text_color(c(t.text_faint))
+            .text_color(c(t.text_muted))
             .cursor_pointer()
-            .hover(|s| s.text_color(c(t.text_muted)))
+            .hover(|s| s.text_color(c(t.text)))
             .hover_fade(c(t.hover), None)
             .child(
                 div()
@@ -2821,8 +3706,6 @@ impl KeelWindow {
                     .child(Icon::Plus.el(zpx(12.))),
             )
             .child("Add folder")
-            .child(div().flex_1())
-            .child("or drop one here")
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.pick_home_folder(window, cx)),
             )
@@ -2840,71 +3723,104 @@ impl KeelWindow {
                 this.refresh_folder_status(cx);
                 cx.notify();
             }));
-        let chats = self.project_chats(&id);
-        let chat_n = chats.len();
-        let chat_rows = chats
-            .into_iter()
-            .enumerate()
-            .map(|(n, (chat_id, title, when))| {
-                let scope = self
-                    .projects
-                    .store
-                    .chats
-                    .get(&chat_id)
-                    .map(|l| l.scope.clone())
-                    .unwrap_or_default();
-                let letters = projects::in_scope(&project, &scope);
+        let history = self.render_project_history(&project, t, window, cx);
+        let has_chats = history.is_some();
+        let details = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
                 div()
-                    .id(ElementId::Name(format!("project-home-chat-{n}").into()))
-                    .h(zpx(34.))
-                    .px_2()
-                    .ml(zpx(-8.))
-                    .mr(zpx(-8.))
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap_2()
-                    .rounded(crate::style::r_md())
-                    .cursor_pointer()
-                    .hover_fade(c(t.hover), Some(c(t.selected)))
+                    .justify_between()
+                    .mb_2()
+                    .child(
+                        div()
+                            .t_body()
+                            .text_color(c(t.text))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Project folders"),
+                    )
+                    .child(add),
+            )
+            .child(list);
+        let mut column = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .mb(zpx(24.))
+                    .child(project_mark(t, 48.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .t_body()
-                            .text_color(c(t.text_muted))
-                            .child(title),
-                    )
-                    .child(div().flex_none().flex().flex_row().gap_0p5().children(
-                        letters.iter().map(|f| {
-                            let ix = project
-                                .folders
-                                .iter()
-                                .position(|g| g.alias == f.alias)
-                                .unwrap_or(0);
-                            mark(mark_letter(f), ix, t)
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(zpx(72.))
                             .flex()
-                            .justify_end()
-                            .t_small()
-                            .text_color(c(t.text_faint))
-                            .child(ago(when)),
+                            .flex_col()
+                            .child(self.project_title(&project, t, cx))
+                            .child(div().flex().ml(zpx(-6.)).child(branch_picker)),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.leave_project_home();
-                        this.state.open_or_focus_tab(&chat_id);
-                        cx.notify();
-                    }))
-            });
-        let blurb = format!("{n} folders the agent works across. New chats start in {primary}.");
+                    .child(folders_header),
+            )
+            .when(missing, |d| {
+                d.child(
+                    div()
+                        .mb_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .t_small()
+                        .text_color(c(t.warning))
+                        .child("Starting folder unavailable")
+                        .child(
+                            text_button("project-retry", "Retry", t).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| this.open_project_home(&id, cx),
+                            )),
+                        ),
+                )
+            })
+            .child(composer);
+        // Clip full-size rows so paths and branch labels never reflow mid-fold.
+        let details = details.flex_none().opacity(progress);
+        let mut width = zpx(704.);
+        let mut side = None;
+        if progress > 0. {
+            if split {
+                width += (available.min(zpx(1040.)) - width) * progress;
+                side = Some(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .overflow_hidden()
+                        .w(zpx((330. + 28.) * progress))
+                        .child(
+                            details
+                                .ml(zpx(28.))
+                                .w(zpx(330.))
+                                .border_l_1()
+                                .border_color(c(t.border))
+                                .pl(zpx(22.)),
+                        ),
+                );
+            } else {
+                let height = zpx(32. + 30. + list_h) + gpui::rems(0.5).to_pixels(window.rem_size());
+                column = column.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .when(progress < 1., |d| d.h(height * progress).overflow_hidden())
+                        .child(details.mt(zpx(32.))),
+                );
+            }
+        }
+        column = column.children(history);
         div()
             .id("project-home")
             .flex_1()
@@ -2914,30 +3830,19 @@ impl KeelWindow {
                 div()
                     .mx_auto()
                     .w_full()
-                    .max_w(zpx(680.))
+                    .max_w(width)
                     .px(crate::view::main_route::workspace_gutter())
-                    .pt(crate::view::main_route::workspace_header_top())
-                    .pb(zpx(32.))
+                    .pt(crate::view::main_route::workspace_header_top()
+                        + if has_chats {
+                            zpx(26.)
+                        } else {
+                            (window.viewport_size().height * 0.12).min(zpx(124.))
+                        })
+                    .pb(zpx(40.))
                     .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .t_title()
-                            .text_color(c(t.text))
-                            .child(project.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .t_small()
-                            .text_color(c(t.text_faint))
-                            .child(blurb),
-                    )
-                    .child(div().mt(zpx(28.)).child(folders_header))
-                    .child(list)
-                    .child(add)
-                    .child(div().mt(zpx(24.)).child(section("Chats", chat_n)))
-                    .children(chat_rows),
+                    .items_start()
+                    .child(column)
+                    .children(side),
             )
             .into_any_element()
     }
@@ -2982,6 +3887,9 @@ impl KeelWindow {
             .projects
             .scope_project_id(chat.as_deref(), cwd.as_deref())?;
         let project = self.projects.store.project(&id)?.clone();
+        if self.projects.home.is_some() && project.folders.len() == 1 {
+            return None;
+        }
         let open = self.projects.scope_open;
         let aliases = self.projects.scope_aliases(&id, chat.as_deref());
         let n = if aliases.is_empty() {
@@ -2991,8 +3899,10 @@ impl KeelWindow {
         };
         let label = match compact {
             0 => {
-                if aliases.is_empty() {
-                    "Folders".into()
+                if aliases.len() == project.folders.len() {
+                    "All folders".into()
+                } else if aliases.len() > 2 {
+                    format!("{n} folders")
                 } else {
                     aliases.join(", ")
                 }
@@ -3013,7 +3923,7 @@ impl KeelWindow {
         let menu = phase.map(|leaving| {
             let scope = self.projects.scope_of(&id, chat.as_deref());
             let mut items: Vec<AnyElement> = vec![
-                menu_label("Folders this chat works in", t).into_any_element(),
+                menu_label("Chat scope", t).into_any_element(),
                 menu_item("project-scope-all", t, true, scope.is_empty())
                     .child(div().flex_1().child("All folders"))
                     .child(
@@ -3038,10 +3948,12 @@ impl KeelWindow {
                 let on = aliases.iter().any(|a| a == &folder.alias);
                 let alias = folder.alias.clone();
                 items.push(
-                    menu_item(format!("project-scope-{ix}"), t, true, on)
-                        .child(mark(mark_letter(folder), ix, t))
-                        .child(div().flex_none().child(folder.alias.clone()))
-                        .child(faint(base_name(&folder.path), t))
+                    menu_item(format!("project-scope-{ix}"), t, ix != 0, on)
+                        .child(Icon::Folder.el(zpx(14.)).text_color(c(t.text_muted)))
+                        .child(faint(format!("@{alias}"), t).flex_1().text_color(c(t.text)))
+                        .when(ix == 0, |d| {
+                            d.child(faint("Always included", t).t_caption())
+                        })
                         .on_click(cx.listener({
                             let id = id.clone();
                             let chat = chat.clone();
@@ -3062,7 +3974,7 @@ impl KeelWindow {
                     .pb_1()
                     .t_small()
                     .text_color(c(t.text_faint))
-                    .child("The others stay reachable with @.")
+                    .child("Mention other folders with @.")
                     .into_any_element(),
             );
             let dismiss = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
@@ -3074,75 +3986,86 @@ impl KeelWindow {
                 "project-scope-menu",
                 t,
                 280.,
-                true,
+                self.projects.home.is_none(),
                 leaving,
                 self.reduced(),
                 dismiss,
                 items,
             )
         });
-        let chip = div()
-            .id("project-scope-chip")
-            .h(zpx(26.))
-            .px_2()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .rounded(crate::style::r_md())
-            .t_small()
-            .text_color(c(if open { t.text } else { t.text_muted }))
-            .cursor_pointer()
-            .when(open, |s| s.bg(c(t.selected)))
-            .hover(|s| s.text_color(c(t.text)))
-            .hover_fade(c(t.hover), None)
-            .min_w_0()
-            .overflow_hidden()
-            .child(Icon::Folder.el(zpx(12.)).flex_none())
-            .when(!label.is_empty(), |d| {
-                d.child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(label),
-                )
-            })
-            .child(
+        let chip = project_action(
+            div().id("project-scope-chip"),
+            "Choose folders for this chat",
+            t,
+        )
+        .h(zpx(26.))
+        .px_2()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .rounded(crate::style::r_md())
+        .t_small()
+        .text_color(c(if open { t.text } else { t.text_muted }))
+        .cursor_pointer()
+        .when(open, |s| s.bg(c(t.selected)))
+        .hover(|s| s.text_color(c(t.text)))
+        .hover_fade(c(t.hover), None)
+        .min_w_0()
+        .overflow_hidden()
+        .child(Icon::Folder.el(zpx(12.)).flex_none())
+        .when(!label.is_empty(), |d| {
+            d.child(
                 div()
-                    .flex_none()
-                    .text_color(c(t.text_faint))
-                    .child(Icon::ChevronDown.el(zpx(10.))),
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
             )
-            .keel_tooltip(move |_, cx| {
-                cx.new(|_| super::tooltip::Tip::new("Folders the agent works in", t))
-                    .into()
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.menu_just_dismissed("project-scope-menu") {
-                    return;
-                }
-                let next = !this.projects.scope_open;
-                this.set_picker(None, cx);
-                this.show_permission_menu = false;
-                this.projects.scope_open = next;
-                cx.notify();
-            }));
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_color(c(t.text_faint))
+                .child(Icon::ChevronDown.el(zpx(10.))),
+        )
+        .keel_tooltip(move |_, cx| {
+            cx.new(|_| super::tooltip::Tip::new("Folders the agent works in", t))
+                .into()
+        })
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if this.menu_just_dismissed("project-scope-menu") {
+                return;
+            }
+            let next = !this.projects.scope_open;
+            this.set_picker(None, cx);
+            this.show_permission_menu = false;
+            this.projects.scope_open = next;
+            cx.notify();
+        }));
         Some(
             div()
                 .relative()
                 .min_w_0()
                 .flex_shrink(1.)
-                .children(menu)
+                .when_some(menu, |d, menu| {
+                    if self.projects.home.is_some() {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(gpui::relative(1.))
+                                .left_0()
+                                .child(menu),
+                        )
+                    } else {
+                        d.child(menu)
+                    }
+                })
                 .child(chip)
                 .into_any_element(),
         )
     }
-}
-
-fn clock_is_rest(clock: Clock) -> bool {
-    matches!(clock, Clock::Rest)
 }
 
 fn display_path(path: &str) -> String {
@@ -3261,6 +4184,31 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_folder_preserves_links_and_restricted_scopes() {
+        let mut projects = projects_with_resona("remove-folder");
+        std::fs::create_dir_all(&projects.data_dir).unwrap();
+        link_chat(&mut projects, "all", "p");
+        link_chat(&mut projects, "limited", "p");
+        projects.store.chats.get_mut("limited").unwrap().scope = vec!["api".into()];
+        projects.draft_scope.insert("p".into(), vec!["api".into()]);
+        projects.store.projects[0].folders.push(ProjectFolder {
+            alias: "docs".into(),
+            path: "/r/docs".into(),
+            ..Default::default()
+        });
+        assert_eq!(projects.remove_folder("p", "api"), Ok(None));
+        assert_eq!(projects.draft_scope["p"], ["web"]);
+        let mut saved = Projects::load(&projects.data_dir);
+        assert_eq!(saved.scope_aliases("p", Some("all")), ["web", "docs"]);
+        assert_eq!(saved.scope_aliases("p", Some("limited")), ["web"]);
+        assert_eq!(saved.remove_folder("p", "web"), Ok(Some("/r/docs".into())));
+        assert!(saved.remove_folder("p", "docs").is_err());
+        assert_eq!(saved.store.projects[0].primary().unwrap().alias, "docs");
+        let _ = std::fs::remove_file(saved.data_dir.join(projects::FILE));
+        let _ = std::fs::remove_dir(saved.data_dir);
+    }
+
+    #[test]
     fn a_chat_in_the_primary_folder_is_named_by_its_project() {
         let mut projects = projects_with_resona("primary");
         link_chat(&mut projects, "c1", "p");
@@ -3356,7 +4304,25 @@ mod tests {
     }
 
     #[test]
+    fn project_home_can_limit_a_two_folder_chat_to_its_starting_folder() {
+        let mut projects = projects_with_resona("home-scope");
+        projects.home = Some("p".into());
+        projects.toggle_scope_alias("p", None, "api");
+        assert_eq!(projects.scope_aliases("p", None), vec!["web"]);
+        assert_eq!(
+            projects.link_plan("/r/web"),
+            Some(("p".into(), vec!["web".into()]))
+        );
+        projects.toggle_scope_alias("p", None, "web");
+        assert_eq!(projects.scope_aliases("p", None), vec!["web"]);
+        projects.toggle_scope_alias("p", None, "api");
+        assert_eq!(projects.link_plan("/r/web"), Some(("p".into(), vec![])));
+        assert_eq!(projects.scope_aliases("p", None), vec!["web", "api"]);
+    }
+
+    #[test]
     fn folder_change_labels_stay_per_folder() {
+        assert_eq!(folder_changes_text(None, true, true), "unknown");
         assert_eq!(folder_changes_text(Some(0), true, true), "clean");
         assert_eq!(folder_changes_text(Some(37), true, true), "37 changed");
         assert_eq!(folder_changes_text(None, false, true), "not a repo");

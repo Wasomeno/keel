@@ -635,7 +635,15 @@ impl KeelWindow {
             .items_center()
             .gap_1()
             .child(attach.ml(zpx(-ATTACH_GLYPH_PAD)))
-            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .t_caption()
+                    .text_color(c(t.text_muted))
+                    .truncate()
+                    .child("Full local access"),
+            )
             .child(model_effort)
             .child(primary.ml(zpx(6.)));
 
@@ -677,7 +685,7 @@ impl KeelWindow {
             .child(bottom_bar);
 
         let cap = f32::from(self.column_max() - crate::style::column_gutter());
-        let pane_w = self.chat_pane_width(window).unwrap_or_else(|| {
+        let pane_w = self.pane_width(window).unwrap_or_else(|| {
             let viewport = f32::from(window.viewport_size().width);
             let sidebar = self.state.sidebar_width() * self.sidebar_open_now();
             (viewport - sidebar).max(200.)
@@ -799,6 +807,7 @@ impl KeelWindow {
         hero: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let project_home = hero && self.projects.home.is_some();
         let floating = !hero && self.floating_chat_full_view();
         if hero {
             self.ensure_branches(cx);
@@ -1052,7 +1061,10 @@ impl KeelWindow {
         let panel = if floating {
             panel.flex().flex_col()
         } else {
-            composer_frame(panel, t)
+            composer_frame(panel, t).when(project_home, |d| {
+                d.border_color(c(t.border).blend(c(t.text).opacity(0.06)))
+                    .shadow(crate::style::elevation_control(t))
+            })
         };
         let panel = panel
             // Drop images anywhere on the composer.
@@ -1106,12 +1118,17 @@ impl KeelWindow {
                 // One inset all round: the text, the paperclip's glyph and
                 // the send button's edge sit HERO_INSET in from the sides;
                 // the same padding above the text and below the controls.
-                d.px(zpx(HERO_INSET))
-                    .pt(zpx(HERO_PAD_Y))
+                d.px(zpx(if project_home { 18. } else { HERO_INSET }))
+                    .pt(zpx(if project_home { 18. } else { HERO_PAD_Y }))
                     .pb(zpx(HERO_PAD_Y))
                     .gap(zpx(HERO_GAP))
                     .children(pending_images)
-                    .child(input)
+                    .child(input.when(project_home, |d| {
+                        d.min_h(zpx(54.)).items_start().cursor_text()
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                this.composer.update(cx, |s, cx| s.focus(window, cx));
+                            }))
+                    }))
                     .child(
                         div()
                             .w_full()
@@ -1265,7 +1282,7 @@ impl KeelWindow {
         if !hero {
             self.composer_max.set(f32::from(max));
         }
-        let width = div().w_full().max_w(max);
+        let width = div().w_full().when(!project_home, |d| d.max_w(max));
         // Mid-drop this box is squeezed by the drop's widening; the drop
         // measures the real slot instead (else the panel landed narrow, then jumped).
         let record = self.composer_slot.clone();
@@ -1273,7 +1290,7 @@ impl KeelWindow {
         // hero's pickers, or a chat's read-only targets. Drawn after the
         // panel so it covers that stretch of border. Mid-drop the tab is
         // inside the panel above, and only its height is reserved here.
-        let tab = hero
+        let tab = (hero && !project_home)
             .then(|| self.render_hero_targets(open, window, t, cx))
             .or(chat_tab);
         let subagents_pill = (!hero && !dropping)
@@ -1286,12 +1303,12 @@ impl KeelWindow {
                 )
             })
             .flatten();
-        let reserve_tab = hero || tab.is_some() || dropping;
+        let reserve_tab = tab.is_some() || dropping;
         div()
             .flex_none()
             .w_full()
             .children(model_menu)
-            .when(!floating, |d| d.px_4()) // The canvas already supplies the floating inset.
+            .when(!floating && self.projects.home.is_none(), |d| d.px_4()) // The canvas already supplies the floating inset.
             // Symmetric, so the hero drop can land on the slot's center.
             .when(!hero && !floating, |d| d.pb(zpx(16.)).pt(zpx(16.)))
             .flex()
@@ -2009,14 +2026,8 @@ impl KeelWindow {
         target_tab_slot(
             target_tab(t)
                 .child(self.picker_chip(
-                    Picker::Folder,
-                    "folder-picker-btn",
-                    Some(Icon::Folder),
-                    space.into_any_element(),
-                    160.,
-                    open,
-                    t,
-                    cx,
+                    Picker::Folder, "folder-picker-btn", Some(Icon::Folder),
+                    space.into_any_element(), 160., open, t, cx,
                 ))
                 .child(divider())
                 .child(self.picker_chip(
@@ -2031,6 +2042,26 @@ impl KeelWindow {
                 )),
         )
         .into_any_element()
+    }
+
+    pub(super) fn project_branch_picker(
+        &mut self,
+        t: Tokens,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = self.state.branch_chip_label().unwrap_or_else(|| "Branch".into());
+        let label = self.branch_chip_label(label, window);
+        self.picker_chip(
+            Picker::Branch,
+            "branch-picker-btn",
+            Some(Icon::Branch),
+            label,
+            BRANCH_LABEL_MAX,
+            self.open_picker(),
+            t,
+            cx,
+        ).into_any_element()
     }
 
     /// One picked reference as a card: a document icon and `#33 Title` for
@@ -2363,7 +2394,8 @@ impl KeelWindow {
         // upward, clear of the composer instead of down over it.
         let phase = self.menu_phase(picker.menu_id(), is_open, cx);
         let closing = phase.flatten().is_some();
-        let menu = phase.map(|leaving| self.render_picker_menu(picker, leaving, true, t, cx));
+        let upward = self.projects.home.is_none();
+        let menu = phase.map(|leaving| self.render_picker_menu(picker, leaving, upward, t, cx));
         // The chevron flips up while its menu shows: 180° on the entrance
         // curve opening, the quicker exit curve on close. Only the chip that
         // toggled animates, and never on plain load.

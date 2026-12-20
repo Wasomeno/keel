@@ -84,6 +84,8 @@ impl KeelWindow {
         // placeholder while a recommendation is available.
         let placeholder = if self.prompt_suggestion.is_some() {
             ""
+        } else if self.projects.home.is_some() {
+            "What would you like to work on?"
         } else {
             "Do anything…"
         };

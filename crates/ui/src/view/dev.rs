@@ -614,6 +614,15 @@ impl KeelWindow {
                 self.toggle_section_fold(arg, cx);
                 "ok"
             }
+            "sidebar_mode" => {
+                match arg {
+                    "chats" => self.switch_sidebar(false, true, cx),
+                    "team" => self.switch_sidebar(true, true, cx),
+                    "add" => self.show_teammate_starters(cx),
+                    _ => return "error: expected chats, team or add".into(),
+                }
+                "ok"
+            }
             "sidebar" => {
                 self.toggle_sidebar(cx);
                 "ok"

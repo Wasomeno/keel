@@ -622,6 +622,9 @@ impl KeelWindow {
             }
             return true;
         }
+        if self.cancel_project_title_edit(window, cx) {
+            return true;
+        }
         if self.renaming_chat.is_some() {
             self.cancel_chat_title_rename(window, cx);
             return true;
@@ -651,6 +654,7 @@ impl KeelWindow {
             || self.projects.close_scope()
             || self.projects.close_sheet()
             || self.sidebar_chat_menu.take().is_some()
+            || std::mem::take(&mut self.sidebar_plus_menu)
             || self.state.space_menu.take().is_some()
             || std::mem::take(&mut self.state.show_overflow_menu)
             || std::mem::take(&mut self.show_permission_menu)
@@ -683,11 +687,7 @@ impl KeelWindow {
             ) {
                 return false;
             }
-            if self.bots.selected_bot.take().is_some() {
-                self.bots.right_pane_gen = self.bots.right_pane_gen.wrapping_add(1);
-            } else {
-                self.close_pages();
-            }
+            self.return_to_chats(cx);
         } else {
             return false;
         }

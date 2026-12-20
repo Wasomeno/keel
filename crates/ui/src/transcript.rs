@@ -528,6 +528,21 @@ impl TranscriptState {
         })
     }
 
+    /// Restore only a row still present in the reloaded thread. A cleared or
+    /// compacted conversation should retain its normal follow behavior.
+    pub(crate) fn restore_reading_position(&mut self, anchor: DisclosureAnchor) -> bool {
+        if !self
+            .items
+            .iter()
+            .any(|row| row.leaving.is_none() && row.row_id() == anchor.row_id)
+        {
+            return false;
+        }
+        self.set_stick(false);
+        self.restore_inline_disclosure(anchor);
+        true
+    }
+
     pub(crate) fn restore_inline_disclosure(&self, anchor: DisclosureAnchor) {
         let Some(ix) = self.items.iter().position(|row| {
             row.leaving.is_none() && row.row_id() == anchor.row_id
@@ -7600,17 +7615,16 @@ fn render_row_body_inner(
                         div()
                             .min_w_0()
                             .overflow_hidden()
-                            .px_3p5()
-                            .py_2()
-                            .rounded(zpx(16.))
-                            .rounded_bl(zpx(4.))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(if rc.bot_theme.is_none() {
-                                accent.opacity(0.22)
-                            } else {
-                                c(t.border)
+                            .when(rc.bot_theme.is_none(), |d| {
+                                d.px_3p5()
+                                    .py_2()
+                                    .rounded(zpx(16.))
+                                    .rounded_bl(zpx(4.))
+                                    .bg(c(t.surface))
+                                    .border_1()
+                                    .border_color(accent.opacity(0.22))
                             })
+                            .when(rc.bot_theme.is_some(), |d| d.py_2())
                             .child(with_bot_head(content_elem.into_any_element())),
                         item,
                         rc,
@@ -11346,6 +11360,24 @@ mod tests {
             .map(|r| r.row_id().to_string())
             .collect();
         assert_eq!(live, vec!["a#0", "a#1"]);
+    }
+
+    #[test]
+    fn sidebar_reading_position_tracks_identity_after_reload() {
+        let mut transcript = TranscriptState::new(true);
+        transcript.upsert_message("a", "user", vec![para("a1", "first")]);
+        transcript.upsert_message("b", "assistant", vec![para("b1", "second")]);
+        transcript.scroll_to_row(1);
+        let anchor = transcript.hold_inline_disclosure().unwrap();
+        transcript.clear();
+        transcript.upsert_message("b", "assistant", vec![para("b1", "second")]);
+        assert!(transcript.restore_reading_position(anchor));
+        assert_eq!(transcript.list_state.logical_scroll_top().item_ix, 0);
+        assert!(!transcript.stick_to_bottom);
+        let anchor = transcript.hold_inline_disclosure().unwrap();
+        transcript.clear();
+        assert!(!transcript.restore_reading_position(anchor));
+        assert!(transcript.stick_to_bottom);
     }
 
     #[test]

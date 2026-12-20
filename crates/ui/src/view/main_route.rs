@@ -53,15 +53,13 @@ impl MainPage {
 
 impl MainRoute {
     pub(super) fn motion_rank(self) -> u8 {
-        // Hero ↔ chat has its own composer hand-off; switching between them
-        // must not also replay a full-page slide.
+        // Conversation destinations share one canvas. Their sidebar indicator
+        // and the new-chat composer already communicate the transition.
         match self {
-            Self::Chat | Self::NewChat => 0,
-            Self::Bots => 1,
+            Self::Chat | Self::NewChat | Self::Bots | Self::BotChat => 0,
             Self::ProjectHome => 2,
             Self::Skills => 3,
             Self::Mcp => 4,
-            Self::BotChat => 5,
             Self::Automations => 6,
         }
     }
@@ -96,19 +94,11 @@ impl KeelWindow {
 
     pub(super) fn enter_main_page(&mut self, destination: MainPage) {
         self.close_pages();
-        if matches!(
-            destination,
-            MainPage::Skills | MainPage::Mcp | MainPage::Automations
-        ) && self.state.is_section_collapsed("tools")
-        {
-            self.animate_sidebar_fold("sec:tools".into(), true);
-            self.state.toggle_section_collapsed("tools");
-        }
         self.main_page = destination;
     }
 
     pub(super) fn leave_project_home(&mut self) {
-        self.projects.close_home();
+        self.projects.close_home(&mut self.state);
         if self.main_page == MainPage::ProjectHome {
             self.main_page = MainPage::Chat;
         }
@@ -152,6 +142,13 @@ mod tests {
             MainRoute::Automations
         );
         assert_eq!(MainPage::Bots.resolve(true, true, false), MainRoute::Bots);
+    }
+
+    #[test]
+    fn sidebar_switches_keep_the_conversation_pane_stationary() {
+        for route in [MainRoute::NewChat, MainRoute::Bots, MainRoute::BotChat] {
+            assert_eq!(route.motion_rank(), MainRoute::Chat.motion_rank());
+        }
     }
 
     #[test]

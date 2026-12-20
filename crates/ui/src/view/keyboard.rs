@@ -96,6 +96,7 @@ impl KeelWindow {
             .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
                 if let Some(id) = this.state.active_tab.clone() {
                     this.close_menus(cx);
+                    this.close_pages();
                     this.state.close_tab(&id);
                     cx.notify();
                 }
@@ -249,25 +250,49 @@ impl KeelWindow {
     }
 
     fn step_chat(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let rows = self.sidebar_row_ids();
+        let team = self.team_sidebar_active();
+        let (rows, current) = if team {
+            let mut ids = Vec::new();
+            if self.bots_filter.read(cx).value().trim().is_empty()
+                && self.bots.filter == super::bots::BotStatusFilter::All
+            {
+                ids.push(keel_proto::bots::DR_KEELEE_ID.to_owned());
+            }
+            ids.extend(self.team_rooms(cx).into_iter().map(|bot| bot.id));
+            let selected = self
+                .bots
+                .selected_bot
+                .as_ref()
+                .or_else(|| self.active_bot().map(|bot| &bot.id));
+            (ids, selected)
+        } else {
+            let query = self.chats_filter.read(cx).value().trim().to_lowercase();
+            let ids = if query.is_empty() {
+                self.sidebar_row_ids()
+            } else {
+                self.matching_chats(&query)
+                    .into_iter()
+                    .map(|(chat, _)| chat.id)
+                    .collect()
+            };
+            (ids, self.state.active_tab.as_ref())
+        };
         if rows.is_empty() {
             return;
         }
         let len = rows.len() as isize;
-        let next = match self
-            .state
-            .active_tab
-            .as_ref()
-            .and_then(|id| rows.iter().position(|r| r == id))
-        {
+        let next = match current.and_then(|id| rows.iter().position(|r| r == id)) {
             Some(ix) => (ix as isize + delta).rem_euclid(len),
             None if delta < 0 => len - 1,
             None => 0,
         };
-        if let Some(id) = rows.get(next as usize).cloned() {
+        let id = &rows[next as usize];
+        if team {
+            self.open_bot(id, cx);
+        } else {
             self.close_menus(cx);
-            self.leave_project_home();
-            self.state.open_or_focus_tab(&id);
+            self.close_pages();
+            self.state.open_or_focus_tab(id);
             cx.notify();
         }
     }
@@ -275,7 +300,7 @@ impl KeelWindow {
     fn jump_tab(&mut self, n: usize, cx: &mut Context<Self>) {
         if let Some(id) = self.state.tab_at(n) {
             self.close_menus(cx);
-            self.leave_project_home();
+            self.close_pages();
             self.state.active_tab = Some(id);
             cx.notify();
         }
@@ -343,6 +368,7 @@ impl KeelWindow {
             || self.project_select_mode
             || !self.selected_projects.is_empty()
             || self.sidebar_chat_menu.is_some()
+            || self.sidebar_plus_menu
             || self.show_projects_menu;
         // Escape backs out of modals/selection in orderly fashion.
         if self.bots.customize_open {
@@ -378,6 +404,7 @@ impl KeelWindow {
             self.exit_project_select_mode(cx);
         }
         self.sidebar_chat_menu = None;
+        self.sidebar_plus_menu = false;
         self.show_projects_menu = false;
         if self.confirming_delete_chats.is_some() {
             self.dismiss_delete_confirm(cx);

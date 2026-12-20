@@ -1,6 +1,10 @@
 # Teammates in Keel
 
-Open Team and ask Dr. Keelee to create a specialist. Give each teammate a unique name, a specific job, and clear limits. A rename keeps the same identity. Recreating a removed teammate with the same name creates a separate identity.
+Use **Chats** and **Team** at the top of the sidebar to switch between regular sessions and teammate direct messages. Each view remembers the last conversation you opened in this window. A shared chat stays in Chats even when you mention a teammate.
+
+Search within either view and press Enter to open the first match. Each view keeps its own search. Clear the search to see the full list again.
+
+In **Team**, choose **Add teammate** to describe a role to Dr. Keelee or start with a template. A template adds an editable prompt to Dr. Keelee’s draft. Review it before sending. Give each teammate a unique name, a specific job, and clear limits. A rename keeps the same identity. Recreating a removed teammate with the same name creates a separate identity.
 
 ## Chat and handoffs
 

@@ -89,6 +89,7 @@ impl Render for KeelWindow {
         self.frame_now.set(Some(std::time::Instant::now()));
         self.menus_cut_now = std::mem::take(&mut self.menus_cut);
         self.sync_active_chat(window, cx);
+        self.apply_teammate_starter(window, cx);
         self.sync_prompt_suggestion(window, cx);
         self.fullscreen = window.is_fullscreen();
 
@@ -141,6 +142,7 @@ impl Render for KeelWindow {
                 &self.dotify_search,
                 &self.skills_filter,
                 &self.shortcuts_filter,
+                &self.chats_filter,
                 &self.bots_filter,
                 &self.memory_desc,
                 &self.browser.address,
@@ -373,7 +375,7 @@ impl Render for KeelWindow {
                             .map(|d| {
                                 let active_bot = self.active_bot().cloned();
                                 if route == MainRoute::ProjectHome {
-                                    d.child(self.render_project_home(t, cx)).child(
+                                    d.child(self.render_project_home(t, window, cx)).child(
                                         self.render_header(t, window, true, false, false, cx),
                                     )
                                 } else if route == MainRoute::Skills {
@@ -432,7 +434,7 @@ impl Render for KeelWindow {
                                                 .then(|| self.render_thinking(t, window))
                                                 .flatten(),
                                         )
-                                        .child(self.render_bot_header(bot, t, window, cx))
+                                        .child(self.render_bot_header(bot, t, cx))
                                 } else {
                                     d.child(
                                         self.render_transcript(t, window, cx).into_any_element(),
@@ -1148,6 +1150,9 @@ impl KeelWindow {
                 cx.new(|_| super::tooltip::Tip::new(tip_text.clone(), t))
                     .into()
             })
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.peek_hover(*hovered, cx);
+            }))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)));
 
         Some(
@@ -1932,6 +1937,19 @@ impl KeelWindow {
         );
         let reduced = self.reduced();
         let running = self.active_status() == Some(ChatStatus::Running) || self.dev_live;
+        // Restore a reader's row once, after hydration, before the normal tail reveal.
+        if self.chat_reveal.is_some()
+            && self.chat_stream.is_some()
+            && !self.parse_in_flight
+            && self.dirty.is_empty()
+            && !self.transcript.items.is_empty()
+            && let Some(id) = self.current_chat.as_deref()
+            && self
+                .sidebar_history
+                .restore_position(id, &mut self.transcript)
+        {
+            self.chat_reveal = None;
+        }
         // A switched-to chat stays hidden until its history is in and parsed
         // (or CHAT_REVEAL_WAIT passes, for a chat that is streaming), then
         // fades in already at the end. The first settled frame paints at 0,
@@ -2239,7 +2257,7 @@ impl KeelWindow {
                 // panels narrow the chat pane.
                 let rem = f32::from(crate::style::column_gutter());
                 let col_w = self
-                    .chat_pane_width(window)
+                    .pane_width(window)
                     .map_or(f32::from(self.column_max()), |w| {
                         w.min(f32::from(self.column_max()))
                     })

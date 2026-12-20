@@ -398,9 +398,9 @@ pub struct KeelWindow {
     pub(super) selected_projects: Vec<String>,
     pub(super) project_select_mode_gen: u64,
     pub(super) project_select_leaving: Option<u64>,
-    pub(super) confirming_delete_projects: Option<Vec<String>>,
+    confirming_delete_projects: Option<projects::ProjectRemoval>,
     pub(super) delete_projects_confirm_gen: u64,
-    pub(super) delete_projects_confirm_leaving: Option<(u64, Vec<String>)>,
+    delete_projects_confirm_leaving: Option<(u64, projects::ProjectRemoval)>,
 
     pub(super) project_modal_open: bool,
     pub(super) project_modal_leaving: Option<u64>,
@@ -413,11 +413,17 @@ pub struct KeelWindow {
     resizing_sidebar: bool,
     // Logical positions, offsets and shared entrance times for visible sidebar rows.
     row_order: HashMap<String, f32>,
+    row_nested: std::collections::HashSet<String>,
     row_order_filter: Option<Option<String>>,
     row_glide: HashMap<String, (f32, std::time::Instant)>,
     row_enter: HashMap<String, std::time::Instant>,
+    active_rail_slide: Option<sidebar::ActiveRailSlide>,
     sidebar_folds: HashMap<String, crate::motion::FoldMotion>,
     sidebar_chat_menu: Option<String>,
+    sidebar_chat_menu_last: Option<String>,
+    sidebar_search_open: bool,
+    sidebar_compact: bool,
+    sidebar_plus_menu: bool,
     peek_motion: Option<crate::motion::FoldMotion>,
     timeline_view: Entity<chat_timeline::ChatTimelineView>,
     timeline_sync_key: Option<chat_timeline::TimelineSyncKey>,
@@ -598,6 +604,9 @@ pub struct KeelWindow {
     shortcuts_filter: Entity<InputState>,
     shortcut_recording: Option<settings::ShortcutRecordingState>,
     shortcut_reset_confirm: Option<u64>,
+    sidebar_history: sidebar::SidebarHistory,
+    chats_filter: Entity<InputState>,
+    chat_list_scroll: gpui::ScrollHandle,
     bots_filter: Entity<InputState>,
     /// Settings → Memory.
     memory: settings::MemoryPage,
@@ -725,6 +734,11 @@ pub struct KeelWindow {
     /// Images waiting in the composer, and how many are still being stored.
     pending_images: Vec<PendingImage>,
     attaching: usize,
+    // An unsent project prompt has no chat id yet. Track the rendered owner
+    // separately from the requested route until sync_active_chat swaps inputs.
+    draft_project: Option<String>,
+    project_prompts: HashMap<String, gpui_base::input::InputContent>,
+    reference_drafts: HashMap<Option<String>, Vec<MentionItem>>,
     image_drafts: HashMap<Option<String>, Vec<PendingImage>>,
     image_jobs: HashMap<uuid::Uuid, composer_images::Job>,
     /// The last thumbnails while their row closes, the close's number, and
@@ -928,6 +942,7 @@ impl KeelWindow {
         let skills_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name"));
         let shortcuts_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts"));
+        let chats_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
         let bots_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search teammates"));
         let memory_desc =
             cx.new(|cx| InputState::new(window, cx).placeholder("One line shown in the index"));
@@ -1095,13 +1110,45 @@ impl KeelWindow {
                 },
             ),
             cx.subscribe_in(
+                &chats_filter,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::Change = event {
+                        this.chat_list_scroll
+                            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+                        this.row_order_filter = None;
+                        this.clear_selection(cx);
+                    }
+                    if let InputEvent::PressEnter { .. } = event {
+                        let query = this.chats_filter.read(cx).value().trim().to_lowercase();
+                        if !query.is_empty()
+                            && let Some((chat, _)) = this.matching_chats(&query).first()
+                        {
+                            this.close_menus(cx);
+                            this.close_pages();
+                            this.state.open_or_focus_tab(&chat.id);
+                            this.composer.update(cx, |s, cx| s.focus(window, cx));
+                        }
+                    }
+                    cx.notify()
+                },
+            ),
+            cx.subscribe_in(
                 &bots_filter,
                 window,
-                |this, _, event: &InputEvent, _, cx| {
+                |this, _, event: &InputEvent, window, cx| {
                     if let InputEvent::Change = event {
                         this.bots
                             .page_scroll
                             .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+                    }
+                    if let InputEvent::PressEnter { .. } = event {
+                        if !this.bots_filter.read(cx).value().trim().is_empty()
+                            && let Some(bot) = this.team_rooms(cx).first()
+                        {
+                            this.open_bot(&bot.id, cx);
+                            this.composer.update(cx, |s, cx| s.focus(window, cx));
+                        }
                     }
                     cx.notify()
                 },
@@ -1825,11 +1872,17 @@ impl KeelWindow {
             dev_motion_override: dev_motion::MotionOverride::default(),
             resizing_sidebar: false,
             row_order: HashMap::new(),
+            row_nested: std::collections::HashSet::new(),
             row_order_filter: None,
             row_glide: HashMap::new(),
             row_enter: HashMap::new(),
+            active_rail_slide: None,
             sidebar_folds: HashMap::new(),
             sidebar_chat_menu: None,
+            sidebar_chat_menu_last: None,
+            sidebar_search_open: false,
+            sidebar_compact: true,
+            sidebar_plus_menu: false,
             peek_motion: None,
             timeline_view,
             timeline_sync_key: None,
@@ -1945,6 +1998,9 @@ impl KeelWindow {
             shortcuts_filter,
             shortcut_recording: None,
             shortcut_reset_confirm: None,
+            sidebar_history: sidebar::SidebarHistory::default(),
+            chats_filter,
+            chat_list_scroll: gpui::ScrollHandle::new(),
             bots_filter,
             memory: settings::MemoryPage::default(),
             updates: updates::UpdateUi::default(),
@@ -2011,6 +2067,9 @@ impl KeelWindow {
             hovered_row,
             pending_images: Vec::new(),
             attaching: 0,
+            draft_project: None,
+            project_prompts: HashMap::new(),
+            reference_drafts: HashMap::new(),
             image_drafts: HashMap::new(),
             image_jobs: HashMap::new(),
             images_leaving: Vec::new(),
@@ -2575,6 +2634,11 @@ impl KeelWindow {
 
     // ── Active chat & subscription ──────────────────────────────────────
 
+    fn draft_owner(&self) -> Option<String> {
+        self.draft_project.as_ref().map(|id| format!("project:{id}"))
+            .or_else(|| self.current_chat.clone())
+    }
+
     /// Make the transcript, composer draft, pickers and subscription follow
     /// `state.active_tab`. Called at the top of every render, so every path
     /// that changes the active tab (sidebar, tab strip, close, new session,
@@ -2596,14 +2660,44 @@ impl KeelWindow {
         // GPUI dispatches focus loss after rendering; settle the outgoing
         // board before that same render can drop its editor.
         self.finish_design_board_switch(want.as_deref(), window, cx);
-        if want == self.current_chat {
+        let next_project = self.projects.home.clone().filter(|_| want.is_none());
+        if want == self.current_chat && next_project == self.draft_project {
             return;
         }
+        if let Some(old) = self.current_chat.as_deref() {
+            self.sidebar_history.remember_position(
+                old,
+                self.bots.store.is_bot_chat(old),
+                &mut self.transcript,
+            );
+        }
+        // A teammate participating in a shared session leaves it in Chats.
+        let owner = want
+            .as_deref()
+            .and_then(|id| self.bots.store.by_chat_id(id));
+        self.sidebar_history
+            .visit(want.as_deref(), owner.map(|bot| bot.id.as_str()));
+        if let Some(id) = &self.draft_project {
+            let prompt = self.composer.read(cx).content();
+            if prompt.text().is_empty() {
+                self.project_prompts.remove(id);
+            } else {
+                self.project_prompts.insert(id.clone(), prompt);
+            }
+        } else if (owner.is_some() || next_project.is_some()) && self.current_chat.is_none() {
+            self.sidebar_history.new_chat_draft = Some(self.composer.read(cx).content());
+        }
 
+        let outgoing = self.draft_owner();
+        let refs: Vec<_> = self.live_refs().cloned().collect();
+        if !refs.is_empty() {
+            self.reference_drafts.insert(outgoing.clone(), refs);
+        }
+        self.refs_leaving.clear();
         // Images belong to the draft (including the new-session draft), not the window.
         // In-flight operations publish to the same owner even if it is no longer visible.
         if !self.pending_images.is_empty() {
-            self.image_drafts.insert(self.current_chat.clone(), std::mem::take(&mut self.pending_images));
+            self.image_drafts.insert(outgoing, std::mem::take(&mut self.pending_images));
         }
         self.images_leaving.clear();
         self.images_folding.clear();
@@ -2621,7 +2715,10 @@ impl KeelWindow {
         self.mention = None;
 
         self.current_chat = want.clone();
-        self.pending_images = self.image_drafts.remove(&want).unwrap_or_default();
+        self.draft_project = next_project;
+        let incoming = self.draft_owner();
+        self.pending_refs = self.reference_drafts.remove(&incoming).unwrap_or_default();
+        self.pending_images = self.image_drafts.remove(&incoming).unwrap_or_default();
         self.refresh_attaching();
         if self.settings_surface.is_open() {
             self.load_skills(cx);
@@ -2701,6 +2798,10 @@ impl KeelWindow {
                     self.state.draft(id),
                     self.frame_draft_tokens.remove(id),
                 )
+            })
+            .or_else(|| match &self.draft_project {
+                Some(id) => self.project_prompts.remove(id),
+                None => self.sidebar_history.new_chat_draft.take(),
             })
             .unwrap_or_else(|| gpui_base::input::InputContent::new(""));
         let full_design = self.design_chat_full_view();
@@ -4986,10 +5087,20 @@ impl KeelWindow {
 
     pub fn handle_primary_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.main_page() == crate::view::main_route::MainPage::Bots
-            && let Some(selected) = self.bots.selected_bot.as_deref()
-            && self.active_bot().map(|b| b.id.as_str()) != Some(selected)
+            && self.bots.selected_bot.as_deref().is_none_or(|selected| {
+                self.active_bot().map(|b| b.id.as_str()) != Some(selected)
+            })
         {
             return; // bot chat is still resolving; never send into the previous session
+        }
+        if self.projects.home.is_some() || self.draft_project.is_some() {
+            if self.creating_chat || self.projects.home != self.draft_project
+                || !self.project_target_ready()
+            {
+                self.report("Not sent", "Wait for the project’s starting folder to be available.");
+                cx.notify();
+                return;
+            }
         }
         if self.external_model_save_pending() {
             self.report("Not sent", "The external agent’s model selection is still being saved.");
@@ -6229,7 +6340,7 @@ impl KeelWindow {
     pub(super) fn close_pages(&mut self) {
         self.begin_settings_exit(false);
         self.main_page = main_route::MainPage::Chat;
-        self.projects.close_home();
+        self.projects.close_home(&mut self.state);
         self.projects.folder_card = None;
         self.skills.modal_skill = None;
         self.skills.modal_catalog = None;
@@ -6237,6 +6348,7 @@ impl KeelWindow {
         self.skills.category_menu_open = false;
         self.clear_installed_mcp_overflow();
         self.mcp.clear_detail();
+        self.bots.pending_starter = None;
         self.bots.selected_bot = None;
         self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;
@@ -6341,11 +6453,28 @@ impl KeelWindow {
             self.report("no engine", "not connected");
             return;
         };
+        let home = self.projects.home.clone();
+        let picked = self.projects.picked.clone();
         cx.spawn(async move |this, cx| {
             let res = client
                 .call("create_space", serde_json::json!({ "path": path }))
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if this.projects.home != home || this.projects.picked != picked {
+                    return;
+                }
+                // The main folder can change while create_space is in flight.
+                if home == picked
+                    && let Some(id) = home.as_deref()
+                    && !this
+                        .projects
+                        .store
+                        .project(id)
+                        .and_then(|project| project.primary())
+                        .is_some_and(|folder| folder.path == path)
+                {
+                    return;
+                }
                 match res
                     .as_ref()
                     .ok()
@@ -6359,10 +6488,15 @@ impl KeelWindow {
                         this.state.reset_branch_for_folder();
                         this.create_error = None;
                     }
-                    None => this.report(
-                        "create_space failed",
-                        res.err().unwrap_or_else(|| "no space_id".into()),
-                    ),
+                    None => {
+                        if home.is_some() {
+                            this.create_error = Some("Couldn’t open the starting folder. Check its path and try again.".into());
+                        }
+                        this.report(
+                            "create_space failed",
+                            res.err().unwrap_or_else(|| "no space_id".into()),
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -6412,7 +6546,8 @@ impl KeelWindow {
         let plan_mode = self.plan_on_value();
         // The branch this chat starts on, before the registry mirror lands.
         let branch = self.state.selected_branch.clone();
-        let owner = self.current_chat.clone();
+        let owner = self.draft_owner();
+        let source_project = self.draft_project.clone();
         let first_images = if first_message.is_some() {std::mem::take(&mut self.pending_images)} else {Vec::new()};
         self.creating_chat = first_message.is_some();
         self.create_error = None;
@@ -6503,7 +6638,11 @@ impl KeelWindow {
                         if let Some((project, scope)) = link {
                             this.projects.record_chat(&chat_id, &project, scope);
                         }
-                        this.projects.picked = None;
+                        if this.projects.home.is_some() {
+                            this.leave_project_home();
+                        } else {
+                            this.projects.picked = None;
+                        }
                         if let Some(text) = first_message {
                             this.pending_first_message = Some((chat_id.clone(), text, target_bot, first_images));
                         }
@@ -6513,9 +6652,19 @@ impl KeelWindow {
                         // Shown at the composer (e.g. a dirty tree refusing a
                         // branch switch); the message goes back in the input.
                         tracing::warn!("create_chat failed: {err}");
-                        this.create_error = Some(err);
                         this.restore_images(owner, first_images);
-                        this.restore_draft = first_message;
+                        if this.draft_project == source_project {
+                            this.create_error = Some(err);
+                            this.restore_draft = first_message;
+                        } else if let Some(text) = first_message {
+                            this.report("Couldn’t start chat", err);
+                            let prompt = gpui_base::input::InputContent::new(text);
+                            if let Some(id) = source_project {
+                                this.project_prompts.entry(id).or_insert(prompt);
+                            } else {
+                                this.sidebar_history.new_chat_draft.get_or_insert(prompt);
+                            }
+                        }
                     }
                 }
                 cx.notify();
@@ -6837,17 +6986,21 @@ impl KeelWindow {
 
     pub(super) fn ask_delete_projects(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         if !ids.is_empty() {
-            self.delete_projects_confirm_gen = self.delete_projects_confirm_gen.wrapping_add(1);
-            self.confirming_delete_projects = Some(ids);
-            self.delete_projects_confirm_leaving = None;
-            cx.notify();
+            self.ask_project_removal(projects::ProjectRemoval::Projects(ids), cx);
         }
     }
 
+    fn ask_project_removal(&mut self, target: projects::ProjectRemoval, cx: &mut Context<Self>) {
+        self.delete_projects_confirm_gen = self.delete_projects_confirm_gen.wrapping_add(1);
+        self.confirming_delete_projects = Some(target);
+        self.delete_projects_confirm_leaving = None;
+        cx.notify();
+    }
+
     pub(super) fn dismiss_delete_projects_confirm(&mut self, cx: &mut Context<Self>) {
-        if let Some(ids) = self.confirming_delete_projects.take() {
+        if let Some(target) = self.confirming_delete_projects.take() {
             let confirm_gen = self.delete_projects_confirm_gen;
-            self.delete_projects_confirm_leaving = Some((confirm_gen, ids));
+            self.delete_projects_confirm_leaving = Some((confirm_gen, target));
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(crate::motion::FAST + std::time::Duration::from_millis(20))
@@ -6871,6 +7024,9 @@ impl KeelWindow {
 
     pub(super) fn delete_projects(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         self.dismiss_delete_projects_confirm(cx);
+        if self.projects.home.as_ref().is_some_and(|id| ids.contains(id)) {
+            self.leave_project_home();
+        }
         self.projects
             .store
             .projects

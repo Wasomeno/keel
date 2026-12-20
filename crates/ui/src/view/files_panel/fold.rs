@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, div, prelude::*};
 
-use crate::style::zpx;
 pub(super) use crate::motion::FoldMotion as Fold;
+#[cfg(test)]
 pub(in crate::view) use crate::motion::{FOLD_CLOSE as CLOSE, FOLD_OPEN as OPEN};
+use crate::style::zpx;
 
 /// A folder chevron's turn: pointing down when open, right when closed,
 /// always by the short way: a quarter turn back from a full one (gpui

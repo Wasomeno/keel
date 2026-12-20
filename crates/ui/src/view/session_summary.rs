@@ -374,7 +374,7 @@ fn git_line(branch: &str, diff: Option<&DiffItem>, t: Tokens) -> Option<gpui::Di
 
 impl super::KeelWindow {
     // Resolve each field from its live owner. A checkout can change without a turn ending.
-    fn preview_detail(&self, chat: &ChatItem, status: DisplayStatus) -> Option<String> {
+    pub(super) fn preview_detail(&self, chat: &ChatItem, status: DisplayStatus) -> Option<String> {
         let current = self.current_chat.as_deref() == Some(chat.id.as_str());
         let last = || self.msg_order.last().and_then(|id| self.messages.get(id));
         let text = match status {
@@ -485,7 +485,12 @@ impl super::KeelWindow {
             .get(&chat.checkout_id)
             .filter(|_| !chat.checkout_id.is_empty());
         let id = chat.id.clone();
-        let target_x = px(self.state.sidebar_width()) + zpx(8. + look.dx);
+        let peek_offset = if self.state.ui_settings.sidebar_collapsed && self.sidebar_peek {
+            8.
+        } else {
+            0.
+        };
+        let target_x = px(self.state.sidebar_width() + peek_offset) + zpx(8. + look.dx);
         let target_y = px(look.anchor_y) + zpx(look.dy);
         let body = div()
             .flex()
