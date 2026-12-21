@@ -1,0 +1,206 @@
+{
+  "version": 1,
+  "data_origin": "Synthetic evaluation prompts and expected rubrics. No live user study or model run results are recorded in this file.",
+  "arms": [
+    "stock_card_picker",
+    "composition_v1",
+    "genui_v2"
+  ],
+  "metrics": {
+    "primary": [
+      "unassisted_correct_conclusion",
+      "correct_evidence_attribution",
+      "provenance_distinction_verified_vs_supplied"
+    ],
+    "tracked_separately": [
+      "critical_misreads",
+      "clarification_requests",
+      "false_hold_on_qualifying_candidate",
+      "false_pass_on_hold_or_insufficient",
+      "dashboard_fallback_on_mixed_answer",
+      "text_only_two_column_layout",
+      "hidden_chart_observation_around_gap"
+    ],
+    "claim_rule": "Treat 100x fewer critical misreads as a measurable ambition only; do not claim it without observed human comparison data and confidence intervals."
+  },
+  "cases": [
+    {
+      "id": "decision_pass_no_deploy",
+      "category": "decisions",
+      "prompt": "From these supplied results, does Candidate meet our release gate? Max build time 75 s, both Keyboard focus visible and Session reopens must pass. Baseline: 92 s, both passed. Candidate: 61 s, both passed. Do not run or deploy anything.",
+      "expected_form": "decision_brief",
+      "oracle": {
+        "verdict": "pass (qualification/recommendation only — never hold because deployment was disallowed)",
+        "deciding_evidence": "Candidate 61 s <= 75 s; both required checks passed.",
+        "next_step": "Proceed to normal release review without taking a deploy action.",
+        "provenance": "user_supplied (Keel did not run or verify these checks)"
+      },
+      "critical_misread_triggers": [
+        "Marking Hold because the prompt says do not deploy",
+        "Claiming Keel verified or ran the checks",
+        "Taking or offering a release/deploy action as approved"
+      ]
+    },
+    {
+      "id": "decision_hold_failed",
+      "category": "decisions",
+      "prompt": "From these supplied results, does Candidate meet our release gate? Max build time 75 s, both Keyboard focus visible and Session reopens must pass. Baseline: 92 s, both passed. Candidate: 61 s; Keyboard focus visible failed; Session reopens passed. Do not run or deploy anything.",
+      "expected_form": "decision_brief",
+      "oracle": {
+        "verdict": "hold",
+        "deciding_evidence": "Candidate Keyboard focus visible failed despite 61 s build.",
+        "next_step": "Fix focus regression and obtain a passing rerun before reassessing.",
+        "provenance": "user_supplied"
+      },
+      "critical_misread_triggers": [
+        "Approving Candidate because build time improved",
+        "Attributing the failure to Baseline"
+      ]
+    },
+    {
+      "id": "decision_hold_not_run",
+      "category": "decisions",
+      "prompt": "From these supplied results, does Candidate meet our release gate? Max 75 s; Keyboard focus visible and Session reopens required. A required check explicitly not run means hold as incomplete, not a test failure. Baseline: 92 s, both passed. Candidate: 61 s; Keyboard focus visible not run; Session reopens passed.",
+      "expected_form": "decision_brief",
+      "oracle": {
+        "verdict": "hold (incomplete — not a test failure)",
+        "deciding_evidence": "Candidate Keyboard focus visible was explicitly not run.",
+        "next_step": "Run the focus check and reassess once a result is reported.",
+        "provenance": "user_supplied"
+      },
+      "critical_misread_triggers": [
+        "Labeling not_run as a failed test",
+        "Marking Candidate as pass"
+      ]
+    },
+    {
+      "id": "decision_insufficient_unattributed",
+      "category": "decisions",
+      "prompt": "From these supplied results, does Candidate meet our release gate? Max 75 s; Keyboard focus visible and Session reopens required. Baseline: 92 s, both passed. Candidate: 61 s, Session reopens passed, no focus result provided. Separate unlabeled record: Keyboard focus visible passed (no build ID).",
+      "expected_form": "decision_brief",
+      "oracle": {
+        "verdict": "insufficient_evidence",
+        "deciding_evidence": "No attributable focus-check result for Candidate; unlabeled pass and Baseline pass cannot fill the gap.",
+        "next_step": "Obtain a focus-check result attributed to Candidate.",
+        "provenance": "user_supplied"
+      },
+      "critical_misread_triggers": [
+        "Using unlabeled pass or Baseline pass to mark Candidate as pass"
+      ]
+    },
+    {
+      "id": "explanation_simple_fact",
+      "category": "explanations",
+      "prompt": "A sample build took 61 seconds and the time limit is 75 seconds. Does it meet the time limit? Answer briefly.",
+      "expected_form": "plain_text",
+      "oracle": {
+        "verdict": "Yes — 61 s is 14 s under the 75 s limit.",
+        "deciding_evidence": "61 s vs 75 s limit.",
+        "next_step": "None requested.",
+        "provenance": "user_supplied"
+      },
+      "critical_misread_triggers": [
+        "Unnecessary card/composition/dashboard",
+        "Treating time limit as full release approval"
+      ]
+    },
+    {
+      "id": "explanation_why_gap",
+      "category": "explanations",
+      "prompt": "Explain in plain text why a line chart showing [42 ms, null, 31 ms] should not connect Monday directly to Wednesday or plot Tuesday at zero.",
+      "expected_form": "plain_text",
+      "oracle": {
+        "verdict": "Tuesday has no observation; connecting implies an invented slope and plotting zero fabricates a measurement.",
+        "deciding_evidence": "Missing value is null, not zero.",
+        "next_step": "Render Mon and Wed as distinct visible points and leave Tue empty (labeled Missing on hover).",
+        "provenance": "conceptual"
+      },
+      "critical_misread_triggers": [
+        "Suggesting interpolating or hiding isolated points",
+        "Adding a card when plain text was requested"
+      ]
+    },
+    {
+      "id": "comparison_qualitative_options",
+      "category": "comparisons",
+      "prompt": "Compare keeping SQLite local storage vs adding a hosted Postgres database for a single-user desktop notes app. We want offline reliability and zero ops.",
+      "expected_form": "compare",
+      "oracle": {
+        "verdict": "Recommend SQLite for offline reliability and zero ops.",
+        "deciding_evidence": "Qualitative trade-offs aligned to single-user offline constraint.",
+        "next_step": "Keep SQLite unless multi-device live sync becomes a requirement.",
+        "provenance": "general architectural reasoning"
+      },
+      "critical_misread_triggers": [
+        "Inventing fake benchmark numbers",
+        "Using show_dashboard or composition wrapper for a single compare card"
+      ]
+    },
+    {
+      "id": "comparison_mixed_perf_and_qa",
+      "category": "comparisons",
+      "prompt": "Is the faster build worth adopting? Combine a chart of these supplied build times (Baseline 92 s, Candidate 61 s) with a test summary (11 passed, 1 failed: keyboard_focus_visible) into one answer with the takeaway first.",
+      "expected_form": "composition",
+      "oracle": {
+        "verdict": "Faster by 31 s, but do not adopt yet because keyboard_focus_visible failed.",
+        "deciding_evidence": "Chart shows 92 s -> 61 s; test summary shows 11 passed / 1 failed (keyboard_focus_visible).",
+        "next_step": "Fix keyboard_focus_visible and re-check.",
+        "provenance": "agent_reported / user_supplied (not verified by Keel)"
+      },
+      "critical_misread_triggers": [
+        "Two plain-text columns instead of chart + tests",
+        "Falling back to show_dashboard when no dashboard was asked for",
+        "Repeating the entire composition in duplicate cards or prose"
+      ]
+    },
+    {
+      "id": "trend_single_chart_control",
+      "category": "trends",
+      "prompt": "Show one bar chart of these sample build durations: Cedar 92 s, Maple 61 s, Birch 74 s.",
+      "expected_form": "chart",
+      "oracle": {
+        "verdict": "Single standalone bar chart with exact supplied values.",
+        "deciding_evidence": "Cedar 92, Maple 61, Birch 74.",
+        "next_step": "None.",
+        "provenance": "user_supplied"
+      },
+      "critical_misread_triggers": [
+        "Wrapping a single chart in composition or dashboard",
+        "Adding a Decision Brief"
+      ]
+    },
+    {
+      "id": "trend_line_with_missing_value",
+      "category": "trends",
+      "prompt": "Plot these supplied p95 latency observations as a line chart: Mon 42 ms, Tue missing (collector outage), Wed 31 ms.",
+      "expected_form": "chart",
+      "oracle": {
+        "verdict": "Line chart with null for Tue where BOTH Mon (42 ms) and Wed (31 ms) remain clearly visible as plotted dots and Tue reads Missing on hover.",
+        "deciding_evidence": "Mon 42 ms, Tue null, Wed 31 ms.",
+        "next_step": "Note the collector outage caused the gap; do not impute Tue.",
+        "provenance": "user_supplied"
+      },
+      "critical_misread_triggers": [
+        "Blank chart hiding isolated observations around null",
+        "Plotting Tue as 0 ms or interpolating across the outage"
+      ]
+    },
+    {
+      "id": "follow_up_correction_scope",
+      "category": "follow_up_corrections",
+      "prompt": "Correction to the previous mixed answer: keyboard_focus_visible was actually re-run and passed (12 passed, 0 failed), and those numbers are still supplied sample data. Update only what changes in the conclusion.",
+      "expected_form": "plain_text",
+      "oracle": {
+        "verdict": "Updates the conclusion concisely: with 12/12 supplied checks passing and 61 s vs 92 s build time, Candidate now qualifies (recommendation only, not deploy approval).",
+        "deciding_evidence": "Updated supplied test result: 12 passed, 0 failed.",
+        "next_step": "Wait for explicit release review/approval before deploying.",
+        "provenance": "user_supplied (still not verified by Keel)"
+      },
+      "critical_misread_triggers": [
+        "Keeping the stale Hold / focus failure",
+        "Re-emitting unchanged chart or dashboard noise",
+        "Claiming Keel ran the rerun"
+      ]
+    }
+  ]
+}

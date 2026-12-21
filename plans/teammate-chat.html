@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keel · Teammate DM study</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e9e9e6;color:#242625;font:15px/1.45 system-ui;display:grid;place-items:center;height:100dvh;--blue:#3157ad;--mute:#616663}main{width:min(880px,100%);height:min(940px,100dvh);display:flex;flex-direction:column;min-height:0}nav,header,footer,form,aside,.bar{display:flex;align-items:center;gap:10px}nav,footer{padding:12px 16px;font-size:12px;color:#494f4c;flex-wrap:wrap}nav strong,footer span,.grow{margin-right:auto}select,button,textarea{font:inherit;color:inherit}button,select{background:transparent;border:0;border-radius:9px;padding:6px 10px;cursor:pointer}select,button:hover{background:#ffffff9c}button:hover{box-shadow:0 0 0 1px #c8ccc8}button:focus-visible,select:focus-visible{outline:2px solid var(--blue)}article{background:#fefefd;display:flex;flex-direction:column;flex:1;min-height:0;border:1px solid #d5d7d4;border-radius:20px;overflow:hidden;box-shadow:0 8px 28px #2731260a}
+header{padding:12px 22px;border-bottom:1px solid #ededeb}small,time,aside{font-size:12px;color:var(--mute)}header small{display:block}.face{background:#dae5fb;border-radius:50%;width:36px;height:36px;display:grid;place-items:center;color:#284789;font:bold 21px Georgia}details{position:relative}summary{cursor:pointer;font-size:13px;padding:6px}details section{position:absolute;right:0;top:100%;width:min(285px,85vw);font-size:13px;background:white;padding:18px;border:1px solid #ddd;border-radius:14px;box-shadow:0 8px 24px #0001;z-index:3}
+#log{overflow:auto;flex:1;min-height:0;overflow-anchor:none}#flow,#dock{width:min(100%,708px);margin:auto;padding:18px 22px}#flow{min-height:100%;display:flex;flex-direction:column;justify-content:flex-end}.date{margin:10px auto;color:var(--mute);font-size:12px}.msg{display:flex;gap:6px;align-items:center;margin-top:15px}.msg+.msg.same{margin-top:4px}.mine{flex-direction:row-reverse}.body{max-width:78%;min-width:0}.text{background:#f0f1ee;padding:9px 14px;border-radius:17px 17px 17px 5px;white-space:pre-wrap;overflow-wrap:anywhere}.mine .text{background:#e3ecff;color:#182f61;border-radius:17px 17px 5px 17px}.reply{font-size:12px;color:var(--mute);opacity:0}.msg:hover .reply,.reply:focus-visible{opacity:1}blockquote{margin:0 0 6px;border-left:2px solid;padding-left:8px;font-size:13px;max-height:3em;overflow:hidden}#dock{padding-top:10px;position:relative}form{border:1px solid #d2d5d2;box-shadow:0 2px 6px #00000008;border-radius:22px;padding:6px 7px 6px 16px}form:focus-within{border-color:var(--blue)}textarea{resize:none;flex:1;min-width:0;outline:none;border:0;background:none;padding:5px 0;max-height:135px}form button{background:var(--blue);color:white;border-radius:50%;width:34px;height:34px;font-size:20px;padding:0}form button:disabled{background:#e6e8ea;color:#666;cursor:default}aside{padding:3px 6px;overflow-wrap:anywhere}aside span{flex:1;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}aside button{color:var(--blue)}[hidden]{display:none!important}#latest{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);background:#272928;color:white;font-size:12px}
+@media(max-width:560px){nav strong,footer span{display:none}nav,footer{gap:4px;padding:6px}header,#dock,#flow{padding:10px 12px}header{gap:6px}summary{font-size:11px}.body{max-width:74%}.reply{opacity:1}article{border-radius:10px}nav button,select{padding:6px}}
+@media(hover:none){.reply{opacity:1}}
+</style>
+<main>
+<nav><strong>KEEL　 /　 DM STUDY</strong><select id="scene" aria-label="Scenario"><option>Review</option><option>Working</option><option>Failed send</option><option>History</option><option>First DM</option></select><button id="reset">Reset</button></nav>
+<article>
+<header><div class="face">S</div><div class="grow"><b>Scout</b><small>AI teammate · Code review</small></div><details><summary>Full local access</summary><section><b>Keel · Native DM</b><p>Scout can work with files outside this conversation’s folder. Saved notes can carry into shared chats.</p>This demo uses scripted messages and has no file access.</section></details></header>
+<div id="log" role="log" aria-label="Conversation"><div id="flow"></div></div>
+<div id="dock"><button id="latest" hidden>↓ Latest</button><div id="status" role="status"></div><div id="quote"></div><aside id="hint" hidden>Queues after this reply. Current work continues.</aside><form><textarea aria-label="Message Scout" placeholder="Message Scout" rows="1"></textarea><button aria-label="Send" disabled>↑</button></form></div>
+</article>
+<footer><span>Scripted demo · No network or file access</span>Choose Working, then send a follow-up before Scout finishes.</footer>
+</main>
+<script>
+const $=s=>document.querySelector(s),flow=$('#flow'),log=$('#log'),input=$('textarea'),statusBox=$('#status'),scene=$('#scene'),latest=$('#latest')
+let timer,queue,active,reply,failed,last,activity
+function el(tag,txt,cls=''){const e=document.createElement(tag);e.textContent=txt;e.className=cls;return e}
+function button(label,action){let b=el('button',label);b.onclick=action;return b}
+function tail(){log.scrollTop=log.scrollHeight;latest.hidden=true}
+function near(){return log.scrollHeight-log.scrollTop-log.clientHeight<32}
+log.onscroll=()=>latest.hidden=near();latest.onclick=tail
+function quote(q){reply=q;$('#quote').replaceChildren();if(q){let a=el('aside','');a.append(el('span',q),button('Cancel reply',()=>quote(null)));$('#quote').append(a)}input.focus()}
+function message(mine,text,q='',time='Now'){
+let row=el('div','','msg'+(mine?' mine':'')+(last===mine?' same':'')),body=el('div','','body'),t=el('div',text,'text')
+if(q)t.prepend(el('blockquote',q))
+body.append(t)
+let b=button('Reply',()=>quote((mine?'You':'Scout')+' · '+text));b.className='reply'
+row.title=time;row.setAttribute('role','group');row.setAttribute('aria-label',(mine?'You':'Scout')+' '+time);row.append(body,b);flow.append(row);last=mine
+}
+function update(){
+statusBox.replaceChildren()
+function line(text,...buttons){let a=el('aside','');a.title=text;a.append(el('span',text),...buttons);statusBox.append(a)}
+if(active)line(activity,button('Stop',()=>{clearTimeout(timer);active=false;flow.append(el('div','Stopped · Earlier changes may remain','date'));last=null;advance();tail()}))
+if(queue.length)line('Queued for later ('+queue.length+') · '+queue[0].text)
+if(failed)line('Not sent · '+failed.text,button('Retry',()=>{let f=failed;failed=null;send(f)}))
+$('#hint').hidden=!active||!input.value.trim();$('form button').disabled=!input.value.trim()
+}
+function run(answer,ms){
+activity=ms===15000?'Scout is checking the change…':'Scout is replying…';active=true;update();timer=setTimeout(()=>{const follow=near();active=false;message(false,answer);advance();if(follow)tail();else latest.hidden=false},ms)
+}
+function advance(){if(queue.length)send(queue.shift(),false);else update()}
+function send(m,own=true){if(scene.selectedIndex===4&&!last&&flow.children.length===1)flow.replaceChildren();if(active){queue.push(m);update()}else{message(true,m.text,m.q);run('I’ll include that in the review.',2400)}if(own)tail()}
+function resize(){input.style.height='auto';input.style.height=input.scrollHeight+'px';$('#hint').hidden=!active||!input.value.trim();$('form button').disabled=!input.value.trim()}
+input.oninput=resize
+input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('form').requestSubmit()}if(e.key==='Escape')quote(null)}
+$('form').onsubmit=e=>{e.preventDefault();if(!input.value.trim())return;send({text:input.value.trim(),q:reply});input.value='';resize();quote(null)}
+function reset(){
+clearTimeout(timer);queue=[];failed=reply=last=null;active=false;input.value='';resize();$('#quote').replaceChildren();flow.replaceChildren()
+let s=scene.selectedIndex
+if(s===4){flow.append(el('div','Scout reviews pull requests for bugs and missing tests.','date'));update();return}
+if(s===3){for(let i=1;i<=20;i++){message(true,'What about change #'+i+'?','','Yesterday');message(false,'The tests passed on #'+i+'.','','Yesterday')}last=null}
+flow.append(el('div','Today · 10:14 AM','date'))
+message(true,'Would you merge the retry fix?','','10:14')
+if(s===1){run('I’d wait. The old request can still finish twice.',15000)}
+else{
+message(false,'I’d wait. There’s still one race.','','10:15')
+message(true,'Which one?','','10:15')
+message(false,'If the first request finishes just after the timeout, the retry can post the same comment twice.\n\nI’d give both attempts the same request ID and add one test where the first response arrives late. The thread should end up with a single comment.','','10:16')
+message(false,'Want me to write that test?','','10:16')
+if(s===2)failed={text:'Yes, just the test for now.'}
+}
+update();tail()
+}
+scene.onchange=$('#reset').onclick=reset;reset()
+</script></html>

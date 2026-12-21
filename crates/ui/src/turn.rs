@@ -28,6 +28,10 @@ pub enum Step {
         summary: String,
     },
     Rich { id: String, spec: std::sync::Arc<serde_json::Value> },
+    DecisionBrief {
+        id: String,
+        brief: std::sync::Arc<keel_proto::mcp::decision_brief::DecisionBrief>,
+    },
     Chart {
         id: String,
         chart: crate::chart::Chart,
@@ -98,6 +102,10 @@ pub enum DocStep {
         summary: String,
     },
     Rich { id: String, spec: std::sync::Arc<serde_json::Value> },
+    DecisionBrief {
+        id: String,
+        brief: std::sync::Arc<keel_proto::mcp::decision_brief::DecisionBrief>,
+    },
     Chart {
         id: String,
         chart: crate::chart::Chart,
@@ -347,7 +355,32 @@ pub fn doc_steps(view: &serde_json::Value) -> Vec<DocStep> {
             }
             "ui" => {
                 let spec = part.get("spec").unwrap_or(&serde_json::Value::Null);
-                if matches!(spec["component"].as_str(), Some("model" | "video" | "statistics" | "table" | "dashboard")) {
+                if spec["component"] == "decision_brief" {
+                    if view.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+                        continue;
+                    }
+                    match keel_proto::mcp::decision_brief::parse(spec) {
+                        Ok(brief) => out.push(DocStep::DecisionBrief {
+                            id: s("id"),
+                            brief: std::sync::Arc::new(brief),
+                        }),
+                        Err(_) => out.push(DocStep::Text(
+                            "This decision brief can’t be displayed in this version of Keel.".into(),
+                        )),
+                    }
+                } else if spec["component"] == "composition" {
+                    // A restored document is not a fresh tool call. Check the entire
+                    // stored tree once at projection, never per painted card/frame.
+                    if view.get("role").and_then(|v| v.as_str()) == Some("user") {
+                        continue;
+                    }
+                    if keel_proto::mcp::composition::validate_spec(spec).is_ok() {
+                        out.push(DocStep::Rich { id: s("id"), spec: std::sync::Arc::new(spec.clone()) });
+                    } else {
+                        // Do not render a partial tree or echo unvalidated fields.
+                        out.push(DocStep::Text("This answer layout can’t be displayed in this version of Keel.".into()));
+                    }
+                } else if matches!(spec["component"].as_str(), Some("model" | "video" | "statistics" | "table" | "dashboard")) {
                     out.push(DocStep::Rich { id: s("id"), spec: std::sync::Arc::new(spec.clone()) });
                 } else if let Some(chart) = crate::chart::Chart::from_spec(spec) {
                     out.push(DocStep::Chart { id: s("id"), chart });
@@ -443,6 +476,7 @@ fn kind(step: &Step) -> u8 {
         Step::DesignFrame { .. } => 17,
         Step::ToolOutcomeSummary(_) => 18,
         Step::Rich { .. } => 19,
+        Step::DecisionBrief { .. } => 20,
     }
 }
 
@@ -455,7 +489,7 @@ fn text_count(steps: &[Step]) -> usize {
 /// ordinal. Live steps past the doc's (it lags the stream) stay at the end.
 pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Step> {
     // Old steps by kind, in order.
-    let mut by_kind: [std::collections::VecDeque<Step>; 20] = Default::default();
+    let mut by_kind: [std::collections::VecDeque<Step>; 21] = Default::default();
     for step in old {
         by_kind[kind(&step) as usize].push_back(step);
     }
@@ -502,6 +536,10 @@ pub fn merge_doc(message_id: &str, old: Vec<Step>, doc: Vec<DocStep>) -> Vec<Ste
             DocStep::Rich { id, spec } => {
                 by_kind[19].pop_front();
                 Step::Rich { id, spec }
+            }
+            DocStep::DecisionBrief { id, brief } => {
+                by_kind[20].pop_front();
+                Step::DecisionBrief { id, brief }
             }
             DocStep::Chart { id, chart } => {
                 by_kind[4].pop_front();
@@ -619,6 +657,7 @@ impl Step {
         matches!(
             self,
             Step::Rich { .. }
+                | Step::DecisionBrief { .. }
                 | Step::Chart { .. }
                 | Step::Choices { .. }
                 | Step::Tests { .. }
@@ -724,6 +763,24 @@ fn subagent_group(
         counts,
         expanded: open,
     })
+}
+
+/// Attach runnable commands declared anywhere in the turn (`Step::Commands`)
+/// to matching fenced code blocks across all messages in that turn.
+/// Models sometimes call `show_commands` in one assistant message before
+/// emitting the fenced block in the next message of the same turn.
+pub fn attach_runs(runs: &[&(String, crate::runnable::Run)], rows: &mut [TranscriptBlock]) {
+    if runs.is_empty() {
+        return;
+    }
+    for row in rows {
+        if let TranscriptBlock::Code { content, run, .. } = row
+            && run.is_none()
+            && let Some((_, found)) = runs.iter().find(|(text, _)| text == content.trim())
+        {
+            *run = Some(found.clone());
+        }
+    }
 }
 
 pub fn push_rows(
@@ -907,6 +964,10 @@ pub fn push_rows(
             Step::Rich { id, spec } => out.push(TranscriptBlock::Rich {
                 id: format!("{message_id}#ui-{id}"),
                 spec: spec.clone(),
+            }),
+            Step::DecisionBrief { id, brief } => out.push(TranscriptBlock::DecisionBrief {
+                id: format!("{message_id}#ui-{id}"),
+                brief: brief.clone(),
             }),
             // Placed where its table was; one whose table isn't found goes last.
             Step::Chart { id, chart } => {
@@ -1524,6 +1585,73 @@ mod tests {
             let rows = rows_of(serde_json::json!([{"id":"card","kind":"ui","spec":{"component":kind}}]));
             assert!(matches!(rows.as_slice(), [TranscriptBlock::Rich { id, spec }] if id == "m#ui-card" && spec["component"] == kind));
         }
+    }
+
+    #[test]
+    fn saved_composition_projects_one_stable_rich_row_and_invalid_ones_are_inert() {
+        use serde_json::json;
+        let root = json!({"kind":"stack","children":[
+            {"kind":"text","role":"heading","text":"Result"},
+            {"kind":"card","card":{"component":"statistics","metrics":[{"label":"Failures","value":"0"}]}}
+        ]});
+        let part = |version, root| json!({"kind":"ui","id":"answer","spec":{
+            "component":"composition","version":version,"root":root
+        }});
+        let good = part(1, root.clone());
+        for _ in 0..2 {
+            assert!(matches!(rows_of(json!([good])).as_slice(),
+                [TranscriptBlock::Rich { id, spec }] if id == "m#ui-answer" && spec["root"] == root));
+        }
+        for rejected in [part(3, root), part(1, json!({"kind":"row","children":[
+            {"kind":"card","card":{"component":"commands","command":"never"}}
+        ]}))] {
+            let doc = doc_steps(&json!({"role":"assistant","parts":[rejected]}));
+            assert!(matches!(doc.as_slice(), [DocStep::Text(s)] if s.contains("can’t be displayed") && !s.contains("never")));
+        }
+        let v2_root = json!({"kind":"stack","children":[
+            {"kind":"verdict","tone":"hold","label":"Hold","text":"Wait for focus fix."},
+            {"kind":"target_bar","label":"Build time","value":61,"target":75,"unit":"s","direction":"lower_is_better","status":"met"}
+        ]});
+        let v2_part = part(2, v2_root.clone());
+        assert!(matches!(rows_of(json!([v2_part])).as_slice(),
+            [TranscriptBlock::Rich { id, spec }] if id == "m#ui-answer" && spec["version"] == 2 && spec["root"] == v2_root));
+        assert!(doc_steps(&json!({"role":"user","parts":[good]})).is_empty());
+    }
+
+    #[test]
+    fn decision_brief_replay_keeps_row_identity_and_rejects_unsupported_parts() {
+        use serde_json::json;
+
+        let spec = json!({
+            "component":"decision_brief", "version":1,
+            "decision":"hold", "takeaway":"31 seconds faster, but one check failed.",
+            "candidates":[{"id":"base","label":"Baseline"},{"id":"try","label":"Candidate"}],
+            "metrics":[{"label":"Build time","cells":[
+                {"candidate_id":"try","value":"61 s"},{"candidate_id":"base","value":"92 s"}
+            ]}],
+            "blockers":[{"candidate_id":"try","description":"Keyboard focus remains visible check failed."}],
+            "unknowns": []
+        });
+        let view = |role, spec| json!({"role":role,"parts":[{"kind":"ui","id":"decision","spec":spec}]});
+        let msg = view("assistant", spec.clone());
+        let project = |prior| merge_doc("m", prior, doc_steps(&msg));
+        let first = project(Vec::new());
+        let second = project(first.clone());
+        let row = |steps: &[Step]| {
+            let mut rows = Vec::new();
+            push_rows("m", steps, &|_| false, &mut rows);
+            rows
+        };
+        assert_eq!(row(&first), row(&second));
+        assert!(matches!(row(&second).as_slice(),
+            [TranscriptBlock::DecisionBrief { id, brief }] if id == "m#ui-decision"
+                && brief.metrics[0].cells[0].value == "92 s"));
+        assert!(doc_steps(&view("user", spec.clone())).is_empty());
+        let mut corrupt = spec;
+        corrupt["version"] = json!(3);
+        corrupt["takeaway"] = json!("Don't echo corrupted content");
+        assert!(matches!(doc_steps(&view("assistant", corrupt)).as_slice(),
+            [DocStep::Text(notice)] if notice.contains("can’t be displayed") && !notice.contains("corrupted")));
     }
 
     fn rows_of(parts: serde_json::Value) -> Vec<TranscriptBlock> {
@@ -2286,5 +2414,53 @@ mod tests {
                 ]
             }
         );
+    }
+
+    #[test]
+    fn show_commands_pairs_across_messages_in_either_order() {
+        let cmd_view = serde_json::json!({"parts": [
+            {"kind": "ui", "id": "u1", "spec": {
+                "component": "commands",
+                "items": [{"content": "echo \"dry-run\"", "run": "echo \"dry-run\"", "risky": true}]
+            }}
+        ]});
+        let code_view = serde_json::json!({"parts": [
+            {"kind": "text", "id": "t1", "body": "```bash\necho \"dry-run\"\n```\n\n```bash\necho \"other\"\n```"}
+        ]});
+        let cmd_steps = parsed_steps(merge_doc("m1", Vec::new(), doc_steps(&cmd_view)));
+        let code_steps = parsed_steps(merge_doc("m2", Vec::new(), doc_steps(&code_view)));
+
+        for (first, second) in [(&cmd_steps, &code_steps), (&code_steps, &cmd_steps)] {
+            let mut rows = Vec::new();
+            let mut runs = Vec::new();
+            for (id, steps) in [("a", first), ("b", second)] {
+                runs.extend(
+                    steps
+                        .iter()
+                        .filter_map(|s| match s {
+                            Step::Commands(items) => Some(items.iter()),
+                            _ => None,
+                        })
+                        .flatten(),
+                );
+                push_rows(id, steps, &|_| false, &mut rows);
+            }
+            attach_runs(&runs, &mut rows);
+            assert_eq!(rows.len(), 2);
+            let TranscriptBlock::Code { run: matched, .. } = &rows[0] else {
+                panic!("expected code block, got {:?}", rows[0]);
+            };
+            assert_eq!(
+                matched.as_ref(),
+                Some(&crate::runnable::Run {
+                    command: "echo \"dry-run\"".into(),
+                    risky: true,
+                })
+            );
+            let TranscriptBlock::Code { run: unmatched, .. } = &rows[1] else {
+                panic!("expected code block, got {:?}", rows[1]);
+            };
+            assert!(unmatched.is_none());
+        }
     }
 }

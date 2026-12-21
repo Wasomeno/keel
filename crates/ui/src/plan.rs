@@ -634,9 +634,16 @@ pub fn render(
             REJECTED.to_string()
         };
         let toggle = on_action.clone();
+        let toggle_key = on_action.clone();
         let id = row_id.clone();
+        let key_id = row_id.clone();
+        let label = format!("{line}, expand plan");
         div()
             .id(SharedString::from(format!("plan-fold-{row_id}")))
+            .role(gpui::Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .aria_label(label)
             .h(zpx(36.))
             .px(zpx(16.))
             .flex()
@@ -648,6 +655,17 @@ pub fn render(
             .text_size(zpx(13.))
             .on_click(move |_, _, cx| {
                 toggle(RowAction::PlanToggle { row_id: id.clone() }, cx);
+            })
+            .on_key_down(move |ev, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    toggle_key(
+                        RowAction::PlanToggle {
+                            row_id: key_id.clone(),
+                        },
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
             })
             .child(Icon::ListChecks.el(zpx(14.)))
             .child(tnum(div()).child(line))
@@ -850,10 +868,15 @@ fn step_row(
             t,
         ))
         .when(phase == Phase::Editing, |d| {
-            let (id, action) = (row_id.to_string(), on_action.clone());
+            let (id, key_id) = (row_id.to_string(), row_id.to_string());
+            let (action, key_action) = (on_action.clone(), on_action.clone());
             d.child(
                 div()
                     .id(SharedString::from(format!("plan-del-{row_id}-{ix}")))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label(format!("Delete step {}: {}", ix + 1, step.title))
                     .mt(zpx(2.))
                     .size(zpx(22.))
                     .flex()
@@ -872,6 +895,18 @@ fn step_row(
                             },
                             cx,
                         );
+                    })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            key_action(
+                                RowAction::PlanDelete {
+                                    row_id: key_id.clone(),
+                                    index: ix,
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
                     }),
             )
         });
@@ -920,6 +955,8 @@ fn step_body(
                     .child(
                         div()
                             .id(SharedString::from(format!("plan-grip-{row_id}-{ix}")))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("Reorder step {}", ix + 1))
                             .cursor_pointer()
                             .text_color(c(t.text_faint))
                             .child(Icon::Ellipsis.el(zpx(14.)))
@@ -988,12 +1025,17 @@ fn step_body(
     }
 
     if has_overflow {
-        let (toggle_id, toggle_action) = (row_id.to_string(), on_action.clone());
+        let (toggle_id, toggle_key_id) = (row_id.to_string(), row_id.to_string());
+        let (toggle_action, toggle_key) = (on_action.clone(), on_action.clone());
         if !is_expanded {
             let more_count = compacted.items.len() - 2;
             target_chips.push(
                 div()
                     .id(SharedString::from(format!("plan-more-{row_id}-{ix}")))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label(format!("Show {more_count} more targets"))
                     .h(zpx(18.))
                     .px_1p5()
                     .flex()
@@ -1017,12 +1059,28 @@ fn step_body(
                             cx,
                         );
                     })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            toggle_key(
+                                RowAction::PlanToggleTargets {
+                                    row_id: toggle_key_id.clone(),
+                                    step_ix: ix,
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    })
                     .into_any_element(),
             );
         } else {
             target_chips.push(
                 div()
                     .id(SharedString::from(format!("plan-less-{row_id}-{ix}")))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label("Show fewer targets")
                     .h(zpx(18.))
                     .px_1p5()
                     .flex()
@@ -1045,6 +1103,18 @@ fn step_body(
                             },
                             cx,
                         );
+                    })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            toggle_key(
+                                RowAction::PlanToggleTargets {
+                                    row_id: toggle_key_id.clone(),
+                                    step_ix: ix,
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
                     })
                     .into_any_element(),
             );
@@ -1177,30 +1247,54 @@ fn actions(
     let row = plan_action_row(div());
 
     if editing {
-        let (done_id, add_id) = (row_id.to_string(), row_id.to_string());
-        let (done, add) = (on_action.clone(), on_action);
+        let (done_id, done_key_id) = (row_id.to_string(), row_id.to_string());
+        let (add_id, add_key_id) = (row_id.to_string(), row_id.to_string());
+        let (done, done_key) = (on_action.clone(), on_action.clone());
+        let (add, add_key) = (on_action.clone(), on_action);
         return row
             .child(
-                primary_single(format!("plan-done-{row_id}"), DONE, true, t).on_click(
-                    move |_, _, cx| {
+                primary_single(format!("plan-done-{row_id}"), DONE, true, t)
+                    .on_click(move |_, _, cx| {
                         done(
                             RowAction::PlanDone {
                                 row_id: done_id.clone(),
                             },
                             cx,
                         );
-                    },
-                ),
+                    })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            done_key(
+                                RowAction::PlanDone {
+                                    row_id: done_key_id.clone(),
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    }),
             )
             .child(
-                secondary(format!("plan-add-{row_id}"), ADD, true, t).on_click(move |_, _, cx| {
-                    add(
-                        RowAction::PlanAdd {
-                            row_id: add_id.clone(),
-                        },
-                        cx,
-                    );
-                }),
+                secondary(format!("plan-add-{row_id}"), ADD, true, t)
+                    .on_click(move |_, _, cx| {
+                        add(
+                            RowAction::PlanAdd {
+                                row_id: add_id.clone(),
+                            },
+                            cx,
+                        );
+                    })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            add_key(
+                                RowAction::PlanAdd {
+                                    row_id: add_key_id.clone(),
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    }),
             )
             .into_any_element();
     }
@@ -1223,10 +1317,17 @@ fn actions(
     let split_dropdown_menu = if show_menu && enabled {
         let (auto_id, ask_id, bypass_id) =
             (row_id.to_string(), row_id.to_string(), row_id.to_string());
+        let (auto_key_id, ask_key_id, bypass_key_id) =
+            (row_id.to_string(), row_id.to_string(), row_id.to_string());
         let (set_auto, set_ask, set_bypass) =
+            (on_action.clone(), on_action.clone(), on_action.clone());
+        let (set_auto_key, set_ask_key, set_bypass_key) =
             (on_action.clone(), on_action.clone(), on_action.clone());
         Some(
             div()
+                .id(SharedString::from(format!("plan-mode-menu-{row_id}")))
+                .role(gpui::Role::Menu)
+                .aria_label("Approval mode")
                 .absolute()
                 .bottom(zpx(34.))
                 .left_0()
@@ -1266,6 +1367,10 @@ fn actions(
                 .child(
                     div()
                         .id(SharedString::from(format!("mode-auto-{row_id}")))
+                        .role(gpui::Role::MenuItem)
+                        .focusable()
+                        .tab_stop(true)
+                        .aria_label("Auto-accept edits")
                         .px_2()
                         .py_1()
                         .rounded(crate::style::r_sm())
@@ -1294,11 +1399,27 @@ fn actions(
                                 },
                                 cx,
                             );
+                        })
+                        .on_key_down(move |ev, _, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                set_auto_key(
+                                    RowAction::PlanSetMode {
+                                        row_id: auto_key_id.clone(),
+                                        mode: ApprovalMode::AutoEdit,
+                                    },
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
                         }),
                 )
                 .child(
                     div()
                         .id(SharedString::from(format!("mode-ask-{row_id}")))
+                        .role(gpui::Role::MenuItem)
+                        .focusable()
+                        .tab_stop(true)
+                        .aria_label("Approve each edit")
                         .px_2()
                         .py_1()
                         .rounded(crate::style::r_sm())
@@ -1327,11 +1448,27 @@ fn actions(
                                 },
                                 cx,
                             );
+                        })
+                        .on_key_down(move |ev, _, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                set_ask_key(
+                                    RowAction::PlanSetMode {
+                                        row_id: ask_key_id.clone(),
+                                        mode: ApprovalMode::Ask,
+                                    },
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
                         }),
                 )
                 .child(
                     div()
                         .id(SharedString::from(format!("mode-bypass-{row_id}")))
+                        .role(gpui::Role::MenuItem)
+                        .focusable()
+                        .tab_stop(true)
+                        .aria_label("Bypass permissions")
                         .px_2()
                         .py_1()
                         .rounded(crate::style::r_sm())
@@ -1360,6 +1497,18 @@ fn actions(
                                 },
                                 cx,
                             );
+                        })
+                        .on_key_down(move |ev, _, cx| {
+                            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                set_bypass_key(
+                                    RowAction::PlanSetMode {
+                                        row_id: bypass_key_id.clone(),
+                                        mode: ApprovalMode::Bypass,
+                                    },
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
                         }),
                 ),
         )
@@ -1367,6 +1516,9 @@ fn actions(
         None
     };
 
+    let approve_key_id = row_id.to_string();
+    let menu_key_id = row_id.to_string();
+    let (do_approve_key, do_toggle_menu_key) = (on_action.clone(), on_action.clone());
     let split_primary = div()
         .relative()
         .flex()
@@ -1383,6 +1535,10 @@ fn actions(
             d.child(
                 div()
                     .id(SharedString::from(format!("plan-approve-{row_id}")))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label(APPROVE_RUN)
                     .h_full()
                     .px_3()
                     .flex()
@@ -1399,6 +1555,18 @@ fn actions(
                             },
                             cx,
                         );
+                    })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            do_approve_key(
+                                RowAction::PlanApprove {
+                                    row_id: approve_key_id.clone(),
+                                    manual,
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
                     }),
             )
             .child(
@@ -1411,6 +1579,10 @@ fn actions(
             .child(
                 div()
                     .id(SharedString::from(format!("plan-mode-btn-{row_id}")))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label(format!("Approval mode: {mode_label}"))
                     .h_full()
                     .px_2()
                     .flex()
@@ -1430,6 +1602,17 @@ fn actions(
                             },
                             cx,
                         );
+                    })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            do_toggle_menu_key(
+                                RowAction::PlanToggleModeMenu {
+                                    row_id: menu_key_id.clone(),
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
                     }),
             )
             .children(split_dropdown_menu)
@@ -1460,8 +1643,8 @@ fn actions(
             )
         });
 
-    let edit_id = row_id.to_string();
-    let do_edit = on_action.clone();
+    let (edit_id, edit_key_id) = (row_id.to_string(), row_id.to_string());
+    let (do_edit, do_edit_key) = (on_action.clone(), on_action.clone());
     let edit_btn =
         secondary(format!("plan-edit-{row_id}"), EDIT_PLAN, enabled, t).when(enabled, |d| {
             d.on_click(move |_, _, cx| {
@@ -1472,10 +1655,21 @@ fn actions(
                     cx,
                 );
             })
+            .on_key_down(move |ev, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    do_edit_key(
+                        RowAction::PlanEdit {
+                            row_id: edit_key_id.clone(),
+                        },
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            })
         });
 
-    let keep_id = row_id.to_string();
-    let do_keep = on_action;
+    let (keep_id, keep_key_id) = (row_id.to_string(), row_id.to_string());
+    let (do_keep, do_keep_key) = (on_action.clone(), on_action);
     let keep_btn =
         tertiary(format!("plan-keep-{row_id}"), KEEP_PLANNING, enabled, t).when(enabled, |d| {
             d.on_click(move |_, _, cx| {
@@ -1485,6 +1679,17 @@ fn actions(
                     },
                     cx,
                 );
+            })
+            .on_key_down(move |ev, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    do_keep_key(
+                        RowAction::PlanAsk {
+                            row_id: keep_key_id.clone(),
+                        },
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
             })
         });
 
@@ -1501,6 +1706,8 @@ fn primary_single(
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
     whole_plan_action(div().id(SharedString::from(id)))
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .h(zpx(28.))
         .px_3()
         .flex()
@@ -1511,7 +1718,9 @@ fn primary_single(
         .text_size(zpx(13.))
         .font_weight(gpui::FontWeight::MEDIUM)
         .when(enabled, |d| {
-            d.cursor_pointer()
+            d.focusable()
+                .tab_stop(true)
+                .cursor_pointer()
                 .hover(|s| s.opacity(0.9))
                 .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
@@ -1526,6 +1735,8 @@ fn secondary(
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
     whole_plan_action(div().id(SharedString::from(id)))
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .h(zpx(28.))
         .px_3()
         .flex()
@@ -1538,7 +1749,9 @@ fn secondary(
         .border_1()
         .border_color(c(t.border))
         .when(enabled, |d| {
-            d.cursor_pointer()
+            d.focusable()
+                .tab_stop(true)
+                .cursor_pointer()
                 .hover_fade(c(t.hover), None)
                 .active(|s| s.opacity(crate::style::PRESS_OPACITY))
         })
@@ -1553,6 +1766,8 @@ fn tertiary(
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
     whole_plan_action(div().id(SharedString::from(id)))
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .h(zpx(28.))
         .px_2p5()
         .flex()
@@ -1561,7 +1776,9 @@ fn tertiary(
         .text_size(zpx(13.))
         .text_color(c(t.text_muted))
         .when(enabled, |d| {
-            d.cursor_pointer()
+            d.focusable()
+                .tab_stop(true)
+                .cursor_pointer()
                 .hover_fade(c(t.hover), None)
                 .hover(|s| s.text_color(c(t.text)).bg(c(t.hover)))
                 .active(|s| s.opacity(crate::style::PRESS_OPACITY))

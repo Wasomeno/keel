@@ -101,7 +101,7 @@ impl Tokens {
             window: 0x161618FF,
             sidebar: 0x111113FF,
             surface: 0x1F1F22FF,
-            floating: 0x1C1C1EFF,
+            floating: 0x242428FF,
             input: 0x1C1C1FFF,
             code: 0x1B1B1EFF,
             hover: 0xFFFFFF0D,
@@ -111,7 +111,7 @@ impl Tokens {
 
             text: 0xEDEDEFFF,
             text_muted: 0xA1A1AAFF,
-            text_faint: 0x71717AFF,
+            text_faint: 0x8B8B94FF,
             // Dark ink: the accent is a light neutral, white wouldn't read on it.
             text_on_accent: 0x18181BFF,
 
@@ -219,6 +219,8 @@ mod tests {
                 );
                 let muted = contrast(t.text_muted, surface);
                 assert!(muted >= 3.0, "{name} muted on {surface_name}: {muted:.2}");
+                let faint = contrast(t.text_faint, surface);
+                assert!(faint >= 4.5, "{name} faint on {surface_name}: {faint:.2}");
             }
             for (fill_name, fill) in [("accent", t.accent), ("danger", t.danger)] {
                 let on = contrast(t.text_on_accent, fill);
@@ -254,6 +256,22 @@ mod tests {
             assert!(contrast(ink, fill) >= 4.5);
         }
         assert_eq!(Tokens::dark().light_user_bubble(), None);
+    }
+
+    #[test]
+    fn floating_sits_above_surface_in_both_schemes() {
+        for (name, t) in [("light", Tokens::light()), ("dark", Tokens::dark())] {
+            let lum = |v: u32| {
+                let (r, g, b, _) = split(v);
+                luminance(r, g, b)
+            };
+            assert!(
+                lum(t.floating) > lum(t.surface),
+                "{name}: floating ({:#010X}) must sit above surface ({:#010X})",
+                t.floating,
+                t.surface
+            );
+        }
     }
 
     #[test]

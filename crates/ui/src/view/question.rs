@@ -312,7 +312,8 @@ impl KeelWindow {
             dock_layer()
                 .children(super::dev::GeoTrace::probe(&self.geo_trace, |g| &g.dock))
                 .when(!hero_drop, |d| {
-                    d.child(measure_height(self.question_dock.composer_height.clone()))
+                    d.child(dock_backdrop(t, opacity))
+                        .child(measure_height(self.question_dock.composer_height.clone()))
                 })
                 .child(
                     div()
@@ -342,6 +343,7 @@ impl KeelWindow {
                 _ => self.render_orphan_card(live, t, cx),
             };
             dock_layer()
+                .child(dock_backdrop(t, frame.card))
                 .child(measure_height(self.question_dock.card_height.clone()))
                 .child(
                     div()
@@ -1026,4 +1028,24 @@ impl KeelWindow {
 
 fn dock_layer() -> gpui::Div {
     div().absolute().bottom_0().left_0().right_0()
+}
+
+/// Soft vertical window-colored fade behind the floating dock so scrolled
+/// transcript lines dissolve above the composer instead of peeking under its
+/// rounded bottom corners and margin.
+fn dock_backdrop(t: Tokens, opacity: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .opacity(opacity)
+        .flex()
+        .flex_col()
+        .child(
+            div().flex_none().h(zpx(28.)).bg(gpui::linear_gradient(
+                180.,
+                gpui::linear_color_stop(c(t.window).opacity(0.), 0.),
+                gpui::linear_color_stop(c(t.window), 1.),
+            )),
+        )
+        .child(div().flex_1().bg(c(t.window)))
 }

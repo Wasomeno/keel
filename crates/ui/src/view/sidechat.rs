@@ -351,10 +351,21 @@ impl Pane {
             let streaming = running && last_turn;
             let mut rows: Vec<crate::markdown::TranscriptBlock> = Vec::new();
             let expanded = |row_id: &str| self.is_expanded(row_id);
+            let mut turn_runs: Vec<&(String, crate::runnable::Run)> = Vec::new();
             for index in &indices[start..=end] {
                 let Some(message) = self.messages.get(index) else {
                     continue;
                 };
+                turn_runs.extend(
+                    message
+                        .steps
+                        .iter()
+                        .filter_map(|step| match step {
+                            crate::turn::Step::Commands(items) => Some(items.iter()),
+                            _ => None,
+                        })
+                        .flatten(),
+                );
                 crate::turn::push_rows(
                     &message.blocks.message_id,
                     &message.steps,
@@ -362,6 +373,7 @@ impl Pane {
                     &mut rows,
                 );
             }
+            crate::turn::attach_runs(&turn_runs, &mut rows);
             if !streaming {
                 super::settle_stale_live_rows(&mut rows, !running);
             }

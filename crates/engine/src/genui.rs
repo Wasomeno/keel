@@ -10,6 +10,10 @@ use keel_proto::{UI_TOOLS, mcp::ui_tool_name};
 
 #[path = "genui_cards.rs"]
 mod cards;
+#[path = "genui_composition.rs"]
+mod composition;
+#[path = "genui_decision.rs"]
+mod decision;
 
 const MAX_ROWS: usize = 50;
 /// The MR card's spec. `offer_merge` shows the Merge button; the engine
@@ -30,7 +34,7 @@ const MAX_FILES: usize = 20;
 const MAX_STEPS: usize = 8;
 const MAX_POINTS: usize = 4;
 const MAX_CALLOUT: usize = 160;
-const MAX_FAILURES: usize = 6;
+const MAX_FAILURES: usize = 20;
 const MAX_PLAN_STEPS: usize = 24;
 
 /// Words that make a command risky whatever the agent says.
@@ -74,6 +78,8 @@ pub fn ui_tools() -> Value {
         show_tests,
         show_plan,
         rich @ ..,
+        show_composition,
+        show_decision_brief,
     ] = UI_TOOLS;
     let mut tools = json!([
         {
@@ -92,6 +98,14 @@ pub fn ui_tools() -> Value {
                             "label": {"type": "string", "description": "Short context label, e.g. Latest total"},
                             "delta": {"type": "string", "description": "Optional change, e.g. +14% or -2.4k"},
                             "better": {"type": "string", "enum": ["higher", "lower", "neither"], "description": "Direction considered positive for delta tinting"}
+                        },
+                        "required": ["value"]
+                    },
+                    "reference": {
+                        "type": "object",
+                        "properties": {
+                            "value": {"type": "number", "description": "Horizontal threshold or target line on the y-axis"},
+                            "label": {"type": "string", "description": "Short direct label, e.g. 75 s max"}
                         },
                         "required": ["value"]
                     },
@@ -275,7 +289,8 @@ pub fn ui_tools() -> Value {
                     "passed": {"type": "integer"},
                     "failed": {"type": "integer"},
                     "skipped": {"type": "integer"},
-                    "failures": {"type": "array", "items": {"type": "string"}, "description": "Failing test names, at most six"}
+                    "not_run": {"type": "integer", "description": "Tests that were never executed (distinct from skipped)"},
+                    "failures": {"type": "array", "items": {"type": "string"}, "description": "Failing test names, at most 20 (collapsed past 6 in UI)"}
                 },
                 "required": ["passed", "failed"]
             }
@@ -320,6 +335,8 @@ pub fn ui_tools() -> Value {
         }
     ]);
     tools.as_array_mut().unwrap().extend(cards::definitions(rich));
+    tools.as_array_mut().unwrap().push(composition::definition(show_composition));
+    tools.as_array_mut().unwrap().push(decision::definition(show_decision_brief));
     tools
 }
 
@@ -330,6 +347,8 @@ pub fn ui_tools() -> Value {
 pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
     let tool = ui_tool_name(name)?;
     let spec = match tool {
+        "show_composition" => composition::spec(args),
+        "show_decision_brief" => decision::spec(args),
         "show_model" | "show_video" | "show_statistics" | "show_table" | "show_dashboard" => cards::spec(&tool[5..], args),
         "show_chart" => chart_spec(args),
         "show_choices" => choices_spec(args),
@@ -350,7 +369,7 @@ pub fn ui_call(name: &str, args: &Value) -> Option<Result<String, String>> {
     // The spec stays the last JSON line: the engine reads the card from it.
     Some(spec.map(|spec| match tool {
         "show_steps" | "task_steps" | "show_compare" | "show_diagram" | "show_plan"
-        | "show_images" | "show_documents" | "show_model" | "show_video" | "show_statistics" | "show_table" | "show_dashboard" => {
+        | "show_images" | "show_documents" | "show_model" | "show_video" | "show_statistics" | "show_table" | "show_dashboard" | "show_composition" | "show_decision_brief" => {
             format!("Shown to the user as a card. Do not repeat it in your reply.\n{spec}")
         }
         _ => spec.to_string(),
@@ -501,6 +520,20 @@ fn chart_spec(args: &Value) -> Result<Value, String> {
             }
             spec["headline"] = h;
         }
+    }
+    if let Some(obj) = args["reference"].as_object()
+        && let Some(val) = obj.get("value").and_then(Value::as_f64).filter(|n| n.is_finite())
+    {
+        let mut r = json!({ "value": val });
+        if let Some(label) = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            r["label"] = json!(label);
+        }
+        spec["reference"] = r;
     }
     Ok(spec)
 }
@@ -828,8 +861,9 @@ fn diagram_spec(args: &Value) -> Result<Value, String> {
 
 fn tests_spec(args: &Value) -> Result<Value, String> {
     let n = |key: &str| args[key].as_u64().unwrap_or(0);
-    let (passed, failed, skipped) = (n("passed"), n("failed"), n("skipped"));
-    if passed + failed + skipped == 0 {
+    let (passed, failed, skipped, not_run) =
+        (n("passed"), n("failed"), n("skipped"), n("not_run"));
+    if passed + failed + skipped + not_run == 0 {
         return Err("a test card needs the run's counts".into());
     }
     let failures = strings(&args["failures"])
@@ -837,14 +871,18 @@ fn tests_spec(args: &Value) -> Result<Value, String> {
         .into_iter()
         .take(MAX_FAILURES)
         .collect::<Vec<_>>();
-    Ok(json!({
+    let mut out = json!({
         "component": "tests",
         "command": args["command"].as_str().unwrap_or("").trim(),
         "passed": passed,
         "failed": failed,
         "skipped": skipped,
         "failures": failures,
-    }))
+    });
+    if not_run > 0 {
+        out["not_run"] = json!(not_run);
+    }
+    Ok(out)
 }
 
 fn mr_call_spec(args: &Value) -> Result<Value, String> {

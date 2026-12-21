@@ -26,6 +26,7 @@ fn live_start(item: &TranscriptRowItem, rc: &RowContext) -> Option<Instant> {
 #[cfg(target_os = "macos")]
 mod player;
 mod records;
+pub(super) mod composition;
 
 fn list(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -34,8 +35,28 @@ fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
+pub(super) fn markdown_card(spec: &Value) -> String {
+    match text(&spec["component"]) {
+        "dashboard" => {
+            let mut parts = Vec::new();
+            if let Some(title) = spec["title"].as_str().filter(|t| !t.trim().is_empty()) {
+                parts.push(format!("### {title}"));
+            }
+            for section in list(&spec["sections"]) {
+                let s = markdown_card(section);
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+            parts.join("\n\n")
+        }
+        _ => composition::markdown_card(spec),
+    }
+}
+
 pub(super) fn height(s: &Value, width: Pixels) -> Pixels {
     match text(&s["component"]) {
+        "composition" => composition::height(&s["root"], width) + zpx(8.),
         "model" => zpx(220.),
         "video" => zpx(245.),
         "statistics" => {
@@ -48,7 +69,23 @@ pub(super) fn height(s: &Value, width: Pixels) -> Pixels {
             .take(6)
             .filter(|v| v["component"] != "dashboard")
             .fold(zpx(64.), |h, v| h + height(v, width - zpx(24.)) + zpx(8.)),
-        "chart" => px(crate::chart::HEIGHT + 100.),
+        "chart" => zpx(crate::chart::HEIGHT + 100.),
+        "tests" => {
+            let n = list(&s["failures"]).len();
+            zpx(TESTS_SUMMARY_H + if n == 0 { 0. } else { 12. + 22. * n as f32 })
+        }
+        "steps" => zpx(CHOICE_HEADER_H + CHOICE_ROW_H * list(&s["items"]).len() as f32 + 12.),
+        "callout" => zpx(CALLOUT_H + 10.),
+        "compare" => {
+            let cols = list(&s["columns"]);
+            let points = cols
+                .iter()
+                .map(|c| list(&c["points"]).len())
+                .max()
+                .unwrap_or(1);
+            let has_summary = cols.iter().any(|c| c["summary"].is_string());
+            zpx(COMPARE_HEAD_H + if has_summary { 60. } else { 42. } + 26. * points as f32 + 28.)
+        }
         _ => zpx(120.),
     }
 }
@@ -67,7 +104,9 @@ fn frame(t: Tokens) -> Div {
 
 pub(super) fn render(item: &TranscriptRowItem, s: &Arc<Value>, rc: &RowContext) -> Div {
     let t = rc.tokens;
-    let body = if s["component"] == "dashboard" {
+    let body = if s["component"] == "composition" {
+        composition::render(item, &s["root"], rc)
+    } else if s["component"] == "dashboard" {
         let mut stack = frame(t).p_3().flex().flex_col().gap_2().child(
             div()
                 .flex()
@@ -142,13 +181,14 @@ fn section_view(item: &TranscriptRowItem, s: &Arc<Value>, rc: &RowContext) -> Di
             key: item.row_id().to_owned(),
             spec: s.clone(),
             reduced: rc.reduced,
+            col_w: rc.column_w,
             t,
         }),
         "chart" => crate::chart::Chart::from_spec(s)
-            .map(|v| render_chart(item, &v, &None, rc))
+            .map(|v| div().w_full().child(render_chart_card(item, &v, &None, rc)))
             .unwrap_or_else(div),
         "tests" => crate::test_run::TestRun::from_spec(s)
-            .map(|v| render_tests(item, &v, rc))
+            .map(|v| render_tests_card(item, &v, rc))
             .unwrap_or_else(div),
         "steps" => crate::steps::Steps::from_spec(s)
             .map(|v| render_steps(item, &v, rc))
@@ -217,6 +257,7 @@ fn metric(m: &Value, t: Tokens, reveal: f32) -> Div {
                     div()
                         .min_w_0()
                         .truncate()
+                        .tabular_figures()
                         .text_size(zpx(18.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(text(&m["value"]).to_owned()),

@@ -1923,9 +1923,18 @@ impl Engine {
                         .filter(|spec| {
                             // A Design Frames tag requires a native, claimed
                             // frame_reference, never a generic UI tool result.
-                            spec.get("component")
-                                .and_then(Value::as_str)
-                                .is_some_and(|name| name != "design_frame")
+                            let component = spec["component"].as_str();
+                            let composition_tool =
+                                keel_proto::mcp::ui_tool_name(&name) == Some("show_composition");
+                            let brief_tool =
+                                keel_proto::mcp::ui_tool_name(&name) == Some("show_decision_brief");
+                            if brief_tool || component == Some("decision_brief") {
+                                !is_error && brief_tool && component == Some("decision_brief")
+                            } else if composition_tool || component == Some("composition") {
+                                !is_error && composition_tool && component == Some("composition")
+                            } else {
+                                component.is_some_and(|name| name != "design_frame")
+                            }
                         })
                 {
                     let _ = self.store_ui_card(state, chat_id, &message_id, &spec);
@@ -2924,6 +2933,12 @@ impl Engine {
         spec: &Value,
     ) -> Result<(), String> {
         let id = spec["component"].as_str().ok_or("Missing card component")?;
+        if id == "composition" && keel_proto::mcp::composition::validate_spec(spec).is_err() {
+            return Err("Invalid native answer composition".into());
+        }
+        if id == "decision_brief" && keel_proto::mcp::decision_brief::parse(spec).is_err() {
+            return Err("Invalid build Decision Brief".into());
+        }
         let doc = state.store.session(chat_id).ok_or("Chat unavailable")?;
         doc.put_ui(message_id, id, &spec.to_string()).map_err(|e| e.to_string())?;
         if id == "mr"

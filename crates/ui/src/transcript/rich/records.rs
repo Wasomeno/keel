@@ -10,6 +10,7 @@ pub(super) struct Table {
     pub spec: Arc<Value>,
     pub t: Tokens,
     pub reduced: bool,
+    pub col_w: f32,
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -475,11 +476,6 @@ fn grid(
         .font_weight(FontWeight::MEDIUM);
     for (i, col) in cols.iter().enumerate() {
         let active = sort.filter(|(j, _)| *j == i);
-        let icon = match active {
-            Some((_, true)) => Icon::ArrowDown,
-            Some(_) => Icon::Send,
-            None => Icon::ArrowUpDown,
-        };
         let group = SharedString::from(format!("column-{i}"));
         let arrow = div()
             .flex_none()
@@ -487,7 +483,15 @@ fn grid(
                 el.opacity(0.)
                     .group_hover(group.clone(), |el| el.opacity(1.))
             })
-            .child(icon.el(zpx(12.)));
+            .child(match active {
+                Some((_, true)) => Icon::ArrowDown.el(zpx(12.)),
+                Some(_) => Icon::ArrowDown
+                    .el(zpx(12.))
+                    .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                        std::f32::consts::PI,
+                    ))),
+                None => Icon::ArrowUpDown.el(zpx(12.)),
+            });
         head = head.child(
             div().flex_1().min_w_0().child(
                 select(format!("sort-{i}"), t, state, move |v| {
@@ -553,11 +557,15 @@ fn grid(
                     } else {
                         content.child(label)
                     };
-                    content
-                        .id(("cell", row_index * 12 + i))
-                        .keel_tooltip(move |_, cx| {
-                            cx.new(|_| crate::view::Tip::new(value.clone(), t)).into()
+                    let tip_value = value.clone();
+                    let cell_el = content.id(("cell", row_index * 12 + i));
+                    if tip_value.chars().count() > 16 {
+                        cell_el.keel_tooltip(move |_, cx| {
+                            cx.new(|_| crate::view::Tip::new(tip_value.clone(), t)).into()
                         })
+                    } else {
+                        cell_el
+                    }
                 })),
         );
     }
@@ -618,6 +626,99 @@ fn footer(state: &Entity<State>, page: usize, total: usize, t: Tokens) -> Div {
     footer
 }
 
+fn stacked_records(
+    cols: &[Value],
+    rows: &[Value],
+    page_rows: &[&Value],
+    t: Tokens,
+) -> Div {
+    let numeric = (0..cols.len())
+        .map(|i| numeric_column(rows, i))
+        .collect::<Vec<_>>();
+    let mut list_el = div().w_full().flex().flex_col();
+    for r in page_rows {
+        let primary = cell(&r[0]);
+        let primary_tone = status_tone(text(&cols[0]), &primary, t);
+        let mut card = div()
+            .w_full()
+            .px_3()
+            .py(zpx(9.))
+            .border_t_1()
+            .border_color(crate::style::ink(t, 0.085))
+            .flex()
+            .flex_col()
+            .gap(zpx(5.));
+        let mut head = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(zpx(6.))
+            .child(
+                div()
+                    .min_w_0()
+                    .t_body()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child(primary),
+            );
+        if let Some(color) = primary_tone {
+            head = head.child(dot(color));
+        }
+        card = card.child(head);
+        for (i, col) in cols.iter().enumerate().skip(1) {
+            let value = cell(&r[i]);
+            let tone = status_tone(text(col), &value, t);
+            let mut kv = div()
+                .w_full()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(zpx(10.))
+                .t_small()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(c(t.text_muted))
+                        .child(cell(col)),
+                );
+            let val_el = div()
+                .min_w_0()
+                .text_right()
+                .when(numeric[i], |e| e.tabular_figures())
+                .text_color(c(if r[i].is_null() {
+                    t.text_faint
+                } else {
+                    t.text
+                }))
+                .child(value);
+            if let Some(color) = tone {
+                kv = kv.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px(zpx(6.))
+                        .h(zpx(19.))
+                        .rounded_full()
+                        .bg(c(color).opacity(0.09))
+                        .text_color(c(color))
+                        .t_caption()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(dot(color))
+                        .child(cell(&r[i])),
+                );
+            } else {
+                kv = kv.child(val_el);
+            }
+            card = card.child(kv);
+        }
+        list_el = list_el.child(card);
+    }
+    list_el
+}
+
 impl RenderOnce for Table {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Self {
@@ -625,6 +726,7 @@ impl RenderOnce for Table {
             spec: s,
             t,
             reduced,
+            col_w,
         } = self;
         let state = window.use_keyed_state(
             SharedString::from(format!("table-state-{key}")),
@@ -727,15 +829,41 @@ impl RenderOnce for Table {
             })
             .child(toolbar)
             .children(bar)
-            .child(grid(
-                &state,
-                cols,
-                rows,
-                &data[start..end],
-                transition,
-                t,
-                cx,
-            ));
+            .child(if col_w < 420. && cols.len() <= 5 {
+                stacked_records(cols, rows, &data[start..end], t).into_any_element()
+            } else {
+                let g = grid(
+                    &state,
+                    cols,
+                    rows,
+                    &data[start..end],
+                    transition,
+                    t,
+                    cx,
+                );
+                if col_w < 130. * cols.len() as f32 {
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(g)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .w(zpx(24.))
+                                .bg(gpui::linear_gradient(
+                                    90.,
+                                    gpui::linear_color_stop(c(t.floating).opacity(0.), 0.),
+                                    gpui::linear_color_stop(c(t.floating), 1.),
+                                )),
+                        )
+                        .into_any_element()
+                } else {
+                    g.into_any_element()
+                }
+            });
         if data.is_empty() {
             let reset = state.clone();
             card = card.child(

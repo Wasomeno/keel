@@ -141,6 +141,10 @@ pub struct CodeBlockProps {
     pub reduced: bool,
     /// Header slot: Run. Ignored on compact.
     pub runnable: bool,
+    /// True when the runnable command is marked risky (needs confirmation cue).
+    pub run_risky: bool,
+    /// True after the first click on a risky command; next click executes it.
+    pub run_armed: bool,
     /// Header slot: Open in viewer. Ignored on compact.
     pub open_viewer: bool,
 }
@@ -172,6 +176,8 @@ impl CodeBlockProps {
             toggled_at: None,
             reduced: false,
             runnable: false,
+            run_risky: false,
+            run_armed: false,
             open_viewer: false,
         }
     }
@@ -820,16 +826,57 @@ fn header(
                 })
                 .when(props.runnable, |d| {
                     let on_action = on_action.clone();
-                    d.child(icon_button(
-                        format!("code-run-{}", props.id),
-                        Icon::Tool.el(zpx(12.)).into_any_element(),
-                        c(t.text_faint),
-                        c(t.hover),
-                        c(t.text),
-                        true,
-                        Some(("Run in terminal".into(), t)),
-                        move |_, _, cx| on_action(CodeAction::Run, cx),
-                    ))
+                    if props.run_armed {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("code-run-{}", props.id)))
+                                .role(gpui::Role::Button)
+                                .focusable()
+                                .tab_stop(true)
+                                .aria_label("Confirm risky command execution")
+                                .h(zpx(22.))
+                                .px(zpx(7.))
+                                .flex()
+                                .items_center()
+                                .gap(zpx(4.))
+                                .rounded(crate::style::r_sm())
+                                .bg(c(t.warning).opacity(0.16))
+                                .border_1()
+                                .border_color(c(t.warning).opacity(0.45))
+                                .text_color(c(t.warning))
+                                .text_size(zpx(11.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                                .on_click(move |_, _, cx| on_action(CodeAction::Run, cx))
+                                .child(Icon::Alert.el(zpx(11.)))
+                                .child("Click again to run"),
+                        )
+                    } else {
+                        let (fg, hover_fg, tip) = if props.run_risky {
+                            (
+                                c(t.warning),
+                                c(t.warning),
+                                "Risky command — click twice to run in terminal",
+                            )
+                        } else {
+                            (c(t.text_faint), c(t.text), "Run in terminal")
+                        };
+                        d.child(icon_button(
+                            format!("code-run-{}", props.id),
+                            if props.run_risky {
+                                Icon::Alert.el(zpx(12.)).into_any_element()
+                            } else {
+                                Icon::Tool.el(zpx(12.)).into_any_element()
+                            },
+                            fg,
+                            c(t.hover),
+                            hover_fg,
+                            true,
+                            Some((tip.into(), t)),
+                            move |_, _, cx| on_action(CodeAction::Run, cx),
+                        ))
+                    }
                 })
                 .when_some(insert_text(props), |d, text| {
                     let on_action = on_action.clone();

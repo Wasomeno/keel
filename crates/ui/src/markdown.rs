@@ -487,6 +487,10 @@ pub enum TranscriptBlock {
         summary: String,
     },
     Rich { id: String, spec: std::sync::Arc<serde_json::Value> },
+    DecisionBrief {
+        id: String,
+        brief: std::sync::Arc<keel_proto::mcp::decision_brief::DecisionBrief>,
+    },
     /// A chart the engine's generative UI chose for the message.
     /// `replaces` is the table it stands in for, still what Copy copies.
     Chart {
@@ -574,6 +578,7 @@ impl TranscriptBlock {
             | Self::Subagent { id, .. }
             | Self::SubagentGroup { id, .. }
             | Self::Rich { id, .. }
+            | Self::DecisionBrief { id, .. }
             | Self::Chart { id, .. }
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
@@ -611,6 +616,7 @@ impl TranscriptBlock {
             | Self::Subagent { id, .. }
             | Self::SubagentGroup { id, .. }
             | Self::Rich { id, .. }
+            | Self::DecisionBrief { id, .. }
             | Self::Chart { id, .. }
             | Self::Choices { id, .. }
             | Self::Tests { id, .. }
@@ -699,6 +705,15 @@ impl TranscriptBlock {
                 counts, expanded, ..
             } => counts.label().len() + usize::from(*expanded),
             Self::Rich { spec, .. } => spec["rows"].as_array().map_or(0, Vec::len) + spec["metrics"].as_array().map_or(0, Vec::len) + spec["sections"].as_array().map_or(0, Vec::len),
+            Self::DecisionBrief { brief, .. } => {
+                brief.takeaway.len()
+                    + brief.candidates.iter().map(|c| c.label.len()).sum::<usize>()
+                    + brief.metrics.iter().map(|metric| {
+                        metric.label.len() + metric.cells.iter().map(|c| c.value.len()).sum::<usize>()
+                    }).sum::<usize>()
+                    + brief.blockers.iter().map(|b| b.description.len()).sum::<usize>()
+                    + brief.unknowns.iter().map(String::len).sum::<usize>()
+            }
             Self::Chart { chart, .. } => chart.content_len(),
             Self::Choices { choices, .. } => choices.content_len(),
             Self::Tests { run, .. } => run.content_len(),

@@ -31,11 +31,18 @@ pub struct Series {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Reference {
+    pub value: f64,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Chart {
     pub kind: Kind,
     pub title: Option<String>,
     pub unit: Option<String>,
     pub headline: Option<Headline>,
+    pub reference: Option<Reference>,
     /// The x-axis column's name.
     pub x: String,
     pub labels: Vec<String>,
@@ -128,12 +135,22 @@ impl Chart {
                 better,
             })
         });
+        let reference = spec["reference"].as_object().and_then(|r| {
+            let value = r.get("value")?.as_f64().filter(|v| v.is_finite())?;
+            let label = r
+                .get("label")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Some(Reference { value, label })
+        });
 
         Some(Self {
             kind,
             title,
             unit,
             headline,
+            reference,
             x: spec["x"].as_str().unwrap_or_default().to_string(),
             labels,
             series,
@@ -246,13 +263,16 @@ impl Chart {
 
     /// The value axis for a subset of active/visible series.
     pub fn axis_for(&self, active: &[bool]) -> (f64, f64, f64) {
-        let values: Vec<f64> = self
+        let mut values: Vec<f64> = self
             .series
             .iter()
             .enumerate()
             .filter(|(ix, _)| active.get(*ix).copied().unwrap_or(true))
             .flat_map(|(_, s)| s.values.iter().flatten().copied())
             .collect();
+        if let Some(ref r) = self.reference {
+            values.push(r.value);
+        }
         if values.is_empty() {
             return (0., 10., 2.);
         }
@@ -307,10 +327,15 @@ impl Chart {
                     .get(ix)
                     .and_then(|v| *v)
                     .map(exact)
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| "—".to_string());
                 out.push_str(&format!(" {val_str} |"));
             }
             out.push('\n');
+        }
+        if let Some(ref r) = self.reference {
+            let val = self.format_value(r.value);
+            let lbl = r.label.as_deref().unwrap_or("Reference");
+            out.push_str(&format!("\n{lbl}: {val}\n"));
         }
         out
     }
@@ -488,6 +513,15 @@ impl Chart {
                             r#"  <path d="{d}" fill="{color_hex}" fill-opacity="{color_op:.3}"/>
 "#
                         ));
+                        if self.series.len() == 1 && n <= 8 {
+                            let val_txt = escape_xml(&self.format_tick(v));
+                            let ly = if v >= 0. { adj_top - 5.0 } else { zero_y + bh + 12.0 };
+                            body.push_str(&format!(
+                                r#"  <text x="{:.1}" y="{ly:.1}" text-anchor="middle" font-family="{FONT}" font-size="10" fill="{muted_hex}">{val_txt}</text>
+"#,
+                                bx + bar_w * 0.5
+                            ));
+                        }
                     }
                 }
             }
@@ -501,9 +535,22 @@ impl Chart {
                         .map(|(ix, v)| v.map(|v| (plot_l + slot * (ix as f32 + 0.5), y_of(v))))
                         .collect();
 
+                    let has_gaps = series.values.iter().any(Option::is_none);
+                    let dot_svg = |px: f32, py: f32, r: f32| {
+                        format!(
+                            r#"  <circle cx="{px:.1}" cy="{py:.1}" r="{r:.1}" fill="{color_hex}" fill-opacity="{color_op:.3}" stroke="{bg_hex}" stroke-width="1.5"/>
+"#
+                        )
+                    };
                     for run in points.split(Option::is_none) {
                         let pts: Vec<(f32, f32)> = run.iter().flatten().copied().collect();
-                        if pts.len() < 2 {
+                        if pts.is_empty() {
+                            continue;
+                        }
+                        // Never hide real observations isolated beside missing values.
+                        if pts.len() == 1 {
+                            let (px, py) = pts[0];
+                            body.push_str(&dot_svg(px, py, 3.2));
                             continue;
                         }
                         let spline = monotone_spline(&pts);
@@ -534,8 +581,35 @@ impl Chart {
                             r#"  <path d="{line_path}" fill="none" stroke="{color_hex}" stroke-opacity="{color_op:.3}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
 "#
                         ));
+                        if has_gaps {
+                            let first = pts[0];
+                            let last = *pts.last().unwrap();
+                            body.push_str(&dot_svg(first.0, first.1, 2.4));
+                            body.push_str(&dot_svg(last.0, last.1, 2.4));
+                        }
                     }
                 }
+            }
+        }
+
+        if let Some(ref r) = self.reference {
+            let ry = y_of(r.value);
+            if ry >= plot_t - 2.0 && ry <= plot_t + plot_h + 2.0 {
+                let ref_hex = token_rgb_hex(t.warning);
+                let txt = escape_xml(
+                    r.label
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&self.format_tick(r.value)),
+                );
+                body.push_str(&format!(
+                    r#"  <line x1="{plot_l:.1}" y1="{ry:.1}" x2="{:.1}" y2="{ry:.1}" stroke="{ref_hex}" stroke-opacity="0.85" stroke-width="1.25" stroke-dasharray="4 3"/>
+  <text x="{:.1}" y="{:.1}" text-anchor="end" font-family="{FONT}" font-size="10" font-weight="600" fill="{ref_hex}">{txt}</text>
+"#,
+                    plot_l + plot_w,
+                    plot_l + plot_w,
+                    (ry - 4.0).max(plot_t + 10.0)
+                ));
             }
         }
 
@@ -596,17 +670,29 @@ fn token_alpha(rgba: u32) -> f32 {
     (rgba & 0xFF) as f32 / 255.0
 }
 
-fn series_svg_color(t: &Tokens, ix: usize, highlight: bool) -> (String, f32) {
+/// Colorblind-safe restrained palette shared between GPUI charts and SVG export.
+/// Series 0 keeps Keel's crisp ink tone so single-series charts stay quiet.
+pub fn series_palette_hex(t: &Tokens, ix: usize, highlight: bool) -> u32 {
     if highlight {
-        return (token_rgb_hex(t.accent), token_alpha(t.accent));
+        return t.accent;
     }
-    match ix {
-        0 => (token_rgb_hex(t.text), token_alpha(t.text)),
-        1 => (token_rgb_hex(t.text), token_alpha(t.text) * 0.40),
-        2 => (token_rgb_hex(t.text_muted), token_alpha(t.text_muted)),
-        3 => (token_rgb_hex(t.text_faint), token_alpha(t.text_faint)),
-        _ => (token_rgb_hex(t.text), token_alpha(t.text) * 0.20),
+    let light = ((t.surface >> 24) & 0xFF) > 0x80;
+    match (ix % 5, light) {
+        (0, _) => t.text,
+        (1, true) => 0x2B7299FF,
+        (1, false) => 0x5FA8D3FF,
+        (2, true) => 0xC47612FF,
+        (2, false) => 0xE5A84BFF,
+        (3, true) => 0x228070FF,
+        (3, false) => 0x55B8A6FF,
+        (_, true) => 0x885386FF,
+        (_, false) => 0xC088BEFF,
     }
+}
+
+fn series_svg_color(t: &Tokens, ix: usize, highlight: bool) -> (String, f32) {
+    let hex = series_palette_hex(t, ix, highlight);
+    (token_rgb_hex(hex), token_alpha(hex))
 }
 
 fn bar_svg_path(x: f32, y: f32, w: f32, h: f32, r: f32, round_top: bool) -> String {
@@ -885,6 +971,30 @@ pub fn hover_rows(chart: &Chart, ix: usize) -> Option<(String, Vec<(usize, Strin
     (!rows.is_empty()).then_some((name, rows))
 }
 
+/// Hover entries including missing observations (`None`) so gaps are surfaced
+/// as missing data instead of silently disappearing from the tooltip.
+pub fn hover_entries(
+    chart: &Chart,
+    ix: usize,
+) -> Option<(String, Vec<(usize, String, Option<String>)>)> {
+    let name = chart.labels.get(ix)?.clone();
+    let rows: Vec<(usize, String, Option<String>)> = chart
+        .series
+        .iter()
+        .enumerate()
+        .map(|(si, series)| {
+            let value = series
+                .values
+                .get(ix)
+                .copied()
+                .flatten()
+                .map(|v| chart.format_value(v));
+            (si, series.name.clone(), value)
+        })
+        .collect();
+    (!rows.is_empty()).then_some((name, rows))
+}
+
 /// A value as stated, for the hover card: `482,345`, `41.2`, `-1,234.5`.
 pub fn exact(v: f64) -> String {
     let text = format!("{:.2}", v.abs());
@@ -1089,6 +1199,45 @@ mod tests {
     }
 
     #[test]
+    fn line_chart_preserves_isolated_observations_and_missing_hover_entries() {
+        let isolated = Chart::from_spec(&json!({
+            "component": "chart",
+            "kind": "line",
+            "title": "Latency with outage gap",
+            "unit": "ms",
+            "x": "Day",
+            "labels": ["Mon", "Tue", "Wed"],
+            "series": [{ "name": "p95", "values": [42.0, null, 31.0] }]
+        }))
+        .expect("isolated line chart");
+        let svg = isolated.to_svg(&Tokens::dark());
+        assert_eq!(svg.matches("<circle ").count(), 2, "expected 2 isolated dots: {svg}");
+        assert!(isolated.to_markdown().contains("| Tue | — |"));
+        assert_eq!(
+            hover_entries(&isolated, 1).unwrap(),
+            ("Tue".to_string(), vec![(0, "p95".to_string(), None)])
+        );
+        assert_eq!(
+            hover_entries(&isolated, 0).unwrap(),
+            ("Mon".to_string(), vec![(0, "p95".to_string(), Some("42 ms".to_string()))])
+        );
+        assert!(isolated.png_job(&Tokens::light()).expect("png job")().is_some());
+
+        let mixed = Chart::from_spec(&json!({
+            "component": "chart",
+            "kind": "line",
+            "x": "Day",
+            "labels": ["Mon", "Tue", "Wed", "Thu"],
+            "series": [{ "name": "p95", "values": [42.0, 40.0, null, 31.0] }]
+        }))
+        .expect("mixed line chart");
+        let mixed_svg = mixed.to_svg(&Tokens::dark());
+        // 2 endpoints on the connected run + 1 isolated point after the gap.
+        assert_eq!(mixed_svg.matches("<circle ").count(), 3, "expected 3 dots: {mixed_svg}");
+        assert!(mixed_svg.contains("fill=\"none\" stroke="), "expected curve path");
+    }
+
+    #[test]
     fn to_svg_and_png_use_true_rgb_channels_and_headline() {
         let mut chart = Chart::from_spec(&json!({
             "component": "chart",
@@ -1111,9 +1260,11 @@ mod tests {
         .expect("chart");
         let tokens = Tokens::dark();
         let svg = chart.to_svg(&tokens);
-        assert!(svg.contains("#1c1c1e"), "expected dark card bg, got: {svg}");
+        let [r, g, b, a] = tokens.floating.to_be_bytes();
+        let background = format!("fill=\"#{r:02x}{g:02x}{b:02x}\"");
+        assert!(svg.contains(&background), "expected dark card bg, got: {svg}");
         assert!(
-            !svg.contains("#1c1eff"),
+            !svg.contains(&format!("#{g:02x}{b:02x}{a:02x}")),
             "must not shift alpha byte into RGB"
         );
         assert!(svg.contains("Build &amp; Lint Time"));
@@ -1123,9 +1274,9 @@ mod tests {
         let img = image::load_from_memory(&png_bytes)
             .expect("decode png")
             .to_rgba8();
-        // Top-center padding pixel is pure card background (#1c1c1e), not blue!
+        // The top-center padding pixel should match the card's RGBA token.
         let px = img.get_pixel(img.width() / 2, 10);
-        assert_eq!(px.0, [0x1c, 0x1c, 0x1e, 0xff]);
+        assert_eq!(px.0, [r, g, b, a]);
 
         // Also test negative bars + line chart rendering succeeds
         chart.series[0].values[0] = Some(-10.0);

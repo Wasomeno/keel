@@ -4629,6 +4629,103 @@ async fn a_ui_tool_call_stores_the_chart_on_its_message() {
 }
 
 #[tokio::test]
+async fn composition_persists_only_a_valid_successful_native_composition_result() {
+    let tmp = Tmp::new("genui-composition");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let mut steps = Vec::new();
+    for (tool_id, name, is_error, kind, title) in [
+        ("t0", "mcp__keel-ui__show_chart", false, "text", "Wrong tool"),
+        ("t1", "mcp__keel-ui__show_composition", true, "text", "Tool failed"),
+        ("t2", "mcp__keel-ui__show_composition", false, "unsupported", "Invalid leaf"),
+        ("t3", "mcp__keel-ui__show_composition", false, "text", "Review the outcome"),
+    ] {
+        let spec = serde_json::json!({
+            "component": "composition",
+            "version": 1,
+            "root": {"kind": "stack", "children": [
+                {"kind": kind, "role": "heading", "text": title},
+                {"kind": "text", "role": "body", "text": "One linked answer."}
+            ]}
+        }).to_string();
+        steps.push(Step::Emit(AgentEvent::ToolStarted {
+            tool_id: tool_id.into(), name: name.into(), input_bytes: 0,
+            detail: String::new(), label: String::new(), subagent: None, kind: None,
+        }));
+        steps.push(Step::Emit(AgentEvent::ToolFinished {
+            tool_id: tool_id.into(), summary: "Fixture".into(), output_bytes: spec.len() as u64,
+            is_error, images: Vec::new(), output_tail: spec, subagent: None,
+            diff: None, duration_ms: None,
+        }));
+    }
+    steps.push(Step::Emit(AgentEvent::Done { status: TurnStatus::Completed {} }));
+    let harness = Arc::new(MockHarness::script(steps));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = chat(&engine);
+    engine.queue_command(&id, send("go")).expect("start");
+    until(&engine, || engine.chat_status(&id).as_deref() == Some("idle")).await;
+    let state = engine.lock();
+    let view = state.store.session(&id).expect("session").view();
+    let cards: Vec<_> = view.messages.iter().flat_map(|m| &m.parts)
+        .filter_map(|p| match p { PartView::Ui { id, spec } => Some((id, spec)), _ => None })
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].0, "composition");
+    let spec: serde_json::Value = serde_json::from_str(cards[0].1).unwrap();
+    assert_eq!(spec["root"]["children"][0]["text"], "Review the outcome");
+}
+
+#[tokio::test]
+async fn decision_brief_persists_only_a_valid_successful_native_brief_result() {
+    let tmp = Tmp::new("genui-decision-brief");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let mut steps = Vec::new();
+    for (tool_id, name, is_error, cell_id, takeaway) in [
+        ("t3", "mcp__keel-ui__show_decision_brief", false, "b", "Hold: keyboard focus failed."),
+        ("t0", "mcp__keel-ui__show_chart", false, "b", "Wrong tool"),
+        ("t1", "mcp__keel-ui__show_decision_brief", true, "b", "Failed tool"),
+        ("t2", "mcp__keel-ui__show_decision_brief", false, "foreign", "Wrong candidate"),
+    ] {
+        let spec = serde_json::json!({
+            "component": "decision_brief",
+            "version": 1,
+            "decision": "hold",
+            "takeaway": takeaway,
+            "candidates": [{"id":"a","label":"Baseline"}, {"id":"b","label":"Candidate"}],
+            "metrics": [{"label":"Build time","cells":[
+                {"candidate_id":"a","value":"92 s"},
+                {"candidate_id":cell_id,"value":"61 s"}
+            ]}],
+            "blockers": [{"candidate_id":"b","description":"Keyboard focus failed."}],
+            "unknowns": []
+        }).to_string();
+        steps.push(Step::Emit(AgentEvent::ToolStarted {
+            tool_id: tool_id.into(), name: name.into(), input_bytes: 0,
+            detail: String::new(), label: String::new(), subagent: None, kind: None,
+        }));
+        steps.push(Step::Emit(AgentEvent::ToolFinished {
+            tool_id: tool_id.into(), summary: "Fixture".into(), output_bytes: spec.len() as u64,
+            is_error, images: Vec::new(), output_tail: spec, subagent: None,
+            diff: None, duration_ms: None,
+        }));
+    }
+    steps.push(Step::Emit(AgentEvent::Done { status: TurnStatus::Completed {} }));
+    let harness = Arc::new(MockHarness::script(steps));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = chat(&engine);
+    engine.queue_command(&id, send("go")).expect("start");
+    until(&engine, || engine.chat_status(&id).as_deref() == Some("idle")).await;
+    let state = engine.lock();
+    let view = state.store.session(&id).expect("session").view();
+    let cards: Vec<_> = view.messages.iter().flat_map(|m| &m.parts)
+        .filter_map(|p| match p { PartView::Ui { id, spec } => Some((id, spec)), _ => None })
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].0, "decision_brief");
+    let spec: serde_json::Value = serde_json::from_str(cards[0].1).unwrap();
+    assert_eq!(spec["takeaway"], "Hold: keyboard focus failed.");
+}
+
+#[tokio::test]
 async fn a_ui_tool_call_stores_the_plan_on_its_message() {
     let tmp = Tmp::new("genui-plan");
     let clock = Arc::new(ManualClock::new(5_000));

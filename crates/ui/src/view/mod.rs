@@ -78,21 +78,31 @@ use crate::state::{AppState, ChatItem};
 use crate::style::c;
 use crate::transcript::TranscriptState;
 
-/// In Bot 1:1 DMs, group consecutive prose/markdown blocks of an assistant turn
-/// into a single unified bubble (`TranscriptBlock::UserMessage`) instead of wrapping
-/// every paragraph, heading, and list in its own separate bubble. Interactive cards
-/// (Choices, completed `create_bot` cards, etc.) remain standalone.
-fn group_bot_reply_rows(head: &str, rows: Vec<TranscriptBlock>) -> Vec<TranscriptBlock> {
-    fn is_bubble_prose(block: &TranscriptBlock) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnLayout {
+    Agent,
+    SharedBot,
+    Direct,
+}
+
+/// Keep adjacent paragraphs in one bubble. Shared mentions retain their
+/// existing inline code and tables. In a DM those are separate attachments.
+fn group_bot_reply_rows(
+    head: &str,
+    rows: Vec<TranscriptBlock>,
+    layout: TurnLayout,
+) -> Vec<TranscriptBlock> {
+    fn is_bubble_prose(block: &TranscriptBlock, layout: TurnLayout) -> bool {
         match block {
             TranscriptBlock::Paragraph { .. }
             | TranscriptBlock::Heading { .. }
             | TranscriptBlock::List { .. }
             | TranscriptBlock::Quote { .. }
-            | TranscriptBlock::Rule { .. }
-            | TranscriptBlock::Table { .. }
-            | TranscriptBlock::Code { .. } => true,
-            TranscriptBlock::Interim(inner) => is_bubble_prose(inner),
+            | TranscriptBlock::Rule { .. } => true,
+            TranscriptBlock::Table { .. } | TranscriptBlock::Code { .. } => {
+                layout == TurnLayout::SharedBot
+            }
+            TranscriptBlock::Interim(inner) => is_bubble_prose(inner, layout),
             _ => false,
         }
     }
@@ -116,7 +126,7 @@ fn group_bot_reply_rows(head: &str, rows: Vec<TranscriptBlock>) -> Vec<Transcrip
         };
 
     for row in rows {
-        if is_bubble_prose(&row) {
+        if is_bubble_prose(&row, layout) {
             group.push(row);
         } else {
             // A tool call separates the opening message from later prose,
@@ -3780,7 +3790,14 @@ impl KeelWindow {
             return;
         };
         let entry_bot_id = entry.bot_id.clone();
-        let is_bot_turn = self.active_bot().is_some() || entry_bot_id.is_some();
+        let layout = if self.active_bot().is_some() {
+            TurnLayout::Direct
+        } else if entry_bot_id.is_some() {
+            TurnLayout::SharedBot
+        } else {
+            TurnLayout::Agent
+        };
+        let is_bot_turn = layout != TurnLayout::Agent;
         let assistant = |m: &String| {
             self.messages
                 .get(m)
@@ -3799,10 +3816,21 @@ impl KeelWindow {
         let streaming = last_turn && (status == Some(ChatStatus::Running) || self.dev_live);
         let show_file_changes =
             !is_bot_turn && file_changes_ready(last_turn, status, self.dev_live);
+        let mut turn_runs: Vec<&(String, crate::runnable::Run)> = Vec::new();
         for m in turn {
             let Some(entry) = self.messages.get(m) else {
                 continue;
             };
+            turn_runs.extend(
+                entry
+                    .steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        crate::turn::Step::Commands(items) => Some(items.iter()),
+                        _ => None,
+                    })
+                    .flatten(),
+            );
             finished += entry
                 .steps
                 .iter()
@@ -3816,6 +3844,8 @@ impl KeelWindow {
             // Thinking, tools and text interleaved, in the order they streamed.
             crate::turn::push_rows(m, &entry.steps, &expanded, &mut rows);
         }
+        // Pair `show_commands` specs even when emitted in a different message of the same turn.
+        crate::turn::attach_runs(&turn_runs, &mut rows);
         if !streaming {
             // A sibling can be running in another participant's turn. Likewise a
             // parent approval wait does not terminate its children.
@@ -3910,7 +3940,7 @@ impl KeelWindow {
             self.step_line = None;
         }
         rows.extend(document_rows(file_changes));
-        rows = present_turn_rows(&head, rows, summary, is_bot_turn, open, streaming);
+        rows = present_turn_rows(&head, rows, summary, layout, open, streaming);
         if open {
             group_trace_notes(&mut rows, &head, &self.expanded_tools);
         }
@@ -9291,6 +9321,50 @@ mod turn_tests {
     }
 
     #[test]
+    fn dm_keeps_long_prose_together_and_separates_attachments() {
+        use super::{TurnLayout, present_turn_rows};
+        use crate::markdown::TranscriptBlock;
+        let paragraph = |id: &str| TranscriptBlock::Paragraph {
+            id: id.into(),
+            content: "A longer answer. ".repeat(80),
+            spans: Vec::new(),
+        };
+        let rows = vec![
+            paragraph("first"),
+            paragraph("second"),
+            TranscriptBlock::Code {
+                id: "code".into(),
+                language: None,
+                content: "x".into(),
+                line_count: 1,
+                spans: Vec::new(),
+                closed: true,
+                run: None,
+            },
+            TranscriptBlock::Table {
+                id: "table".into(),
+                align: Vec::new(),
+                header: Vec::new(),
+                rows: Vec::new(),
+            },
+            paragraph("last"),
+        ];
+        for streaming in [true, false] {
+            let direct = present_turn_rows("m", rows.clone(), None, TurnLayout::Direct, false, streaming);
+            assert!(matches!(&direct[..], [
+                TranscriptBlock::UserMessage { blocks, .. },
+                TranscriptBlock::Code { .. },
+                TranscriptBlock::Table { .. },
+                TranscriptBlock::UserMessage { blocks: end, .. },
+            ] if blocks.len() == 2 && end.len() == 1));
+            assert_eq!(direct[0].id(), "m#bot-bubble-0");
+            assert_eq!(direct[3].id(), "m#bot-bubble-1");
+            let shared = present_turn_rows("m", rows.clone(), None, TurnLayout::SharedBot, false, streaming);
+            assert!(matches!(&shared[..], [TranscriptBlock::UserMessage { blocks, .. }] if blocks.len() == 5));
+        }
+    }
+
+    #[test]
     fn bot_preamble_stays_visible_before_during_and_after_tools() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let preamble = TranscriptBlock::Paragraph {
@@ -9332,7 +9406,7 @@ mod turn_tests {
             ),
         ] {
             let summary = super::worked_summary(&rows, "m#worked".into(), false, streaming);
-            let visible = super::present_turn_rows("m", rows, summary, true, false, streaming);
+            let visible = super::present_turn_rows("m", rows, summary, super::TurnLayout::Direct, false, streaming);
             let bubbles: Vec<_> = visible
                 .iter()
                 .filter(|row| !crate::transcript::is_bot_hidden_trace_block(row))
@@ -9372,13 +9446,13 @@ mod turn_tests {
             chip("second", 8, "Mobile"),
             answer("third"),
         ];
-        let live = super::present_turn_rows("first", rows.clone(), None, false, false, true);
+        let live = super::present_turn_rows("first", rows.clone(), None, super::TurnLayout::Agent, false, true);
         assert!(
             !live
                 .iter()
                 .any(|row| matches!(row, TranscriptBlock::DesignFrames { .. }))
         );
-        let mut settled = super::present_turn_rows("first", rows, None, false, false, false);
+        let mut settled = super::present_turn_rows("first", rows, None, super::TurnLayout::Agent, false, false);
         assert_eq!(settled.len(), 2);
         assert_eq!(settled[0].id(), "third#reply");
         assert!(
@@ -9390,7 +9464,7 @@ mod turn_tests {
             "fourth",
             vec![answer("fourth"), chip("fifth", 9, "Tablet")],
             None,
-            false,
+            super::TurnLayout::Agent,
             false,
             false,
         );
@@ -9429,7 +9503,7 @@ mod turn_tests {
                 tags: vec![tag],
             },
         ];
-        let finished = super::present_turn_rows("first", rows, None, false, false, false);
+        let finished = super::present_turn_rows("first", rows, None, super::TurnLayout::Agent, false, false);
         assert!(
             matches!(&finished[0], TranscriptBlock::Paragraph { spans, .. } if spans.is_empty())
         );
@@ -9865,9 +9939,9 @@ mod turn_tests {
             },
             callout("second#note", Kind::Note),
         ];
-        for bot in [false, true] {
+        for layout in [super::TurnLayout::Agent, super::TurnLayout::Direct] {
             let present = |streaming| {
-                super::present_turn_rows("first", rows.clone(), None, bot, false, streaming)
+                super::present_turn_rows("first", rows.clone(), None, layout, false, streaming)
             };
             assert!(
                 !present(true)
@@ -9934,7 +10008,7 @@ mod turn_tests {
         let file_changes = super::take_file_changes(&mut rows, true);
         let summary = super::worked_summary(&rows, "m#worked".into(), false, false);
         rows.extend(super::document_rows(file_changes));
-        rows = super::present_turn_rows("m", rows, summary, false, false, false);
+        rows = super::present_turn_rows("m", rows, summary, super::TurnLayout::Agent, false, false);
 
         assert_eq!(rows.len(), 4);
         assert!(matches!(&rows[0], TranscriptBlock::TurnSummary { .. }));
@@ -11298,7 +11372,7 @@ fn present_turn_rows(
     head: &str,
     mut rows: Vec<TranscriptBlock>,
     summary: Option<TranscriptBlock>,
-    is_bot_turn: bool,
+    layout: TurnLayout,
     open: bool,
     streaming: bool,
 ) -> Vec<TranscriptBlock> {
@@ -11326,8 +11400,8 @@ fn present_turn_rows(
         let reply_start = rows.iter().rposition(is_step_row).map_or(0, |ix| ix + 1);
         frame_tags = crate::turn::attach_reply_frame_links(&mut rows[reply_start..], frame_tags);
     }
-    if is_bot_turn {
-        rows = group_bot_reply_rows(head, rows);
+    if layout != TurnLayout::Agent {
+        rows = group_bot_reply_rows(head, rows, layout);
     } else if let Some(summary) = summary {
         rows = fold_turn_rows(rows, summary, open, streaming);
     } else if streaming && opening_is_provisional(&rows) {

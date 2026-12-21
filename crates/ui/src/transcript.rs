@@ -15,6 +15,7 @@
 //! - Code block height is `lines * line_height`, independent of syntax highlight.
 //! - Paint-only syntax colors.
 
+mod decision_brief;
 mod inline_turn_error;
 mod rich;
 use crate::view::tooltip::TooltipExt;
@@ -1062,7 +1063,20 @@ impl TranscriptState {
     /// only memoized for callers that need a number up front.
     pub fn compute_block_height(&mut self, block: &TranscriptBlock, width: Pixels) -> Pixels {
         let row_id = block.id();
-        let content_len = block.content_len();
+        // A composition has no top-level rows/metrics/sections. Even a
+        // same-length update may switch row ⇄ stack or wrap a new heading.
+        if let TranscriptBlock::DecisionBrief { brief, .. } = block {
+            return decision_brief::height(brief, width);
+        }
+        let content_len = match block {
+            TranscriptBlock::Rich { spec, .. } if spec["component"] == "composition" => {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut key = DefaultHasher::new();
+                spec.hash(&mut key);
+                key.finish() as usize
+            }
+            _ => block.content_len(),
+        };
         if let Some(cached) = self.height_memo.get(row_id, content_len, width) {
             return cached;
         }
@@ -1157,6 +1171,7 @@ impl TranscriptState {
                 px(crate::trace_view::LINE_H)
             }
             TranscriptBlock::Rich { spec, .. } => rich::height(spec, width),
+            TranscriptBlock::DecisionBrief { .. } => unreachable!("estimated before the memo"),
             TranscriptBlock::Chart { chart, .. } => {
                 let head = 40.0;
                 let headline = if chart.headline.is_some() { 32.0 } else { 0.0 };
@@ -1196,22 +1211,33 @@ impl TranscriptState {
                 let failures = if run.failures.is_empty() {
                     0.0
                 } else {
-                    12.0 + 22.0 * run.failures.len() as f32
+                    let shown = run.failures.len().min(6);
+                    let toggle_h = if run.failures.len() > 6 { 28.0 } else { 0.0 };
+                    12.0 + 22.0 * shown as f32 + toggle_h
                 };
-                px(TESTS_SUMMARY_H + failures + 10.0)
+                zpx(TESTS_SUMMARY_H + failures + 22.0)
             }
             TranscriptBlock::Steps { steps, .. } => {
-                px(CHOICE_HEADER_H + CHOICE_ROW_H * steps.items.len() as f32 + 12.0)
+                zpx(CHOICE_HEADER_H + CHOICE_ROW_H * steps.items.len() as f32 + 12.0)
             }
-            TranscriptBlock::Callout { .. } => px(CALLOUT_H + 10.0),
+            TranscriptBlock::Callout { callout, .. } => {
+                let chars_per_line = ((f32::from(width) / crate::style::zoom()) / 7.5).max(16.);
+                let lines = (callout.text.chars().count() as f32 / chars_per_line).ceil().max(1.);
+                zpx(46.0 + lines * 18.0 + 10.0)
+            }
             TranscriptBlock::Compare { columns, .. } => {
                 let points = columns.iter().map(|c| c.points.len()).max().unwrap_or(1);
                 let has_summary = columns.iter().any(|c| c.summary.is_some());
                 let col_head = if has_summary { 60.0 } else { 42.0 };
-                px(COMPARE_HEAD_H + col_head + 26.0 * points as f32 + 28.0)
+                let col_h = col_head + 26.0 * points as f32 + 24.0;
+                if f32::from(width) / crate::style::zoom() < 460.0 {
+                    zpx(COMPARE_HEAD_H + col_h * columns.len() as f32 + 12.0)
+                } else {
+                    zpx(COMPARE_HEAD_H + col_h + 4.0)
+                }
             }
             TranscriptBlock::PlanCard { plan, .. } => {
-                px(36. + 20. + plan.steps.len() as f32 * 40. + 48.)
+                zpx(36. + 20. + plan.steps.len() as f32 * 40. + 48.)
             }
         };
         self.height_memo.insert(row_id, content_len, width, height);
@@ -1582,9 +1608,12 @@ fn render_mermaid(
     let col = bubble_scale_w(rc, inside_bubble);
     let (source, size, s) = mermaid_inline_layout(content, col, inside_bubble);
     let drawn_h = (size.1 * s).min(crate::mermaid::MAX_INLINE_H);
+    let clipped = size.1 * s > crate::mermaid::MAX_INLINE_H + 1.0;
     let title = crate::mermaid::diagram_title(&source);
     let menu_open = rc.diagram_menu.as_deref() == Some(item.row_id());
     let group: gpui::SharedString = format!("diagram-{}", item.row_id()).into();
+    let (expand_id, expand_src, expand_action) =
+        (row_id.clone(), source.clone(), rc.on_action.clone());
 
     div()
         .id(ElementId::Name(format!("diagram-{}", item.row_id()).into()))
@@ -1622,6 +1651,7 @@ fn render_mermaid(
         ))
         .child(
             div()
+                .relative()
                 .w_full()
                 .px(px(crate::mermaid::PAD))
                 .pt_1()
@@ -1635,7 +1665,62 @@ fn render_mermaid(
                         .w_full()
                         .max_w(px(size.0 * s))
                         .h(px(size.1 * s)),
-                ),
+                )
+                .when(clipped, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(zpx(64.))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(c(t.floating).opacity(0.), 0.),
+                                gpui::linear_color_stop(c(t.floating), 0.88),
+                            ))
+                            .flex()
+                            .items_end()
+                            .justify_center()
+                            .pb(zpx(10.))
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("diagram-expand-pill-{expand_id}").into(),
+                                    ))
+                                    .role(gpui::Role::Button)
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .aria_label("Expand full diagram")
+                                    .h(zpx(26.))
+                                    .px(zpx(10.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(zpx(5.))
+                                    .rounded_full()
+                                    .bg(c(t.surface))
+                                    .border_1()
+                                    .border_color(c(t.border))
+                                    .t_caption()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c(t.hover)))
+                                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                                    .on_click(move |_, _, cx| {
+                                        expand_action(
+                                            RowAction::OpenDiagram {
+                                                row_id: expand_id.clone(),
+                                                source: expand_src.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    })
+                                    .child(Icon::Expand.el(zpx(11.)))
+                                    .child("Expand full diagram"),
+                            ),
+                    )
+                }),
         )
 }
 
@@ -1722,6 +1807,7 @@ fn chart_bar(
     menu_exit: Option<u64>,
     menu_ix: usize,
     keyboard_opened: bool,
+    data_view: bool,
     copied: Option<&str>,
     copied_at: Option<std::time::Instant>,
     reduced: bool,
@@ -1763,7 +1849,7 @@ fn chart_bar(
 
     let copy_trigger = chart_copy_dropdown(
         id,
-        row_id,
+        row_id.clone(),
         chart.clone(),
         is_copied,
         copied_at,
@@ -1773,7 +1859,7 @@ fn chart_bar(
         keyboard_opened,
         reduced,
         t,
-        on_action,
+        on_action.clone(),
     );
 
     let reveal = reveal_on_hover_curved(
@@ -1786,6 +1872,60 @@ fn chart_bar(
         div().child(copy_trigger),
     );
 
+    let view_seg = |key: &'static str, active: bool, next_val: &'static str| {
+        let on_toggle = on_action.clone();
+        let row_key = format!("{row_id}~data={next_val}");
+        div()
+            .id(ElementId::Name(format!("chart-view-{id}-{key}").into()))
+            .role(gpui::Role::Tab)
+            .focusable()
+            .tab_stop(true)
+            .aria_selected(active)
+            .px(zpx(7.))
+            .h(zpx(20.))
+            .flex()
+            .items_center()
+            .rounded(crate::style::r_sm())
+            .text_size(zpx(11.))
+            .font_weight(if active {
+                gpui::FontWeight::MEDIUM
+            } else {
+                gpui::FontWeight::NORMAL
+            })
+            .bg(if active {
+                c(t.selected)
+            } else {
+                gpui::transparent_black()
+            })
+            .text_color(c(if active { t.text } else { t.text_muted }))
+            .cursor_pointer()
+            .hover(|s| s.text_color(c(t.text)))
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+            .on_click(move |_, _, cx| {
+                on_toggle(
+                    RowAction::Toggle {
+                        row_id: row_key.clone(),
+                    },
+                    cx,
+                );
+            })
+            .child(key)
+    };
+    let view_tabs = div()
+        .id(ElementId::Name(format!("chart-views-{id}").into()))
+        .role(gpui::Role::TabList)
+        .flex_none()
+        .p(zpx(2.))
+        .rounded(crate::style::r_sm())
+        .bg(c(t.surface).opacity(0.65))
+        .border_1()
+        .border_color(c(t.border).opacity(0.7))
+        .flex()
+        .items_center()
+        .gap(zpx(1.))
+        .child(view_seg("Chart", !data_view, "0"))
+        .child(view_seg("Data", data_view, "1"));
+
     div()
         .pt(zpx(10.))
         .pb(zpx(2.))
@@ -1794,8 +1934,17 @@ fn chart_bar(
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(zpx(8.))
         .child(badge)
-        .child(reveal)
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(zpx(6.))
+                .child(view_tabs)
+                .child(reveal),
+        )
 }
 
 /// The inline toolbar retains its geometry; the menu gets its own viewport
@@ -1964,19 +2113,40 @@ fn render_chart(
     _replaces: &Option<Box<TranscriptBlock>>,
     rc: &RowContext,
 ) -> gpui::Div {
+    div()
+        .w_full()
+        .py_1()
+        .child(render_chart_card(item, chart, _replaces, rc))
+}
+
+fn render_chart_card(
+    item: &TranscriptRowItem,
+    chart: &crate::chart::Chart,
+    _replaces: &Option<Box<TranscriptBlock>>,
+    rc: &RowContext,
+) -> gpui::Stateful<gpui::Div> {
     let t = rc.tokens;
     let row_id = item.row_id().to_string();
     let group = SharedString::from(format!("chart-group-{row_id}"));
     let menu_open = rc.diagram_menu.as_deref() == Some(&row_id);
+    let data_view = rc
+        .open_lines
+        .get(&format!("{row_id}~data"))
+        .copied()
+        .unwrap_or(false);
 
     let header_bar = chart_bar(
         item,
         chart,
         group.clone(),
         menu_open,
-            rc.diagram_menu_exit.as_ref().filter(|(row, _)| row == item.row_id()).map(|(_, n)| *n),
+        rc.diagram_menu_exit
+            .as_ref()
+            .filter(|(row, _)| row == item.row_id())
+            .map(|(_, n)| *n),
         rc.diagram_menu_ix,
         rc.diagram_menu_keyboard,
+        data_view,
         rc.copied.as_deref(),
         rc.copied_at,
         rc.reduced,
@@ -2059,6 +2229,16 @@ fn render_chart(
 
         div()
             .id(ElementId::Name(format!("legend-{row_id_str}-{ix}").into()))
+            .when(can_toggle, |d| {
+                d.role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label(format!(
+                        "{} {}",
+                        if hidden { "Show" } else { "Hide" },
+                        series.name
+                    ))
+            })
             .px(zpx(6.))
             .py(zpx(3.))
             .rounded(crate::style::r_sm())
@@ -2112,37 +2292,133 @@ fn render_chart(
     let enter_at = item.enter;
     let reduced = rc.reduced;
     let needs_top_gap = headline_row.is_none() && !show_legend;
-    let content = div()
-        .flex()
-        .flex_col()
-        .children(headline_row)
-        .children(legend_row)
-        .child(
-            div().when(needs_top_gap, |d| d.pt(zpx(6.))).child(
-                gpui::canvas(
-                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
-                    move |bounds, hitbox, window, cx| {
-                        paint_chart(
-                            &chart_clone,
-                            &row_id_clone,
-                            menu_open,
-                            enter_at,
-                            bounds,
-                            &hitbox,
-                            &active_series,
-                            reduced,
-                            t,
-                            window,
-                            cx,
-                        )
-                    },
-                )
+    let content = if data_view {
+        let mut table = div()
+            .w_full()
+            .px_4()
+            .pt(zpx(8.))
+            .pb(zpx(12.))
+            .flex()
+            .flex_col()
+            .gap(zpx(2.));
+        let mut head = div()
+            .w_full()
+            .pb(zpx(5.))
+            .border_b_1()
+            .border_color(c(t.border))
+            .flex()
+            .items_center()
+            .gap(zpx(12.))
+            .t_caption()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(c(t.text_muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(if chart.x.is_empty() {
+                        "Item".to_string()
+                    } else {
+                        chart.x.clone()
+                    }),
+            );
+        for s in &chart.series {
+            head = head.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_right()
+                    .child(s.name.clone()),
+            );
+        }
+        table = table.child(head);
+        for (ix, lbl) in chart.labels.iter().enumerate() {
+            let mut row = div()
                 .w_full()
-                .h(px(crate::chart::HEIGHT)),
-            ),
-        );
+                .py(zpx(4.))
+                .when(ix + 1 < chart.labels.len(), |d| {
+                    d.border_b_1().border_color(c(t.border).opacity(0.45))
+                })
+                .flex()
+                .items_center()
+                .gap(zpx(12.))
+                .t_small()
+                .tabular_figures()
+                .child(div().flex_1().min_w_0().truncate().text_color(c(t.text)).child(lbl.clone()));
+            for s in &chart.series {
+                let cell = s
+                    .values
+                    .get(ix)
+                    .copied()
+                    .flatten()
+                    .map(|v| chart.format_value(v))
+                    .unwrap_or_else(|| "—".to_string());
+                let is_missing = s.values.get(ix).copied().flatten().is_none();
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .text_color(c(if is_missing { t.text_faint } else { t.text_muted }))
+                        .child(cell),
+                );
+            }
+            table = table.child(row);
+        }
+        if let Some(ref r) = chart.reference {
+            let lbl = r.label.as_deref().unwrap_or("Reference");
+            table = table.child(
+                div()
+                    .pt(zpx(6.))
+                    .t_caption()
+                    .tabular_figures()
+                    .text_color(c(t.warning))
+                    .child(format!("{lbl}: {}", chart.format_value(r.value))),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .children(headline_row)
+            .child(table)
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .children(headline_row)
+            .children(legend_row)
+            .child(
+                div().when(needs_top_gap, |d| d.pt(zpx(6.))).child(
+                    gpui::canvas(
+                        |bounds, window, _| {
+                            window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+                        },
+                        move |bounds, hitbox, window, cx| {
+                            paint_chart(
+                                &chart_clone,
+                                &row_id_clone,
+                                menu_open,
+                                enter_at,
+                                bounds,
+                                &hitbox,
+                                &active_series,
+                                reduced,
+                                t,
+                                window,
+                                cx,
+                            )
+                        },
+                    )
+                    .w_full()
+                    .h(px(crate::chart::HEIGHT)),
+                ),
+            )
+    };
 
-    let card = div()
+    div()
         .id(ElementId::Name(format!("chart-card-{row_id}").into()))
         .relative()
         .hover_probe(group)
@@ -2155,9 +2431,7 @@ fn render_chart(
         .flex()
         .flex_col()
         .child(header_bar)
-        .child(content);
-
-    div().w_full().py_1().child(card)
+        .child(content)
 }
 
 /// Shared "Recommended" pill for choice rows and comparison columns.
@@ -2212,12 +2486,23 @@ fn render_choices(
         .child(icon.el(zpx(12.)))
         .child(label)
         .when(live, |d| {
-            d.child(div().text_color(c(t.text_faint)).child("· click to reply"))
+            d.child(
+                div()
+                    .text_color(c(t.text_faint))
+                    .child("· click or press 1–6"),
+            )
         });
+    let card_options = choices.options.clone();
+    let card_on_action = rc.on_action.clone();
     let rows = choices.options.iter().enumerate().map(|(ix, label)| {
         let recommended = choices.recommended == Some(ix);
         let group = SharedString::from(format!("choice-{}-{ix}", item.row_id()));
-        let (text, on_action) = (label.clone(), rc.on_action.clone());
+        let (text, key_text, on_action, key_action) = (
+            label.clone(),
+            label.clone(),
+            rc.on_action.clone(),
+            rc.on_action.clone(),
+        );
         let badge = div()
             .flex_none()
             .size(zpx(20.))
@@ -2239,22 +2524,30 @@ fn render_choices(
         let row = div()
             .id(ElementId::Name(group.clone()))
             .group(group.clone())
-            .h(zpx(CHOICE_ROW_H))
+            .min_h(zpx(CHOICE_ROW_H))
             .px_3()
+            .py(zpx(8.))
             .flex()
             .items_center()
             .gap_3()
             .when(ix > 0, |d| {
                 d.border_t_1().border_color(c(t.border).opacity(0.65))
             })
-            .when(live, |d| d.hover_fade(c(t.hover), Some(c(t.selected))))
+            .when(live, |d| {
+                d.role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label(label.clone())
+                    .hover_fade(c(t.hover), Some(c(t.selected)))
+                    .focus_visible(|s| s.bg(c(t.selected)))
+            })
             .child(badge)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
                     .text_size(zpx(13.5))
+                    .line_height(zpx(19.))
                     .text_color(c(t.text))
                     .child(label.clone()),
             )
@@ -2270,6 +2563,12 @@ fn render_choices(
                     .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .on_click(move |_, _, cx| {
                         on_action(RowAction::Choose { text: text.clone() }, cx)
+                    })
+                    .on_key_down(move |ev, _, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            key_action(RowAction::Choose { text: key_text.clone() }, cx);
+                            cx.stop_propagation();
+                        }
                     })
                     .child(
                         div()
@@ -2288,6 +2587,9 @@ fn render_choices(
     });
     div().w_full().py_1().child(
         div()
+            .id(ElementId::Name(
+                format!("choices-card-{}", item.row_id()).into(),
+            ))
             .w_full()
             .rounded(crate::style::r_lg())
             .border_1()
@@ -2295,6 +2597,18 @@ fn render_choices(
             .bg(c(t.floating))
             .overflow_hidden()
             .when(!live, |d| d.opacity(0.6))
+            .when(live, |d| {
+                d.on_key_down(move |ev, _, cx| {
+                    let k = ev.keystroke.key.as_str();
+                    if k.len() == 1
+                        && let Some(digit) = k.bytes().next().and_then(|b| b.checked_sub(b'1'))
+                        && let Some(opt) = card_options.get(digit as usize)
+                    {
+                        card_on_action(RowAction::Choose { text: opt.clone() }, cx);
+                        cx.stop_propagation();
+                    }
+                })
+            })
             .child(header)
             .children(rows),
     )
@@ -2308,9 +2622,34 @@ fn render_tests(
     run: &crate::test_run::TestRun,
     rc: &RowContext,
 ) -> gpui::Div {
+    div()
+        .w_full()
+        .py_1()
+        .flex()
+        .flex_col()
+        .gap(zpx(6.))
+        .child(render_tests_card(item, run, rc))
+        .child(
+            div()
+                .t_caption()
+                .text_color(c(rc.tokens.text_faint))
+                .child("Agent-reported test counts — not independently verified by Keel."),
+        )
+}
+
+fn render_tests_card(
+    item: &TranscriptRowItem,
+    run: &crate::test_run::TestRun,
+    rc: &RowContext,
+) -> gpui::Div {
     let t = rc.tokens;
-    let ok = run.failed == 0;
-    let status = c(if ok { t.success } else { t.danger });
+    let (mark, status) = if run.failed > 0 {
+        (Icon::Alert, c(t.danger))
+    } else if run.passed > 0 {
+        (Icon::Check, c(t.success))
+    } else {
+        (Icon::Minus, c(t.text_muted))
+    };
     let count = |n: u64, label: &'static str, color: Hsla| {
         div()
             .flex()
@@ -2341,7 +2680,7 @@ fn render_tests(
                         .rounded_full()
                         .bg(status.opacity(0.15))
                         .text_color(status)
-                        .child(if ok { Icon::Check } else { Icon::Alert }.el(zpx(11.))),
+                        .child(mark.el(zpx(11.))),
                     format!("tests-mark-{}", item.row_id()),
                     rc.reduced,
                 ))
@@ -2350,6 +2689,7 @@ fn render_tests(
                         .flex_1()
                         .min_w_0()
                         .truncate()
+                        .tabular_figures()
                         .text_size(zpx(13.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
@@ -2372,7 +2712,10 @@ fn render_tests(
         .child(
             div()
                 .flex()
-                .gap_3()
+                .flex_wrap()
+                .gap_x(zpx(12.))
+                .gap_y(zpx(4.))
+                .tabular_figures()
                 .text_size(zpx(11.5))
                 .text_color(c(t.text_muted))
                 .child(count(run.passed, "passed", c(t.success)))
@@ -2381,22 +2724,41 @@ fn render_tests(
                 })
                 .when(run.skipped > 0, |d| {
                     d.child(count(run.skipped, "skipped", c(t.text_faint)))
+                })
+                .when(run.not_run > 0, |d| {
+                    d.child(count(run.not_run, "not run", c(t.warning)))
                 }),
         );
     let failures = (!run.failures.is_empty()).then(|| {
-        div()
+        const CAP: usize = 6;
+        let fails_key = format!("{}~fails", item.row_id());
+        let show_all = rc.open_lines.get(&fails_key).copied().unwrap_or(false);
+        let extra = run.failures.len().saturating_sub(CAP);
+        let visible = if show_all || extra == 0 {
+            &run.failures[..]
+        } else {
+            &run.failures[..CAP]
+        };
+        let mut block = div()
             .border_t_1()
             .border_color(c(t.border).opacity(0.65))
             .px_3()
             .py(px(6.))
             .flex()
             .flex_col()
-            .children(run.failures.iter().enumerate().map(|(ix, name)| {
+            .children(visible.iter().enumerate().map(|(ix, name)| {
+                let full_name = name.clone();
                 let row = div()
+                    .id(ElementId::Name(
+                        format!("test-fail-tip-{}-{ix}", item.row_id()).into(),
+                    ))
                     .h(px(22.))
                     .flex()
                     .items_center()
                     .gap_2()
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| crate::view::tooltip::Tip::new(full_name.clone(), t)).into()
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -2420,9 +2782,61 @@ fn render_tests(
                     ix,
                     rc.reduced,
                 )
-            }))
+            }));
+        if extra > 0 {
+            let on_toggle = rc.on_action.clone();
+            let next = if show_all {
+                format!("{fails_key}=0")
+            } else {
+                format!("{fails_key}=1")
+            };
+            let label = if show_all {
+                "Show fewer failures".to_string()
+            } else {
+                format!("Show all {} failures", run.failures.len())
+            };
+            block = block.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("test-fails-toggle-{}", item.row_id()).into(),
+                    ))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .h(zpx(24.))
+                    .mt(zpx(2.))
+                    .flex()
+                    .items_center()
+                    .gap(zpx(5.))
+                    .text_size(zpx(11.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(t.text_muted))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(t.text)))
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                    .on_click(move |_, _, cx| {
+                        on_toggle(
+                            RowAction::Toggle {
+                                row_id: next.clone(),
+                            },
+                            cx,
+                        );
+                    })
+                    .child(if show_all {
+                        Icon::ChevronDown.el(zpx(11.))
+                    } else {
+                        Icon::ChevronDown.el(zpx(11.)).with_transformation(
+                            gpui::Transformation::rotate(gpui::radians(
+                                -std::f32::consts::FRAC_PI_2,
+                            )),
+                        )
+                    })
+                    .child(label),
+            );
+        }
+        block
     });
-    let card = div()
+    div()
         .w_full()
         .rounded(crate::style::r_lg())
         .border_1()
@@ -2430,8 +2844,7 @@ fn render_tests(
         .bg(c(t.floating))
         .overflow_hidden()
         .child(summary)
-        .children(failures);
-    div().w_full().py_1().child(card)
+        .children(failures)
 }
 
 /// The pass/fail bar. Static: growing its width would reflow the card, and
@@ -2450,6 +2863,7 @@ fn test_bar(run: &crate::test_run::TestRun, t: Tokens, _reduced: bool) -> gpui::
         .bg(c(t.border))
         .children(segment(run.passed, c(t.success)))
         .children(segment(run.failed, c(t.danger)))
+        .children(segment(run.not_run, c(t.warning)))
         .children(segment(run.skipped, c(t.text_faint)))
 }
 
@@ -2768,6 +3182,10 @@ fn render_mr_card(
             .child(
                 div()
                     .id(ElementId::Name(format!("mr-retry-{row_id}").into()))
+                    .role(gpui::Role::Button)
+                    .focusable()
+                    .tab_stop(true)
+                    .aria_label("Retry fetching merge request")
                     .flex_none()
                     .px_2()
                     .h(zpx(22.))
@@ -2804,6 +3222,10 @@ fn render_mr_card(
             (row_id.clone(), message_id.to_string(), part_id.to_string());
         let merge_btn = div()
             .id(ElementId::Name(format!("mr-merge-{row_id}").into()))
+            .role(gpui::Role::Button)
+            .focusable()
+            .tab_stop(!busy)
+            .aria_label(label.clone())
             .flex_none()
             .h(zpx(26.))
             .px_3()
@@ -3180,6 +3602,7 @@ fn render_steps(
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
+    let is_guide = steps.kind == crate::steps::StepKind::Guide;
     let done = steps.done();
     let header = div()
         .h(zpx(CHOICE_HEADER_H))
@@ -3190,11 +3613,22 @@ fn render_steps(
         .border_b_1()
         .border_color(c(t.border).opacity(0.65))
         .text_size(zpx(11.5))
+        .tabular_figures()
         .text_color(c(t.text_muted))
-        .child(Icon::ListChecks.el(zpx(12.)))
-        .child(format!("{done} of {}", steps.items.len()));
+        .child(if is_guide {
+            Icon::BookOpen.el(zpx(12.))
+        } else {
+            Icon::ListChecks.el(zpx(12.))
+        })
+        .child(if is_guide {
+            format!("Guide · {} steps", steps.items.len())
+        } else {
+            format!("{done} of {}", steps.items.len())
+        });
     let rows = steps.items.iter().enumerate().map(|(ix, label)| {
-        let state = if steps.current == Some(ix) {
+        let state = if is_guide {
+            "guide"
+        } else if steps.current == Some(ix) {
             "now"
         } else if ix < done {
             "done"
@@ -3218,6 +3652,12 @@ fn render_steps(
                     .text_color(c(t.success))
                     .child(Icon::Check.el(zpx(11.)))
             })
+            .when(state == "guide", |d| {
+                d.border_1()
+                    .border_color(c(t.border))
+                    .text_color(c(t.text_muted))
+                    .child((ix + 1).to_string())
+            })
             .when(state == "later", |d| {
                 d.border_1()
                     .border_color(c(t.border))
@@ -3234,8 +3674,9 @@ fn render_steps(
             badge.into_any_element()
         };
         let row = div()
-            .h(zpx(CHOICE_ROW_H))
+            .min_h(zpx(CHOICE_ROW_H))
             .px_3()
+            .py(zpx(8.))
             .flex()
             .items_center()
             .gap_3()
@@ -3248,8 +3689,8 @@ fn render_steps(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
                     .text_size(zpx(13.5))
+                    .line_height(zpx(19.))
                     .text_color(c(if state == "later" {
                         t.text_muted
                     } else {
@@ -3289,9 +3730,10 @@ fn render_callout(
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
+    let is_warn = callout.kind == crate::callout::Kind::Warning;
     let (icon, tone) = match callout.kind {
         crate::callout::Kind::Warning => (Icon::Alert, t.warning),
-        crate::callout::Kind::Note => (Icon::Dialog, t.text_muted),
+        crate::callout::Kind::Note => (Icon::Info, t.text_muted),
     };
     let card = div()
         .w_full()
@@ -3302,14 +3744,23 @@ fn render_callout(
         .gap_1()
         .rounded(crate::style::r_lg())
         .border_1()
-        .border_color(c(t.border))
-        .bg(c(t.floating))
+        .border_color(if is_warn {
+            c(t.warning).opacity(0.32)
+        } else {
+            c(t.border)
+        })
+        .bg(if is_warn {
+            c(t.warning).opacity(0.06)
+        } else {
+            c(t.floating)
+        })
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .text_size(zpx(11.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(c(tone))
                 .child(icon.el(zpx(12.)))
                 .child(callout.label()),
@@ -3317,8 +3768,16 @@ fn render_callout(
         .child(
             div()
                 .text_size(zpx(13.5))
+                .line_height(zpx(19.5))
                 .text_color(c(t.text))
-                .child(callout.text.clone()),
+                .child(selectable(
+                    format!("callout-select-{}", item.row_id()),
+                    &callout.text,
+                    0,
+                    rc,
+                    |s| s.into_any_element(),
+                    gpui::StyledText::new(callout.text.clone()),
+                )),
         );
     div().w_full().py_1().child(crate::motion::appear(
         card,
@@ -3339,6 +3798,7 @@ fn render_compare(
 ) -> gpui::Div {
     let t = rc.tokens;
     let row_id = item.row_id();
+    let stack = rc.column_w < 460.;
     let has_summary = columns.iter().any(|c| c.summary.is_some());
     let header = div()
         .h(zpx(COMPARE_HEAD_H))
@@ -3426,9 +3886,10 @@ fn render_compare(
                     .w_full()
                     .min_h(zpx(20.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(zpx(8.))
+                    .gap(zpx(6.))
                     .child(
                         div()
                             .flex_1()
@@ -3457,7 +3918,7 @@ fn render_compare(
                         .child(summary.clone()),
                 )
             })
-            .when(has_summary && col.summary.is_none(), |d| {
+            .when(has_summary && !stack && col.summary.is_none(), |d| {
                 d.child(div().h(zpx(16.)))
             });
 
@@ -3483,12 +3944,17 @@ fn render_compare(
         );
 
         div()
-            .flex_1()
+            .when(!stack, |d| d.flex_1())
+            .when(stack, |d| d.w_full())
             .min_w_0()
             .flex()
             .flex_col()
             .when(ix > 0, |d| {
-                d.border_l_1().border_color(c(t.border).opacity(0.65))
+                if stack {
+                    d.border_t_1().border_color(c(t.border).opacity(0.65))
+                } else {
+                    d.border_l_1().border_color(c(t.border).opacity(0.65))
+                }
             })
             .when(recommended, |d| d.bg(c(t.accent).opacity(0.045)))
             .child(col_content)
@@ -3506,8 +3972,8 @@ fn render_compare(
             div()
                 .w_full()
                 .flex()
-                .flex_row()
-                .items_stretch()
+                .when(stack, |d| d.flex_col())
+                .when(!stack, |d| d.flex_row().items_stretch())
                 .children(cols),
         );
 
@@ -3712,6 +4178,7 @@ fn render_file_changes(
             .flex_none()
             .flex()
             .gap_1p5()
+            .tabular_figures()
             .font_family(MONO)
             .text_size(zpx(11.5))
             .when_some(added.filter(|n| *n > 0), |d, n| {
@@ -3762,6 +4229,10 @@ fn render_file_changes(
             .id(ElementId::Name(
                 format!("changed-{}-0", item.row_id()).into(),
             ))
+            .role(gpui::Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .aria_label(format!("Open diff for {}", file.path))
             .h(zpx(FILES_HEAD_H))
             .px_3()
             .flex()
@@ -3829,6 +4300,10 @@ fn render_file_changes(
         .id(ElementId::Name(
             format!("files-head-{}", item.row_id()).into(),
         ))
+        .role(gpui::Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .aria_label(card.headline())
         .h(zpx(FILES_HEAD_H))
         .px_3()
         .flex()
@@ -3986,18 +4461,9 @@ const CHOICE_ROW_H: f32 = 40.;
 const CALLOUT_H: f32 = 64.;
 const COMPARE_HEAD_H: f32 = 36.;
 
-/// Series colors: tone steps from ink, or accent for highlighted series.
+/// Series colors: restrained colorblind-safe palette (series 0 stays ink).
 fn series_color(t: Tokens, ix: usize, highlight: bool) -> Hsla {
-    if highlight {
-        return c(t.accent);
-    }
-    match ix {
-        0 => c(t.text),
-        1 => c(t.text).opacity(0.40),
-        2 => c(t.text_muted),
-        3 => c(t.text_faint),
-        _ => c(t.text).opacity(0.20),
-    }
+    c(crate::chart::series_palette_hex(&t, ix, highlight))
 }
 
 #[derive(Clone, Copy)]
@@ -4076,6 +4542,7 @@ struct CachedTipRow {
     fitted_name: String,
     value_text: String,
     highlight: bool,
+    missing: bool,
     name_line: gpui::ShapedLine,
     value_line: gpui::ShapedLine,
     value_w: f32,
@@ -4821,6 +5288,54 @@ fn paint_chart(
                             )
                             .corner_radii(corners),
                         );
+                        if chart.series.len() == 1 && n <= 8 && entry_op > 0.35 && series_alpha > 0.5
+                        {
+                            let val_str = chart.format_tick(*v);
+                            let mut font = gpui::font(crate::style::SANS);
+                            font.features = gpui::FontFeatures(std::sync::Arc::new(vec![(
+                                "tnum".into(),
+                                1,
+                            )]));
+                            let run = TextRun {
+                                len: val_str.len(),
+                                font,
+                                color: c(t.text_muted).opacity(dim * entry_op * series_alpha),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(val_str),
+                                px(10.5),
+                                &[run],
+                                None,
+                            );
+                            let lw = f32::from(shaped.width);
+                            let lx = bar_x + bar_w * 0.5 - lw * 0.5;
+                            let ly = if *v >= 0. {
+                                (top_y - 15.).max(top - 12.)
+                            } else {
+                                (top_y + h + 3.).min(top + plot_h - 10.)
+                            };
+                            window.paint_quad(
+                                gpui::fill(
+                                    gpui::Bounds::new(
+                                        shift(origin, lx - 3., ly - 0.5),
+                                        gpui::size(px(lw + 6.), px(13.5)),
+                                    ),
+                                    c(t.floating).opacity(0.92 * dim * entry_op * series_alpha),
+                                )
+                                .corner_radii(px(3.)),
+                            );
+                            let _ = shaped.paint(
+                                shift(origin, lx, ly),
+                                px(13.),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
             }
@@ -4851,10 +5366,49 @@ fn paint_chart(
                     .map(|(ix, v)| v.map(|v| (left + slot * (ix as f32 + 0.5), y_of(v))))
                     .collect();
 
+                let has_gaps = series.values.iter().any(Option::is_none);
+                let paint_dot = |window: &mut gpui::Window, px_x: f32, px_y: f32, r: f32| {
+                    let reveal_alpha = if max_reveal_x >= px_x {
+                        1.0
+                    } else {
+                        ((max_reveal_x - (px_x - 14.0)) / 14.0).clamp(0.0, 1.0)
+                    };
+                    if reveal_alpha <= 0.01 {
+                        return;
+                    }
+                    let halo = r + 1.5;
+                    window.paint_quad(
+                        gpui::fill(
+                            gpui::Bounds::new(
+                                shift(origin, px_x - halo, px_y - halo),
+                                gpui::size(px(halo * 2.), px(halo * 2.)),
+                            ),
+                            c(t.floating).opacity(series_alpha * reveal_alpha),
+                        )
+                        .corner_radii(px(halo)),
+                    );
+                    window.paint_quad(
+                        gpui::fill(
+                            gpui::Bounds::new(
+                                shift(origin, px_x - r, px_y - r),
+                                gpui::size(px(r * 2.), px(r * 2.)),
+                            ),
+                            color.opacity(color.a * reveal_alpha),
+                        )
+                        .corner_radii(px(r)),
+                    );
+                };
+
                 let mut runs = Vec::new();
                 for run in points.split(Option::is_none) {
                     let pts: Vec<(f32, f32)> = run.iter().flatten().copied().collect();
-                    if pts.len() < 2 {
+                    if pts.is_empty() {
+                        continue;
+                    }
+                    // Preserve isolated observations sitting beside null gaps.
+                    if pts.len() == 1 {
+                        paint_dot(window, pts[0].0, pts[0].1, 3.2);
+                        runs.push(pts);
                         continue;
                     }
                     let curve_pts = crate::chart::monotone_spline(&pts);
@@ -4888,7 +5442,71 @@ fn paint_chart(
                             window.paint_path(p, color);
                         }
                     }
+                    if has_gaps {
+                        paint_dot(window, pts[0].0, pts[0].1, 2.4);
+                        let last = *pts.last().unwrap();
+                        paint_dot(window, last.0, last.1, 2.4);
+                    }
                     runs.push(curve_pts);
+                }
+                if chart.series.len() == 1 && n <= 8 && series_alpha > 0.5 {
+                    for (ix, v) in series.values.iter().enumerate() {
+                        let Some(v) = v else { continue };
+                        let px_x = left + slot * (ix as f32 + 0.5);
+                        if max_reveal_x < px_x - 2.0 {
+                            continue;
+                        }
+                        let px_y = y_of(*v);
+                        paint_dot(window, px_x, px_y, 2.4);
+                        let val_str = chart.format_tick(*v);
+                        let mut font = gpui::font(crate::style::SANS);
+                        font.features = gpui::FontFeatures(std::sync::Arc::new(vec![(
+                            "tnum".into(),
+                            1,
+                        )]));
+                        let run = TextRun {
+                            len: val_str.len(),
+                            font,
+                            color: c(t.text_muted).opacity(series_alpha),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window.text_system().shape_line(
+                            SharedString::from(val_str),
+                            px(10.5),
+                            &[run],
+                            None,
+                        );
+                        let lw = f32::from(shaped.width);
+                        let lx = (px_x - lw * 0.5).clamp(left, (left + plot_w - lw).max(left));
+                        let ref_y = chart.reference.as_ref().map(|r| y_of(r.value));
+                        let flip_below = ref_y
+                            .is_some_and(|ry| px_y >= ry && px_y - ry < 20.0 && px_y + 20.0 <= top + plot_h);
+                        let ly = if flip_below {
+                            px_y + 7.
+                        } else {
+                            (px_y - 16.).max(top - 12.)
+                        };
+                        window.paint_quad(
+                            gpui::fill(
+                                gpui::Bounds::new(
+                                    shift(origin, lx - 3., ly - 0.5),
+                                    gpui::size(px(lw + 6.), px(13.5)),
+                                ),
+                                c(t.floating).opacity(0.92 * series_alpha),
+                            )
+                            .corner_radii(px(3.)),
+                        );
+                        let _ = shaped.paint(
+                            shift(origin, lx, ly),
+                            px(13.),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 series_splines.push((si, runs));
             }
@@ -4960,6 +5578,71 @@ fn paint_chart(
         }
     }
 
+    // Horizontal reference / threshold line with direct end-label.
+    if let Some(ref r) = chart.reference {
+        let ry = y_of(r.value);
+        if ry >= top - 2.0 && ry <= top + plot_h + 2.0 {
+            let ref_color = c(t.warning);
+            let mut x = left;
+            let end_x = left + plot_w;
+            while x < end_x {
+                let seg = (end_x - x).min(5.0);
+                window.paint_quad(gpui::fill(
+                    gpui::Bounds::new(
+                        shift(origin, x, ry.round()),
+                        gpui::size(px(seg), px(1.25)),
+                    ),
+                    ref_color.opacity(0.85),
+                ));
+                x += 8.0;
+            }
+            let lbl = r
+                .label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| chart.format_tick(r.value));
+            let mut font = gpui::font(crate::style::SANS);
+            font.weight = gpui::FontWeight::SEMIBOLD;
+            font.features = gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+            let run = TextRun {
+                len: lbl.len(),
+                font,
+                color: ref_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(lbl),
+                px(10.5),
+                &[run],
+                None,
+            );
+            let lw = f32::from(shaped.width);
+            let lx = (end_x - lw).max(left);
+            let ly = (ry - 14.0).max(top + 2.0);
+            window.paint_quad(
+                gpui::fill(
+                    gpui::Bounds::new(
+                        shift(origin, lx - 3., ly - 0.5),
+                        gpui::size(px(lw + 6.), px(13.5)),
+                    ),
+                    c(t.floating).opacity(0.94),
+                )
+                .corner_radii(px(3.)),
+            );
+            let _ = shaped.paint(
+                shift(origin, lx, ly),
+                px(13.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
     // Keyboard support: Left/Right to step between groups (instant, no animation)
     let r_id = row_id.to_string();
     window.on_key_event(move |event: &gpui::KeyDownEvent, phase, _window, cx| {
@@ -5018,18 +5701,21 @@ fn paint_chart(
         });
     });
 
-    // Tooltip handling
+    // Tooltip handling (includes missing observations so gaps aren't silently dropped)
     if !menu_open
         && tip_alpha > 0.005
         && let Some(ix) = effective_hover.or(state.tip_last_group)
-        && let Some((name, rows)) = crate::chart::hover_rows(chart, ix)
+        && let Some((name, rows)) = crate::chart::hover_entries(chart, ix)
     {
-        let active_rows: Vec<(usize, String, String, bool)> = rows
+        let active_rows: Vec<(usize, String, String, bool, bool)> = rows
             .into_iter()
             .filter(|(si, _, _)| active_series.get(*si).copied().unwrap_or(true))
             .map(|(si, s_name, val)| {
                 let hi = chart.series.get(si).is_some_and(|s| s.highlight);
-                (si, s_name, val, hi)
+                match val {
+                    Some(v) => (si, s_name, v, hi, false),
+                    None => (si, s_name, "Missing".to_string(), hi, true),
+                }
             })
             .collect();
 
@@ -5068,7 +5754,7 @@ fn paint_chart(
 #[allow(clippy::too_many_arguments)]
 fn paint_chart_tip(
     name: &str,
-    rows: &[(usize, String, String, bool)],
+    rows: &[(usize, String, String, bool, bool)],
     state: &mut ChartState,
     tip_alpha: f32,
     origin: gpui::Point<Pixels>,
@@ -5125,8 +5811,12 @@ fn paint_chart_tip(
             && c_tip.muted_color == t.text_muted
             && c_tip.head_text == name
             && c_tip.rows.len() == rows.len()
-            && c_tip.rows.iter().zip(rows).all(|(a, (si, n, v, hi))| {
-                a.si == *si && a.raw_name == *n && a.value_text == *v && a.highlight == *hi
+            && c_tip.rows.iter().zip(rows).all(|(a, (si, n, v, hi, missing))| {
+                a.si == *si
+                    && a.raw_name == *n
+                    && a.value_text == *v
+                    && a.highlight == *hi
+                    && a.missing == *missing
             })
     });
 
@@ -5135,7 +5825,10 @@ fn paint_chart_tip(
     } else {
         let value_lines: Vec<gpui::ShapedLine> = rows
             .iter()
-            .map(|(_, _, v, _)| shape(v, 11.5, c(t.text), true, window))
+            .map(|(_, _, v, _, missing)| {
+                let col = if *missing { t.text_faint } else { t.text };
+                shape(v, 11.5, c(col), !*missing, window)
+            })
             .collect();
         let value_w = value_lines
             .iter()
@@ -5164,7 +5857,9 @@ fn paint_chart_tip(
 
         let mut name_w = 0.0_f32;
         let mut cached_rows = Vec::with_capacity(rows.len());
-        for ((si, raw_name, value_text, highlight), value_line) in rows.iter().zip(value_lines) {
+        for ((si, raw_name, value_text, highlight, missing), value_line) in
+            rows.iter().zip(value_lines)
+        {
             let (fitted_name, name_line) = fit(raw_name, window);
             name_w = name_w.max(f32::from(name_line.width));
             let value_w = f32::from(value_line.width);
@@ -5174,6 +5869,7 @@ fn paint_chart_tip(
                 fitted_name,
                 value_text: value_text.clone(),
                 highlight: *highlight,
+                missing: *missing,
                 name_line,
                 value_line,
                 value_w,
@@ -5279,16 +5975,25 @@ fn paint_chart_tip(
 
     for (row, r) in tip_cache.rows.iter().enumerate() {
         let ly = line_y(row + 1);
-        window.paint_quad(
-            gpui::fill(
-                gpui::Bounds::new(
-                    shift(origin, x + PAD_X, ly + (ROW - SWATCH) / 2.),
-                    gpui::size(px(SWATCH), px(SWATCH)),
-                ),
-                series_color(t, r.si, r.highlight).opacity(tip_alpha),
-            )
-            .corner_radii(px(2.)),
+        let swatch_bounds = gpui::Bounds::new(
+            shift(origin, x + PAD_X, ly + (ROW - SWATCH) / 2.),
+            gpui::size(px(SWATCH), px(SWATCH)),
         );
+        if r.missing {
+            window.paint_quad(
+                gpui::outline(
+                    swatch_bounds,
+                    c(t.text_faint).opacity(tip_alpha),
+                    gpui::BorderStyle::Solid,
+                )
+                .corner_radii(px(2.)),
+            );
+        } else {
+            window.paint_quad(
+                gpui::fill(swatch_bounds, series_color(t, r.si, r.highlight).opacity(tip_alpha))
+                    .corner_radii(px(2.)),
+            );
+        }
         if resting_alpha {
             let _ = r.name_line.paint(
                 shift(origin, x + PAD_X + SWATCH + 6., ly),
@@ -5324,11 +6029,12 @@ fn paint_chart_tip(
                 cx,
             );
             let vx = x + wide - PAD_X - r.value_w;
+            let val_col = if r.missing { t.text_faint } else { t.text };
             let _ = shape(
                 &r.value_text,
                 11.5,
-                c(t.text).opacity(tip_alpha),
-                true,
+                c(val_col).opacity(tip_alpha),
+                !r.missing,
                 window,
             )
             .paint(
@@ -5478,7 +6184,18 @@ pub(crate) fn message_image(items: &[TranscriptRowItem], ix: usize) -> Option<St
 
 fn block_has_markdown(block: &TranscriptBlock) -> bool {
     match block {
-        TranscriptBlock::UserMessage { text, .. } => !text.trim().is_empty(),
+        TranscriptBlock::Rich { spec, .. } => matches!(
+            spec["component"].as_str(),
+            Some("composition" | "statistics" | "table" | "dashboard")
+        ),
+        TranscriptBlock::DecisionBrief { .. }
+        | TranscriptBlock::Tests { .. }
+        | TranscriptBlock::Compare { .. }
+        | TranscriptBlock::Steps { .. }
+        | TranscriptBlock::Callout { .. } => true,
+        TranscriptBlock::UserMessage { text, blocks, .. } => {
+            !text.trim().is_empty() || blocks.iter().any(block_has_markdown)
+        }
         TranscriptBlock::Paragraph { .. }
         | TranscriptBlock::Heading { .. }
         | TranscriptBlock::Quote { .. }
@@ -5564,6 +6281,65 @@ pub(crate) fn block_markdown(block: &TranscriptBlock) -> Option<String> {
             ..
         } => return block_markdown(table),
         TranscriptBlock::Chart { chart, .. } => return Some(chart.to_markdown()),
+        TranscriptBlock::Rich { spec, .. } if spec["component"] == "composition" => {
+            rich::composition::markdown(&spec["root"])
+        }
+        TranscriptBlock::Rich { spec, .. }
+            if matches!(
+                spec["component"].as_str(),
+                Some("statistics" | "table" | "dashboard")
+            ) =>
+        {
+            rich::markdown_card(spec)
+        }
+        TranscriptBlock::Tests { run, .. } => {
+            let mut out = if run.not_run > 0 {
+                format!(
+                    "Tests (agent-reported, not verified by Keel): {} passed, {} failed, {} skipped, {} not run.",
+                    run.passed, run.failed, run.skipped, run.not_run
+                )
+            } else {
+                format!(
+                    "Tests (agent-reported, not verified by Keel): {} passed, {} failed, {} skipped.",
+                    run.passed, run.failed, run.skipped
+                )
+            };
+            for failure in &run.failures {
+                out.push_str(&format!("\n- {failure}"));
+            }
+            out
+        }
+        TranscriptBlock::Compare { columns, .. } => columns
+            .iter()
+            .map(|col| {
+                let mut lines = vec![format!(
+                    "**{}**{}",
+                    col.title,
+                    if col.recommended { " (recommended)" } else { "" }
+                )];
+                if let Some(summary) = &col.summary {
+                    lines.push(summary.clone());
+                }
+                lines.extend(col.points.iter().map(|p| format!("- {p}")));
+                lines.join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        TranscriptBlock::Steps { steps, .. } => steps
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        TranscriptBlock::Callout { callout, .. } => {
+            let label = match callout.kind {
+                crate::callout::Kind::Warning => "Warning",
+                crate::callout::Kind::Note => "Note",
+            };
+            format!("> **{label}:** {}", callout.text)
+        }
+        TranscriptBlock::DecisionBrief { brief, .. } => decision_brief::copy_text(brief),
         // The narration between steps is part of the trace, not the answer:
         // Copy gives the same text whether the fold is open or closed.
         TranscriptBlock::Interim(_) => return None,
@@ -5663,6 +6439,10 @@ fn diagram_header(
     let open = on_action.clone();
     let expand_btn = div()
         .id(ElementId::Name(format!("expand-{}", id).into()))
+        .role(gpui::Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .aria_label("Expand diagram")
         .flex_none()
         .size(zpx(28.))
         .rounded(crate::style::r_sm())
@@ -5921,14 +6701,12 @@ fn diagram_bar(
         .flex()
         .flex_row()
         .items_center()
-        .gap_1p5()
-        .child(Icon::Branch.el(zpx(12.)))
-        .child(
-            div()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(c(t.text_muted))
-                .child(display_label),
-        );
+        .gap(zpx(8.))
+        .t_caption()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(c(t.text_muted))
+        .child(Icon::Network.el(zpx(14.)))
+        .child(display_label);
 
     let actions = div()
         .flex()
@@ -6560,6 +7338,20 @@ pub fn row_gap(prev: Option<&TranscriptRowItem>, cur: &TranscriptRowItem) -> f32
     }
 }
 
+fn chat_row_gap(prev: Option<&TranscriptRowItem>, cur: &TranscriptRowItem, dm: bool) -> f32 {
+    if dm && matches!(cur.role.as_str(), "user" | "assistant") {
+        // Each visible DM row already has two pixels below it.
+        return match prev {
+            None => 4.,
+            Some(p) if p.role != cur.role => 12.,
+            Some(p) if matches!(p.block, TranscriptBlock::UserMessage { .. })
+                && matches!(cur.block, TranscriptBlock::UserMessage { .. }) => 2.,
+            Some(_) => 6.,
+        };
+    }
+    row_gap(prev, cur)
+}
+
 /// A bot's name header belongs to the first row of its message only. Trace,
 /// reasoning, and answer rows share the message id, so they share one header.
 fn bot_head_for(
@@ -6596,7 +7388,7 @@ pub fn render_row(
             .h(px(0.))
             .into_any_element();
     }
-    let gap = row_gap(prev, item);
+    let gap = chat_row_gap(prev, item, rc.bot_theme.is_some());
     // One bot name header per message, even when a trace or reasoning row
     // precedes the answer bubble. Repeating it after every trace looked like
     // two different bots answered the same turn.
@@ -6794,7 +7586,7 @@ pub(crate) fn render_chat_message_blocks_with_activity(
                     .h(px(0.))
                     .into_any_element();
             }
-            let gap = row_gap(prev_visible, item);
+            let gap = chat_row_gap(prev_visible, item, rc.bot_theme.is_some());
             prev_visible = Some(item);
             let item_rc = RowContext {
                 order: rc.order.saturating_add((ix as u64) << 12),
@@ -6895,7 +7687,10 @@ fn render_inline_turn_error(
                     let on_action = rc.on_action.clone();
                     d.child(
                         div()
-                            .id("inline-turn-error-details")
+                            .id(SharedString::from(format!(
+                                "inline-turn-error-details-{}",
+                                item.row_id()
+                            )))
                             .flex_none()
                             .px_1p5()
                             .min_h(zpx(20.))
@@ -7124,7 +7919,7 @@ fn render_row_body_inner(
             if is_mermaid_lang && *closed && crate::mermaid::renders(content, &rc.tokens) {
                 return render_mermaid(item, language, content, rc, inside_bubble);
             }
-            let mut props = fence_props(item, language, content, spans, *closed, run.is_some(), rc);
+            let mut props = fence_props(item, language, content, spans, *closed, run.as_ref(), rc);
             let streaming_mermaid = is_mermaid_lang && !*closed;
             if is_mermaid_lang && *closed && !crate::mermaid::renders(content, &rc.tokens) {
                 props.variant = crate::code_block::CodeVariant::Destructive;
@@ -7439,6 +8234,7 @@ fn render_row_body_inner(
             chart, replaces, ..
         } => render_chart(item, chart, replaces, rc),
         TranscriptBlock::Rich { spec, .. } => rich::render(item, spec, rc),
+        TranscriptBlock::DecisionBrief { brief, .. } => decision_brief::render(brief, item, rc),
         TranscriptBlock::Choices { choices, .. } => render_choices(item, choices, rc),
         TranscriptBlock::Tests { run, .. } => render_tests(item, run, rc),
         TranscriptBlock::Document { document, .. } => render_document(item, document, rc),
@@ -7511,7 +8307,7 @@ fn render_row_body_inner(
 
     // Messaging-app layout inside a Bot 1:1 DM, and for a bot's own rows in
     // a shared chat (`@Bot`). Other participants' rows keep the usual layout.
-    let message_bot = (!role_is_user)
+    let message_bot = (!role_is_user && rc.bot_theme.is_none())
         .then(|| rc.bot_messages.get(&item.message_id))
         .flatten();
     let bot = message_bot.or(rc.bot_theme.as_ref());
@@ -7598,6 +8394,10 @@ fn render_row_body_inner(
                 | TranscriptBlock::Files { .. }
         );
         if !role_is_error && !is_trace_row {
+            // A DM prose group owns one bubble regardless of length. Attachments
+            // keep their own surfaces and controls outside that bubble.
+            let dm = rc.bot_theme.is_some();
+            let bubble = !dm || matches!(item.block, TranscriptBlock::UserMessage { .. });
             return row
                 .w_full()
                 .px_4()
@@ -7610,16 +8410,15 @@ fn render_row_body_inner(
                         div()
                             .min_w_0()
                             .overflow_hidden()
-                            .when(rc.bot_theme.is_none(), |d| {
+                            .when(bubble, |d| {
                                 d.px_3p5()
                                     .py_2()
                                     .rounded(zpx(16.))
                                     .rounded_bl(zpx(4.))
                                     .bg(c(t.surface))
                                     .border_1()
-                                    .border_color(accent.opacity(0.22))
+                                    .border_color(if dm { c(t.border) } else { accent.opacity(0.22) })
                             })
-                            .when(rc.bot_theme.is_some(), |d| d.py_2())
                             .child(with_bot_head(content_elem.into_any_element())),
                         item,
                         rc,
@@ -10871,7 +11670,15 @@ fn render_receipt(
         .when(has_body, |d| d.hover_fade(c(t.hover), None))
         .child(crate::view::receipt_line_el(&line, t))
         .when(has_body, |d| {
-            d.cursor_pointer()
+            d.role(gpui::Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .aria_label(if expanded {
+                    "Collapse receipt details"
+                } else {
+                    "Expand receipt details"
+                })
+                .cursor_pointer()
                 .on_click(move |_, _, cx| {
                     on_action(
                         RowAction::Toggle {
@@ -11807,6 +12614,29 @@ mod tests {
     }
 
     #[test]
+    fn dm_groups_consecutive_bubbles_and_keeps_reply_actions() {
+        let bubble = |id: &str, role: &str| {
+            TranscriptRowItem::new(id, role, TranscriptBlock::UserMessage {
+                id: id.into(),
+                text: String::new(),
+                blocks: vec![para("one", "First"), para("two", "Second")],
+            })
+        };
+        for role in ["user", "assistant"] {
+            let a = bubble("a", role);
+            let b = bubble("b", role);
+            assert_eq!(chat_row_gap(Some(&a), &b, true), 2.);
+            assert_eq!(chat_row_gap(Some(&a), &b, false), row_gap(Some(&a), &b));
+            assert!(block_has_markdown(&a.block));
+            assert_eq!(block_markdown(&a.block).as_deref(), Some("First\n\nSecond"));
+        }
+        let a = bubble("a", "user");
+        let b = bubble("b", "assistant");
+        assert_eq!(chat_row_gap(Some(&a), &b, true), 12.);
+        assert_eq!(chat_row_gap(Some(&b), &a, true), 12.);
+    }
+
+    #[test]
     fn rows_are_spaced_by_what_they_follow() {
         let row =
             |m: &str, role: &str, block: TranscriptBlock| TranscriptRowItem::new(m, role, block);
@@ -12476,7 +13306,7 @@ fn fence_props(
     content: &str,
     spans: &crate::syntax::Spans,
     closed: bool,
-    runnable: bool,
+    run: Option<&crate::runnable::Run>,
     rc: &RowContext,
 ) -> crate::code_block::CodeBlockProps {
     let row = item.row_id();
@@ -12495,6 +13325,8 @@ fn fence_props(
     props.copied_at = rc.copied_at.filter(|_| props.copied);
     props.toggled_at = rc.toggles.get(&format!("{row}~more")).map(|stamp| stamp.at);
     props.reduced = rc.reduced;
-    props.runnable = runnable;
+    props.runnable = run.is_some();
+    props.run_risky = run.is_some_and(|r| r.risky);
+    props.run_armed = props.run_risky && rc.armed_runs.contains(row);
     props
 }

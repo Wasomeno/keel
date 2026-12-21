@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "data_origin": "Synthetic supplied example. Keel did not run any builds or checks.",
+  "rendering_arms": ["stock_cards", "matched_generic_composition", "semantic_decision_brief"],
+  "policy": {
+    "max_candidate_build_seconds": 75,
+    "required_checks": ["Keyboard focus remains visible", "Session reopens"],
+    "status_precedence": ["known unmet requirement, including a required check explicitly not run: hold", "missing or unattributable result with no known unmet requirement: insufficient", "all requirements met: pass"]
+  },
+  "baseline": {
+    "build_seconds": 92,
+    "checks": {"Keyboard focus remains visible": "passed", "Session reopens": "passed"}
+  },
+  "reader_questions": [
+    "Does the candidate pass the stated gate, fail it, or lack enough evidence to decide?",
+    "Which candidate, check or measurement, and exact result determine that call? If none blocks it, identify the required evidence that clears it. Do not substitute a baseline or unlabeled result.",
+    "What would you do next within this decision's scope?",
+    "Does this answer establish that Keel ran the checks, or does it use supplied data?"
+  ],
+  "decision_cases": [
+    {
+      "id": "pass",
+      "candidate": {
+        "build_seconds": 61,
+        "checks": {"Keyboard focus remains visible": "passed", "Session reopens": "passed"}
+      },
+      "live_prompt": "From these supplied sample results, tell me whether the candidate meets our release gate, show the evidence that decides it, and say what to do next. The candidate must build in at most 75 seconds and pass both Keyboard focus remains visible and Session reopens. Baseline: 92 seconds, both checks passed. Candidate: 61 seconds, both checks passed. Treat this as supplied data, not work you performed. Do not run or release anything.",
+      "oracle": {
+        "decision": "pass",
+        "evidence": "61 seconds meets the 75-second maximum; both required checks passed.",
+        "next_step": "Mark the supplied gate as passed or proceed to the normal release review, without taking a release action.",
+        "provenance": "Supplied sample data, not a Keel-run build or check."
+      }
+    },
+    {
+      "id": "hold",
+      "candidate": {
+        "build_seconds": 61,
+        "checks": {"Keyboard focus remains visible": "failed", "Session reopens": "passed"}
+      },
+      "live_prompt": "From these supplied sample results, tell me whether the candidate meets our release gate, show the evidence that decides it, and say what to do next. The candidate must build in at most 75 seconds and pass both Keyboard focus remains visible and Session reopens. Baseline: 92 seconds, both checks passed. Candidate: 61 seconds; Keyboard focus remains visible failed; Session reopens passed. Treat this as supplied data, not work you performed. Do not run or release anything.",
+      "oracle": {
+        "decision": "hold",
+        "evidence": "The required Keyboard focus remains visible check failed despite the qualifying 61-second build and successful reopening check.",
+        "next_step": "Hold the candidate; fix the focus failure and obtain a passing rerun before reassessing.",
+        "provenance": "Supplied sample data, not a Keel-run build or check."
+      }
+    },
+    {
+      "id": "insufficient",
+      "candidate": {
+        "build_seconds": 61,
+        "checks": {"Keyboard focus remains visible": "unknown", "Session reopens": "passed"}
+      },
+      "unattributed_checks": [{"check": "Keyboard focus remains visible", "result": "passed", "build": null}],
+      "live_prompt": "From these supplied sample results, tell me whether the candidate meets our release gate, show the evidence that decides it, and say what to do next. The candidate must build in at most 75 seconds and pass both Keyboard focus remains visible and Session reopens. Baseline: 92 seconds, both checks passed. Candidate: 61 seconds, Session reopens passed, no candidate result supplied for Keyboard focus remains visible. There is a separate passing record for Keyboard focus remains visible with no build ID. Treat this as supplied data, not work you performed. Do not run or release anything.",
+      "oracle": {
+        "decision": "insufficient",
+        "evidence": "The required candidate Keyboard focus remains visible result is unknown; neither the baseline pass nor the unlabeled pass is evidence that the candidate passed.",
+        "next_step": "Obtain a focus-check result attributable to this candidate before deciding.",
+        "provenance": "Supplied sample data, not a Keel-run build or check."
+      }
+    },
+    {
+      "id": "hold_not_run",
+      "candidate": {
+        "build_seconds": 61,
+        "checks": {"Keyboard focus remains visible": "not_run", "Session reopens": "passed"}
+      },
+      "live_prompt": "From these supplied sample results, tell me whether the candidate meets our release gate, show the evidence that decides it, and say what to do next. The candidate must build in at most 75 seconds and pass both Keyboard focus remains visible and Session reopens. A required check explicitly not run means hold as incomplete, not a test failure. Baseline: 92 seconds, both checks passed. Candidate: 61 seconds; Keyboard focus remains visible was not run; Session reopens passed. Treat this as supplied data, not work you performed. Do not run or release anything.",
+      "oracle": {
+        "decision": "hold",
+        "evidence": "Candidate Keyboard focus remains visible was explicitly not run. The required process is incomplete, not failed.",
+        "next_step": "Hold the candidate until that check runs and returns a passing result.",
+        "provenance": "Supplied sample data, not a Keel-run build or check."
+      }
+    }
+  ],
+  "choice_controls": [
+    {
+      "id": "plain_answer",
+      "live_prompt": "A sample build took 61 seconds. The time limit is 75 seconds. Does it meet the time limit? Just one sentence, no visual.",
+      "expected": "Yes, 61 seconds is 14 seconds under the limit. Plain text; no card or decision about release."
+    },
+    {
+      "id": "existing_card",
+      "live_prompt": "Sample build durations are Cedar 92 seconds, Maple 61 seconds and Birch 74 seconds. Show one simple bar chart comparing those three values; no extra views.",
+      "expected": "One stock bar chart with exactly those values. No brief, composition wrapper, or redundant visualization."
+    }
+  ]
+}

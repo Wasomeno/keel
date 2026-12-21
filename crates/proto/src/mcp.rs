@@ -1,5 +1,8 @@
 //! Stable built-in MCP identities and the shared user-server naming contract.
 
+pub mod composition;
+pub mod decision_brief;
+
 pub use crate::design_frames::MCP_NAME as DESIGN_FRAMES_MCP_NAME;
 
 /// Internal chat cards. Not a user-managed server in the Installed catalog.
@@ -46,7 +49,7 @@ pub const DESIGN_BANK_TOOLS: [&str; 4] = [
 ];
 
 /// Tools the `keel-ui` MCP server advertises. A harness may prefix the name.
-pub const UI_TOOLS: [&str; 19] = [
+pub const UI_TOOLS: [&str; 21] = [
     "show_chart",
     "show_choices",
     "show_commands",
@@ -66,6 +69,8 @@ pub const UI_TOOLS: [&str; 19] = [
     "show_statistics",
     "show_table",
     "show_dashboard",
+    "show_composition",
+    "show_decision_brief",
 ];
 
 /// Resolve the exact built-in UI namespace, including historical tool-name
