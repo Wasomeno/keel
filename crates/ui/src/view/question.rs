@@ -650,7 +650,7 @@ impl KeelWindow {
             rows.push(block.into_any_element());
         }
         let mut buttons = approval::permission_buttons(q);
-        if self.selected_harness_is_external() {
+        if Self::external_permission(&q.id) {
             for button in &mut buttons {
                 if button.role == keel_proto::OptionRole::AllowOnce {
                     button.label = "Allow once".into();

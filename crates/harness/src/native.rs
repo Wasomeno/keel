@@ -2809,6 +2809,31 @@ impl Tool for MemoryWriteTool {
     }
 }
 
+/// The creator's private ACP endpoint uses the native schemas and a fixed
+/// method allowlist. Never forward unadvertised RPC fields from a vendor.
+pub(super) fn team_specs(dir: &Path) -> [(ToolSpec, &'static str); 4] {
+    [
+        (BotCreateTool::new(dir.into()).spec(), "bots_create"),
+        (BotListTool::new(dir.into()).spec(), "bots_list"),
+        (BotUpdateTool::new(dir.into()).spec(), "bots_update"),
+        (BotDeleteTool::new(dir.into()).spec(), "bots_delete"),
+    ]
+}
+
+pub(super) async fn team_call(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+    let (spec, method) = team_specs(dir).into_iter().find(|(s, _)| s.name == name)
+        .ok_or("Unknown Team tool")?;
+    let mut input = json!({});
+    if let Some(fields) = spec.input_schema["properties"].as_object() {
+        for key in fields.keys().filter(|k| k.as_str() != "label") {
+            if let Some(value) = args.get(key) {
+                input[key.as_str()] = value.clone();
+            }
+        }
+    }
+    engine_ipc_call(dir, method, input).await
+}
+
 struct BotCreateTool {
     data_dir: PathBuf,
 }

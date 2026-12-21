@@ -4900,6 +4900,164 @@ fn boot_preserves_chats_of_unavailable_harnesses() {
     assert_eq!(ids, ["c-keep", "c-old"]);
 }
 
+// A real child process needs an elapsed-time budget, not only task yields.
+async fn until_acp(engine: &Engine, mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            engine.drive().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("external fixture did not reach the expected state");
+}
+
+#[tokio::test]
+async fn acp_teammate_keeps_dm_shared_and_main_sessions_separate() {
+    let tmp = Tmp::new("acp-teammate");
+    let exe = tmp.path().join("team-acp");
+    fs::write(&exe, r##"#!/bin/sh
+while IFS= read -r frame; do
+  printf '%s\n' "$frame" >> wire.jsonl
+  id=$(printf '%s\n' "$frame" | /usr/bin/sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$frame" in
+    *'"method":"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
+    *'"method":"session/new"'*) result=$(printf '{"sessionId":"team-%s"}' "$$") ;;
+    *'"method":"session/prompt"'*'"text":"ask"'*)
+      prompt_id="$id"
+      printf '{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"team-%s","toolCall":{"toolCallId":"check","title":"Inspect"},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"},{"optionId":"deny","kind":"reject_once","name":"Deny once"}]}}\n' "$$"
+      continue ;;
+    *'"id":99'*'"optionId":"deny"'*) id="$prompt_id"; result='{"stopReason":"end_turn"}' ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"team-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"READY"}}}}\n' "$$"
+      result='{"stopReason":"end_turn"}' ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"##).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let native = Arc::new(MockHarness::script(text_reply("n", "native reply")));
+    let engine = Engine::open(EngineConfig {
+        store: DocsStore::open(tmp.path().join("profile")).unwrap(),
+        device_id: DEVICE.into(),
+        scope: "local".into(),
+        clock: Arc::new(ManualClock::new(5_000)),
+        harnesses: vec![
+            native.clone(),
+            Arc::new(keel_harness::AcpHarness::new(
+                keel_harness::AcpProvider::Claude,
+                Some(exe),
+            )),
+        ],
+        compaction_bytes: COMPACTION_BYTES,
+    });
+    let create = |name: &str, harness: &str| -> Value {
+        let result = engine.rpc_bots_create(
+            "create",
+            &json!({
+                "name": name, "harness": harness, "system_prompt":"Review carefully",
+                "anti_jobs":["Never publish"]
+            }),
+        );
+        serde_json::from_str::<Value>(&result).unwrap()["result"].clone()
+    };
+    let scout = create("Scout", "acp_claude");
+    let dm = scout["chat_id"].as_str().unwrap();
+    let bot = scout["bot_id"].as_str().unwrap();
+    let rivet = create("Rivet", "mock");
+    let shared = engine.create_scratch_chat("acp_claude", "").unwrap();
+    let local = engine.create_scratch_chat("mock", "mock").unwrap();
+    let wire = |id: &str| {
+        let cwd = engine.ensure_session(id).unwrap().view().meta.cwd;
+        fs::read_to_string(Path::new(&cwd).join("wire.jsonl")).unwrap()
+    };
+    for (id, command) in [
+        (dm, send("private request")),
+        (&shared, send("main request")),
+        (&shared, send("@Scout @Rivet review this")),
+        (&shared, send("summarize")),
+        (&local, send_to("ask", bot)),
+    ] {
+        assert_eq!(
+            engine.queue_command(id, command).unwrap(),
+            QueueStatus::Processed
+        );
+        until_acp(&engine, || {
+            engine.live_runs() == 0 || engine.chat_status(id).as_deref() == Some("awaiting_input")
+        })
+        .await;
+    }
+    assert_eq!(native.bot().as_deref(), rivet["bot_id"].as_str());
+    assert!(wire(dm).contains("Never publish"));
+    let frames = wire(&shared);
+    assert!(!frames.contains("private request"));
+    assert!(frames.contains("Review carefully"));
+    assert!(frames.contains("Rivet: native reply"));
+    assert_eq!(frames.matches("\"method\":\"session/new\"").count(), 2);
+    let view = engine.ensure_session(&shared).unwrap().view();
+    assert!(
+        view.messages
+            .iter()
+            .any(|m| m.bot_id.as_deref() == Some(bot) && m.text == "READY")
+    );
+    let question = engine.lock().live[&local][0].asked[0].id.clone();
+    assert!(question.contains(":acp-permission:"));
+    let answer = |value: &str| UserCommand::Answer {
+        command_id: Uuid::new_v4(),
+        question_id: question.clone(),
+        answers: vec![UserInputAnswer {
+            question_id: question.clone(),
+            kind: QuestionKind::Select,
+            value: value.into(),
+        }],
+    };
+    assert_eq!(
+        engine.queue_command(&local, answer("always")).unwrap(),
+        QueueStatus::Rejected
+    );
+    assert_eq!(
+        engine.queue_command(&local, answer("deny")).unwrap(),
+        QueueStatus::Processed
+    );
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    assert!(wire(&local).contains("\"optionId\":\"deny\""));
+    assert!(engine.lock().store.acp_binding(&local).unwrap().is_none());
+    let rejected = engine.rpc_bots_ensure_chat(
+        "reset",
+        &json!({
+            "id":bot, "reset":true, "harness":"acp_factory"
+        }),
+    );
+    assert!(rejected.contains("error"));
+    assert!(engine.chat_ids().contains(&dm.to_owned()));
+    // The creator starts native, switches in place, and retains its DM.
+    let creator: Value = serde_json::from_str(&engine.rpc_bots_ensure_chat(
+        "creator", &json!({"id":"dr-keelee", "harness":"mock"}),
+    )).unwrap();
+    let creator_dm = creator["result"]["chat_id"].as_str().unwrap();
+    let doc = engine.ensure_session(creator_dm).unwrap();
+    doc.append_message("prior", "user", 1).unwrap();
+    doc.append_text("prior", "body", "local history").unwrap();
+    assert!(engine.set_bot_agent(&local, "acp_claude", "agent-default").is_err());
+    assert!(engine.set_bot_agent(creator_dm, "acp_claude", "unknown-model").is_err());
+    assert_eq!(doc.view().meta.harness, "mock");
+    engine.set_bot_agent(creator_dm, "acp_claude", "agent-default").unwrap();
+    assert_eq!(doc.view().meta.harness, "acp_claude");
+    engine.queue_command(creator_dm, send("hello")).unwrap();
+    assert!(engine.set_bot_agent(creator_dm, "mock", "mock").is_err());
+    until_acp(&engine, || engine.live_runs() == 0).await;
+    assert!(wire(creator_dm).contains("keel-team"));
+    assert!(wire(creator_dm).contains("create_bot"));
+    assert!(!wire(dm).contains("keel-team"));
+    assert!(!wire(creator_dm).contains("local history"));
+    engine.set_bot_agent(creator_dm, "mock", "mock").unwrap();
+    assert_eq!(doc.view().meta.harness, "mock");
+    assert_eq!(doc.view().messages[0].text, "local history");
+    assert_eq!(engine.bots().by_chat_id(creator_dm).unwrap().id, "dr-keelee");
+    engine.shutdown();
+}
+
 #[tokio::test]
 async fn acp_engine_round_trip_keeps_session_and_scopes_permission() {
     async fn call(engine: &Engine, method: &str, params: Value) -> Value {
@@ -4917,17 +5075,6 @@ async fn acp_engine_round_trip_keeps_session_and_scopes_permission() {
                 .unwrap();
         }
         serde_json::from_str(&reply).unwrap()
-    }
-    // A real child process needs an elapsed-time budget, not only task yields.
-    async fn until_acp(engine: &Engine, mut ready: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !ready() {
-                engine.drive().await;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("external fixture did not reach the expected state");
     }
     let tmp = Tmp::new("acp-engine");
     let exe = tmp.path().join("fake-acp");

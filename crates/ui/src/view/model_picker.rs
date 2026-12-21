@@ -1223,12 +1223,16 @@ impl KeelWindow {
         }
         if self.selected_harness_is_external() {
             // Browsing native providers never switches agents. Only a real model
-            // row can return a new-session draft to its native harness.
+            // row can return a draft or teammate DM to its native harness.
             let native = self.model_menu_native_harness();
-            if self.current_chat.is_some()
+            if (self.current_chat.is_some() && self.active_bot().is_none())
                 || !self.harnesses.iter().any(|h| h.id == native && h.installed && !h.external)
                 || self.models.get(&native).and_then(|list| list.get(&id)).is_none()
             {
+                return;
+            }
+            if self.active_bot().is_some() {
+                self.switch_teammate_model(native, id, String::new(), window, cx);
                 return;
             }
             self.select_harness(native, cx);
@@ -1696,7 +1700,9 @@ impl KeelWindow {
     /// Local Debug-only check using the exact mounted provider logo action.
     #[cfg(debug_assertions)]
     pub(in crate::view) fn dev_acp_models(&mut self, arg: &str, window: &mut Window, cx: &mut Context<Self>) -> String {
-        if !self.model_picker_is_open() || (!arg.is_empty() && self.current_chat.is_some()) {
+        let browsing_dm = self.active_bot().is_some()
+            && self.model_menu.tabs.contains(&ProviderTab::Agent(arg.to_owned()));
+        if !self.model_picker_is_open() || (!arg.is_empty() && self.current_chat.is_some() && !browsing_dm) {
             return "error: open the model picker; tests only change New Session search".into();
         }
         if arg.is_empty() {
@@ -1704,7 +1710,12 @@ impl KeelWindow {
                 Some(ProviderTab::Agent(id)) => Some(id.as_str()),
                 _ => None,
             };
-            let mut result = self.model_menu.acp.debug_observation(active, self.current_chat.as_deref());
+            let bound = self.current_chat.as_deref().filter(|_| active == Some(self.selected_harness.as_str()));
+            let mut result = self.model_menu.acp.debug_observation(active, bound);
+            result["agent_tabs"] = serde_json::json!(self.model_menu.tabs.iter().filter_map(|tab| match tab {
+                ProviderTab::Agent(id) => Some(id),
+                _ => None,
+            }).collect::<Vec<_>>());
             let query = &self.model_menu.query;
             let mut sources = std::collections::BTreeMap::new();
             for item in &self.model_menu.nav {
@@ -1808,7 +1819,7 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, f32) {
         let harness = self.model_menu_native_harness();
-        let show_native = self.current_chat.is_none() || !self.selected_harness_is_external();
+        let show_native = self.current_chat.is_none() || self.active_bot().is_some() || !self.selected_harness_is_external();
         let models = if self.demo_model_loader || !show_native {
             None
         } else {
@@ -2007,8 +2018,7 @@ impl KeelWindow {
             if tabs.is_empty() && show_native {
                 tabs.push(ProviderTab::NativeSetup);
             }
-            tabs.extend(acp::installed_agent_tabs(&self.harnesses,
-                self.current_chat.as_ref().map(|_| self.selected_harness.as_str())));
+            tabs.extend(self.picker_agent_tabs());
 
             if self.model_menu.fresh {
                 // Open directly on the current model's provider tab (or Recent / first tab).

@@ -206,7 +206,7 @@ impl KeelWindow {
         self.composer_picker = picker;
         match picker {
             Some(Picker::Model) => {
-                if self.current_chat.is_none() || !self.selected_harness_is_external() {
+                if self.current_chat.is_none() || self.active_bot().is_some() || !self.selected_harness_is_external() {
                     let native = self.model_menu_native_harness();
                     if !native.is_empty() {
                         self.ensure_models(native, cx);
@@ -413,7 +413,7 @@ impl KeelWindow {
     }
 
     fn can_choose_external_agent_here(&self) -> bool {
-        self.current_chat.is_none() && self.harnesses.iter().any(|h| {
+        (self.current_chat.is_none() || self.active_bot().is_some()) && self.harnesses.iter().any(|h| {
             h.external && h.installed && crate::composer::external_agent_setup(&h.id).is_some()
         })
     }
@@ -526,7 +526,7 @@ impl KeelWindow {
                     })
                     .when(interactive, |d| d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         if (this.model_setup_needed() && !this.can_choose_external_agent_here())
-                            || (this.current_chat.is_some() && this.selected_harness_missing())
+                            || (this.current_chat.is_some() && this.active_bot().is_none() && this.selected_harness_missing())
                         {
                             this.open_model_accounts(cx);
                         } else {
@@ -642,7 +642,8 @@ impl KeelWindow {
                     .t_caption()
                     .text_color(c(t.text_muted))
                     .truncate()
-                    .child("Full local access"),
+                    .child(crate::composer::external_agent_setup(&self.selected_harness)
+                        .map_or("Full local access", |(name, _)| name)),
             )
             .child(model_effort)
             .child(primary.ml(zpx(6.)));

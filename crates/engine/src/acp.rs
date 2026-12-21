@@ -28,6 +28,17 @@ struct CachedCatalog {
     updated_at_ms: Option<i64>,
 }
 
+pub(super) struct Participant<'a> {
+    pub harness_id: HarnessId,
+    pub model: &'a str,
+    pub effort: &'a str,
+    pub bots: &'a keel_proto::bots::BotsStore,
+    pub dm: Option<&'a keel_proto::bots::Bot>,
+    pub target: Option<&'a keel_proto::bots::Bot>,
+    pub bots_requested: bool,
+    pub handoff: bool,
+}
+
 struct CatalogScratch(PathBuf);
 
 impl CatalogScratch {
@@ -74,6 +85,16 @@ fn external_workspace(path: &str) -> Option<PathBuf> {
         .then(|| path.canonicalize().ok())
         .flatten()
         .filter(|path| path.is_dir() && path.to_str().is_some())
+}
+
+// Preserve pre-switch DM bindings and give each additional agent its own key.
+fn dm_key(state: &State, chat: &str, harness: HarnessId) -> Result<String, EngineError> {
+    Ok(match state.store.acp_binding(chat)? {
+        Some(saved) if saved.harness != harness.as_str() => {
+            format!("{chat}:bot:dm:{}", harness.as_str())
+        }
+        _ => chat.to_string(),
+    })
 }
 
 fn check_saved_workspace(
@@ -235,7 +256,12 @@ impl Engine {
                 "select a concrete model advertised by this agent".into(),
             ));
         }
-        check_saved_workspace(&state, chat_id, harness, &meta.cwd)?;
+        let key = if self.bots().is_bot_chat(chat_id) {
+            dm_key(&state, chat_id, harness)?
+        } else {
+            chat_id.to_owned()
+        };
+        check_saved_workspace(&state, &key, harness, &meta.cwd)?;
         self.check_acp_selection(harness, model, reasoning)?;
         doc.set_options(model, reasoning)?;
         state
@@ -281,7 +307,13 @@ impl Engine {
                     "this chat uses a different agent".into(),
                 ));
             }
-            check_saved_workspace(&self.lock(), chat_id, harness, &meta.cwd)?;
+            let state = self.lock();
+            let key = if self.bots().is_bot_chat(chat_id) {
+                dm_key(&state, chat_id, harness)?
+            } else {
+                chat_id.to_owned()
+            };
+            check_saved_workspace(&state, &key, harness, &meta.cwd)?;
         }
         let driver = self
             .inner
@@ -644,11 +676,23 @@ impl Engine {
         chat_id: &str,
         command: &keel_doc::CommandView,
         now: i64,
+        participant: Participant<'_>,
     ) -> Result<Start, EngineError> {
+        let Participant {
+            harness_id,
+            model,
+            effort,
+            bots,
+            dm,
+            target,
+            bots_requested,
+            handoff,
+        } = participant;
+        let tagged = target.map(|bot| bot.id.clone());
         if command.kind != "send"
-            || !command.shown
-            || command.target_bot.is_some()
-            || command.message_id.is_empty()
+            || (!handoff && (!command.shown || command.message_id.is_empty()))
+            || command.origin_device != self.inner.device_id
+            || dm.is_some_and(|bot| bot.builtin && !bot.is_creator())
         {
             return Err(unsupported_acp_options());
         }
@@ -657,9 +701,12 @@ impl Engine {
             .session(chat_id)
             .ok_or(EngineError::UnknownChat)?;
         let view = doc.view();
-        let harness_id = parse_harness(&view.meta.harness)
-            .filter(|id| id.is_external())
-            .ok_or(EngineError::UnknownChat)?;
+        // Each participant owns both its vendor process and host-private binding.
+        let key = match target {
+            Some(bot) => format!("{chat_id}:bot:{}:{}", bot.id, harness_id.as_str()),
+            None if dm.is_some() => dm_key(state, chat_id, harness_id)?,
+            None => chat_id.to_string(),
+        };
         let permission_modes = self
             .inner
             .harnesses
@@ -667,20 +714,22 @@ impl Engine {
             .find(|h| h.id() == harness_id && h.installed())
             .ok_or_else(|| EngineError::Harness("external agent is not installed".into()))?
             .permission_modes();
-        let permission = state
-            .store
-            .registry()
-            .view()
+        let registry = state.store.registry().view();
+        let row = registry
             .chats
             .iter()
             .find(|chat| chat.id == chat_id)
-            .map(|chat| {
-                supported_permission(PermissionMode::parse(&chat.permission), permission_modes)
-            })
-            .unwrap_or_default();
+            .ok_or(EngineError::UnknownChat)?;
+        if row.plan_mode {
+            return Err(EngineError::BadParams(
+                "Turn off Plan mode to use an external agent".into(),
+            ));
+        }
+        let permission =
+            supported_permission(PermissionMode::parse(&row.permission), permission_modes);
         let attachments = attachments::resolve(&self.inner.profile, &command.attachments)
             .map_err(EngineError::BadParams)?;
-        if !valid_options(&view.meta.model, &view.meta.reasoning)
+        if !valid_options(model, effort)
             || view.meta.host_device != self.inner.device_id
             || !view.meta.sidechat_context.is_empty()
         {
@@ -697,7 +746,7 @@ impl Engine {
                 EngineError::Harness("external chat workspace must be a UTF-8 path".into())
             })?
             .to_string();
-        let resume = match state.store.acp_binding(chat_id)? {
+        let resume = match state.store.acp_binding(&key)? {
             Some(binding) if binding.harness == harness_id.as_str() && binding.cwd == cwd_key => {
                 Some(NativeSessionId(binding.session_id))
             }
@@ -708,20 +757,57 @@ impl Engine {
             }
             None => None,
         };
-        if !view
-            .messages
-            .iter()
-            .any(|message| message.id == command.message_id)
+        let mut context = Vec::new();
+        if let Some(bot) = dm.or(target) {
+            context.push(bot.effective_system_prompt());
+        }
+        if target.is_some() {
+            context.push(
+                "Reply as yourself in this shared chat. To pass, reply only with <no_reply/>."
+                    .into(),
+            );
+        }
+        if dm.is_none()
+            && bots_requested
+            && let Some(roster) = available_bots_block(bots, tagged.as_deref())
         {
+            context.push(roster);
+        }
+        let append = !handoff && !view.messages.iter().any(|m| m.id == command.message_id);
+        let seen = if dm.is_none() {
+            let participant = tagged
+                .as_ref()
+                .map_or_else(|| "main".into(), |id| format!("bot:{id}"));
+            let history = chat_context_block(
+                &view,
+                &participant,
+                &command.message_id,
+                bots,
+                resume.is_some(),
+            );
+            if !history.is_empty() {
+                context.push(format!(
+                    "Earlier shared messages (context only):\n{history}"
+                ));
+            }
+            Some((
+                participant,
+                (view.messages.len() + usize::from(append)) as i64,
+            ))
+        } else {
+            None
+        };
+        if append {
             doc.append_message(&command.message_id, "user", now)?;
             doc.append_text(&command.message_id, "body", &command.text)?;
             doc.set_attachments(&command.message_id, &command.attachments)?;
         }
         let run_id = Uuid::new_v4().to_string();
-        let journal = Journal::create(
+        let journal = Journal::create_attributed(
             &journal_path(&self.inner.profile, chat_id, &run_id),
             &command.command_id.to_string(),
             now,
+            tagged.as_deref(),
         )?;
         self.mark(state, chat_id, command.command_id, Outcome::Processed, now);
         save(state, now, false, self.inner.compaction_bytes)?;
@@ -744,30 +830,35 @@ impl Engine {
                 interrupt_sent: false,
                 interrupt_at: None,
                 watchdog: false,
-                bot_id: None,
+                bot_id: tagged.clone(),
                 handoff_messages: Vec::new(),
-                pending_bot_reply: None,
+                pending_bot_reply: tagged.as_ref().map(|_| PendingBotReply::default()),
                 assistant_id: None,
                 segments: Segments::default(),
                 open_children: Default::default(),
                 turn_messages: Vec::new(),
                 pending_frame_refs: frame_agent::PendingFrameRefs::default(),
                 tool_outcome_summary: None,
-                bots_requested: false,
+                bots_requested: dm.is_none() && bots_requested,
                 carry: Vec::new(),
                 asked: Vec::new(),
                 asked_id: None,
             },
         );
-        if state.store.registry().view().chats.iter().any(|row| {
-            row.id == chat_id && matches!(row.title.as_str(), DEFAULT_CHAT_TITLE | "Chat")
-        }) && let Some(title) = topic_title(&command.text)
+        if dm.is_none()
+            && !handoff
+            && state.store.registry().view().chats.iter().any(|row| {
+                row.id == chat_id && matches!(row.title.as_str(), DEFAULT_CHAT_TITLE | "Chat")
+            })
+            && let Some(title) = topic_title(&command.text)
         {
             let _ = state.store.registry().rename_chat(chat_id, &title);
         }
         self.set_status(state, chat_id, ChatStatus::Running);
-        self.push_message(state, chat_id, &command.message_id);
-        self.touch_preview(state, chat_id, now, &command.text);
+        if !handoff {
+            self.push_message(state, chat_id, &command.message_id);
+            self.touch_preview(state, chat_id, now, &command.text);
+        }
 
         let data_dir = compute_data_dir(&self.inner.profile);
         let socket = browser::BrowserHost::path(&data_dir);
@@ -776,17 +867,27 @@ impl Engine {
             chat_id,
             design::Library::new(&self.inner.profile, &cwd, &command.attachments),
         );
-        let handle = self
-            .inner
-            .browser
-            .start_frame_run(&socket, chat_id, &run_id);
-        keel_harness::set_design_frames_token(chat_id, handle.as_deref().unwrap_or_default());
+        if target.is_none() && dm.is_none() {
+            let handle = self
+                .inner
+                .browser
+                .start_frame_run(&socket, chat_id, &run_id);
+            keel_harness::set_design_frames_token(chat_id, handle.as_deref().unwrap_or_default());
+        }
 
         let engine = self.clone();
         let bound_chat = chat_id.to_string();
         let bound_run = run_id.clone();
+        let binding_key = key.clone();
         let report_acp_session: AcpSessionReport = Arc::new(move |session| {
-            engine.bind_acp_session(&bound_chat, &bound_run, harness_id, &cwd_key, session)
+            engine.bind_acp_session(
+                &bound_chat,
+                &bound_run,
+                &binding_key,
+                harness_id,
+                &cwd_key,
+                session,
+            )
         });
         let engine = self.clone();
         let bound_chat = chat_id.to_string();
@@ -799,12 +900,11 @@ impl Engine {
             harness_id,
             spec: SessionSpec {
                 cwd,
-                model: ModelId(model_or_default(&view.meta.model).to_string()),
-                reasoning: (!view.meta.reasoning.is_empty())
-                    .then(|| ReasoningLevel(view.meta.reasoning.clone())),
+                model: ModelId(model_or_default(model).to_string()),
+                reasoning: (!effort.is_empty()).then(|| ReasoningLevel(effort.into())),
                 resume,
                 initial_text: command.text.clone(),
-                chat_context: None,
+                chat_context: (!context.is_empty()).then(|| context.join("\n\n")),
                 sidechat_context: None,
                 available_bots: None,
                 team_bots: Vec::new(),
@@ -817,7 +917,7 @@ impl Engine {
                 data_dir: Some(data_dir),
                 browser_sock: Some(socket),
                 browser_chat: Some(chat_id.to_owned()),
-                chat_id: Some(chat_id.to_string()),
+                chat_id: Some(key),
                 permission,
                 plan_mode: false,
                 project: None,
@@ -827,10 +927,10 @@ impl Engine {
                 scratch: false,
                 allow_external_paths: false,
                 bot: None,
-                bot_creator: false,
+                bot_creator: dm.is_some_and(|bot| bot.is_creator()),
             },
             inbound,
-            seen: None,
+            seen,
         })
     }
 
@@ -838,6 +938,7 @@ impl Engine {
         &self,
         chat_id: &str,
         run_id: &str,
+        binding_key: &str,
         harness_id: HarnessId,
         cwd: &str,
         session: AcpSession,
@@ -863,7 +964,7 @@ impl Engine {
         state
             .store
             .bind_acp_session(&AcpBinding {
-                chat_id: chat_id.to_string(),
+                chat_id: binding_key.to_string(),
                 harness: harness_id.as_str().to_string(),
                 cwd: cwd.to_string(),
                 session_id: session.session_id,
@@ -881,7 +982,7 @@ impl Engine {
         command: &keel_doc::CommandView,
         now: i64,
     ) -> QueueStatus {
-        let answers = parse_answers(&command.answers);
+        let mut answers = parse_answers(&command.answers);
         let target = match answers.as_slice() {
             [answer] => state.live.get(chat_id).and_then(|runs| {
                 runs.iter().find_map(|run| {
@@ -918,13 +1019,18 @@ impl Engine {
             return QueueStatus::Rejected;
         }
         if let Some(run) = state.live_run_mut(chat_id, &run_id) {
+            if run.bot_id.is_some()
+                && let Some(local) = answers[0].question_id.strip_prefix(&format!("{run_id}:"))
+            {
+                answers[0].question_id = local.to_owned();
+            }
             if run.control.send(ControlMsg::Answer { answers }).is_err() {
                 return QueueStatus::Rejected;
             }
             run.asked.clear();
             run.asked_id = None;
             self.write_receipts(state, chat_id, &run_id, vec![(question.id, receipt)], now);
-            self.set_status(state, chat_id, ChatStatus::Running);
+            self.refresh_questions(state, chat_id);
         }
         QueueStatus::Processed
     }

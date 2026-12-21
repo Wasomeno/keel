@@ -260,7 +260,109 @@ pub(super) fn installed_agent_tabs(
         .collect()
 }
 
+fn picker_binding<'a>(chat: Option<&str>, teammate: bool, harness: &'a str) -> Option<&'a str> {
+    chat.filter(|_| !teammate).map(|_| harness)
+}
+
 impl KeelWindow {
+    pub(super) fn picker_agent_tabs(&self) -> Vec<ProviderTab> {
+        installed_agent_tabs(
+            &self.harnesses,
+            picker_binding(
+                self.current_chat.as_deref(),
+                self.active_bot().is_some(),
+                &self.selected_harness,
+            ),
+        )
+    }
+
+    pub(super) fn switch_teammate_model(
+        &mut self,
+        harness: String,
+        model: String,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.active_bot() else { return };
+        let Some(chat_id) = self.current_chat.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.model_menu.acp.saving.is_some() {
+            return;
+        }
+        let external = crate::composer::external_agent_setup(&harness);
+        let name = external.map_or("Keel", |(name, _)| name);
+        let detail = if external.is_none() {
+            "Keel uses full local access and saved teammate memory in DMs. Each agent keeps its own conversation history."
+        } else if bot.is_creator() {
+            "This agent receives Dr. Keelee’s instructions and new messages. With built-in tools enabled, it can list, create, edit and remove teammates. Each agent keeps its own conversation history."
+        } else {
+            "This agent receives the teammate’s instructions, new messages, shared chat context and assigned routines. Each agent keeps its own conversation history."
+        };
+        let title = format!("Use {name} for {}?", bot.name);
+        self.set_picker(None, cx);
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &title,
+            Some(detail),
+            &["Cancel", "Switch agent"],
+            cx,
+        );
+        let scope = Scope {
+            harness: harness.clone(),
+            chat_id: Some(chat_id.clone()),
+        };
+        self.model_menu.acp.saving = Some(scope.clone());
+        cx.spawn(async move |this, cx| {
+            let result = if answer.await.ok() == Some(1) {
+                Some(
+                    client
+                        .call(
+                            "set_bot_agent",
+                            serde_json::json!({
+                                "chat_id": chat_id, "harness": harness, "model": model,
+                            }),
+                        )
+                        .await,
+                )
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.model_menu.acp.saving.as_ref() != Some(&scope) {
+                    return;
+                }
+                this.model_menu.acp.saving = None;
+                match result {
+                    Some(Ok(_)) => {
+                        if let Some(chat) = this.state.chats.get_mut(&chat_id) {
+                            chat.harness = harness.clone();
+                            chat.model = model.clone();
+                            chat.reasoning.clear();
+                            chat.reasoning_known = true;
+                            chat.permission =
+                                if external.is_some() { "ask" } else { "full" }.into();
+                            let chat = chat.clone();
+                            if this.current_chat.as_ref() == Some(&chat_id) {
+                                this.adopt_chat_options(&chat, cx);
+                                this.model_menu.acp.label =
+                                    external.map(|_| (harness, model, label));
+                            }
+                        }
+                    }
+                    Some(Err(err)) => this.report("Agent not changed", err),
+                    None => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(in crate::view) fn model_menu_native_harness(&self) -> String {
         if self.selected_harness_is_external() {
             crate::composer::HarnessOption::default_id(&self.harnesses)
@@ -274,7 +376,9 @@ impl KeelWindow {
         self.selected_harness_is_external()
             && !self.selected_harness_missing()
             && (self.current_chat.is_none()
-                || self.active_status() == Some(keel_proto::ChatStatus::Idle))
+                || self.active_status() == Some(keel_proto::ChatStatus::Idle)
+                || self.active_bot().is_some()
+                    && self.active_status() == Some(keel_proto::ChatStatus::Aborted))
     }
 
     pub(in crate::view) fn external_model_save_pending(&self) -> bool {
@@ -306,7 +410,20 @@ impl KeelWindow {
         }
         if let Some(chat_id) = self.current_chat.as_ref() {
             let chat = self.state.chats.get(chat_id)?;
-            if chat.harness != harness || chat.status != keel_proto::ChatStatus::Idle {
+            let teammate = self.active_bot().is_some();
+            if chat.status != keel_proto::ChatStatus::Idle
+                && !(teammate && chat.status == keel_proto::ChatStatus::Aborted)
+            {
+                return None;
+            }
+            if teammate && chat.harness != harness {
+                // Browse an unbound agent in its isolated discovery workspace.
+                return Some(Scope {
+                    harness: harness.into(),
+                    chat_id: None,
+                });
+            }
+            if chat.harness != harness {
                 return None;
             }
         }
@@ -387,18 +504,13 @@ impl KeelWindow {
     }
 
     fn eligible_acp_agents(&self) -> Vec<String> {
-        installed_agent_tabs(
-            &self.harnesses,
-            self.current_chat
-                .as_ref()
-                .map(|_| self.selected_harness.as_str()),
-        )
-        .into_iter()
-        .filter_map(|tab| match tab {
-            ProviderTab::Agent(id) => Some(id),
-            _ => None,
-        })
-        .collect()
+        self.picker_agent_tabs()
+            .into_iter()
+            .filter_map(|tab| match tab {
+                ProviderTab::Agent(id) => Some(id),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn model_menu_load_acp(
@@ -609,6 +721,10 @@ impl KeelWindow {
             self.model_menu_load_acp(scope.harness, Some(model.clone()), false, cx);
             self.picker_filter.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
+            return;
+        }
+        if self.active_bot().is_some() && self.selected_harness != scope.harness {
+            self.switch_teammate_model(scope.harness, model.clone(), label, window, cx);
             return;
         }
         if scope.chat_id.is_none() {
@@ -871,6 +987,17 @@ mod tests {
     use super::*;
     use crate::composer::HarnessOption;
     use serde_json::json;
+
+    #[test]
+    fn teammate_picker_offers_other_agents_even_in_the_creator_dm() {
+        for current in ["keel", "acp_factory", "acp_antigravity"] {
+            assert_eq!(picker_binding(Some("dm"), true, current), None);
+            assert_eq!(
+                picker_binding(Some("ordinary"), false, current),
+                Some(current)
+            );
+        }
+    }
 
     #[test]
     fn installed_agent_tabs_are_hidden_in_native_chats_and_never_add_a_fallback() {

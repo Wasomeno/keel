@@ -903,13 +903,30 @@ impl KeelWindow {
 
     /// Clear/reset a bot's 1:1 DM thread to a fresh conversation.
     pub(super) fn reset_bot_chat(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self
+            .bots
+            .store
+            .by_id(bot_id)
+            .and_then(|bot| bot.chat_id.as_ref())
+            .and_then(|id| self.state.chats.get(id))
+        else {
+            return;
+        };
+        self.replace_bot_chat(bot_id, chat.harness.clone(), chat.model.clone(), cx);
+    }
+
+    fn replace_bot_chat(
+        &mut self,
+        bot_id: &str,
+        harness: String,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
         self.bots.show_header_menu = false;
         let Some(client) = self.client.clone() else {
             return;
         };
         let id = bot_id.to_string();
-        let harness = self.active_harness_id().to_string();
-        let model = self.active_model_id().to_string();
         cx.spawn(async move |this, cx| {
             let res = client
                 .call(
@@ -941,8 +958,13 @@ impl KeelWindow {
                     if still_open && let Some(cid) = val["chat_id"].as_str() {
                         this.state.open_or_focus_tab(cid);
                     }
-                    cx.notify();
+                } else {
+                    this.report(
+                        "Couldn’t start a new conversation",
+                        "Finish any active turn and check that the agent is installed.",
+                    );
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -1341,6 +1363,15 @@ impl KeelWindow {
                     );
                 }
                 items.push(
+                    menu_action("bot-menu-agent", Icon::LogoKeel.el(zpx(14.)), false, t)
+                        .child("Choose agent and model")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.bots.show_header_menu = false;
+                            this.open_picker_with_search(super::composer_view::Picker::Model, window, cx);
+                        }))
+                        .into_any_element(),
+                );
+                items.push(
                     menu_action("bot-menu-reset", Icon::Reset.el(zpx(14.)), false, t)
                         .child("Clear conversation")
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1367,8 +1398,8 @@ impl KeelWindow {
                 sidebar_menu_at(
                     "bot-header-menu",
                     t,
-                    188.,
-                    -164.,
+                    228.,
+                    -204.,
                     32.,
                     leaving,
                     reduced,

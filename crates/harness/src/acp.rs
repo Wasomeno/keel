@@ -667,7 +667,18 @@ impl Harness for AcpHarness {
         "Runs the installed vendor agent with its own access and approvals."
     }
     fn evict_chat(&self, chat_id: &str) {
-        self.clear_chat(chat_id);
+        let prefix = format!("{chat_id}:bot:");
+        let keys: Vec<_> = self
+            .chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|key| *key == chat_id || key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.clear_chat(&key);
+        }
     }
     fn evict_all(&self) {
         let keys = self
@@ -767,9 +778,7 @@ impl Harness for AcpHarness {
             || !self.permission_modes().contains(&spec.permission)
             || spec.allow_external_paths
             || spec.bot.is_some()
-            || spec.bot_creator
             || !spec.team_bots.is_empty()
-            || spec.chat_context.is_some()
             || spec.sidechat_context.is_some()
             || spec.team_dispatch.is_some()
             || spec.available_bots.is_some()
@@ -789,7 +798,8 @@ impl Harness for AcpHarness {
             return Err(fail("too many images"));
         }
         if (spec.initial_text.trim().is_empty() && spec.attachments.is_empty())
-            || spec.initial_text.len() > MAX_PROMPT
+            || spec.initial_text.len() + spec.chat_context.as_deref().map_or(0, str::len)
+                > MAX_PROMPT
         {
             return Err(fail(
                 "external-agent prompt is empty or exceeds the size limit",
@@ -905,6 +915,15 @@ async fn prompt_blocks(
         return Err(fail("image prompts are unsupported"));
     }
     let mut blocks = Vec::new();
+    if spec.bot_creator {
+        blocks.push(json!({"type":"text","text":format!(
+            "{}\nUse the connected keel-team tools. If unavailable, explain that Team management needs built-in tools enabled. Never claim a change without a successful tool result.",
+            crate::native::DR_KEELEE_SYSTEM_PROMPT
+        )}));
+    }
+    if let Some(context) = &spec.chat_context {
+        blocks.push(json!({"type":"text","text":context}));
+    }
     if !spec.initial_text.is_empty() {
         blocks.push(json!({"type":"text","text":spec.initial_text}));
     }

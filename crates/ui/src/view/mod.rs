@@ -2898,6 +2898,12 @@ impl KeelWindow {
         self.harnesses.iter().find(|h| h.id == self.selected_harness)
     }
 
+    // The answering teammate can use a different agent from the chat.
+    // Shared turns prefix the adapter's question ID with the run ID.
+    fn external_permission(id: &str) -> bool {
+        id.starts_with("acp-permission:") || id.contains(":acp-permission:")
+    }
+
     fn selected_harness_is_external(&self) -> bool {
         crate::composer::external_agent_setup(&self.selected_harness).is_some()
             || self.current_harness_option().is_some_and(|h| h.external)
@@ -5080,7 +5086,7 @@ impl KeelWindow {
             .store
             .bots
             .iter()
-            .filter(|bot| !bot.builtin && !self.selected_harness_is_external())
+            .filter(|bot| !bot.builtin)
             .cloned()
             .collect();
         let bot_keys: Vec<(&str, &str, &str)> = bots
@@ -5202,13 +5208,6 @@ impl KeelWindow {
             .as_ref()
             .and_then(|reply| reply.bot_id.as_deref());
         let target_bot = send_target(&text, &self.bots.store, reply_bot);
-        if self.selected_harness_is_external() && (reply_bot.is_some()
-            || keel_proto::bots::addressed_bots(&text, self.bots.store.bots.iter().filter(|b| !b.builtin)).next().is_some())
-        {
-            self.report("Not sent", "Teammate mentions are unavailable with external agents.");
-            cx.notify();
-            return;
-        }
         if self.attaching > 0 {
             return; // an image is still being stored; sending now would drop it
         }
@@ -6317,7 +6316,7 @@ impl KeelWindow {
             // A newly arrived external request cannot inherit Enter/Space (or
             // a digit) from the user’s typing. Explicit navigation or clicking
             // is required before a permissive keyboard action.
-            if self.selected_harness_is_external() && !panel.keyboard
+            if Self::external_permission(&question.id) && !panel.keyboard
                 && matches!(key, crate::approval::Key::Enter | crate::approval::Key::Space | crate::approval::Key::Digit(_))
             {
                 cx.stop_propagation();

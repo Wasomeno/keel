@@ -995,6 +995,17 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// Host-only agent change in a teammate DM. Keep transcript and workspace.
+    pub fn set_bot_agent(&self, harness: HarnessId, model: &str) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let meta = doc.get_map("meta");
+        meta.insert("harness", harness_name(harness))?;
+        meta.insert("model", model)?;
+        meta.insert("reasoning", "")?;
+        doc.commit();
+        Ok(())
+    }
+
     /// `meta.model` / `meta.reasoning` for the next turn. Any device may write them.
     pub fn set_options(&self, model: &str, reasoning: &str) -> Result<(), DocError> {
         let doc = &self.inner.doc;

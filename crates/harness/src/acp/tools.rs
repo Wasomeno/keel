@@ -11,12 +11,14 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
+const TEAM: &str = "keel-team";
 const SKILLS: &str = "keel-skills";
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Selection {
     prefs: Option<AgentTools>,
     user: Vec<crate::McpServer>,
+    creator: bool,
 }
 
 impl Selection {
@@ -42,13 +44,17 @@ impl Selection {
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|s| {
-                    s.enabled && keel_proto::mcp::valid_user_mcp_server_id(&s.id) && s.id != SKILLS
+                    s.enabled
+                        && keel_proto::mcp::valid_user_mcp_server_id(&s.id)
+                        && s.id != SKILLS
+                        && s.id != TEAM
                 })
                 .collect()
         } else {
             Vec::new()
         };
         Ok(Self {
+            creator: spec.bot_creator,
             prefs: Some(prefs),
             user,
         })
@@ -84,11 +90,18 @@ impl Selection {
         for server in &self.user {
             servers.insert(server.id.clone(), Backend::Server(server.server_config()));
         }
+        if self.creator
+            && p.builtins
+            && let Some(dir) = spec.data_dir.as_ref()
+        {
+            servers.insert(TEAM.into(), Backend::Team(dir.clone()));
+        }
         servers
     }
 }
 
 enum Backend {
+    Team(PathBuf),
     Server(ServerConfig),
     Skills(BTreeMap<String, &'static str>),
 }
@@ -231,6 +244,11 @@ async fn serve(
             Some("tools/list") => {
                 if tools.is_empty() {
                     match backend {
+                        Backend::Team(dir) => {
+                            tools = crate::native::team_specs(dir).into_iter().map(|(spec, _)|
+                                json!({"name":spec.name,"description":spec.description,"inputSchema":spec.input_schema})
+                            ).collect();
+                        }
                         Backend::Skills(skills) => tools.push(json!({"name":"keel_skill",
                             "description":"Read a Keel skill or reference by name. Use keel-modeling for 3D scenes and keel-design-frames for editable designs.",
                             "inputSchema":{"type":"object","properties":{"name":{"type":"string","enum":skills.keys().collect::<Vec<_>>()}},"required":["name"]}})),
@@ -255,6 +273,15 @@ async fn serve(
                 let turn = active.borrow_and_update().clone();
                 let output = if turn.is_none() || !tools.iter().any(|t| t["name"] == tool) {
                     unavailable()
+                } else if let Backend::Team(dir) = backend {
+                    tokio::select! {
+                        biased;
+                        _ = active.changed() => unavailable(),
+                        result = crate::native::team_call(dir, tool, args) => match result {
+                            Ok(value) => json!({"content":[{"type":"text","text":value.to_string()}]}),
+                            Err(reason) => json!({"isError":true,"content":[{"type":"text","text":reason}]}),
+                        }
+                    }
                 } else if let Backend::Skills(skills) = backend {
                     match args["name"].as_str().and_then(|key| skills.get(key)) {
                         Some(text) => json!({"content":[{"type":"text","text":text}]}),
