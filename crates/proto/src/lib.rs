@@ -76,6 +76,21 @@ pub fn is_ui_tool(name: &str) -> bool {
     mcp::ui_tool_name(name).is_some()
 }
 
+/// Inspection images go to the model only. Explicit image and scene cards
+/// are separate UI parts, even when they use the same file as a preview.
+pub fn is_private_image_inspection(name: &str) -> bool {
+    if matches!(name, "view_image" | "model_preview" | "frame_preview")
+        || design_frames::is_frame_preview_tool(name)
+    {
+        return true;
+    }
+    let name = name.strip_prefix("mcp__").unwrap_or(name);
+    matches!(
+        name.split_once("__"),
+        Some((modeling::MCP_NAME | "keel_modeling", "model_preview"))
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

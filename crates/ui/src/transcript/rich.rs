@@ -144,7 +144,7 @@ pub(super) fn render(item: &TranscriptRowItem, s: &Arc<Value>, rc: &RowContext) 
     } else {
         section_view(item, s, rc)
     };
-    div().w_full().py_1().child(body)
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(body)
 }
 
 fn section_view(item: &TranscriptRowItem, s: &Arc<Value>, rc: &RowContext) -> Div {
@@ -491,7 +491,14 @@ impl RenderOnce for Media {
                         );
                     } else {
                         #[cfg(target_os = "macos")]
-                        player::open(&path, &title, window);
+                        if !player::open(&path, &title, window) {
+                            action(
+                                RowAction::MissingVideo {
+                                    title: title.clone(),
+                                },
+                                cx,
+                            );
+                        }
                         #[cfg(not(target_os = "macos"))]
                         action(
                             RowAction::OpenFile {

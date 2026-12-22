@@ -2291,6 +2291,7 @@ impl KeelWindow {
             subagent_info: Rc::new(Default::default()),
             bubble_menu: false,
             bot_theme: None,
+            dm_gutter: None,
             bot_messages: Rc::new(Default::default()),
             mention_bots: Rc::new(Default::default()),
             bot_avatars: Rc::new(Default::default()),
@@ -3293,6 +3294,10 @@ impl KeelWindow {
                                         )
                                     }),
                             )
+                            .when_some(entry.blocked_reason.clone(), |d, reason| {
+                                d.child(div().text_size(zpx(12.5)).text_color(c(t.text))
+                                    .child(format!("Skipped run — {reason}")))
+                            })
                             .child(
                                 div()
                                     .truncate()
@@ -4465,7 +4470,7 @@ impl KeelWindow {
                                         "{} {}",
                                         execution_mode.description(),
                                         if owner.is_some() {
-                                            "Uses teammate memory and asks for approval when needed."
+                                            "Uses separate run notes. Check Review Queue for approvals. Interrupted work may need review before retrying."
                                         } else {
                                             "Full access. Runs without asking for approval."
                                         }

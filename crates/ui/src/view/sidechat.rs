@@ -1476,6 +1476,7 @@ impl KeelWindow {
             subagent_info: Default::default(),
             bubble_menu: false,
             bot_theme: None,
+            dm_gutter: None,
             bot_messages: Default::default(),
             mention_bots: Default::default(),
             bot_avatars: Default::default(),

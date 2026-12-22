@@ -1347,8 +1347,224 @@ fn push_reply_shots(out: &mut Vec<TranscriptBlock>, id: String, paths: Vec<Strin
     out.push(TranscriptBlock::Shots { id, paths: deduped });
 }
 
+const DM_WORK_PREVIEWS: &str = "#tools-dm-previews";
+
+pub(crate) fn is_dm_work_previews(id: &str) -> bool {
+    id.ends_with(DM_WORK_PREVIEWS)
+}
+
+pub(crate) fn is_tool_preview_row(id: &str) -> bool {
+    id.rsplit_once("#tools")
+        .and_then(|(_, suffix)| suffix.strip_suffix("#shots"))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Group tool-provided images, not explicit answer attachments. On completion,
+/// a single native scene leads the artifact group without outranking a warning
+/// or a prompt for the user. Distinct intermediate images stay together in one
+/// gallery, whether or not the turn also delivered an explicit artifact.
+pub(crate) fn present_dm_artifacts(
+    head: &str,
+    rows: &mut Vec<TranscriptBlock>,
+    streaming: bool,
+) {
+    use std::collections::HashSet;
+    let mut result_paths = HashSet::new();
+    let mut scene_count = 0;
+    for row in rows.iter() {
+        match row {
+            TranscriptBlock::Shots { id, paths } if !is_tool_preview_row(id) => {
+                result_paths.extend(paths.iter().cloned());
+            }
+            TranscriptBlock::Rich { spec, .. }
+                if matches!(spec["component"].as_str(), Some("model" | "video")) =>
+            {
+                scene_count += usize::from(spec["component"] == "model");
+                if let Some(path) = spec["path"].as_str() {
+                    result_paths.insert(path.to_string());
+                }
+                if let Some(poster) = spec["poster"].as_str() {
+                    result_paths.insert(poster.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut had_tool_previews = false;
+    let mut seen = result_paths;
+    let mut previews = Vec::new();
+    rows.retain(|row| {
+        if let TranscriptBlock::Shots { id, paths } = row
+            && is_tool_preview_row(id)
+        {
+            had_tool_previews |= !paths.is_empty();
+            for path in paths {
+                if seen.insert(path.clone()) {
+                    previews.push(path.clone());
+                }
+            }
+            return false;
+        }
+        true
+    });
+    if !streaming && had_tool_previews && scene_count == 1 {
+        let scene_ix = rows.iter().position(|row| {
+            matches!(row, TranscriptBlock::Rich { spec, .. } if spec["component"] == "model")
+        });
+        if let Some(scene_ix) = scene_ix {
+            let earlier = &rows[..scene_ix];
+            let after_attention = earlier
+                .iter()
+                .rposition(|row| {
+                    matches!(
+                        row,
+                        TranscriptBlock::Callout { .. }
+                            | TranscriptBlock::Choices { .. }
+                            | TranscriptBlock::PlanCard { .. }
+                            | TranscriptBlock::ToolOutcomeSummary { .. }
+                    )
+                })
+                .map_or(0, |ix| ix + 1);
+            if let Some(first_artifact) = earlier.iter().enumerate().skip(after_attention)
+                .find_map(|(ix, row)| match row {
+                    TranscriptBlock::Shots { .. }
+                    | TranscriptBlock::Document { .. }
+                    | TranscriptBlock::DesignFrames { .. }
+                    | TranscriptBlock::FileChanges { .. } => Some(ix),
+                    TranscriptBlock::Rich { spec, .. } if spec["component"] == "video" => Some(ix),
+                    _ => None,
+                })
+            {
+                let scene = rows.remove(scene_ix);
+                rows.insert(first_artifact, scene);
+            }
+        }
+    }
+    // Keep the same gallery from streaming through completion; a tool image
+    // is not promoted to a separate deliverable just because the turn ended.
+    if !previews.is_empty() {
+        rows.push(TranscriptBlock::Shots {
+            id: format!("{head}{DM_WORK_PREVIEWS}"),
+            paths: previews,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn teammate_scene_leads_and_duplicate_work_previews_do_not_obscure_it() {
+        use super::{TranscriptBlock, is_dm_work_previews, present_dm_artifacts};
+        let shots = |id: &str, paths: &[&str]| TranscriptBlock::Shots {
+            id: id.into(),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        };
+        let model = TranscriptBlock::Rich {
+            id: "scene#ui-model".into(),
+            spec: std::sync::Arc::new(serde_json::json!({
+                "component": "model", "path": "final.png", "title": "Pelican ride"
+            })),
+        };
+        let mut rows = vec![
+            shots("reply#tools0#shots", &["draft.png", "final.png"]),
+            shots("other#tools2#shots", &["draft.png", "side.png", "delivery.png"]),
+            shots("reply#ui-images", &["delivery.png"]),
+            model,
+        ];
+        present_dm_artifacts("reply", &mut rows, false);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].id(), "scene#ui-model");
+        assert_eq!(rows[1].id(), "reply#ui-images");
+        assert!(matches!(&rows[2], TranscriptBlock::Shots { id, paths }
+            if is_dm_work_previews(id) && paths == &["draft.png", "side.png"]));
+    }
+
+    #[test]
+    fn teammate_leading_context_and_verification_stay_before_the_artifacts() {
+        use super::{TranscriptBlock, present_dm_artifacts};
+        let mut rows = vec![
+            TranscriptBlock::ToolOutcomeSummary {
+                id: "m#verification".into(),
+                label: "1 reported failure".into(),
+            },
+            TranscriptBlock::Shots {
+                id: "m#ui-images".into(),
+                paths: vec!["other.png".into()],
+            },
+            TranscriptBlock::Shots {
+                id: "m#tools0#shots".into(),
+                paths: vec!["progress.png".into()],
+            },
+            TranscriptBlock::Rich {
+                id: "m#ui-model".into(),
+                spec: std::sync::Arc::new(serde_json::json!({
+                    "component": "model", "path": "final.png"
+                })),
+            },
+        ];
+        present_dm_artifacts("m", &mut rows, false);
+        let ids: Vec<_> = rows.iter().map(TranscriptBlock::id).collect();
+        assert_eq!(ids, ["m#verification", "m#ui-model", "m#ui-images", "m#tools-dm-previews"]);
+    }
+
+    #[test]
+    fn teammate_progress_keeps_one_stable_gallery_during_streaming() {
+        use super::{TranscriptBlock, present_dm_artifacts};
+        let progress = |id: &str, path: &str| TranscriptBlock::Shots {
+            id: id.into(),
+            paths: vec![path.into()],
+        };
+        let mut initial = vec![progress("reply#tools0#shots", "first.png")];
+        let mut updated = initial.clone();
+        updated.push(progress("m2#tools1#shots", "second.png"));
+        present_dm_artifacts("reply", &mut initial, true);
+        present_dm_artifacts("reply", &mut updated, true);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(initial[0].id(), updated[0].id());
+        assert!(matches!(&updated[0], TranscriptBlock::Shots { paths, .. }
+            if paths == &["first.png", "second.png"]));
+    }
+
+    #[test]
+    fn teammate_tool_only_images_keep_one_gallery_after_settling() {
+        use super::{TranscriptBlock, is_dm_work_previews, present_dm_artifacts};
+        for images in [vec![], vec!["first.png"], vec!["first.png", "second.png"]] {
+            let source: Vec<_> = images.iter().enumerate().map(|(ix, path)| {
+                TranscriptBlock::Shots {
+                    id: format!("reply#tools{ix}#shots"),
+                    paths: vec![(*path).into()],
+                }
+            }).collect();
+            let mut streaming = source.clone();
+            let mut settled = source;
+            present_dm_artifacts("reply", &mut streaming, true);
+            present_dm_artifacts("reply", &mut settled, false);
+            let expected = usize::from(!images.is_empty());
+            assert_eq!(streaming.len(), expected);
+            assert_eq!(settled.len(), expected);
+            if let Some(TranscriptBlock::Shots { id, paths }) = settled.first() {
+                assert!(is_dm_work_previews(id));
+                assert_eq!(streaming[0].id(), id);
+                assert_eq!(paths.iter().map(String::as_str).collect::<Vec<_>>(), images);
+            } else {
+                assert_eq!(expected, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn teammate_does_not_treat_inline_answer_images_as_tool_previews() {
+        use super::{TranscriptBlock, present_dm_artifacts};
+        let mut rows = vec![TranscriptBlock::Shots {
+            id: "reply#t0#shots".into(),
+            paths: vec!["a.png".into(), "b.png".into()],
+        }];
+        present_dm_artifacts("reply", &mut rows, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id(), "reply#t0#shots");
+    }
+
     #[test]
     fn message_frames_apply_in_order() {
         use serde_json::json;

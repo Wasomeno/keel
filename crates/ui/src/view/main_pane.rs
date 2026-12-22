@@ -13,6 +13,26 @@ use keel_theme::{SyntaxPaintMap, Tokens, resolve_syntax_theme};
 use super::main_route::MainRoute;
 use super::overlay_routing::{BlockingOverlay, MODAL_LAYER, NOTICE_LAYER};
 
+/// A panel can consume the release or lose it to a native view. End the
+/// stale drag before TextSelectionLayer handles the next move in bubble.
+/// Ending preserves the selected text for Copy.
+fn selection_drag_guard() -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|event: &gpui::MouseMoveEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Capture
+                    && event.pressed_button != Some(gpui::MouseButton::Left)
+                {
+                    gpui_base::TextSelection::end(window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 fn image_toolbar_bottom(
     stage_height: gpui::Pixels,
     image_bottom: gpui::Pixels,
@@ -51,6 +71,7 @@ pub(super) struct TranscriptSyncKey {
     dock_h_bits: u32,
     prose_max_w_bits: u32,
     column_w_bits: u32,
+    dm_gutter_bits: Option<u32>,
     bubble_max_w_bits: Option<u32>,
     open_lines_ptr: usize,
     plan_running: bool,
@@ -63,6 +84,8 @@ pub(super) struct TranscriptSyncKey {
     loader_verbs_ptr: usize,
     loader_look: Option<crate::motion::RowLook>,
     loader_bot_id: Option<String>,
+    dm_find_open: bool,
+    dm_find_row: Option<String>,
     loader_extra_bot_ids: Vec<String>,
     bot_theme: Option<crate::transcript::BotChatTheme>,
     bot_messages_gen: u64,
@@ -260,6 +283,7 @@ impl Render for KeelWindow {
             .then(|| self.render_timer_corners(t, HEADER_HEIGHT, cx))
             .flatten();
 
+        self.sync_dm_shared_motion(window);
         let floating_chat = self.floating_chat_full_view();
         let question_dock = self.prepare_question_dock(show_question, exiting, window);
         let card_moving = question_dock.moving;
@@ -311,9 +335,11 @@ impl Render for KeelWindow {
 
         // Both title states use the same solid ink for the resolved theme.
         let hero_ink = c(t.text);
+        let compact_artifacts = self.compact_artifact_split(window);
         let root = div();
         self.bind_actions(root, cx)
             .child(gpui_base::TextSelectionLayer)
+            .child(selection_drag_guard())
             .children(probe)
             .relative()
             .size_full()
@@ -345,7 +371,7 @@ impl Render for KeelWindow {
                     }
                 }),
             )
-            .children(self.render_sidebar_animated(t, cx))
+            .when(!compact_artifacts, |d| d.children(self.render_sidebar_animated(t, cx)))
             .child(
                 // The still layer: an opaque backing and the hero's picture, which
                 // must not ride the page glide (a sliding full-pane image
@@ -403,38 +429,7 @@ impl Render for KeelWindow {
                                 } else if route == MainRoute::BotChat
                                     && let Some(bot) = active_bot
                                 {
-                                    // Wait until the chat subscription + initial snapshot have
-                                    // hydrated (`chat_stream.is_some()`) so switching to a bot
-                                    // with history never flashes `render_bot_welcome`, while a
-                                    // genuinely empty bot (like a newly created or cleared bot)
-                                    // immediately shows its welcome stage once hydrated.
-                                    let hydrated = self.chat_stream.is_some()
-                                        && !self.parse_in_flight
-                                        && self.dirty.is_empty();
-                                    let empty_dm = hydrated
-                                        && self.messages.is_empty()
-                                        && self.transcript.items.is_empty()
-                                        && self.queued_sends.count == 0
-                                        && !self.awaiting_first_output
-                                        && !self.dev_live
-                                        && !self
-                                            .bot_loader_presence
-                                            .mounted(std::time::Instant::now())
-                                        && self.active_status() != Some(ChatStatus::Running);
-                                    let body = if empty_dm {
-                                        self.render_bot_welcome(bot.clone(), t, cx)
-                                    } else {
-                                        self.render_transcript(t, window, cx).into_any_element()
-                                    };
-                                    d.child(body)
-                                        .children(
-                                            self.transcript
-                                                .items
-                                                .is_empty()
-                                                .then(|| self.render_thinking(t, window))
-                                                .flatten(),
-                                        )
-                                        .child(self.render_bot_header(bot, t, cx))
+                                    d.child(self.render_dm_session(bot, question_dock, t, window, cx))
                                 } else {
                                     d.child(
                                         self.render_transcript(t, window, cx).into_any_element(),
@@ -452,18 +447,11 @@ impl Render for KeelWindow {
                                 }
                             })
                             .children(page_timer)
-                            .when(!floating_chat && route.uses_message_dock(), |d| {
+                            .when(!floating_chat && route == MainRoute::Chat, |d| {
                                 self.sync_chat_timeline(t, cx);
                                 let composer = (!question_dock.show_card || question_dock.moving)
                                     .then(|| {
-                                        let composer = if let Some(bot) = self.active_bot().cloned()
-                                        {
-                                            self.render_bot_composer(&bot, t, window, cx)
-                                                .into_any_element()
-                                        } else {
-                                            self.render_composer(t, window, false, cx)
-                                                .into_any_element()
-                                        };
+                                        let composer = self.render_composer(t, window, false, cx).into_any_element();
                                         let composer = if exiting {
                                             self.render_composer_drop(
                                                 composer, window, hero_gen, reduced,
@@ -472,7 +460,7 @@ impl Render for KeelWindow {
                                             composer
                                         };
                                         div()
-                                            .children(self.render_queued_sends(t, false))
+                                            .children(self.render_queued_sends(t, false, None))
                                             .child(composer)
                                             .into_any_element()
                                     });
@@ -496,9 +484,9 @@ impl Render for KeelWindow {
                 cx,
             ))
             // Last children: paint over the content.
-            .children(self.render_sidebar_trigger(t, window, cx))
-            .children(self.render_right_panel_trigger(t, !route.allows_right_panel(), cx))
-            .children(self.render_sidebar_peek(t, cx))
+            .when(!compact_artifacts, |d| d.children(self.render_sidebar_trigger(t, window, cx)))
+            .children(self.render_right_panel_trigger(t, !self.right_panel_surface_allowed(), window, cx))
+            .when(!compact_artifacts, |d| d.children(self.render_sidebar_peek(t, cx)))
             .children(
                 self.render_zoom_toast(t)
                     .map(|notice| gpui::deferred(notice).with_priority(NOTICE_LAYER)),
@@ -543,6 +531,11 @@ impl KeelWindow {
         self.sync_modal_focus(active, window, cx);
         let active = active?;
         let modal = match active {
+            Confirm => self.render_confirm_modal(t, window, cx).map(|modal| {
+                gpui::deferred(modal)
+                    .with_priority(MODAL_LAYER)
+                    .into_any_element()
+            }),
             AutomationMemory => self
                 .render_automation_memory_modal_overlay(t, window, cx)
                 .map(|modal| {
@@ -558,6 +551,11 @@ impl KeelWindow {
                         .into_any_element()
                 }),
             DeleteBot => self.render_delete_bot_modal(t, cx).map(|modal| {
+                gpui::deferred(modal)
+                    .with_priority(MODAL_LAYER)
+                    .into_any_element()
+            }),
+            SwitchBotAgent => self.render_switch_agent_modal(t, window, cx).map(|modal| {
                 gpui::deferred(modal)
                     .with_priority(MODAL_LAYER)
                     .into_any_element()
@@ -980,6 +978,23 @@ fn hero_title_row(
 /// Space under the newest message, on top of the input slot's own 16 px.
 /// Generous tail room so the Latest pill and composer dock never occlude diagram cards or actions.
 pub(super) const TAIL_ROOM: f32 = 120.;
+
+/// The Team inbox and a separately opened teammate conversation use the same
+/// reading measure, including when Shared is docked beside the conversation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TeammateMessageRail {
+    pub(super) gutter: gpui::Pixels,
+    pub(super) content_w: gpui::Pixels,
+}
+
+fn teammate_message_rail_for(pane_w: f32, column_cap: f32, zoom: f32) -> TeammateMessageRail {
+    let gutter = (if pane_w < 420. * zoom { 12. } else { 16. }) * zoom;
+    let column = pane_w.min(column_cap).round();
+    TeammateMessageRail {
+        gutter: px(gutter),
+        content_w: px((column - 2. * gutter).max(1.)),
+    }
+}
 /// The longest a switched-to chat stays hidden waiting for its history.
 const CHAT_REVEAL_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 /// A history load shorter than this shows no skeleton.
@@ -1006,6 +1021,78 @@ pub(super) const WORKING_VERBS: &[&str] = &[
     "Running checks",
     "Tinkering",
 ];
+pub(super) fn dm_find_clearance() -> gpui::Pixels {
+    // The bar sits below the 54px contact header and can include a one-line
+    // match snippet. Keep a found row cleanly below both without per-frame layout.
+    zpx(82.)
+}
+
+/// A room-local transition. Its amount may retarget mid-flight and never
+/// retains an outgoing gallery or its controls.
+pub(super) struct DmSharedMotion {
+    owner: String,
+    open: bool,
+    amount: f32,
+    flight: Option<(std::time::Instant, f32, std::time::Duration)>,
+}
+
+impl DmSharedMotion {
+    fn settled(owner: String, open: bool) -> Self {
+        Self {
+            owner,
+            open,
+            amount: f32::from(u8::from(open)),
+            flight: None,
+        }
+    }
+
+    fn advance(&mut self, now: std::time::Instant) {
+        let Some((at, from, duration)) = self.flight else {
+            return;
+        };
+        let target = f32::from(u8::from(self.open));
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= duration {
+            self.amount = target;
+            self.flight = None;
+            return;
+        }
+        let eased = crate::motion::drawer_curve(elapsed.as_secs_f32() / duration.as_secs_f32());
+        self.amount = from + (target - from) * eased;
+    }
+
+    fn retarget(&mut self, open: bool, now: std::time::Instant, instant: bool) {
+        if instant {
+            self.open = open;
+            self.amount = f32::from(u8::from(open));
+            self.flight = None;
+            return;
+        }
+        self.advance(now);
+        if self.open == open {
+            return;
+        }
+        self.open = open;
+        let full_duration = if open {
+            crate::motion::SHEET_OPEN
+        } else {
+            crate::motion::SHEET_CLOSE
+        };
+        let delta = (f32::from(u8::from(open)) - self.amount).abs();
+        self.flight = (delta > f32::EPSILON)
+            .then(|| (now, self.amount, full_duration.mul_f32(delta.max(0.35))));
+    }
+}
+
+/// Work in the actual center pane: a large window with a wide roster can
+/// still require the same single-pane navigation as a small window.
+fn dm_shared_drawer_width(pane: f32, zoom: f32) -> Option<f32> {
+    let min_gallery = 300. * zoom;
+    let min_chat = 440. * zoom;
+    (pane >= min_gallery + min_chat)
+        .then(|| (pane * 0.32).clamp(min_gallery, 376. * zoom).min(pane - min_chat).floor())
+}
+
 /// Loader verbs while a tool runs: its kind, never its target (the tool row
 /// already names the file or command).
 pub(super) fn tool_verbs(name: &str, kind: &str) -> &'static [&'static str] {
@@ -1060,19 +1147,217 @@ impl KeelWindow {
         }
     }
 
-    /// The sidebar, with its width easing open or shut after a toggle. The
-    /// content keeps its full width and is clipped, so nothing reflows; items
-    /// fade and slide with the panel so the clip is not a hard cut.
-    /// The pane's current available width taking the animated sidebar and right panel into account.
-    pub(super) fn pane_width(&self, window: &Window) -> Option<f32> {
+    /// When the native viewer takes over a compact window it owns the Back
+    /// action. Leave the user's stored sidebar preference alone.
+    fn compact_artifact_split(&self, window: &Window) -> bool {
+        (self.right_panel_open() || self.right_panel_toggling())
+            && self.teammate_panel_compact(f32::from(window.viewport_size().width))
+    }
+
+    fn center_pane_width(&self, window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().width);
-        let sidebar = self.state.sidebar_width() * self.sidebar_open_now();
-        let browser = if self.right_panel_allowed() {
+        let sidebar = if self.compact_artifact_split(window) {
+            0.
+        } else {
+            self.state.sidebar_width() * self.sidebar_open_now()
+        };
+        let viewer = if self.right_panel_surface_allowed() {
             self.right_panel_width(window) * self.right_panel_open_now()
         } else {
             0.
         };
-        Some((viewport - sidebar - browser).max(1.))
+        (viewport - sidebar - viewer).max(1.)
+    }
+
+    /// Only the native workbench covers conversation controls. Shared uses
+    /// its own layout and must leave this toolbar available.
+    pub(super) fn teammate_workbench_covers_titlebar(&self) -> bool {
+        self.teammate_artifact_owner().is_some()
+            && (self.right_panel_open() || self.right_panel_toggling())
+    }
+
+    fn dm_history_visible(&self) -> bool {
+        self.current_dm_header_bot().is_some()
+            && !self.right_panel_open()
+            && !self.right_panel_toggling()
+    }
+
+    fn sync_dm_shared_motion(&mut self, window: &mut Window) {
+        let owner = self
+            .current_dm_header_bot()
+            .and_then(|bot| bot.chat_id.as_ref())
+            .filter(|_| self.dm_history_visible());
+        // Opening a native viewer parks Shared; changing rooms ends the old
+        // motion immediately. Never show a leaving drawer from another room.
+        let Some(owner) = owner.cloned() else {
+            self.dm_shared_motion = None;
+            return;
+        };
+        let open = self.dm_shared_open();
+        let instant = self.reduced() || window.last_input_was_keyboard();
+        let now = self.frame_now.get().unwrap_or_else(std::time::Instant::now);
+        let motion = self
+            .dm_shared_motion
+            .get_or_insert_with(|| DmSharedMotion::settled(owner.clone(), open));
+        if motion.owner != owner {
+            *motion = DmSharedMotion::settled(owner, open);
+        }
+        motion.retarget(open, now, instant);
+        if motion.flight.is_some() {
+            window.request_animation_frame();
+        }
+    }
+
+    fn dm_shared_amount(&self) -> f32 {
+        self.dm_shared_motion.as_ref().map_or(0., |motion| motion.amount)
+    }
+
+    /// Reading width, not the outer workspace width: the dock, transcript
+    /// and on-screen hit regions move with the same visible divider.
+    pub(super) fn pane_width(&self, window: &Window) -> Option<f32> {
+        let pane = self.center_pane_width(window);
+        let visible_gallery = dm_shared_drawer_width(pane, crate::style::zoom())
+            .map_or(0., |width| crate::motion::panel_slide_geometry(width, self.dm_shared_amount()).0);
+        Some((pane - visible_gallery).max(1.))
+    }
+
+    pub(super) fn render_dm_session(
+        &mut self,
+        bot: keel_proto::bots::Bot,
+        question_dock: super::question::DockFrame,
+        t: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Focus may outlive a native surface. Don't mount offscreen chat
+        // inputs while the compact viewer occupies the entire window.
+        if self.compact_artifact_split(window) && self.right_panel_open() && !self.right_panel_toggling() {
+            return div().flex_1().min_w_0().into_any_element();
+        }
+        let is_bound = self.current_dm_header_bot().is_some_and(|owner| owner.id == bot.id)
+            && self.dm_history_visible();
+        let now = self.frame_now.get().unwrap_or_else(std::time::Instant::now);
+        let shared = is_bound && self.dm_shared_open();
+        let finding = is_bound && self.dm_find_mounted(now);
+        let amount = if is_bound { self.dm_shared_amount() } else { 0. };
+        let drawer_width = dm_shared_drawer_width(self.center_pane_width(window), crate::style::zoom());
+        let compact_shared = drawer_width.is_none();
+        let shared_panel_w = drawer_width.unwrap_or_else(|| self.center_pane_width(window));
+        // In compact mode, show the conversation + Find overlay while keeping Contact info
+        // parked open so closing Find restores Contact info right where the user left it.
+        let show_shared_surface = shared && (!compact_shared || !finding);
+        let find_surface = finding
+            .then(|| self.render_dm_find(&bot, t, window, cx))
+            .flatten();
+        let surface = show_shared_surface
+            .then(|| self.render_dm_history(&bot, compact_shared, shared_panel_w, t, window, cx))
+            .flatten();
+
+        let mut frame = div()
+            .id("dm-session-frame")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .overflow_hidden();
+        // Compact Shared replaces the conversation visually, not its
+        // entities. Back does not rebind the chat or touch its reader position.
+        if !show_shared_surface || drawer_width.is_some() || surface.is_none() {
+            frame = frame.child(
+                div()
+                    .id("dm-conversation-column")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.render_teammate_chat(bot, question_dock, t, window, cx))
+                    .when_some(find_surface, |d, bar| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(super::bots::dm_header_height() + zpx(8.))
+                                .right(zpx(12.))
+                                .left(zpx(12.))
+                                .flex()
+                                .justify_center()
+                                .child(bar),
+                        )
+                    }),
+            );
+        }
+        if (show_shared_surface && surface.is_some()) || (amount > 0. && (!compact_shared || !finding)) {
+            let live = show_shared_surface && surface.is_some();
+            let gallery_visible = live && drawer_width.is_none_or(|width| {
+                crate::motion::panel_slide_geometry(width, amount).0 >= 8.
+            });
+            let shell = div()
+                .id("dm-shared-pane")
+                .h_full()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .bg(c(t.window))
+                .when(drawer_width.is_some(), |d| {
+                    d.border_l_1().border_color(c(t.border).opacity(0.65))
+                })
+                // On exit, controls and media unmount immediately. Only a
+                // neutral pane backing completes the spatial transition.
+                .children(surface.filter(|_| gallery_visible))
+                .when(!gallery_visible, |d| {
+                    d.child(div().w_full().flex_none().h(HEADER_HEIGHT).bg(c(t.window)))
+                });
+            frame = match drawer_width {
+                Some(width) => {
+                    let (visible, offset) = crate::motion::panel_slide_geometry(width, amount);
+                    frame.child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .flex_none()
+                            .w(px(visible))
+                            .overflow_hidden()
+                            .child(shell.absolute().top_0().right(px(offset)).w(px(width))),
+                    )
+                }
+                None => frame.child(
+                    shell
+                        .absolute()
+                        .top_0()
+                        .right(-zpx(12. * (1. - amount)))
+                        .w_full()
+                        // The outgoing chat is already unmounted. Paint the
+                        // incoming gallery immediately, even on the first frame.
+                        .opacity(if live { 1. } else { amount * 0.55 }),
+                ),
+            };
+        }
+        frame.into_any_element()
+    }
+
+    pub(super) fn teammate_message_rail(
+        &self,
+        window: &Window,
+        floating_canvas: bool,
+    ) -> Option<TeammateMessageRail> {
+        self.current_dm_header_bot()?;
+
+        let pane = if floating_canvas {
+            f32::from(window.viewport_size().width)
+        } else {
+            self.pane_width(window)?
+        };
+        Some(teammate_message_rail_for(
+            pane,
+            f32::from(self.column_max()),
+            crate::style::zoom(),
+        ))
     }
 
     fn render_sidebar_animated(
@@ -1172,10 +1457,40 @@ impl KeelWindow {
         &mut self,
         t: Tokens,
         hide_on_page: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        let dm_contact = self.current_dm_header_bot().cloned();
+        let cover_chat_actions = self.teammate_workbench_covers_titlebar();
+        if cover_chat_actions {
+            // A deferred overflow menu can paint above the panel, so leave
+            // neither live state nor an exit tail when the panel takes over.
+            self.bots.show_header_menu = false;
+            self.menus_open.remove("bot-header-menu");
+            self.menus_leaving.remove("bot-header-menu");
+        }
+        // Keep teammate header actions glued to the conversation pane when
+        // Shared slides in beside it, and hide them under compact Shared takeover.
+        let shared_amount = if dm_contact.is_some() && self.dm_history_visible() {
+            self.dm_shared_amount()
+        } else {
+            0.
+        };
+        let shared_drawer_w = dm_shared_drawer_width(self.center_pane_width(window), crate::style::zoom());
+        if dm_contact.is_some()
+            && self.dm_history_visible()
+            && self.dm_shared_open()
+            && shared_drawer_w.is_none()
+        {
+            self.bots.show_header_menu = false;
+            self.menus_open.remove("bot-header-menu");
+            self.menus_leaving.remove("bot-header-menu");
+            return None;
+        }
+        let shared_shift = shared_drawer_w
+            .map_or(0., |w| crate::motion::panel_slide_geometry(w, shared_amount).0);
         let open_now = self.right_panel_open_now();
-        let vis = if hide_on_page { open_now } else { 1.0 };
+        let vis = if hide_on_page && dm_contact.is_none() { open_now } else { 1.0 };
         if vis <= 0.001 {
             return None;
         }
@@ -1184,7 +1499,8 @@ impl KeelWindow {
         } else {
             self.right_panel_open()
         };
-        let activity = self.right_panel_activity(t);
+        let teammate = self.teammate_artifact_owner().is_some();
+        let activity = (!teammate).then(|| self.right_panel_activity(t)).flatten();
         let dot_vis = crate::motion::right_panel_trigger_vis(open_now);
         let panel_key = crate::keys::display_for_id(
             &self.state.ui_settings.shortcuts,
@@ -1208,6 +1524,11 @@ impl KeelWindow {
         )
             .aria_label(tip_text.clone())
             .relative()
+            .when(teammate, |b| {
+                b.focusable()
+                    .tab_stop(true)
+                    .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+            })
             .when(vis > 0.25, |b| {
                 b.keel_tooltip(move |_, cx| {
                     cx.new(|_| super::tooltip::Tip::new(tip_text.clone(), t))
@@ -1232,14 +1553,29 @@ impl KeelWindow {
                 })
             });
 
+        let trigger = div()
+            .absolute()
+            .top((HEADER_HEIGHT - zpx(26.)) * 0.5)
+            .right(zpx(8.) + px(shared_shift))
+            .opacity(vis);
         Some(
-            div()
-                .absolute()
-                .top((HEADER_HEIGHT - zpx(26.)) * 0.5)
-                .right(zpx(8.))
-                .opacity(vis)
-                .child(btn)
-                .into_any_element(),
+            if let Some(bot) = dm_contact {
+                // The panel toggle keeps its right-edge slot and focus id.
+                // Do not mount the chat controls while the panel covers them:
+                // opacity alone would leave their click and Tab targets live.
+                trigger
+                    .id("dm-titlebar-controls")
+                    .flex()
+                    .items_center()
+                    .gap(zpx(4.))
+                    .when(!cover_chat_actions, |d| {
+                        d.child(self.render_dm_header_actions(&bot, true, t, cx))
+                    })
+                    .children((!hide_on_page).then_some(btn))
+                    .into_any_element()
+            } else {
+                trigger.child(btn).into_any_element()
+            },
         )
     }
 
@@ -2017,7 +2353,10 @@ impl KeelWindow {
                         && item.leaving.is_none()
                         && super::is_trace_text(&item.block)
                 });
-        let dm_reply = is_bot_dm
+        let dm_activity = (is_bot_dm && running)
+            .then(|| live_dm_activity(&self.transcript.items))
+            .flatten();
+        let dm_reply = (is_bot_dm && dm_activity.is_none())
             .then(|| first_bot_dm_reply_after_work(&self.transcript.items))
             .flatten();
         let bot_waiting_for_reply = if is_bot_dm {
@@ -2134,7 +2473,7 @@ impl KeelWindow {
         } else if exit.is_none() && !self.bot_loader_presence.mounted(loader_now) {
             self.loader_bot = None;
         }
-        let dm_look = matches!(self.loader_bot, Some(BotLoader::Direct(_)));
+        let dm_look = matches!(self.loader_bot, Some(BotLoader::Direct(..)));
         let look = match (loader_row, exit) {
             _ if dm_look && self.bot_loader_presence.animating(loader_now) => Some(
                 bot_loader_look(self.bot_loader_presence.look_at(loader_now).opacity),
@@ -2255,6 +2594,8 @@ impl KeelWindow {
                 // (clamped to the current center pane width), so diagrams and
                 // inline file chips stay within the visible column when side
                 // panels narrow the chat pane.
+                let dm_rail = self.teammate_message_rail(window, false);
+                let dm_gutter = dm_rail.map(|rail| rail.gutter);
                 let rem = f32::from(crate::style::column_gutter());
                 let col_w = self
                     .pane_width(window)
@@ -2262,7 +2603,9 @@ impl KeelWindow {
                         w.min(f32::from(self.column_max()))
                     })
                     .round();
-                let wrap_hold = Some((col_w - rem).max(120.));
+                let wrap_hold = Some(dm_rail.map_or((col_w - rem).max(120.), |rail| {
+                    f32::from(rail.content_w)
+                }));
                 // Design pixels. Prose matches the docked composer; diagrams
                 // keep this full content width.
                 let content_w = wrap_hold
@@ -2291,6 +2634,10 @@ impl KeelWindow {
                 let column = self.column_max();
                 let open_lines = self.open_lines_rc();
                 let bot_theme = self.active_bot().map(|bot| self.bot_chat_theme(bot));
+                let dm_find_open = self.dm_history_visible() && self.dm_find_open();
+                let dm_find_row = dm_find_open
+                    .then(|| self.dm_find_selected_row().map(str::to_owned))
+                    .flatten();
                 let chat_model = self
                     .current_chat
                     .as_deref()
@@ -2323,6 +2670,7 @@ impl KeelWindow {
                     dock_h_bits: dock_h.to_bits(),
                     prose_max_w_bits: prose_max_w.to_bits(),
                     column_w_bits: column_w.to_bits(),
+                    dm_gutter_bits: dm_gutter.map(|g| f32::from(g).to_bits()),
                     bubble_max_w_bits: bubble_max_w.map(f32::to_bits),
                     open_lines_ptr: std::rc::Rc::as_ptr(&open_lines) as usize,
                     plan_running,
@@ -2334,6 +2682,8 @@ impl KeelWindow {
                     loader_seed: self.loader_seed,
                     loader_verbs_ptr: self.model_retries.verbs(self.loader_verbs).as_ptr() as usize,
                     loader_look: look,
+                    dm_find_open,
+                    dm_find_row: dm_find_row.clone(),
                     loader_bot_id: loader
                         .as_ref()
                         .and_then(|l| l.bot.as_ref().map(|bot| match bot {
@@ -2380,6 +2730,7 @@ impl KeelWindow {
                     );
                     self.transcript_sync_key = (!transcript_animating).then_some(sync_key);
                     self.measure_step_line(window);
+                    let origin = self.current_chat.clone();
                     let rc = std::rc::Rc::new(RowContext {
                         tokens: t,
                         syntax,
@@ -2421,21 +2772,36 @@ impl KeelWindow {
                             // the click is still dispatching, so do it right after.
                             if let RowAction::OpenModel { poster } = action {
                                 let weak = weak.clone();
+                                let origin = origin.clone();
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
                                         weak.update(cx, |view, cx| {
-                                            view.open_inline_model(poster, window, cx)
+                                            if view.current_chat == origin && view.state.active_tab == origin {
+                                                view.open_inline_model(poster, window, cx)
+                                            }
                                         })
+                                    });
+                                });
+                                return;
+                            }
+                            if let RowAction::MissingVideo { title } = action {
+                                let weak = weak.clone();
+                                cx.defer(move |cx| {
+                                    let _ = weak.update(cx, |view, cx| {
+                                        view.show_missing_video_modal(title, cx)
                                     });
                                 });
                                 return;
                             }
                             if let RowAction::OpenFile { path } = action {
                                 let weak = weak.clone();
+                                let origin = origin.clone();
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
                                         weak.update(cx, |view, cx| {
-                                            view.open_file_result(path.into(), window, cx)
+                                            if view.current_chat == origin && view.state.active_tab == origin {
+                                                view.open_file_result(path.into(), window, cx)
+                                            }
                                         })
                                     });
                                 });
@@ -2443,10 +2809,13 @@ impl KeelWindow {
                             }
                             if let RowAction::OpenFileAt { path, line } = action {
                                 let weak = weak.clone();
+                                let origin = origin.clone();
                                 cx.defer(move |cx| {
                                     let _ = handle.update(cx, |_, window, cx| {
                                         weak.update(cx, |view, cx| {
-                                            view.open_file_at(path.into(), line, window, cx)
+                                            if view.current_chat == origin && view.state.active_tab == origin {
+                                                view.open_file_at(path.into(), line, window, cx)
+                                            }
                                         })
                                     });
                                 });
@@ -2595,7 +2964,7 @@ impl KeelWindow {
                                     view.stop_subagent(&subagent_id, cx)
                                 }
                                 RowAction::OpenBot { bot_id } => view.open_bot(&bot_id, cx),
-                                RowAction::Choose { text } => view.choose(text, cx),
+                                RowAction::Choose { text, teammate_message } => view.choose(text, teammate_message, cx),
                                 RowAction::OpenUrl { url } => cx.open_url(&url),
                                 RowAction::Merge {
                                     row_id,
@@ -2626,6 +2995,7 @@ impl KeelWindow {
                                 }
                                 RowAction::OpenDesignFrame { .. }
                                 | RowAction::OpenModel { .. }
+                                | RowAction::MissingVideo { .. }
                                 | RowAction::OpenFile { .. }
                                 | RowAction::OpenFileAt { .. }
                                 | RowAction::OpenFileDiff { .. }
@@ -2741,6 +3111,7 @@ impl KeelWindow {
                         ),
                         bubble_menu: true,
                         bot_theme,
+                        dm_gutter,
                         bot_messages,
                         mention_bots: std::rc::Rc::new(mention_bots),
                         bot_avatars,
@@ -2776,6 +3147,8 @@ impl KeelWindow {
                             loader,
                             handoff_row,
                             ordinary_exit,
+                            dm_find_open,
+                            dm_find_row,
                         });
                         cx.notify();
                     });
@@ -4345,6 +4718,7 @@ impl KeelWindow {
         &mut self,
         t: Tokens,
         floating: bool,
+        dm_gutter: Option<gpui::Pixels>,
     ) -> Option<gpui::AnyElement> {
         use crate::style::{KeelStyled, c};
 
@@ -4376,9 +4750,11 @@ impl KeelWindow {
                 .w_full()
                 .flex()
                 .justify_center()
-                .when(!floating, |d| d.px_4())
-                // The docked composer's own pt(16) follows in its usual slot.
-                .mb(zpx(if floating { QUEUE_GAP } else { QUEUE_GAP - 16. }))
+                .when(!floating && dm_gutter.is_none(), |d| d.px_4())
+                .when_some(dm_gutter, |d, gutter| d.px(gutter))
+                // The ordinary composer owns its own 16pt inset; the DM's
+                // shared dock inset sits above both the queue and composer.
+                .mb(zpx(if floating || dm_gutter.is_some() { QUEUE_GAP } else { QUEUE_GAP - 16. }))
                 .relative()
                 .top(zpx(dy))
                 .opacity(v)
@@ -4760,6 +5136,128 @@ pub(super) struct InlineLoader {
     pub(super) extra_bots: Vec<crate::transcript::BotChatTheme>,
 }
 
+fn dm_tool_activity(tool: &crate::markdown::ToolEntry) -> Option<String> {
+    use crate::trace::StepKind;
+    let label = super::one_line(&tool.label);
+    if !label.is_empty() && !label.eq_ignore_ascii_case("working") {
+        return Some(label);
+    }
+    let name = tool.name.rsplit("__").next().unwrap_or(&tool.name);
+    let activity = match name {
+        "model_preview" | "model_render" | "show_model" => "Rendering the 3D preview",
+        "view_image" => "Checking the image",
+        "frame_preview" => "Reviewing the frame",
+        "show_images" => "Preparing the final image",
+        "show_files" | "show_documents" => "Preparing the files",
+        "write" | "edit" | "apply_patch" => "Editing files",
+        "web_search" => "Searching the web",
+        "run_tests" => "Running tests",
+        "create_bot" => "Creating a teammate",
+        _ => match crate::trace::step_kind(&tool.name, &tool.kind) {
+            StepKind::Read => "Reading the project files",
+            StepKind::Search => "Searching the project",
+            StepKind::Sources => "Checking sources",
+            StepKind::Think | StepKind::Other | StepKind::SwitchMode => return None,
+            _ => tool_verbs(&tool.name, &tool.kind)[0],
+        },
+    };
+    Some(activity.into())
+}
+
+// A completed action is evidence of progress, not a claim that the tool
+// is still running. Never look back across a user message or error.
+fn dm_progress(items: &[crate::transcript::TranscriptRowItem]) -> Option<String> {
+    if let Some(label) = live_dm_activity(items) {
+        return Some(label);
+    }
+    if first_bot_dm_reply_after_work(items).is_some() {
+        return None;
+    }
+    for item in items.iter().rev().filter(|item| item.leaving.is_none()) {
+        if item.role != "assistant" {
+            break;
+        }
+        if let crate::markdown::TranscriptBlock::ToolGroup { tools, .. } = &item.block {
+            for tool in tools.iter().rev().filter(|t| !t.is_receipt()) {
+                if let Some(label) = dm_tool_activity(tool) {
+                    match tool.state.as_str() {
+                        "done" | "completed" => return Some(label.to_owned()),
+                        "error" | "failed" => return Some(format!("Failed · {label}")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Some("Waiting for an update".into())
+}
+
+impl KeelWindow {
+    pub(super) fn dm_progress_label(&self) -> Option<String> {
+        if self.active_bot().is_none()
+            || !(self.active_status() == Some(keel_proto::ChatStatus::Running) || self.dev_live)
+        {
+            return None;
+        }
+        if let Some(retry) = self.model_retries.label() {
+            return Some(retry.to_owned());
+        }
+        let label = dm_progress(&self.transcript.items)?;
+        // Reasoning is private and has no transcript row. Signal its presence
+        // without copying any of its contents into the contact header.
+        if label == "Waiting for an update" && !self.dev_live {
+            let latest = self.msg_order.last().and_then(|id| self.messages.get(id))
+                .filter(|entry| entry.role == "assistant")
+                .and_then(|entry| entry.steps.last());
+            return Some(match latest {
+                Some(crate::turn::Step::Reasoning(_)) => "Thinking through the request",
+                Some(crate::turn::Step::Text(_)) => "Composing a reply",
+                _ => "Waiting for a response",
+            }.into());
+        }
+        Some(label)
+    }
+}
+
+/// Only the current turn can supply the activity under the contact name.
+/// Prefer an agent's progress label. Never display arguments or output.
+pub(super) fn live_dm_activity(items: &[crate::transcript::TranscriptRowItem]) -> Option<String> {
+    use crate::markdown::TranscriptBlock;
+
+    let mut fallback = None;
+    for item in items.iter().rev().filter(|item| item.leaving.is_none()) {
+        if item.role != "assistant" {
+            break;
+        }
+        match &item.block {
+            TranscriptBlock::ToolGroup { tools, .. } => {
+                for tool in tools.iter().rev().filter(|t| t.is_live() && !t.is_receipt()) {
+                    if let Some(label) = dm_tool_activity(tool) {
+                        return Some(label);
+                    }
+                }
+            }
+            TranscriptBlock::Plan { live: true, entries, .. } => {
+                fallback.get_or_insert_with(|| {
+                    entries.iter()
+                        .find(|e| matches!(e.status.as_str(), "running" | "in_progress" | "inProgress"))
+                        .map(|e| super::one_line(&e.content))
+                        .filter(|label| !label.is_empty())
+                        .unwrap_or_else(|| "Planning".into())
+                });
+            }
+            TranscriptBlock::Subagent { state, .. } if state == "running" => {
+                return Some("Running a parallel check".into());
+            }
+            TranscriptBlock::SubagentGroup { counts, .. } if counts.running > 0 => {
+                return Some("Running parallel checks".into());
+            }
+            _ => {}
+        }
+    }
+    fallback
+}
+
 fn first_bot_dm_reply_after_work(items: &[crate::transcript::TranscriptRowItem]) -> Option<usize> {
     use crate::markdown::TranscriptBlock;
 
@@ -4772,6 +5270,11 @@ fn first_bot_dm_reply_after_work(items: &[crate::transcript::TranscriptRowItem])
             break;
         }
         if item.role != "assistant" {
+            continue;
+        }
+        // Intermediate tool previews can appear while the agent is still
+        // working. Only a delivered reply should take over the status slot.
+        if crate::turn::is_dm_work_previews(item.block.id()) {
             continue;
         }
         if !crate::transcript::is_bot_hidden_trace_block(&item.block) {
@@ -4834,15 +5337,15 @@ impl InlineLoader {
     ) -> gpui::AnyElement {
         let t = self.tokens;
         if let Some(bot) = self.bot {
-            let typing = |sender: Option<&crate::transcript::BotChatTheme>| {
+            let bubble = |sender, activity: Option<&str>| {
                 crate::teammate_avatar::render_bot_typing_loader(
-                    sender, clock_epoch, t, self.reduced, self.look,
+                    sender, activity, clock_epoch, t, self.reduced, self.look,
                 )
             };
-            let BotLoader::Shared(sender) = bot else {
-                return typing(None);
+            let first = match &bot {
+                BotLoader::Direct(_) => return bubble(None, None),
+                BotLoader::Shared(sender) => bubble(Some(sender), None),
             };
-            let first = typing(Some(&sender));
             if self.extra_bots.is_empty() {
                 return first;
             }
@@ -4852,7 +5355,7 @@ impl InlineLoader {
                 .flex_col()
                 .gap_2()
                 .child(first)
-                .children(self.extra_bots.iter().map(|bot| typing(Some(bot))))
+                .children(self.extra_bots.iter().map(|bot| bubble(Some(bot), None)))
                 .into_any_element();
         }
         // Waiting and fallback activity use the same relay phase as the trace.
@@ -4946,6 +5449,59 @@ mod tests {
     use super::{bot_loader_look, first_bot_dm_reply_after_work, tool_verbs};
 
     #[test]
+    fn shared_layout_respects_the_actual_chat_width_and_zoom() {
+        use super::dm_shared_drawer_width as drawer;
+        assert_eq!(drawer(639., 1.), None);
+        assert_eq!(drawer(739., 1.), None);
+        assert_eq!(drawer(740., 1.), Some(300.));
+        assert_eq!(drawer(1300., 1.), Some(376.));
+        assert_eq!(drawer(900., 1.25), None);
+        assert_eq!(drawer(925., 1.25), Some(375.));
+        for width in [740., 820., 940., 1800.] {
+            assert!(width - drawer(width, 1.).unwrap() >= 440.);
+        }
+    }
+
+    #[test]
+    fn shared_drawer_can_reverse_without_a_jump_and_keyboard_settles() {
+        use super::DmSharedMotion;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let halfway = start + Duration::from_millis(90);
+        let mut motion = DmSharedMotion::settled("room-a".into(), false);
+        motion.retarget(true, start, false);
+        motion.advance(halfway);
+        let rising = motion.amount;
+        assert!(rising > 0. && rising < 1.);
+        motion.retarget(false, halfway, false);
+        assert_eq!(motion.amount, rising);
+        motion.advance(halfway + Duration::from_millis(30));
+        assert!(motion.amount > 0. && motion.amount < rising);
+        motion.retarget(true, halfway, true);
+        assert_eq!(motion.amount, 1.);
+        assert!(motion.flight.is_none());
+        motion.retarget(false, halfway, true);
+        assert_eq!(motion.amount, 0.);
+        assert!(motion.flight.is_none());
+    }
+
+    #[test]
+    fn teammate_message_rail_uses_actual_available_pane_and_zoom() {
+        for (pane, zoom, gutter, content) in [
+            (500., 1., 16., 468.),
+            (420., 1., 16., 388.),
+            (419., 1., 12., 395.),
+            (320., 1., 12., 296.),
+            (500., 1.25, 15., 470.),
+            (525., 1.25, 20., 485.),
+            (1400., 1., 16., 1008.),
+        ] {
+            let rail = super::teammate_message_rail_for(pane, 1040., zoom);
+            assert_eq!((f32::from(rail.gutter), f32::from(rail.content_w)), (gutter, content));
+        }
+    }
+
+    #[test]
     fn image_toolbar_tracks_the_fitted_bottom_edge() {
         use super::image_toolbar_bottom;
         use gpui::px;
@@ -4956,6 +5512,72 @@ mod tests {
         assert_eq!(bottom(600., 480.), px(132.)); // Letterboxed landscape.
         assert_eq!(bottom(600., 600.), px(12.)); // Height-filling portrait.
         assert_eq!(bottom(40., 20.), px(4.)); // Keep the entire toolbar visible.
+    }
+
+    #[test]
+    fn dm_activity_tracks_only_live_work_in_this_turn() {
+        use super::live_dm_activity;
+        use crate::markdown::{ToolEntry, TranscriptBlock};
+        use crate::transcript::TranscriptRowItem;
+
+        let work = |name: &str, state: &str, label: &str| TranscriptRowItem {
+            message_id: "turn".into(),
+            role: "assistant".into(),
+            block: TranscriptBlock::ToolGroup {
+                id: name.into(),
+                tools: vec![ToolEntry {
+                    name: name.into(),
+                    state: state.into(),
+                    label: label.into(),
+                    detail: "/private/arguments".into(),
+                    output_tail: "raw output".into(),
+                    ..Default::default()
+                }],
+                expanded: false,
+                overrides: vec![],
+            },
+            born: std::time::Instant::now(),
+            enter: None,
+            leaving: None,
+            activity_paint: None,
+        };
+        for state in ["done", "cancelled", "error", "stopped"] {
+            assert_eq!(live_dm_activity(&[work("read", state, "")]), None);
+        }
+        assert_eq!(live_dm_activity(&[work("unknown", "running", "")]), None);
+        let mut completed = work("view_image", "done", "Working");
+        assert_eq!(super::dm_progress(&[completed.clone()]).as_deref(), Some("Checking the image"));
+        let drafting = work("", "running", "Drafting the SVG");
+        assert_eq!(super::dm_progress(&[completed.clone(), drafting]).as_deref(), Some("Drafting the SVG"));
+        completed.role = "user".into();
+        assert_eq!(super::dm_progress(&[completed]).as_deref(), Some("Waiting for an update"));
+        let mut rows = vec![work("read", "running", "")];
+        assert_eq!(live_dm_activity(&rows).as_deref(), Some("Reading the project files"));
+        rows.push(work("bash", "running", "Running\ntests…"));
+        assert_eq!(live_dm_activity(&rows).as_deref(), Some("Running tests"));
+        rows.push(work("keel__model_preview", "in_progress", ""));
+        assert_eq!(live_dm_activity(&rows).as_deref(), Some("Rendering the 3D preview"));
+        rows[2].leaving = Some(std::time::Instant::now());
+        assert_eq!(live_dm_activity(&rows).as_deref(), Some("Running tests"));
+        let mut plan = work("plan", "running", "");
+        plan.block = TranscriptBlock::Plan {
+            id: "plan".into(),
+            entries: vec![crate::trace::PlanItem {
+                content: "Checking the output".into(),
+                status: "in_progress".into(),
+                priority: None,
+            }],
+            live: true,
+            expanded: None,
+        };
+        rows.push(plan);
+        assert_eq!(live_dm_activity(&rows).as_deref(), Some("Running tests"));
+        let plan = rows.pop().unwrap();
+        assert_eq!(live_dm_activity(&[plan]).as_deref(), Some("Checking the output"));
+        rows[1].role = "user".into();
+        assert_eq!(live_dm_activity(&rows), None);
+        rows[1].role = "error".into();
+        assert_eq!(live_dm_activity(&rows), None);
     }
 
     #[test]
@@ -5019,7 +5641,12 @@ mod tests {
             unreachable!();
         };
         tools[0].state = "done".into();
-        items.push(row("hidden-tail", "assistant", true, false));
+        let mut preview = row("preview", "assistant", false, false);
+        preview.block = TranscriptBlock::Shots {
+            id: "turn#tools-dm-previews".into(),
+            paths: vec!["draft.png".into()],
+        };
+        items.push(preview);
         assert_eq!(first_bot_dm_reply_after_work(&items), None);
 
         items.extend([

@@ -1255,6 +1255,10 @@ pub enum RowAction {
     OpenModel {
         poster: std::path::PathBuf,
     },
+    /// Warn in-app when a video card points to a file that no longer exists.
+    MissingVideo {
+        title: String,
+    },
     /// Open or close a folded row (tool group, thinking), by row id.
     Toggle {
         row_id: String,
@@ -1325,6 +1329,7 @@ pub enum RowAction {
     },
     /// A choice button: send `text` as the user's next message.
     Choose {
+        teammate_message: Option<String>,
         text: String,
     },
     OpenUrl {
@@ -1507,6 +1512,9 @@ pub struct RowContext {
     /// Uncapped column content width, in the same unit as `prose_max_w`.
     /// Diagrams scale to this so they keep the full column.
     pub column_w: f32,
+    /// Horizontal inset in window pixels for the fully opened teammate DM.
+    /// Shared chat, inline replies and artifact panels keep their own layout.
+    pub dm_gutter: Option<Pixels>,
     /// Maximum bubble width in window px: [`BUBBLE_MAX_FRAC`] of the reading
     /// column. Caps user, bot, and generic user bubbles, file chips, and
     /// mermaid/tables inside a bubble.
@@ -1621,7 +1629,7 @@ fn render_mermaid(
         .hover_probe(group.clone())
         .group(group.clone())
         .w_full()
-        .my_2()
+        .when(rc.dm_gutter.is_none() || inside_bubble, |d| d.my_2())
         .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
@@ -1741,7 +1749,7 @@ fn render_diagram(
     div()
         .id(ElementId::Name(format!("diagram-{}", item.row_id()).into()))
         .w_full()
-        .my_2()
+        .when(rc.dm_gutter.is_none() || inside_bubble, |d| d.my_2())
         .rounded(crate::style::r_lg())
         .bg(c(t.floating))
         .border_1()
@@ -2115,7 +2123,7 @@ fn render_chart(
 ) -> gpui::Div {
     div()
         .w_full()
-        .py_1()
+        .when(rc.dm_gutter.is_none(), |d| d.py_1())
         .child(render_chart_card(item, chart, _replaces, rc))
 }
 
@@ -2471,6 +2479,8 @@ fn render_choices(
     let (icon, label) = match state {
         ChoiceState::Pending => (Icon::Spinner, "Waiting for agent"),
         ChoiceState::Ready => (Icon::PointerClick, "Pick one"),
+        ChoiceState::Closed if rc.bot_theme.is_some() || rc.bot_messages.contains_key(&item.message_id) =>
+            (Icon::Minus, "Closed"),
         ChoiceState::Closed => (Icon::Check, "Answered"),
     };
     let header = div()
@@ -2492,9 +2502,14 @@ fn render_choices(
                     .child("· click or press 1–6"),
             )
         });
+    let teammate_message = (rc.bot_theme.is_some() || rc.bot_messages.contains_key(&item.message_id))
+        .then(|| item.message_id.clone());
+    let card_message = teammate_message.clone();
     let card_options = choices.options.clone();
     let card_on_action = rc.on_action.clone();
     let rows = choices.options.iter().enumerate().map(|(ix, label)| {
+        let click_message = teammate_message.clone();
+        let key_message = teammate_message.clone();
         let recommended = choices.recommended == Some(ix);
         let group = SharedString::from(format!("choice-{}-{ix}", item.row_id()));
         let (text, key_text, on_action, key_action) = (
@@ -2562,11 +2577,11 @@ fn render_choices(
                 d.cursor_pointer()
                     .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .on_click(move |_, _, cx| {
-                        on_action(RowAction::Choose { text: text.clone() }, cx)
+                        on_action(RowAction::Choose { teammate_message: click_message.clone(), text: text.clone() }, cx)
                     })
                     .on_key_down(move |ev, _, cx| {
                         if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                            key_action(RowAction::Choose { text: key_text.clone() }, cx);
+                            key_action(RowAction::Choose { teammate_message: key_message.clone(), text: key_text.clone() }, cx);
                             cx.stop_propagation();
                         }
                     })
@@ -2585,7 +2600,7 @@ fn render_choices(
             rc.reduced,
         )
     });
-    div().w_full().py_1().child(
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(
         div()
             .id(ElementId::Name(
                 format!("choices-card-{}", item.row_id()).into(),
@@ -2604,7 +2619,7 @@ fn render_choices(
                         && let Some(digit) = k.bytes().next().and_then(|b| b.checked_sub(b'1'))
                         && let Some(opt) = card_options.get(digit as usize)
                     {
-                        card_on_action(RowAction::Choose { text: opt.clone() }, cx);
+                        card_on_action(RowAction::Choose { teammate_message: card_message.clone(), text: opt.clone() }, cx);
                         cx.stop_propagation();
                     }
                 })
@@ -2624,10 +2639,10 @@ fn render_tests(
 ) -> gpui::Div {
     div()
         .w_full()
-        .py_1()
+        .when(rc.dm_gutter.is_none(), |d| d.py_1())
         .flex()
         .flex_col()
-        .gap(zpx(6.))
+        .gap(zpx(if rc.dm_gutter.is_some() { 8. } else { 6. }))
         .child(render_tests_card(item, run, rc))
         .child(
             div()
@@ -3313,7 +3328,7 @@ fn render_mr_card(
         .child(main_body)
         .children(error_bar)
         .children(foot);
-    div().w_full().py_1().child(card_el)
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(card_el)
 }
 
 /// Whether an MR card shows its Merge footer: Merge is offered and the MR is
@@ -3709,7 +3724,7 @@ fn render_steps(
             });
         crate::motion::stagger_in(row, format!("step-{}-{ix}", item.row_id()), ix, rc.reduced)
     });
-    div().w_full().py_1().child(
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(
         div()
             .w_full()
             .rounded(crate::style::r_lg())
@@ -3779,7 +3794,7 @@ fn render_callout(
                     gpui::StyledText::new(callout.text.clone()),
                 )),
         );
-    div().w_full().py_1().child(crate::motion::appear(
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(crate::motion::appear(
         card,
         format!("callout-{}", item.row_id()),
         crate::motion::BASE,
@@ -3977,7 +3992,7 @@ fn render_compare(
                 .children(cols),
         );
 
-    div().w_full().py_1().child(crate::motion::appear(
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(crate::motion::appear(
         card,
         format!("compare-card-{row_id}"),
         crate::motion::BASE,
@@ -4001,8 +4016,7 @@ fn render_design_frames(
         .w_full()
         .max_w(zpx(column_w.max(1.)))
         .min_w_0()
-        .pt(zpx(STRIP_PAD_V - 1.))
-        .pb(zpx(1.))
+        .when(rc.dm_gutter.is_none(), |d| d.pt(zpx(STRIP_PAD_V - 1.)).pb(zpx(1.)))
         .flex()
         .flex_row()
         .flex_wrap()
@@ -4159,7 +4173,7 @@ fn render_document(
                 .when(html, |d| d.child("Preview"))
                 .child(Icon::ArrowUpRight.el(zpx(18.))),
         );
-    div().w_full().py_1().child(card)
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(card)
 }
 
 /// The files a turn changed: a headline with the total lines added and
@@ -4283,7 +4297,7 @@ fn render_file_changes(
             .child(counts(file.added, file.removed))
             .children(diffstat);
 
-        return div().w_full().py_1().child(
+        return div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(
             div()
                 .w_full()
                 .rounded(crate::style::r_lg())
@@ -4438,7 +4452,7 @@ fn render_file_changes(
     let body_height =
         FILE_ROW_H * card.files.len() as f32 + if card.more > 0 { FILE_ROW_H } else { 0.0 };
     let body_animated = fold_body(body, item.row_id(), expanded, body_height, rc);
-    div().w_full().py_1().child(
+    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(
         div()
             .w_full()
             .rounded(crate::style::r_lg())
@@ -7087,6 +7101,17 @@ pub const BUBBLE_MAX_FRAC: f32 = 0.84;
 /// Horizontal padding inside a bot / bot-DM bubble (`px_3p5`).
 const BUBBLE_PAD_X: f32 = 14.;
 
+fn teammate_outgoing_fill(t: Tokens) -> Option<u32> {
+    if t == Tokens::dark() {
+        Some(0x303843FF)
+    } else if t == Tokens::light() {
+        Some(0xE4E8EDFF)
+    } else {
+        // Preserve the theme's own outgoing treatment for a custom palette.
+        None
+    }
+}
+
 /// Detect the quote header written by the reply composer. Read the raw
 /// message because the Markdown block flattens the header and quoted text.
 fn compact_reply_quote(text: &str) -> Option<(&str, String)> {
@@ -7210,11 +7235,11 @@ fn bubble_actions(
     rc: &RowContext,
 ) -> AnyElement {
     if !rc.bubble_menu || item.leaving.is_some() {
-        return bubble_cap(bubble, rc).into_any_element();
+        return message_content_cap(bubble, item, rc).into_any_element();
     }
     let bubble = message_context_menu(bubble.id("message-bubble"), item, rc);
     if !block_has_markdown(&item.block) && bubble_image(&item.block).is_none() {
-        return bubble_cap(bubble, rc).into_any_element();
+        return message_content_cap(bubble, item, rc).into_any_element();
     }
 
     let group = "bubble-actions-hover";
@@ -7230,7 +7255,7 @@ fn bubble_actions(
         button,
     )
     .animated_in_list();
-    bubble_cap(div().relative().flex().flex_col(), rc)
+    message_content_cap(div().relative().flex().flex_col(), item, rc)
         .id("bubble-with-actions")
         .hover_probe_outset(group, zpx(28.), px(0.))
         .child(bubble)
@@ -7243,6 +7268,18 @@ fn bubble_actions(
                 .child(reveal),
         )
         .into_any_element()
+}
+
+fn message_content_cap<D: Styled>(d: D, item: &TranscriptRowItem, rc: &RowContext) -> D {
+    if rc.bot_theme.is_some()
+        && item.role == "assistant"
+        && !matches!(item.block, TranscriptBlock::UserMessage { .. })
+    {
+        // Attachments use the same reading measure as main-chat cards. Prose
+        // still reads as a message, with the existing bounded bubble.
+        return d.w_full().min_w_0();
+    }
+    bubble_cap(d, rc)
 }
 
 fn bubble_cap<D: Styled>(d: D, rc: &RowContext) -> D {
@@ -7338,18 +7375,101 @@ pub fn row_gap(prev: Option<&TranscriptRowItem>, cur: &TranscriptRowItem) -> f32
     }
 }
 
-fn chat_row_gap(prev: Option<&TranscriptRowItem>, cur: &TranscriptRowItem, dm: bool) -> f32 {
-    if dm && matches!(cur.role.as_str(), "user" | "assistant") {
-        // Each visible DM row already has two pixels below it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatRowMode {
+    Main,
+    TeamInbox,
+    Direct,
+}
+
+fn chat_row_mode(rc: &RowContext) -> ChatRowMode {
+    if rc.dm_gutter.is_some() {
+        ChatRowMode::Direct
+    } else if rc.bot_theme.is_some() {
+        ChatRowMode::TeamInbox
+    } else {
+        ChatRowMode::Main
+    }
+}
+
+fn chat_row_gap(
+    prev: Option<&TranscriptRowItem>,
+    cur: &TranscriptRowItem,
+    mode: ChatRowMode,
+) -> f32 {
+    if mode == ChatRowMode::TeamInbox && matches!(cur.role.as_str(), "user" | "assistant") {
         return match prev {
             None => 4.,
             Some(p) if p.role != cur.role => 12.,
-            Some(p) if matches!(p.block, TranscriptBlock::UserMessage { .. })
-                && matches!(cur.block, TranscriptBlock::UserMessage { .. }) => 2.,
+            Some(p)
+                if matches!(p.block, TranscriptBlock::UserMessage { .. })
+                    && matches!(cur.block, TranscriptBlock::UserMessage { .. }) => 2.,
             Some(_) => 6.,
         };
     }
-    row_gap(prev, cur)
+    if mode != ChatRowMode::Direct {
+        return row_gap(prev, cur);
+    }
+    // The full DM list passes the previous *visible* row. This gap is the
+    // complete separation; neither row adds exterior top/bottom padding.
+    let Some(prev) = prev else { return 0. };
+    if prev.role != cur.role {
+        return 16.;
+    }
+    let before = dm_row_kind(&prev.block);
+    let after = dm_row_kind(&cur.block);
+    if prev.message_id != cur.message_id {
+        // Adjacent outgoing messages read as a single burst.
+        return if cur.role == "user" && before == DmRowKind::Bubble && after == DmRowKind::Bubble {
+            4.
+        } else {
+            12.
+        };
+    }
+    match (before, after) {
+        (DmRowKind::Bubble, DmRowKind::Bubble) => 4.,
+        (DmRowKind::Bubble, _) | (_, DmRowKind::Bubble)
+        | (DmRowKind::Support, _) | (_, DmRowKind::Support) => 8.,
+        (DmRowKind::Card, DmRowKind::Card) => 12.,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmRowKind {
+    Bubble,
+    Card,
+    Support,
+}
+
+fn dm_row_kind(block: &TranscriptBlock) -> DmRowKind {
+    match block {
+        TranscriptBlock::UserMessage { .. } => DmRowKind::Bubble,
+        TranscriptBlock::Shots { id, .. } if crate::turn::is_dm_work_previews(id) => {
+            DmRowKind::Support
+        }
+        TranscriptBlock::Paragraph { .. }
+        | TranscriptBlock::Heading { .. }
+        | TranscriptBlock::Quote { .. }
+        | TranscriptBlock::List { .. }
+        | TranscriptBlock::Rule { .. }
+        | TranscriptBlock::Interim(_)
+        | TranscriptBlock::ToolOutcomeSummary { .. }
+        | TranscriptBlock::Reasoning { .. }
+        | TranscriptBlock::ToolGroup { .. }
+        | TranscriptBlock::Plan { .. }
+        | TranscriptBlock::TraceNotes { .. }
+        | TranscriptBlock::TurnSummary { .. }
+        | TranscriptBlock::SubagentGroup { .. }
+        | TranscriptBlock::Subagent { .. } => DmRowKind::Support,
+        _ => DmRowKind::Card,
+    }
+}
+
+fn message_row_chrome<D: Styled>(row: D, rc: &RowContext) -> D {
+    match rc.dm_gutter {
+        Some(gutter) => row.px(gutter),
+        None => row.px_4().pb(zpx(2.)),
+    }
 }
 
 /// A bot's name header belongs to the first row of its message only. Trace,
@@ -7388,7 +7508,7 @@ pub fn render_row(
             .h(px(0.))
             .into_any_element();
     }
-    let gap = chat_row_gap(prev, item, rc.bot_theme.is_some());
+    let gap = chat_row_gap(prev, item, chat_row_mode(rc));
     // One bot name header per message, even when a trace or reasoning row
     // precedes the answer bubble. Repeating it after every trace looked like
     // two different bots answered the same turn.
@@ -7586,7 +7706,7 @@ pub(crate) fn render_chat_message_blocks_with_activity(
                     .h(px(0.))
                     .into_any_element();
             }
-            let gap = chat_row_gap(prev_visible, item, rc.bot_theme.is_some());
+            let gap = chat_row_gap(prev_visible, item, chat_row_mode(rc));
             prev_visible = Some(item);
             let item_rc = RowContext {
                 order: rc.order.saturating_add((ix as u64) << 12),
@@ -7632,11 +7752,8 @@ fn render_inline_turn_error(
     let t = rc.tokens;
     let (reason, _) = generated_warning_body(&item.role, reason);
     let notice = inline_turn_error::notice(reason);
-    div()
-        .id(ElementId::Name(format!("row-{}", item.row_id()).into()))
+    message_row_chrome(div().id(ElementId::Name(format!("row-{}", item.row_id()).into())), rc)
         .w_full()
-        .px_4()
-        .pb(zpx(2.))
         .child(
             div()
                 .w_full()
@@ -7754,11 +7871,11 @@ fn render_row_body_inner(
         };
     if is_resume_error {
         let (on_retry, on_fresh) = (rc.on_action.clone(), rc.on_action.clone());
-        return div()
-            .id(ElementId::Name(format!("row-{}", item.row_id()).into()))
+        return message_row_chrome(
+            div().id(ElementId::Name(format!("row-{}", item.row_id()).into())),
+            rc,
+        )
             .w_full()
-            .px_4()
-            .pb(zpx(2.))
             .child(
                 div()
                     .w_full()
@@ -7909,15 +8026,29 @@ fn render_row_body_inner(
             run,
             ..
         } => {
+            let with_dm_rail = |diagram: gpui::Stateful<gpui::Div>| {
+                if !inside_bubble && rc.dm_gutter.is_some() {
+                    message_row_chrome(
+                        div().id(ElementId::Name(format!("row-{}", item.row_id()).into())),
+                        rc,
+                    )
+                    .w_full()
+                    .child(diagram)
+                } else {
+                    diagram
+                }
+            };
             if let Some(diagram) = crate::diagram::parse(language.as_deref(), content) {
-                return render_diagram(item, language, content, &diagram, rc, inside_bubble);
+                return with_dm_rail(render_diagram(
+                    item, language, content, &diagram, rc, inside_bubble,
+                ));
             }
             let is_mermaid_lang = matches!(
                 language.as_deref().map(str::trim),
                 Some("mermaid" | "diagram")
             );
             if is_mermaid_lang && *closed && crate::mermaid::renders(content, &rc.tokens) {
-                return render_mermaid(item, language, content, rc, inside_bubble);
+                return with_dm_rail(render_mermaid(item, language, content, rc, inside_bubble));
             }
             let mut props = fence_props(item, language, content, spans, *closed, run.as_ref(), rc);
             let streaming_mermaid = is_mermaid_lang && !*closed;
@@ -7993,7 +8124,7 @@ fn render_row_body_inner(
             div()
                 .relative()
                 .w_full()
-                .my_1()
+                .when(rc.dm_gutter.is_none() || inside_bubble, |d| d.my_1())
                 .when(streaming_mermaid, |d| d.opacity(0.6))
                 .child(crate::code_block::render(
                     &props,
@@ -8259,10 +8390,11 @@ fn render_row_body_inner(
             rc.reduced,
             rc.on_action.clone(),
             rc.tokens,
-        ),
+        )
+        .when(rc.dm_gutter.is_some(), |d| d.my(px(0.))),
         TranscriptBlock::Files { items, .. } => div()
             .w_full()
-            .py_1()
+            .when(rc.dm_gutter.is_none(), |d| d.py_1())
             .flex()
             .flex_row()
             .flex_wrap()
@@ -8273,9 +8405,13 @@ fn render_row_body_inner(
                     .enumerate()
                     .map(|(ix, file)| file_chip(item, ix, file, rc)),
             ),
+        TranscriptBlock::Shots { paths, .. } if rc.bot_theme.is_some() => {
+            // The owned 1:1 can be shown in the Team inbox or opened on its own.
+            // Grouped tool screenshots and explicit answer images look alike.
+            // Inline @teammate replies never use this context.
+            render_dm_shot_gallery(item, paths, bubble_scale_w(rc, inside_bubble), rc)
+        }
         TranscriptBlock::Shots { paths, .. } => {
-            let visible = paths.len().min(3);
-            let overflow = paths.len() > 3;
             div()
                 .w_full()
                 .py_1()
@@ -8283,7 +8419,9 @@ fn render_row_body_inner(
                 .flex_row()
                 .items_center()
                 .gap(zpx(SHOT_GAP))
-                .children((0..visible).map(|ix| shot(item, ix, paths, overflow && ix == 2, rc)))
+                .children((0..paths.len().min(3)).map(|ix| {
+                    shot(item, ix, paths, SHOT_SQ, ix == 2 && paths.len() > 3, rc)
+                }))
         }
         TranscriptBlock::Images { items, .. } => div()
             .flex()
@@ -8355,32 +8493,31 @@ fn render_row_body_inner(
             }
         };
         if role_is_user {
-            return row
+            let direct = chat_row_mode(rc) == ChatRowMode::Direct;
+            let bubble = crate::style::user_message_bubble(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px_3p5()
+                    .py_2()
+                    .rounded(zpx(16.))
+                    .rounded_br(zpx(4.)),
+                t,
+                t.surface,
+            )
+            // Override only the fill; keep Light paper's existing inset edge.
+            .when_some(direct.then(|| teammate_outgoing_fill(t)).flatten(), |d, fill| {
+                d.bg(c(fill))
+            })
+            .child(with_bot_head(content_elem.into_any_element()));
+            return message_row_chrome(row, rc)
+                .when(direct, |d| d.role(gpui::Role::Group).aria_label("You"))
                 .w_full()
-                .px_4()
-                .pb(zpx(2.))
-                .pt_2p5()
+                .when(rc.dm_gutter.is_none(), |d| d.pt_2p5())
                 .flex()
                 .flex_col()
                 .items_end()
-                .child(
-                    bubble_actions(
-                        crate::style::user_message_bubble(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .px_3p5()
-                                .py_2()
-                                .rounded(zpx(16.))
-                                .rounded_br(zpx(4.)),
-                            t,
-                            t.surface,
-                        )
-                        .child(with_bot_head(content_elem.into_any_element())),
-                        item,
-                        rc,
-                    ),
-                );
+                .child(bubble_actions(bubble, item, rc));
         }
         let is_trace_row = matches!(
             item.block,
@@ -8398,10 +8535,11 @@ fn render_row_body_inner(
             // keep their own surfaces and controls outside that bubble.
             let dm = rc.bot_theme.is_some();
             let bubble = !dm || matches!(item.block, TranscriptBlock::UserMessage { .. });
-            return row
+            return message_row_chrome(row, rc)
+                .when(dm && bubble && chat_row_mode(rc) == ChatRowMode::Direct, |d| {
+                    d.role(gpui::Role::Group).aria_label(bot.name.clone())
+                })
                 .w_full()
-                .px_4()
-                .pb(zpx(2.))
                 .flex()
                 .flex_col()
                 .items_start()
@@ -8410,6 +8548,9 @@ fn render_row_body_inner(
                         div()
                             .min_w_0()
                             .overflow_hidden()
+                            // Rich attachments use the actual reading column,
+                            // not the intrinsic width of their labels or controls.
+                            .when(dm && !bubble, |d| d.w_full())
                             .when(bubble, |d| {
                                 d.px_3p5()
                                     .py_2()
@@ -8417,7 +8558,12 @@ fn render_row_body_inner(
                                     .rounded_bl(zpx(4.))
                                     .bg(c(t.surface))
                                     .border_1()
-                                    .border_color(if dm { c(t.border) } else { accent.opacity(0.22) })
+                                    .border_color(if dm {
+                                        // Keep box geometry without a visible stroke.
+                                        gpui::transparent_black()
+                                    } else {
+                                        accent.opacity(0.22)
+                                    })
                             })
                             .child(with_bot_head(content_elem.into_any_element())),
                         item,
@@ -8427,10 +8573,8 @@ fn render_row_body_inner(
         }
         if !role_is_error && is_trace_row {
             // Align creation cards and any remaining bot-DM attachments flush with bot bubbles.
-            return row
+            return message_row_chrome(row, rc)
                 .w_full()
-                .px_4()
-                .pb(zpx(2.))
                 .flex()
                 .flex_col()
                 .items_start()
@@ -8470,9 +8614,8 @@ fn render_row_body_inner(
     } else {
         content.into_any_element()
     };
-    row.w_full()
-        .px_4()
-        .pb(zpx(2.))
+    message_row_chrome(row, rc)
+        .w_full()
         .flex()
         .flex_col()
         .when(role_is_user, |s| s.items_end().pt_3())
@@ -8480,9 +8623,7 @@ fn render_row_body_inner(
         .child(content)
 }
 
-/// In Bot DMs and for `@Bot` replies in shared chats, hide coding-agent thinking/tool/trace
-/// rows so the chat stays clean like a messaging app (still keeping completed `create_bot`
-/// creation cards visible!).
+/// Bot conversations hide trace details. A completed teammate card is content.
 pub(crate) fn is_bot_hidden_trace_block(block: &TranscriptBlock) -> bool {
     match block {
         TranscriptBlock::TraceNotes { .. }
@@ -11245,7 +11386,7 @@ fn render_table(
     div()
         .w_full()
         .when(inside_bubble, |d| d.min_w_0())
-        .my_1()
+        .when(rc.dm_gutter.is_none() || inside_bubble, |d| d.my_1())
         .rounded(crate::style::r_md())
         .border_1()
         .border_color(c(t.border))
@@ -11329,10 +11470,116 @@ fn thumbnail(
     }
 }
 
-/// An inline image square in a reply or tool gallery; at most 3 squares show,
-/// with a `3+` scrim on the third when more exist.
+/// Teammate 1:1s show up to three clear images and a separate overflow tile.
 const SHOT_SQ: f32 = 92.;
 const SHOT_GAP: f32 = 8.;
+const DM_SHOT_MIN: f32 = 64.;
+const DM_SHOT_PREVIEW_LIMIT: usize = 3;
+
+#[derive(Debug, PartialEq)]
+struct DmShotStrip {
+    previews: usize,
+    columns: usize,
+    side: f32,
+    remaining: usize,
+}
+
+impl DmShotStrip {
+    fn overflow_index(&self) -> Option<usize> {
+        (self.remaining > 0).then_some(self.previews)
+    }
+}
+
+fn dm_shot_strip(width: f32, count: usize) -> DmShotStrip {
+    let previews = count.min(DM_SHOT_PREVIEW_LIMIT);
+    let remaining = count - previews;
+    let tiles = previews + usize::from(remaining > 0);
+    let width = width.max(1.);
+    let fit = ((width + SHOT_GAP) / (DM_SHOT_MIN + SHOT_GAP)) as usize;
+    let columns = fit.clamp(1, tiles.max(1));
+    // Round down before zooming so fractional column widths don't clip a tile.
+    let side = ((width - (columns - 1) as f32 * SHOT_GAP) / columns as f32)
+        .floor()
+        .min(SHOT_SQ);
+    DmShotStrip { previews, columns, side, remaining }
+}
+
+fn render_dm_shot_gallery(
+    item: &TranscriptRowItem,
+    paths: &[String],
+    column_w: f32,
+    rc: &RowContext,
+) -> gpui::Div {
+    let layout = dm_shot_strip(column_w, paths.len());
+    let overflow_index = layout.overflow_index();
+    let tiles = layout.previews + usize::from(overflow_index.is_some());
+    let rows = (0..tiles).step_by(layout.columns).map(|start| {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .gap(zpx(SHOT_GAP))
+            .children((start..(start + layout.columns).min(tiles)).map(|ix| {
+                if Some(ix) == overflow_index {
+                    dm_shot_overflow(item, paths, ix, layout.remaining, layout.side, rc)
+                } else {
+                    shot(item, ix, paths, layout.side, false, rc)
+                }
+            }))
+    });
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(zpx(SHOT_GAP))
+        .children(rows)
+}
+
+fn dm_shot_overflow(
+    item: &TranscriptRowItem,
+    paths: &[String],
+    first_hidden: usize,
+    remaining: usize,
+    side: f32,
+    rc: &RowContext,
+) -> gpui::Stateful<gpui::Div> {
+    let t = rc.tokens;
+    let gallery = paths.to_vec();
+    let action = rc.on_action.clone();
+    let label = if remaining == 1 {
+        "View 1 more image".to_owned()
+    } else {
+        format!("View {remaining} more images")
+    };
+    div()
+        .id(ElementId::Name(format!("shot-more-{}", item.row_id()).into()))
+        .role(gpui::Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .aria_label(label)
+        .size(zpx(side))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(crate::style::r_lg())
+        .border_1()
+        .border_color(c(t.border))
+        .bg(c(t.surface))
+        .text_size(zpx(16.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(c(t.text_muted))
+        .cursor_pointer()
+        .hover(|d| d.bg(c(t.hover)).text_color(c(t.text)))
+        .focus_visible(|d| d.border_color(c(t.focus)))
+        .active(|d| d.opacity(crate::style::PRESS_OPACITY))
+        .child(format!("+{remaining}"))
+        .on_click(move |_, _, cx| {
+            action(RowAction::OpenImageGallery { paths: gallery.clone(), index: first_hidden }, cx);
+        })
+}
 
 /// One square thumbnail in a [`TranscriptBlock::Shots`] gallery row. Clicking
 /// opens the full-window image modal with the full `paths` list.
@@ -11340,7 +11587,8 @@ fn shot(
     item: &TranscriptRowItem,
     ix: usize,
     paths: &[String],
-    show_overflow: bool,
+    side: f32,
+    legacy_scrim: bool,
     rc: &RowContext,
 ) -> gpui::Stateful<gpui::Div> {
     let t = rc.tokens;
@@ -11352,7 +11600,7 @@ fn shot(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string());
     let tip_title = name.clone();
-    let tip_hint = if show_overflow {
+    let tip_hint = if legacy_scrim {
         format!("Click to view all {} images", paths.len())
     } else {
         "Click to enlarge".into()
@@ -11363,7 +11611,7 @@ fn shot(
             format!("shot-{}-{ix}", item.row_id()).into(),
         ))
         .relative()
-        .size(zpx(SHOT_SQ))
+        .size(zpx(side))
         .flex_none()
         .rounded(crate::style::r_lg())
         .overflow_hidden()
@@ -11373,6 +11621,13 @@ fn shot(
         .cursor_pointer()
         .hover(|s| s.border_color(c(t.focus)))
         .active(|s| s.border_color(c(t.focus)).opacity(0.86))
+        .when(rc.bot_theme.is_some(), |d| {
+            d.role(gpui::Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .aria_label(format!("Open image: {name}"))
+                .focus_visible(|s| s.border_color(c(t.focus)))
+        })
         .keel_tooltip(move |_, cx| {
             cx.new(|_| FileTip {
                 entrance: crate::view::tooltip::Entrance::new(),
@@ -11396,8 +11651,8 @@ fn shot(
             // Downscaled once, off the main thread, not the full bitmap.
             gpui::img(crate::thumbs::source(
                 path,
-                SHOT_SQ * crate::style::zoom(),
-                SHOT_SQ * crate::style::zoom(),
+                side * crate::style::zoom(),
+                side * crate::style::zoom(),
                 true,
             ))
             .size_full()
@@ -11432,7 +11687,7 @@ fn shot(
                 .bg(hover_color.opacity(0.))
                 .hover(|s| s.bg(hover_color.opacity(0.08))),
         )
-        .when(show_overflow, |d| {
+        .when(legacy_scrim, |d| {
             d.child(
                 div()
                     .absolute()
@@ -11799,6 +12054,20 @@ fn fold_body(
 mod tests {
     use super::*;
     use crate::markdown::MessageBlockState;
+
+    #[test]
+    fn teammate_outgoing_fill_keeps_both_text_roles_readable_and_custom_theme_intact() {
+        for (theme, expected) in [(Tokens::light(), 0xE4E8EDFF), (Tokens::dark(), 0x303843FF)] {
+            let fill = teammate_outgoing_fill(theme).unwrap();
+            assert_eq!(fill, expected);
+            assert_ne!(fill, theme.surface);
+            for ink in [theme.text, theme.text_muted] {
+                assert!(keel_theme::contrast(ink, fill) >= 4.5);
+            }
+        }
+        let custom = Tokens { surface: 0x20282DFF, ..Tokens::dark() };
+        assert_eq!(teammate_outgoing_fill(custom), None);
+    }
 
     fn para(id: &str, content: &str) -> TranscriptBlock {
         TranscriptBlock::Paragraph {
@@ -12615,25 +12884,108 @@ mod tests {
 
     #[test]
     fn dm_groups_consecutive_bubbles_and_keeps_reply_actions() {
-        let bubble = |id: &str, role: &str| {
-            TranscriptRowItem::new(id, role, TranscriptBlock::UserMessage {
-                id: id.into(),
+        let bubble = |message: &str, id: &str, role: &str| {
+            TranscriptRowItem::new(message, role, TranscriptBlock::UserMessage {
+                id: id.to_owned(),
                 text: String::new(),
                 blocks: vec![para("one", "First"), para("two", "Second")],
             })
         };
         for role in ["user", "assistant"] {
-            let a = bubble("a", role);
-            let b = bubble("b", role);
-            assert_eq!(chat_row_gap(Some(&a), &b, true), 2.);
-            assert_eq!(chat_row_gap(Some(&a), &b, false), row_gap(Some(&a), &b));
+            let a = bubble("m1", "a", role);
+            let b = bubble("m1", "b", role);
+            let next_reply = bubble("m2", "a", role);
+            assert_eq!(chat_row_gap(None, &a, ChatRowMode::Direct), 0.);
+            assert_eq!(chat_row_gap(Some(&a), &b, ChatRowMode::Direct), 4.);
+            assert_eq!(
+                chat_row_gap(Some(&a), &next_reply, ChatRowMode::Direct),
+                if role == "user" { 4. } else { 12. },
+            );
+            assert_eq!(chat_row_gap(Some(&a), &b, ChatRowMode::TeamInbox), 2.);
+            assert_eq!(chat_row_gap(Some(&a), &b, ChatRowMode::Main), row_gap(Some(&a), &b));
             assert!(block_has_markdown(&a.block));
             assert_eq!(block_markdown(&a.block).as_deref(), Some("First\n\nSecond"));
         }
-        let a = bubble("a", "user");
-        let b = bubble("b", "assistant");
-        assert_eq!(chat_row_gap(Some(&a), &b, true), 12.);
-        assert_eq!(chat_row_gap(Some(&b), &a, true), 12.);
+        let a = bubble("m1", "a", "user");
+        let b = bubble("m2", "b", "assistant");
+        assert_eq!(chat_row_gap(Some(&a), &b, ChatRowMode::Direct), 16.);
+        assert_eq!(chat_row_gap(Some(&b), &a, ChatRowMode::Direct), 16.);
+        assert_eq!(chat_row_gap(Some(&a), &b, ChatRowMode::TeamInbox), 12.);
+        assert_eq!(chat_row_gap(Some(&b), &a, ChatRowMode::TeamInbox), 12.);
+    }
+
+    #[test]
+    fn dm_spaces_a_reply_by_evidence_and_visible_turn_boundaries() {
+        let row = |msg: &str, block| TranscriptRowItem::new(msg, "assistant", block);
+        let prose = row("m", TranscriptBlock::UserMessage {
+            id: "prose".into(),
+            text: String::new(),
+            blocks: vec![para("p", "The scene and its source are ready.")],
+        });
+        let scene = row("m", TranscriptBlock::Rich {
+            id: "scene".into(),
+            spec: std::sync::Arc::new(serde_json::json!({"component":"model"})),
+        });
+        let shots = |id: &str, msg: &str| row(msg, TranscriptBlock::Shots {
+            id: id.to_owned(),
+            paths: vec!["sample.png".into()],
+        });
+        let gallery = shots("gallery", "m");
+        let work = shots("m#tools-dm-previews", "m");
+        let historical_work = shots("other#tools-dm-previews", "other");
+        assert_eq!(chat_row_gap(Some(&prose), &scene, ChatRowMode::Direct), 8.);
+        assert_eq!(chat_row_gap(Some(&scene), &prose, ChatRowMode::Direct), 8.);
+        assert_eq!(chat_row_gap(Some(&scene), &gallery, ChatRowMode::Direct), 12.);
+        assert_eq!(chat_row_gap(Some(&gallery), &work, ChatRowMode::Direct), 8.);
+        assert_eq!(chat_row_gap(Some(&scene), &historical_work, ChatRowMode::Direct), 12.);
+        assert_eq!(chat_row_gap(Some(&scene), &gallery, ChatRowMode::TeamInbox), 6.);
+        assert_eq!(chat_row_gap(Some(&scene), &gallery, ChatRowMode::Main), row_gap(Some(&scene), &gallery));
+    }
+
+    #[test]
+    fn dm_gallery_keeps_three_clear_previews_and_opens_first_hidden_image() {
+        for width in [130., 208., 279., 280., 380., 728.] {
+            let eight = dm_shot_strip(width, 8);
+            assert_eq!(eight.previews, 3);
+            assert_eq!(eight.remaining, 5);
+            assert_eq!(eight.overflow_index(), Some(3));
+            let four = dm_shot_strip(width, 4);
+            assert_eq!(four.previews, 3);
+            assert_eq!(four.remaining, 1);
+            assert_eq!(four.overflow_index(), Some(3));
+            for count in 0..=3 {
+                let short = dm_shot_strip(width, count);
+                assert_eq!(short.previews, count);
+                assert_eq!(short.remaining, 0);
+                assert_eq!(short.overflow_index(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn dm_gallery_wraps_instead_of_dropping_previews_or_clipping_tiles() {
+        assert_eq!(dm_shot_strip(380., 8).columns, 4);
+        assert_eq!(dm_shot_strip(380., 8).side, 89.);
+        assert_eq!(dm_shot_strip(280., 8).columns, 4);
+        assert_eq!(dm_shot_strip(279., 8).columns, 3);
+        assert_eq!(dm_shot_strip(208., 8).columns, 3);
+        assert_eq!(dm_shot_strip(207., 8).columns, 2);
+        assert_eq!(dm_shot_strip(135., 8).columns, 1);
+        for width in 1..=760 {
+            for count in 1..=16 {
+                let layout = dm_shot_strip(width as f32, count);
+                assert_eq!(layout.previews + layout.remaining, count);
+                let tiles = layout.previews + usize::from(layout.overflow_index().is_some());
+                assert!(layout.columns <= tiles && tiles <= 4);
+                let rendered = layout.columns as f32 * layout.side
+                    + (layout.columns - 1) as f32 * SHOT_GAP;
+                assert!(rendered <= width as f32);
+                assert!(layout.side <= SHOT_SQ && layout.side > 0.);
+                if width >= DM_SHOT_MIN as usize {
+                    assert!(layout.side >= DM_SHOT_MIN);
+                }
+            }
+        }
     }
 
     #[test]

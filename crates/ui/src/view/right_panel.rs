@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, ClickEvent, Context, ElementId, FocusHandle, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PromptLevel, SharedString, Window, div,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Window, div,
     prelude::*, px,
 };
 use keel_theme::Tokens;
@@ -20,6 +20,8 @@ use crate::motion::{panel_slide_geometry, stagger_in};
 use crate::style::{HEADER_HEIGHT, KeelStyled, c, zpx};
 
 /// Default share of the window, and the bounds a drag keeps it in.
+pub(super) const DM_MIN_CHAT: f32 = 320.;
+pub(super) const DM_MIN_DRAWER: f32 = 220.;
 const DEFAULT_SHARE: f32 = 0.34;
 const MIN_WIDTH: f32 = 320.;
 /// The chat keeps at least this much beside the pane.
@@ -52,6 +54,16 @@ pub(super) enum LauncherAction {
     Sidechat,
 }
 
+impl LauncherAction {
+    fn visible_in(self, teammate: bool, can_open_sidechat: bool) -> bool {
+        match self {
+            Self::Changes => !teammate,
+            Self::Sidechat => !teammate && can_open_sidechat,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RightTabKind {
     Launcher,
@@ -62,6 +74,15 @@ pub(super) enum RightTabKind {
     Sidechat(String),
     Browser(u64),
     Terminal(String),
+}
+
+impl RightTabKind {
+    fn available_for_teammate(&self) -> bool {
+        matches!(
+            self,
+            Self::Launcher | Self::File | Self::DesignFrames | Self::Browser(_) | Self::Terminal(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +134,10 @@ impl TabTransition {
     }
 }
 
+fn compact_teammate_panel(viewport: f32, sidebar: f32) -> bool {
+    viewport - sidebar.max(0.) < 780.
+}
+
 fn clamp_right_panel_width(width: f32, viewport: f32) -> f32 {
     // Use whole logical pixels so the edge doesn't shiver as it moves.
     width
@@ -124,6 +149,15 @@ type DesignEditorHandle = gpui::Entity<crate::design_frames::DesignEditor>;
 
 /// Finish work while the outgoing editor still exists. Only editors holding
 /// unsaved changes need to survive leaving a chat.
+fn owned_teammate_file(root: &std::path::Path, offered: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !root.is_absolute() || offered.as_os_str().is_empty() {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let full = root.join(offered).canonicalize().ok()?;
+    (full.starts_with(&root) && full.is_file()).then_some(full)
+}
+
 fn settle_design_editor<E>(
     active: &mut Option<(String, E)>,
     unsaved: &mut HashMap<String, E>,
@@ -139,6 +173,14 @@ fn settle_design_editor<E>(
         unsaved.insert(owner, editor);
     }
     keep
+}
+
+/// Keep the same workbench UI, but never share its selection or edits between conversations.
+#[derive(Default)]
+pub(super) struct TeammateArtifacts {
+    owner: Option<String>,
+    main: Option<(RightPanel, super::files_panel::FilesPanel)>,
+    rooms: HashMap<String, (RightPanel, super::files_panel::FilesPanel)>,
 }
 
 pub(super) struct RightPanel {
@@ -272,6 +314,11 @@ impl RightPanel {
 impl KeelWindow {
     /// Whether `tab` should appear in the current chat's unified strip.
     fn right_tab_visible(&self, tab: &RightTab, chat: Option<&str>) -> bool {
+        if self.teammate_artifact_drawer_active() {
+            return self.teammate_artifacts.owner.as_deref().is_some_and(|owner| {
+                chat == Some(owner) && self.teammate_tab_allowed(owner, &tab.kind)
+            });
+        }
         match &tab.kind {
             RightTabKind::Launcher
             | RightTabKind::Changes
@@ -285,7 +332,8 @@ impl KeelWindow {
                 .browser
                 .tab_ix(*id)
                 .is_some_and(|ix| self.browser.visible_in_strip(&self.browser.tabs[ix], chat)),
-            RightTabKind::Terminal(id) => self.terminal.tab_ix(id).is_some(),
+            RightTabKind::Terminal(id) => self.terminal.tab_ix(id)
+                .is_some_and(|ix| self.terminal.tabs[ix].teammate_owner().is_none()),
         }
     }
 
@@ -311,7 +359,10 @@ impl KeelWindow {
         let browser = &self.browser;
         let terminal = &self.terminal;
         let chats = &self.state.chats;
+        let teammate = self.teammate_artifact_drawer_active();
+        let active_id = self.right_panel.tabs.get(self.right_panel.active).map(|tab| tab.id);
         self.right_panel.tabs.retain(|tab| match &tab.kind {
+            kind if teammate && !kind.available_for_teammate() => false,
             RightTabKind::Launcher => true,
             RightTabKind::DesignFrames => !std::mem::replace(&mut seen_design_frames, true),
             RightTabKind::Sidechat(id) => chats.get(id).is_some_and(|chat| !chat.tombstoned),
@@ -365,7 +416,14 @@ impl KeelWindow {
             self.right_panel.active = self.right_panel.tabs.len() - 1;
             return;
         }
-        if !visible.contains(&self.right_panel.active) {
+        if teammate {
+            // A tab that survived policy filtering keeps its identity even if
+            // a hidden tab before it was removed.
+            self.right_panel.active = active_id
+                .and_then(|id| self.right_panel.tab_pos(id))
+                .filter(|ix| visible.contains(ix))
+                .unwrap_or(visible[0]);
+        } else if !visible.contains(&self.right_panel.active) {
             self.right_panel.active = visible[0];
         }
     }
@@ -400,7 +458,127 @@ impl KeelWindow {
             })
     }
 
-    /// Only a mounted ordinary conversation owns the right panel.
+    pub(super) fn teammate_artifact_drawer_active(&self) -> bool {
+        self.teammate_artifacts.owner.is_some()
+    }
+
+    fn teammate_tab_allowed(&self, owner: &str, kind: &RightTabKind) -> bool {
+        match kind {
+            RightTabKind::Browser(id) => self.browser.tab_ix(*id)
+                .is_some_and(|ix| self.browser.tabs[ix].artifact_owner() == Some(owner)),
+            RightTabKind::Terminal(id) => self.terminal.tab_ix(id)
+                .is_some_and(|ix| self.terminal.tabs[ix].teammate_owner() == Some(owner)),
+            _ => kind.available_for_teammate(),
+        }
+    }
+
+    pub(super) fn teammate_artifact_owner(&self) -> Option<&str> {
+        let bot = self.active_bot()?;
+        // Selection can change a frame before the inbox changes its active transcript.
+        let here = super::main_route::allows_teammate_panel(
+            self.main_route(), self.bots.selected_bot.as_deref() == Some(bot.id.as_str()), bot.is_creator()
+        );
+        if !here || self.settings_surface.is_open()
+            || self.confirming_delete_chats.is_some()
+            || self.state.confirming_delete_space.is_some()
+        {
+            return None;
+        }
+        let owner = self.teammate_artifacts.owner.as_deref()?;
+        (self.current_chat.as_deref() == Some(owner)
+            && self.state.active_tab.as_deref() == Some(owner)
+            && self.state.chats.get(owner).is_some_and(|row| !row.tombstoned))
+            .then_some(owner)
+    }
+
+    pub(super) fn right_panel_surface_allowed(&self) -> bool {
+        self.right_panel_allowed() || self.teammate_artifact_owner().is_some()
+    }
+
+    /// A save acknowledged after entering a DM still belongs to the ordinary
+    /// editor that issued it. Never apply it to a same-named file in the DM.
+    pub(super) fn parked_regular_files(&mut self) -> Option<&mut super::files_panel::FilesPanel> {
+        self.teammate_artifacts.main.as_mut().map(|(_, files)| files)
+    }
+
+    pub(super) fn sync_teammate_artifacts(
+        &mut self,
+        owner: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Also release parked user browser views when a non-current DM is removed.
+        if owner == self.teammate_artifacts.owner {
+            if self.browser.tabs.iter().any(|tab| tab.is_teammate_user_browser()
+                && tab.artifact_owner().is_some_and(|id| self.state.chats.get(id).is_none_or(|row| row.tombstoned)))
+            {
+                for ix in (0..self.browser.tabs.len()).rev() {
+                    let tab = &self.browser.tabs[ix];
+                    if tab.is_teammate_user_browser() && tab.artifact_owner()
+                        .is_some_and(|id| self.state.chats.get(id).is_none_or(|row| row.tombstoned))
+                    {
+                        self.teardown_browser_tab(ix, window, cx);
+                    }
+                }
+                self.teammate_artifacts.rooms.retain(|id, _| {
+                    self.state.chats.get(id).is_some_and(|row| !row.tombstoned)
+                });
+            }
+            return;
+        }
+        self.end_right_panel_resize();
+        self.browser.release_focus();
+        let was_open = std::mem::replace(&mut self.right_panel.open, false);
+        self.sync_quick_look_visibility(0.);
+        self.right_panel.open = was_open;
+        // Tell native views to yield before replacing their owner, even if
+        // the next room starts with a preview of the same filename.
+        for tab in &self.browser.tabs {
+            if let Some(page) = &tab.native {
+                page.set_shown(false);
+            }
+        }
+        let retiring: Vec<_> = self.browser.tabs.iter().enumerate().filter_map(|(ix, tab)| {
+            let id = tab.artifact_owner()?;
+            let previous = self.teammate_artifacts.owner.as_deref() == Some(id);
+            let deleted = self.state.chats.get(id).is_none_or(|row| row.tombstoned);
+            (deleted || (previous && !tab.is_teammate_user_browser())).then_some(ix)
+        }).collect();
+        for ix in retiring.into_iter().rev() {
+            self.teardown_browser_tab(ix, window, cx);
+        }
+        let incoming = owner.as_ref()
+            .and_then(|id| self.teammate_artifacts.rooms.remove(id))
+            .or_else(|| owner.is_none().then(|| self.teammate_artifacts.main.take()).flatten());
+        let (mut panel, mut files) = incoming.unwrap_or_else(|| (
+            RightPanel::new(cx.focus_handle()), super::files_panel::FilesPanel::new(window, cx)
+        ));
+        if owner.is_some() {
+            // A selected reviewer should never open the workbench merely by switching rooms.
+            panel.open = false;
+            panel.expanded = false;
+            panel.expand_from = 0.;
+            panel.expand_anim = None;
+            panel.pending_terminal_launcher = None;
+        }
+        files.resume_room();
+        let old_panel = std::mem::replace(&mut self.right_panel, panel);
+        let old_files = std::mem::replace(&mut self.files, files);
+        if let Some(old) = &self.teammate_artifacts.owner {
+            self.teammate_artifacts.rooms.insert(old.clone(), (old_panel, old_files));
+        } else {
+            self.teammate_artifacts.main = Some((old_panel, old_files));
+        }
+        self.teammate_artifacts.rooms.retain(|id, _| {
+            self.state.chats.get(id).is_some_and(|row| !row.tombstoned)
+        });
+        self.teammate_artifacts.owner = owner;
+        self.right_panel.skip_tab_transition();
+        self.right_panel_anim = None;
+        self.right_panel_from = f32::from(u8::from(self.right_panel.open));
+    }
+
+    /// Only an ordinary conversation can mount the general workbench.
     pub(super) fn right_panel_allowed(&self) -> bool {
         self.current_chat.is_some()
             && self.main_route().allows_right_panel()
@@ -414,10 +592,25 @@ impl KeelWindow {
     /// never shifts the right panel.
     pub(super) fn right_panel_width(&self, window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().width);
-        clamp_right_panel_width(
-            self.right_panel.width.unwrap_or(viewport * DEFAULT_SHARE),
-            viewport,
-        )
+        self.clamp_current_drawer_width(self.right_panel.width.unwrap_or(viewport * DEFAULT_SHARE), viewport)
+    }
+
+    pub(super) fn teammate_panel_compact(&self, viewport: f32) -> bool {
+        self.teammate_artifact_owner().is_some()
+            && compact_teammate_panel(viewport, self.state.sidebar_width() * self.sidebar_open_now())
+    }
+
+    fn clamp_current_drawer_width(&self, desired: f32, viewport: f32) -> f32 {
+        if self.teammate_panel_compact(viewport) {
+            return viewport;
+        }
+        if self.teammate_artifact_owner().is_some() {
+            let sidebar = self.state.sidebar_width() * self.sidebar_open_now();
+            // The teammate name and composer are still usable on narrow splits.
+            desired.clamp(DM_MIN_DRAWER, (viewport - sidebar - DM_MIN_CHAT).max(DM_MIN_DRAWER)).round()
+        } else {
+            clamp_right_panel_width(desired, viewport)
+        }
     }
 
     /// Dev: set the pane width (None: the default share); returns the old one.
@@ -488,10 +681,10 @@ impl KeelWindow {
         let viewport = f32::from(window.viewport_size().width);
         let x = f32::from(event.position.x);
         let current = self.right_panel_width(window);
-        let Some(resize) = &mut self.right_panel.resize else {
+        let Some(resize) = &self.right_panel.resize else {
             return false;
         };
-        let width = clamp_right_panel_width(viewport - (x - resize.grab), viewport);
+        let width = self.clamp_current_drawer_width(viewport - (x - resize.grab), viewport);
         let starting = resize.width.is_none();
         if width == current || (starting && (x - resize.press_x).abs() <= RESIZE_DRAG_SLOP) {
             return false;
@@ -749,7 +942,7 @@ impl KeelWindow {
     }
 
     pub(super) fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.right_panel_allowed() {
+        if !self.right_panel_surface_allowed() {
             return;
         }
         if self.right_panel.open {
@@ -760,7 +953,7 @@ impl KeelWindow {
     }
 
     pub(super) fn open_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.right_panel_allowed() || self.right_panel.open {
+        if !self.right_panel_surface_allowed() || self.right_panel.open {
             return;
         }
         self.normalize_right_tabs();
@@ -942,25 +1135,19 @@ impl KeelWindow {
     }
 
     fn sync_browser_address_deferred(&mut self, b_ix: usize, cx: &mut Context<Self>) {
-        let Some(url) = self
-            .browser
-            .tabs
-            .get(b_ix)
-            .map(|t| t.page.url.clone().unwrap_or_default())
-        else {
-            return;
-        };
+        let Some(id) = self.browser.tabs.get(b_ix).map(|tab| tab.id) else { return; };
         let handle = self.browser.handle;
         let weak = cx.entity().downgrade();
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.browser
-                        .address
-                        .update(cx, |s, cx| s.set_value(url, window, cx));
-                    if this.is_browser_tab_showing(b_ix) {
-                        this.unpark_tab(b_ix, window, cx);
-                    }
+                    // The tab may have moved, been closed, or yielded the window to
+                    // another conversation before this callback runs.
+                    let Some(ix) = this.browser.tab_ix(id) else { return; };
+                    if this.browser.active != ix || !this.is_browser_tab_showing(ix) { return; }
+                    let url = this.browser.tabs[ix].page.url.clone().unwrap_or_default();
+                    this.browser.address.update(cx, |s, cx| s.set_value(url, window, cx));
+                    this.unpark_tab(ix, window, cx);
                     cx.notify();
                 });
             });
@@ -983,6 +1170,11 @@ impl KeelWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> u64 {
+        if self.teammate_artifacts.owner.as_deref()
+            .is_some_and(|owner| !self.teammate_tab_allowed(owner, &kind))
+        {
+            return 0;
+        }
         self.normalize_right_tabs();
         let active_is_launcher = self
             .right_panel
@@ -1055,14 +1247,18 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.right_panel_allowed() {
+        let dm = self.teammate_artifact_owner();
+        if !self.right_panel_allowed()
+            && !dm.is_some_and(|owner| self.teammate_tab_allowed(owner, &kind))
+        {
             return;
         }
+        let replace_launcher = dm.is_none();
         if !self.right_panel.open {
-            self.right_ensure_kind(kind, true, true, None, cx);
+            self.right_ensure_kind(kind, true, replace_launcher, None, cx);
             self.open_right_panel(window, cx);
         } else {
-            self.right_ensure_kind(kind, true, true, Some(window), cx);
+            self.right_ensure_kind(kind, true, replace_launcher, Some(window), cx);
         }
     }
 
@@ -1089,7 +1285,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.right_panel_allowed() {
+        if !self.right_panel_surface_allowed() {
             self.report(
                 "Could not open the design frame",
                 "the right panel is unavailable here.",
@@ -1098,6 +1294,11 @@ impl KeelWindow {
             return;
         }
         if frame.board_chat_id.is_none() {
+            if self.teammate_artifact_owner().is_some() {
+                self.report("Could not open the design frame", "This frame is not on this conversation’s board.");
+                cx.notify();
+                return;
+            }
             self.show_shared_board_archive(window, cx);
             return;
         }
@@ -1127,7 +1328,7 @@ impl KeelWindow {
         self.open_right_tab(RightTabKind::DesignFrames, window, cx);
     }
 
-    fn show_shared_board_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_shared_board_archive(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !crate::design_frames::shared_board_exists(&self.state.data_dir) {
             self.report(
                 "Could not open the design frame",
@@ -1137,19 +1338,7 @@ impl KeelWindow {
             return;
         }
         let archive = crate::design_frames::shared_board_path(&self.state.data_dir);
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "This frame is on the archived shared board",
-            Some("Chats now use their own boards. The previous board and its images are still on this computer."),
-            &["Cancel", "Show Archive"],
-            cx,
-        );
-        cx.spawn_in(window, async move |_, _| {
-            if answer.await.ok() == Some(1) {
-                super::settings::reveal_in_finder(&archive.to_string_lossy());
-            }
-        })
-        .detach();
+        self.confirm_reveal_shared_board_archive(archive, cx);
     }
 
     /// Open or focus the right side panel's Subagents tab.
@@ -1229,7 +1418,7 @@ impl KeelWindow {
 
     /// + button and ⌘T inside the right panel: focus or open a Launcher tab.
     pub(super) fn right_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.right_panel_allowed() {
+        if !self.right_panel_surface_allowed() {
             return;
         }
         let was_open = self.right_panel.open;
@@ -1263,6 +1452,20 @@ impl KeelWindow {
         cx.notify();
     }
 
+    /// Only the user-opened launcher can enter a teammate workbench.
+    /// Window-global browser/terminal shortcuts keep the regular-chat policy.
+    fn teammate_launcher_unavailable(&self, action: LauncherAction) -> Option<&'static str> {
+        let owner = self.teammate_artifact_owner()?;
+        match action {
+            LauncherAction::Terminal if !self.can_launch_teammate_terminal() =>
+                Some("A terminal requires this conversation’s local working folder."),
+            LauncherAction::File if !self.state.chats.get(owner)
+                .is_some_and(|row| std::path::Path::new(&row.cwd).is_absolute()) =>
+                    Some("This conversation has no local working folder."),
+            _ => None,
+        }
+    }
+
     /// Activate a row in the right panel launcher.
     pub(super) fn right_launch(
         &mut self,
@@ -1270,7 +1473,15 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.right_panel_allowed() {
+        if !self.right_panel_surface_allowed() {
+            return;
+        }
+        if !action.visible_in(self.teammate_artifact_drawer_active(), true) {
+            return;
+        }
+        if let Some(reason) = self.teammate_launcher_unavailable(action) {
+            self.report("Unavailable in this conversation", reason);
+            cx.notify();
             return;
         }
         let was_open = self.right_panel.open;
@@ -1296,12 +1507,20 @@ impl KeelWindow {
             }
             LauncherAction::Browser => {
                 self.right_panel.pending_terminal_launcher = None;
-                let bid = self.acquire_user_browser_tab();
+                let bid = if let Some(owner) = self.teammate_artifact_owner().map(str::to_owned) {
+                    let Some(id) = self.acquire_teammate_user_browser_tab(&owner) else { return; };
+                    id
+                } else {
+                    self.acquire_user_browser_tab()
+                };
                 self.right_ensure_kind(RightTabKind::Browser(bid), true, true, Some(window), cx);
             }
             LauncherAction::Sidechat => {
                 self.right_panel.pending_terminal_launcher = None;
                 self.launch_sidechat(window, cx);
+            }
+            LauncherAction::Terminal if self.teammate_artifact_owner().is_some() => {
+                self.launch_teammate_terminal(window, cx);
             }
             LauncherAction::Terminal => {
                 let replace_id = self
@@ -1415,6 +1634,9 @@ impl KeelWindow {
     /// Aggregated background activity indicator for the closed header button:
     /// `(color, bright, tooltip_hint)`.
     pub(super) fn right_panel_activity(&self, t: Tokens) -> Option<(u32, bool, &'static str)> {
+        if self.teammate_artifact_drawer_active() {
+            return None; // Main-session shell/browser activity isn't part of this room.
+        }
         if self.running_subagent_count() > 0 {
             return Some((t.accent, true, "Subagents running"));
         }
@@ -1439,18 +1661,20 @@ impl KeelWindow {
         // Opening the panel again will normalize the tabs as usual.
         let closing_empty = !self.right_panel.open && self.right_panel_active_kind().is_none();
         if !closing_empty {
-            self.follow_chat_tab(window, cx);
+            if !self.teammate_artifact_drawer_active() {
+                self.follow_chat_tab(window, cx);
+            }
             self.normalize_right_tabs();
         }
 
         use super::main_route::MainRoute;
         let route = self.main_route();
-        let allowed = self.right_panel_allowed();
+        let allowed = self.right_panel_surface_allowed();
         let open = self.right_panel.open && allowed;
         // The regular chat-to-hero handoff may animate the outgoing drawer;
         // standalone workspaces must never paint that conversation's shell.
         let toggling =
-            matches!(route, MainRoute::Chat | MainRoute::NewChat) && self.right_panel_toggling();
+            (matches!(route, MainRoute::Chat | MainRoute::NewChat) || self.teammate_artifact_owner().is_some()) && self.right_panel_toggling();
         if !open {
             self.end_right_panel_resize();
         }
@@ -1496,7 +1720,9 @@ impl KeelWindow {
         let current_w = (full + (viewport - full) * fraction).round();
 
         let (pad_side, pad_full) = (8., f32::from(self.traffic_lights_inset()));
-        let pad_left = (pad_side + (pad_full - pad_side) * fraction).round();
+        let pad_left = if self.teammate_panel_compact(viewport) { pad_full } else {
+            (pad_side + (pad_full - pad_side) * fraction).round()
+        };
 
         let content_w = if expanding || expanded {
             current_w
@@ -1523,7 +1749,7 @@ impl KeelWindow {
         }
         self.sync_quick_look_visibility(content_w);
         let header = (!closing_empty).then(|| {
-            self.render_right_panel_header(current_w, pad_left, transition, t, cx)
+            self.render_right_panel_header(current_w, pad_left, self.teammate_panel_compact(viewport), transition, t, cx)
                 .pl(px(pad_left))
         });
 
@@ -1616,6 +1842,13 @@ impl KeelWindow {
         // never reset when the slide finishes.
         let pane = div()
             .id("right-panel")
+            // A press on panel chrome or blank space would otherwise anchor
+            // window selection to the nearest text, possibly in the main chat.
+            .on_mouse_down(MouseButton::Left, |event, window, cx| {
+                if !gpui_base::TextSelection::is_selectable_at(event.position, window, cx) {
+                    gpui_base::GlobalState::suppress_text_selection(cx);
+                }
+            })
             .track_focus(&self.right_panel.focus)
             .key_context(crate::keys::RIGHT_PANEL)
             .absolute()
@@ -1624,7 +1857,7 @@ impl KeelWindow {
             .right(px(right_offset))
             .w(px(current_w))
             .child(body)
-            .when(!expanded && !expanding, |d| {
+            .when(!expanded && !expanding && !self.teammate_panel_compact(viewport), |d| {
                 d.child(self.render_right_panel_edge(t, cx))
             })
             .into_any_element();
@@ -1780,7 +2013,9 @@ impl KeelWindow {
                 let viewport = div()
                     .id("right-browser-scope")
                     .track_focus(&self.browser.focus)
-                    .key_context(crate::keys::BROWSER)
+                    .when(self.teammate_artifact_owner().is_none() || self.browser.tab_ix(id)
+                        .is_some_and(|ix| self.browser.tabs[ix].is_teammate_user_browser()),
+                        |d| d.key_context(crate::keys::BROWSER))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -1822,6 +2057,7 @@ impl KeelWindow {
         &mut self,
         panel_w: f32,
         pad_left: f32,
+        compact_dm: bool,
         transition: Option<TabFrame>,
         t: Tokens,
         cx: &mut Context<Self>,
@@ -2194,9 +2430,50 @@ impl KeelWindow {
             .when(show_bottom_border, |d| {
                 d.border_b_1().border_color(c(t.border).opacity(0.65))
             })
+            .when(compact_dm, |d| d.pl(px(pad_left.max(8.))).child(
+                icon_button("teammate-panel-back", Icon::Back, t)
+                    .aria_label("Back to conversation")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_right_panel(window, cx)))
+            ))
             .child(left_strip)
-            .child(expand_btn)
+            .when(!compact_dm, |d| d.child(expand_btn))
             .child(trigger_slot)
+    }
+
+    pub(super) fn open_teammate_file_result(
+        &mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.teammate_artifact_owner().map(str::to_owned) else { return };
+        let normalized = crate::files::document_link_path(&path.to_string_lossy()).unwrap_or(path);
+        let source = self.state.chats.get(&owner)
+            .and_then(|chat| owned_teammate_file(std::path::Path::new(&chat.cwd), &normalized));
+        let Some(source) = source else {
+            self.report("Could not open artifact", "This file is missing or belongs to another workspace.");
+            cx.notify();
+            return;
+        };
+        use crate::files::{FileKind, is_office_preview, is_pdf};
+        match FileKind::of(&source) {
+            FileKind::Html => self.teammate_browser_preview(owner, source, window, cx),
+            FileKind::Image | FileKind::Svg => self.open_inline_image(&source.to_string_lossy(), cx),
+            _ if is_pdf(&source) || is_office_preview(&source) =>
+                self.select_teammate_document(source, window, cx),
+            FileKind::Text | FileKind::Code | FileKind::Markdown | FileKind::Json => {
+                let root = self.state.chats.get(&owner).and_then(|chat| std::path::Path::new(&chat.cwd).canonicalize().ok());
+                if let Some(path) = root.as_deref().and_then(|root| source.strip_prefix(root).ok())
+                    && !path.to_string_lossy().starts_with('@')
+                {
+                    self.select_teammate_document(path.to_path_buf(), window, cx);
+                } else {
+                    self.report("Preview unavailable", "This file does not have a supported path in this conversation.");
+                    cx.notify();
+                }
+            }
+            _ => {
+                super::controls::reveal_in_finder(&source.to_string_lossy());
+                cx.notify();
+            }
+        }
     }
 
     fn render_right_launcher(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2213,7 +2490,8 @@ impl KeelWindow {
             ),
             (LauncherAction::Sidechat, Icon::Comment, "Sidechat"),
         ];
-        let show_sidechats = self.sidechat_launcher_parent().is_some();
+        let teammate = self.teammate_artifact_drawer_active();
+        let can_open_sidechat = self.sidechat_launcher_parent().is_some();
 
         div()
             .id("right-launcher-root")
@@ -2236,9 +2514,11 @@ impl KeelWindow {
                         actions
                             .into_iter()
                             .filter(|(action, _, _)| {
-                                *action != LauncherAction::Sidechat || show_sidechats
+                                action.visible_in(teammate, can_open_sidechat)
                             })
                             .map(|(action, icon, label)| {
+                                let unavailable = self.teammate_launcher_unavailable(action);
+                                let owner = self.teammate_artifact_owner().map(str::to_owned);
                                 div()
                                     .id(("right-launcher-row", action as usize))
                                     .w_full()
@@ -2254,11 +2534,20 @@ impl KeelWindow {
                                     .cursor_pointer()
                                     .hover_fade(c(t.hover), Some(c(t.selected)))
                                     .child(icon.el(zpx(16.)).text_color(c(t.text_muted)))
+                                    .role(gpui::Role::Button).focusable().tab_stop(true)
+                                    .aria_label(match unavailable {
+                                        Some(reason) => format!("{label}. {reason}"),
+                                        None => label.to_owned(),
+                                    })
+                                    .when(unavailable.is_some(), |d| d.opacity(0.60))
                                     .child(div().flex_1().min_w_0().truncate().child(label))
-                                    .child(Icon::Forward.el(zpx(13.)).text_color(c(t.text_faint)))
+                                    .when(unavailable.is_some(), |d| d.child(div().t_small().text_color(c(t.text_muted)).child("Unavailable")))
+                                    .when(unavailable.is_none(), |d| d.child(Icon::Forward.el(zpx(13.)).text_color(c(t.text_faint))))
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, window, cx| {
-                                            this.right_launch(action, window, cx);
+                                            if owner.as_deref() == this.teammate_artifact_owner() {
+                                                this.right_launch(action, window, cx);
+                                            }
                                         },
                                     ))
                             }),
@@ -2707,6 +2996,15 @@ impl KeelWindow {
                     Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
                     return;
                 }
+                if let RowAction::MissingVideo { title } = action {
+                    let weak = weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.show_missing_video_modal(title, cx)
+                        });
+                    });
+                    return;
+                }
                 if let RowAction::OpenFile { path } = action {
                     let weak = weak.clone();
                     cx.defer(move |cx| {
@@ -2806,6 +3104,7 @@ impl KeelWindow {
             subagent_info: Default::default(),
             bubble_menu: false,
             bot_theme: None,
+            dm_gutter: None,
             bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
             mention_bots: std::rc::Rc::new(Vec::new()),
             bot_avatars: std::rc::Rc::new(std::collections::HashMap::new()),
@@ -3115,6 +3414,65 @@ fn subagent_assignment(id: &str, description: &str) -> Vec<crate::markdown::Tran
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn teammate_launcher_hides_changes_and_sidechat_but_keeps_workspace_tools() {
+        use super::LauncherAction::*;
+        let changes_and_sidechat = [Changes, Sidechat];
+        for action in changes_and_sidechat {
+            assert!(!action.visible_in(true, true));
+            assert!(action.visible_in(false, true));
+        }
+        assert!(!Sidechat.visible_in(false, false));
+        assert!(Changes.visible_in(false, false));
+        for action in [DesignFrames, Modeling, Browser, Terminal, File] {
+            assert!(action.visible_in(true, false));
+            assert!(action.visible_in(false, false));
+        }
+    }
+
+    #[test]
+    fn teammate_tabs_do_not_restore_changes_or_sidechat() {
+        use super::RightTabKind::*;
+        assert!(!Changes.available_for_teammate());
+        assert!(!Sidechat("sidechat-id".into()).available_for_teammate());
+        for kind in [Launcher, File, DesignFrames, Browser(9), Terminal("terminal-id".into())] {
+            assert!(kind.available_for_teammate());
+        }
+    }
+
+    #[test]
+    fn teammate_panel_uses_one_surface_when_a_split_would_cramp_the_conversation() {
+        assert!(super::compact_teammate_panel(759., 0.));
+        assert!(super::compact_teammate_panel(1000., 240.));
+        assert!(!super::compact_teammate_panel(1020., 240.));
+    }
+
+    #[test]
+    fn teammate_artifact_resolution_rejects_foreign_and_missing_files() {
+        use std::fs;
+        use std::path::Path;
+        let tmp = std::env::temp_dir().join(format!("keel-artifact-{}", uuid::Uuid::new_v4()));
+        let first = tmp.join("first");
+        let second = tmp.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(first.join("report.html"), "First").unwrap();
+        fs::write(second.join("report.html"), "Second").unwrap();
+        assert_eq!(
+            super::owned_teammate_file(&first, Path::new("report.html")),
+            Some(first.join("report.html").canonicalize().unwrap()),
+        );
+        assert!(super::owned_teammate_file(&first, &second.join("report.html")).is_none());
+        assert!(super::owned_teammate_file(&first, Path::new("../second/report.html")).is_none());
+        assert!(super::owned_teammate_file(&first, Path::new("missing.html")).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(second.join("report.html"), first.join("linked.html")).unwrap();
+            assert!(super::owned_teammate_file(&first, Path::new("linked.html")).is_none());
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     use super::*;
 
     #[test]

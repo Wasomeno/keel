@@ -2480,6 +2480,7 @@ fn recovery_stamps_once_and_skips_live_steers_and_old_commands() {
     let now = RETAIN_MS + 10_000;
     let chat_id = "chat-once";
     let crashed = Uuid::new_v4();
+    let redirected = Uuid::new_v4();
     let live_steer = Uuid::new_v4();
     let ancient = Uuid::new_v4();
     let mut store = DocsStore::open(tmp.path().join("profile")).expect("store");
@@ -2488,6 +2489,7 @@ fn recovery_stamps_once_and_skips_live_steers_and_old_commands() {
     for (id, kind, at) in [
         (crashed, "send", now),
         (live_steer, "steer", now),
+        (redirected, "send", now),
         (ancient, "send", 1),
     ] {
         let command = if kind == "send" {
@@ -2508,7 +2510,8 @@ fn recovery_stamps_once_and_skips_live_steers_and_old_commands() {
         };
         doc.append_command(DEVICE, DEVICE, &command, at)
             .expect("command");
-        doc.set_outcome(DEVICE, id, Outcome::Processed)
+        let outcome = if id == redirected { Outcome::Redirected } else { Outcome::Processed };
+        doc.set_outcome(DEVICE, id, outcome)
             .expect("outcome");
     }
     store.commit(now).expect("commit");
@@ -2534,7 +2537,7 @@ fn recovery_stamps_once_and_skips_live_steers_and_old_commands() {
     assert_eq!(
         aborts(&engine),
         1,
-        "only the crashed send, not the live steer or the old send"
+        "only the crashed send, excluding corrections, live steers and old sends"
     );
     // The user carries on; the chat is idle again.
     engine
@@ -4629,6 +4632,118 @@ async fn a_ui_tool_call_stores_the_chart_on_its_message() {
 }
 
 #[tokio::test]
+async fn teammate_charts_coexist_while_main_keeps_single_card_updates() {
+    for tagged in [false, true] {
+        let tmp = Tmp::new("chart-ownership");
+        let clock = Arc::new(ManualClock::new(5000));
+        let harness = Arc::new(MockHarness::script(vec![Step::Wait]).with_all_permissions());
+        let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+        let id = chat(&engine);
+        write_bot(&tmp.path().join("profile"), "scout", "Scout");
+        let cmd = if tagged { send_to("report", "scout") } else { send("report") };
+        engine.queue_command(&id, cmd).unwrap();
+        until(&engine, || harness.runs() == 1).await;
+        let mut state = engine.lock();
+        let run = state.live[&id][0].run_id.clone();
+        let message = engine.assistant_message(&mut state, &id, &run, 5000);
+        for label in ["cost", "time"] {
+            let card = json!({"component":"chart","kind":"bar","labels":[label],"series":[{"name":"sample","values":[3]}]});
+            engine.store_ui_card(&state, &id, &run, &message, &card).unwrap();
+        }
+        let view = state.store.session(&id).unwrap().view();
+        let count = view.messages.iter().flat_map(|m| &m.parts)
+            .filter(|part| matches!(part, PartView::Ui { .. })).count();
+        assert_eq!(count, if tagged { 2 } else { 1 });
+        if tagged {
+            let roster = engine.bots();
+            let context = super::chat_context_block(&view, "bot:reviewer", "", &roster, false);
+            assert!(context.contains("cost") && context.contains("time"));
+            assert!(!super::chat_context_block(&view, "main", "", &roster, false).contains("Shared result"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn files_card_only_persists_successful_edits_from_this_run() {
+    let tmp = Tmp::new("genui-file-edits");
+    let clock = Arc::new(ManualClock::new(5_000));
+    let root = tmp.path().canonicalize().unwrap();
+    let card = json!({
+        "component": "files", "root": root,
+        "files": [
+            {"path":"already-dirty.rs","status":"M"},
+            {"path":"failed.rs","status":"M"},
+            {"path":"edited.rs","status":"M","added":42}
+        ]
+    });
+    let mut steps = Vec::new();
+    for (id, name, is_error) in [
+        ("failed.rs", "edit", true),
+        ("edited.rs", "edit", false),
+        ("card", "mcp__keel-ui__show_files", false),
+    ] {
+        steps.push(Step::Emit(AgentEvent::ToolStarted {
+            tool_id: id.into(),
+            name: name.into(),
+            input_bytes: 0,
+            detail: String::new(),
+            label: String::new(),
+            subagent: None,
+            kind: None,
+        }));
+        steps.push(Step::Emit(AgentEvent::ToolFinished {
+            tool_id: id.into(),
+            summary: String::new(),
+            output_bytes: 0,
+            is_error,
+            images: Vec::new(),
+            subagent: None,
+            duration_ms: None,
+            output_tail: if id == "card" {
+                card.to_string()
+            } else {
+                String::new()
+            },
+            diff: (name == "edit").then(|| keel_proto::ToolDiff {
+                path: id.into(),
+                old_text: Some("one".into()),
+                new_text: "two".into(),
+            }),
+        }));
+    }
+    steps.push(Step::Emit(AgentEvent::Done {
+        status: TurnStatus::Completed {},
+    }));
+    let harness = Arc::new(MockHarness::script(steps));
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+    let id = engine
+        .create_chat(root.to_str().unwrap(), "mock", "mock")
+        .unwrap();
+    engine.queue_command(&id, send("go")).unwrap();
+    until(&engine, || {
+        engine.chat_status(&id).as_deref() == Some("idle")
+    })
+    .await;
+    let state = engine.lock();
+    let view = state.store.session(&id).unwrap().view();
+    let stored = view
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .find_map(|part| match part {
+            PartView::Ui { id, spec } if id == "files" => {
+                Some(serde_json::from_str::<Value>(spec).unwrap())
+            }
+            _ => None,
+        })
+        .expect("files card");
+    assert_eq!(
+        stored["files"],
+        json!([{"path":"edited.rs","status":"M","added":1,"removed":1}])
+    );
+}
+
+#[tokio::test]
 async fn composition_persists_only_a_valid_successful_native_composition_result() {
     let tmp = Tmp::new("genui-composition");
     let clock = Arc::new(ManualClock::new(5_000));
@@ -5042,7 +5157,25 @@ done
     assert!(engine.set_bot_agent(&local, "acp_claude", "agent-default").is_err());
     assert!(engine.set_bot_agent(creator_dm, "acp_claude", "unknown-model").is_err());
     assert_eq!(doc.view().meta.harness, "mock");
-    engine.set_bot_agent(creator_dm, "acp_claude", "agent-default").unwrap();
+    let settings_path = crate::compute_data_dir(&engine.inner.profile).join("ui-settings.json");
+    let mut prefs = keel_proto::UiSettings::default();
+    prefs.auto_approve_external_chats = true;
+    prefs.write_to(&settings_path).unwrap();
+    assert_eq!(engine.initial_bot_permission("acp_claude"), "ask");
+    prefs.auto_approve_external_teammates = true;
+    prefs.write_to(&settings_path).unwrap();
+    let permission = |id: &str| {
+        engine.lock().store.registry().view().chats.into_iter()
+            .find(|row| row.id == id).unwrap().permission
+    };
+    assert_eq!(permission(dm), "ask");
+    let new_dm = create("Relay", "acp_claude");
+    assert_eq!(permission(new_dm["chat_id"].as_str().unwrap()), "full_access");
+    assert_eq!(
+        engine.set_bot_agent(creator_dm, "acp_claude", "agent-default").unwrap(),
+        "full_access"
+    );
+    assert_eq!(permission(creator_dm), "full_access");
     assert_eq!(doc.view().meta.harness, "acp_claude");
     engine.queue_command(creator_dm, send("hello")).unwrap();
     assert!(engine.set_bot_agent(creator_dm, "mock", "mock").is_err());
@@ -6289,8 +6422,61 @@ async fn tagged_bot_turn_uses_chat_folder_permission_and_own_session() {
     assert_eq!(engine.testing_native_meta(&chat), "/tmp/main.jsonl");
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn teammate_note_edits_reject_stale_text_and_clear_old_summaries() {
+    let tmp = Tmp::new("teammate-notes");
+    let dir = tmp.path.join("memory");
+    fs::create_dir_all(dir.join("TREE")).unwrap();
+    fs::write(dir.join("TREE/old"), "old summary").unwrap();
+    let first = "#0 2026-01-01 Original";
+    fs::write(dir.join("LOG.txt"), format!("{first:<319}\n")).unwrap();
+    assert!(keel_harness::revise_bot_note(&dir, "wrong", None).is_err());
+    keel_harness::revise_bot_note(&dir, first, Some("Updated")).unwrap();
+    let entries = keel_harness::recent_bot_notes(&dir).unwrap();
+    assert_eq!(entries, vec!["#0 2026-01-01 Updated"]);
+    assert!(!dir.join("TREE/old").exists());
+    assert!(keel_harness::revise_bot_note(&dir, first, None).is_err());
+    keel_harness::revise_bot_note(&dir, &entries[0], None).unwrap();
+    assert!(keel_harness::recent_bot_notes(&dir).unwrap().is_empty());
+}
+
 #[tokio::test]
-async fn bot_dm_turn_runs_with_full_access_and_external_paths() {
+async fn bot_dm_followups_queue_until_explicit_redirect() {
+    let tmp = Tmp::new("bot-dm-followup");
+    let clock = Arc::new(ManualClock::new(0));
+    let harness = Arc::new(MockHarness::script(vec![
+        Step::Wait,
+        Step::Emit(AgentEvent::Done { status: TurnStatus::Interrupted {} }),
+    ]).with_all_permissions());
+    let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+
+    let (outbound, _rx) = Outbound::pair();
+    let req = RpcRequest {
+        id: "b1".into(),
+        method: "bots_ensure_chat".into(),
+        params: json!({ "id": "dr-keelee" }),
+    };
+    let res: Value =
+        serde_json::from_str(&engine.handle(&req, &outbound).expect("sync reply")).expect("json");
+    let bot_chat = res["result"]["chat_id"]
+        .as_str()
+        .expect("bot chat_id")
+        .to_string();
+
+    engine.queue_command(&bot_chat, send("start")).unwrap();
+    until(&engine, || harness.runs() == 1).await;
+    assert_eq!(engine.queue_command(&bot_chat, send("how far?")).unwrap(), QueueStatus::Queued);
+    assert!(harness.observed().is_empty());
+    assert_eq!(harness.runs(), 1);
+    assert_eq!(engine.queue_command(&bot_chat, send("/redirect make it green")).unwrap(), QueueStatus::Queued);
+    until(&engine, || harness.runs() >= 2).await;
+    assert_eq!(harness.observed(), vec![ControlMsg::Interrupt]);
+    assert!(harness.initial_text().ends_with("make it green"));
+}
+
+#[tokio::test]
+async fn bot_dm_access_requires_explicit_opt_in() {
     let tmp = Tmp::new("bot-dm-full-access");
     let clock = Arc::new(ManualClock::new(0));
     let harness = Arc::new(MockHarness::echo().with_all_permissions());
@@ -6314,10 +6500,10 @@ async fn bot_dm_turn_runs_with_full_access_and_external_paths() {
         .expect("send");
     until(&engine, || harness.runs() == 1).await;
     assert_eq!(harness.bot().as_deref(), Some("dr-keelee"));
-    assert_eq!(harness.permission(), PermissionMode::FullAccess);
+    assert_eq!(harness.permission(), PermissionMode::Ask);
     assert!(!harness.plan_mode());
     assert!(harness.scratch());
-    assert!(harness.allow_external_paths());
+    assert!(!harness.allow_external_paths());
 
     until(&engine, || {
         engine.chat_status(&bot_chat).as_deref() == Some("idle")
@@ -7168,6 +7354,9 @@ async fn automation_runs_bypass_permissions_and_never_plan() {
     config.teammate_id = Some("scout".into());
     assert!(engine.trigger_automation_run(&config, AutomationTriggerKind::Manual).is_err());
     write_bot(&tmp.path().join("profile"), "scout", "Scout");
+    config.cwd = tmp.path().join("missing-routine-folder").display().to_string();
+    assert!(engine.trigger_automation_run(&config, AutomationTriggerKind::Manual).is_err());
+    config.cwd = tmp.path().display().to_string();
     engine.trigger_automation_run(&config, AutomationTriggerKind::Manual).unwrap();
     until(&engine, || harness.runs() == 2).await;
     assert_eq!(harness.bot().as_deref(), Some("scout"));
@@ -7242,6 +7431,32 @@ fn emitted_frame_ids(parts: &[PartView]) -> Vec<(u64, String)> {
             ))
         })
         .collect()
+}
+
+#[tokio::test]
+async fn teammate_images_publish_only_after_successful_completion() {
+    for complete in [false, true] {
+        let tmp = Tmp::new("teammate-image-gate");
+        let clock = Arc::new(ManualClock::new(5000));
+        let harness = Arc::new(MockHarness::silent().with_all_permissions());
+        let engine = open_engine(&tmp, &clock, &harness, COMPACTION_BYTES);
+        let chat = engine.create_chat(tmp.path().to_str().unwrap(), "mock", "mock").unwrap();
+        write_bot(&tmp.path().join("profile"), "scout", "Scout");
+        let doc = engine.ensure_session(&chat).unwrap();
+        doc.append_command(DEVICE, DEVICE, &send_to("draw", "scout"), 5000).unwrap();
+        let command = doc.view().commands.last().unwrap().clone();
+        let run = engine.begin_run(&mut engine.lock(), &chat, &command, 5000).unwrap().run_id;
+        fs::write(tmp.path().join("final.svg"), "<svg/>").unwrap();
+        let spec = json!({"component":"images","paths":["final.svg"]});
+        engine.store_acp_card(&chat, &run, &spec).unwrap();
+        let published = || doc.view().messages.iter().flat_map(|m| &m.parts)
+            .any(|p| matches!(p, PartView::Ui { spec, .. }
+                if serde_json::from_str::<Value>(spec).unwrap()["component"] == "images"));
+        assert!(!published());
+        let status = if complete { TurnStatus::Completed {} } else { TurnStatus::Interrupted {} };
+        engine_frame_event(&engine, &chat, &run, AgentEvent::Done { status });
+        assert_eq!(published(), complete);
+    }
 }
 
 #[tokio::test]

@@ -216,6 +216,8 @@ mod tests {
             keep_cache_warm: None,
             longer_cache: false,
             idle_eviction_minutes: None,
+            auto_approve_external_teammates: true,
+            ..UiSettings::default()
         };
         layout.write_ui_settings(&settings).unwrap();
         let again = Layout::open(&root.0).unwrap();

@@ -24,6 +24,21 @@ pub const DETAIL_NAV: Duration = Duration::from_millis(200);
 /// Blocking cards and their independent backdrop wash.
 pub const MODAL_IN: Duration = Duration::from_millis(180);
 pub const MODAL_OUT: Duration = Duration::from_millis(120);
+/// Studio modal (Customize teammate): slightly richer asymmetric enter/exit.
+pub const STUDIO_MODAL_IN: Duration = Duration::from_millis(220);
+pub const STUDIO_MODAL_OUT: Duration = Duration::from_millis(150);
+/// Floating in-conversation Search (`Find`) bar anchored beneath the DM header.
+pub const FIND_IN: Duration = Duration::from_millis(180);
+pub const FIND_OUT: Duration = Duration::from_millis(125);
+/// Floating live activity pill tucked beneath the centered DM avatar name.
+pub const ACTIVITY_IN: Duration = Duration::from_millis(230);
+pub const ACTIVITY_OUT: Duration = Duration::from_millis(170);
+/// Calm luminous sweep across the active teammate pill.
+pub const ACTIVITY_SHIMMER: Duration = Duration::from_millis(1900);
+/// Asymmetric crossfade-slide when live activity text swaps mid-run:
+/// old text clears upward (`150ms`), new text settles from below (`230ms`).
+pub const ACTIVITY_TEXT_IN: Duration = Duration::from_millis(230);
+pub const ACTIVITY_TEXT_OUT: Duration = Duration::from_millis(150);
 pub const MODAL_SCRIM_ALPHA: f32 = 0.36;
 pub const LIGHTBOX_SCRIM_ALPHA: f32 = 0.85;
 /// Rows appearing.
@@ -316,6 +331,25 @@ pub fn ease_pill_in(t: f32) -> f32 {
 /// Timestamp-driven enter/exit for a floating control. It stays mounted
 /// through its exit; a flip mid-way heads back from where it is drawn (the
 /// time left scales with the distance left), never restarting from an end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceEase {
+    PillIn,
+    InOut,
+    OutStrong,
+    Out,
+}
+
+impl PresenceEase {
+    fn eval(self, t: f32) -> f32 {
+        match self {
+            Self::PillIn => ease_pill_in(t),
+            Self::InOut => ease_in_out(t),
+            Self::OutStrong => ease_out_strong(t),
+            Self::Out => ease_out(t),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Presence {
     shown: bool,
@@ -324,6 +358,10 @@ pub struct Presence {
     duration: Duration,
     in_duration: Duration,
     out_duration: Duration,
+    enter_from: Look,
+    exit_to: Look,
+    in_ease: PresenceEase,
+    out_ease: PresenceEase,
 }
 
 impl Default for Presence {
@@ -341,7 +379,33 @@ impl Presence {
             duration: PILL_OUT,
             in_duration: PILL_IN,
             out_duration: PILL_OUT,
+            enter_from: PILL_ENTER_FROM,
+            exit_to: PILL_EXIT_TO,
+            in_ease: PresenceEase::PillIn,
+            out_ease: PresenceEase::InOut,
         }
+    }
+
+    pub fn with_profile(
+        mut self,
+        enter_from: Look,
+        exit_to: Look,
+        in_duration: Duration,
+        out_duration: Duration,
+        in_ease: PresenceEase,
+        out_ease: PresenceEase,
+    ) -> Self {
+        self.enter_from = enter_from;
+        self.exit_to = exit_to;
+        self.in_duration = in_duration;
+        self.out_duration = out_duration;
+        self.in_ease = in_ease;
+        self.out_ease = out_ease;
+        if !self.shown {
+            self.from = exit_to;
+            self.duration = out_duration;
+        }
+        self
     }
 
     pub fn with_durations(mut self, in_duration: Duration, out_duration: Duration) -> Self {
@@ -354,7 +418,7 @@ impl Presence {
     }
 
     fn target(&self) -> Look {
-        if self.shown { Look::REST } else { PILL_EXIT_TO }
+        if self.shown { Look::REST } else { self.exit_to }
     }
 
     pub fn shown(&self) -> bool {
@@ -364,7 +428,7 @@ impl Presence {
     /// Hide immediately without animation delay.
     pub fn cut(&mut self) {
         self.shown = false;
-        self.from = PILL_EXIT_TO;
+        self.from = self.exit_to;
         self.at = None;
     }
 
@@ -390,9 +454,9 @@ impl Presence {
         let t = (now.saturating_duration_since(at).as_secs_f32() / self.duration.as_secs_f32())
             .clamp(0., 1.);
         let e = if self.shown {
-            ease_pill_in(t)
+            self.in_ease.eval(t)
         } else {
-            ease_in_out(t)
+            self.out_ease.eval(t)
         };
         self.from.lerp(self.target(), e)
     }
@@ -413,7 +477,7 @@ impl Presence {
         let from = if self.mounted(now) {
             self.look_at(now)
         } else {
-            PILL_ENTER_FROM
+            self.enter_from
         };
         self.shown = shown;
         let full = if shown {
@@ -426,6 +490,175 @@ impl Presence {
         self.duration = full.mul_f32(left).max(Duration::from_millis(1));
         self.at = Some(now);
     }
+}
+
+/// Interruptible profile for centered studio modals (e.g., Customize teammate).
+/// Asymmetric enter/exit: strong ease-out arrival (`220ms`), snappier `150ms` dismiss.
+pub fn studio_modal_presence() -> Presence {
+    Presence::hidden().with_profile(
+        Look {
+            opacity: 0.,
+            dy: 14.,
+            scale: 0.96,
+        },
+        Look {
+            opacity: 0.,
+            dy: 8.,
+            scale: 0.97,
+        },
+        STUDIO_MODAL_IN,
+        STUDIO_MODAL_OUT,
+        PresenceEase::OutStrong,
+        PresenceEase::Out,
+    )
+}
+
+/// Interruptible profile for the floating DM Find bar emerging downward from
+/// the teammate header and retreating upward along the same path.
+pub fn find_bar_presence() -> Presence {
+    Presence::hidden().with_profile(
+        Look {
+            opacity: 0.,
+            dy: -10.,
+            scale: 0.96,
+        },
+        Look {
+            opacity: 0.,
+            dy: -8.,
+            scale: 0.96,
+        },
+        FIND_IN,
+        FIND_OUT,
+        PresenceEase::OutStrong,
+        PresenceEase::Out,
+    )
+}
+
+/// Returns `(out_opacity, out_dy, in_opacity, in_dy, moving)` for a live
+/// activity label swap. Outgoing text exits upward (`150ms`, `ease_out`);
+/// incoming text glides up from below (`230ms`, `ease_out_strong`).
+pub fn activity_text_swap_frame(elapsed: Duration) -> (f32, f32, f32, f32, bool) {
+    let e_ms = elapsed.as_secs_f32();
+    let out_t = (e_ms / ACTIVITY_TEXT_OUT.as_secs_f32()).clamp(0., 1.);
+    let in_t = (e_ms / ACTIVITY_TEXT_IN.as_secs_f32()).clamp(0., 1.);
+    let out_e = ease_out(out_t);
+    let in_e = ease_out_strong(in_t);
+    (
+        1. - out_e,
+        -4.2 * out_e,
+        in_e,
+        4.2 * (1. - in_e),
+        elapsed < ACTIVITY_TEXT_IN,
+    )
+}
+
+/// High-contrast liquid shimmer overlay for an active teammate status pill:
+/// combines a vivid accent wash sweeping across the body with bright specular
+/// rim glints along the top and bottom edges. Empty under Reduce Motion.
+pub fn activity_pill_shimmer(
+    id: impl Into<ElementId>,
+    body_peak: gpui::Hsla,
+    edge_glint: gpui::Hsla,
+    reduced: bool,
+) -> gpui::AnyElement {
+    use gpui::{ParentElement, Styled};
+    if reduced {
+        return gpui::Empty.into_any_element();
+    }
+    let body_soft = gpui::Hsla {
+        a: body_peak.a * 0.45,
+        ..body_peak
+    };
+    let body_clear = gpui::Hsla {
+        a: 0.,
+        ..body_peak
+    };
+    let edge_clear = gpui::Hsla {
+        a: 0.,
+        ..edge_glint
+    };
+    let grad = |from: gpui::Hsla, to: gpui::Hsla| {
+        gpui::div().flex_1().h_full().bg(gpui::linear_gradient(
+            90.,
+            gpui::linear_color_stop(from, 0.),
+            gpui::linear_color_stop(to, 1.),
+        ))
+    };
+    let id: ElementId = id.into();
+    let body_band = gpui::div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(gpui::relative(0.68))
+        .flex()
+        .flex_row()
+        .child(grad(body_clear, body_soft))
+        .child(grad(body_soft, body_peak))
+        .child(grad(body_peak, body_soft))
+        .child(grad(body_soft, body_clear))
+        .with_animation(
+            ElementId::Name(format!("{id:?}-body").into()),
+            Animation::new(ACTIVITY_SHIMMER)
+                .repeat()
+                .with_easing(ease_in_out),
+            |el, t| el.left(gpui::relative(-0.70 + 1.76 * t)),
+        );
+    let edge_band = |edge_id: &'static str, top_edge: bool, alpha: f32, thickness: f32| {
+        let peak = gpui::Hsla {
+            a: edge_glint.a * alpha,
+            ..edge_glint
+        };
+        let mut strip = gpui::div()
+            .absolute()
+            .h(gpui::px(thickness))
+            .w(gpui::relative(0.56))
+            .flex()
+            .flex_row()
+            .child(grad(edge_clear, peak))
+            .child(grad(peak, edge_clear));
+        strip = if top_edge {
+            strip.top_0()
+        } else {
+            strip.bottom_0()
+        };
+        strip.with_animation(
+            ElementId::Name(format!("{id:?}-{edge_id}").into()),
+            Animation::new(ACTIVITY_SHIMMER)
+                .repeat()
+                .with_easing(ease_in_out),
+            |el, t| el.left(gpui::relative(-0.58 + 1.66 * t)),
+        )
+    };
+    gpui::div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(body_band)
+        .child(edge_band("top", true, 1.0, 1.5))
+        .child(edge_band("bot", false, 0.55, 1.0))
+        .into_any_element()
+}
+
+/// Interruptible profile for the live activity pill tucked directly beneath
+/// the DM avatar name: eases softly down on enter (`180ms`) and retracts
+/// upward on exit (`130ms`).
+pub fn activity_pill_presence() -> Presence {
+    Presence::hidden().with_profile(
+        Look {
+            opacity: 0.,
+            dy: -3.5,
+            scale: 0.97,
+        },
+        Look {
+            opacity: 0.,
+            dy: -2.8,
+            scale: 0.97,
+        },
+        ACTIVITY_IN,
+        ACTIVITY_OUT,
+        PresenceEase::OutStrong,
+        PresenceEase::Out,
+    )
 }
 
 /// A transcript row arriving live: fade and a 5 px rise over `ROW_ENTER`
@@ -1632,6 +1865,73 @@ mod tests {
         assert!(!presence.animating(mid_exit));
         presence.set(false, mid_exit, false);
         assert!(!presence.mounted(mid_exit), "exit cannot remount");
+    }
+
+    #[test]
+    fn studio_modal_and_find_bar_profiles_are_asymmetric_and_interruptible() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+
+        // Studio modal: 220ms rise in, faster 150ms settle out.
+        assert!(STUDIO_MODAL_OUT < STUDIO_MODAL_IN);
+        let mut modal = studio_modal_presence();
+        modal.set(true, t0, false);
+        let start = modal.look_at(t0);
+        assert_eq!(start.opacity, 0.);
+        assert!(start.dy > 0.);
+        let mid = t0 + ms(70);
+        let drawn = modal.look_at(mid);
+        assert!(drawn.opacity > 0. && drawn.opacity < 1.);
+        assert!(drawn.dy > 0. && drawn.dy < start.dy);
+        // Interrupt mid-entry -> dismiss continues from live state with zero jump.
+        modal.set(false, mid, false);
+        let rev = modal.look_at(mid);
+        assert!((rev.opacity - drawn.opacity).abs() < 1e-4);
+        assert!((rev.dy - drawn.dy).abs() < 1e-4);
+        assert!(modal.leaving(mid));
+        assert!(!modal.mounted(mid + STUDIO_MODAL_OUT));
+
+        // Find bar: emerges down from header (negative dy), retreats upward, cuts on reduced motion.
+        assert!(FIND_OUT < FIND_IN);
+        let mut find = find_bar_presence();
+        find.set(true, t0, false);
+        assert!(find.look_at(t0).dy < 0.);
+        assert_eq!(find.look_at(t0 + FIND_IN), Look::REST);
+        find.set(false, t0 + FIND_IN, false);
+        assert!(find.look_at(t0 + FIND_IN + FIND_OUT).dy < 0.);
+        find.set(true, t0, true);
+        assert_eq!(find.look_at(t0), Look::REST);
+        find.set(false, t0, true);
+        assert!(!find.mounted(t0));
+
+        // Activity pill: shorter retreat on exit, interrupts cleanly mid-entry.
+        assert!(ACTIVITY_OUT < ACTIVITY_IN);
+        let mut pill = activity_pill_presence();
+        pill.set(true, t0, false);
+        assert!(pill.look_at(t0).dy < 0.);
+        assert_eq!(pill.look_at(t0 + ACTIVITY_IN), Look::REST);
+        let p_mid = t0 + ms(60);
+        let p_drawn = pill.look_at(p_mid);
+        pill.set(false, p_mid, false);
+        assert!((pill.look_at(p_mid).opacity - p_drawn.opacity).abs() < 1e-4);
+        assert!(!pill.mounted(p_mid + ACTIVITY_OUT));
+        pill.set(true, t0, true);
+        assert_eq!(pill.look_at(t0), Look::REST);
+        pill.set(false, t0, true);
+        assert!(!pill.mounted(t0));
+
+        // Text swap: outgoing exits faster upward (-4.2px), incoming glides from below (+4.2px).
+        assert!(ACTIVITY_TEXT_OUT < ACTIVITY_TEXT_IN);
+        let (o0, oy0, i0, iy0, m0) = activity_text_swap_frame(Duration::ZERO);
+        assert_eq!((o0, oy0, i0, iy0, m0), (1., 0., 0., 4.2, true));
+        let (o_out, oy_out, i_out, iy_out, m_out) = activity_text_swap_frame(ACTIVITY_TEXT_OUT);
+        assert_eq!(o_out, 0.);
+        assert_eq!(oy_out, -4.2);
+        assert!(i_out > 0. && i_out < 1.);
+        assert!(iy_out > 0. && iy_out < 4.2);
+        assert!(m_out);
+        let (o_end, _, i_end, iy_end, m_end) = activity_text_swap_frame(ACTIVITY_TEXT_IN);
+        assert_eq!((o_end, i_end, iy_end, m_end), (0., 1., 0., false));
     }
 
     #[test]

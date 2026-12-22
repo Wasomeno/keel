@@ -75,6 +75,17 @@ pub const DR_KEELEE_SYSTEM_PROMPT: &str =
 
 const BOT_CONVERSATION_PROMPT: &str =
     include_str!("../../../prompts/bot-conversation.md").trim_ascii_end();
+const BOT_DM_ARTIFACT_PROMPT: &str = concat!(
+    "Name the primary result in your reply. If the user needs to open a local deliverable in ",
+    "this chat, show the existing artifact from this chat's scratch folder: use ",
+    "`keel-ui__show_documents` for supported documents, or `keel-ui__show_files` for other ",
+    "finished files, including HTML, CSV and archives. Use `keel-ui__show_images` for finished images and SVGs. ",
+    "Keep drafts and inspection renders private. Show only the requested final outputs. ",
+    "Use `keel-ui__show_model` only for an actual finished 3D scene ",
+    "in this chat, with the poster returned by `model_preview`. A screenshot of a tool or ",
+    "preview is not the deliverable. Do not claim an artifact is openable if its tool call ",
+    "fails. Keep simple answers in prose."
+);
 
 const DEFAULT_MAX_TURNS: usize = 48;
 const MEMORY_IPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1062,6 +1073,13 @@ async fn run_bot_session(
     } else {
         bot_spec.system_prompt
     };
+    // Rebuild this portion on resume too. Project rules may have changed.
+    if !spec.scratch && !env_flag("KEEL_NO_INSTRUCTIONS")
+        && let Some(rules) = ProjectInstructions::discover(&spec.cwd).render()
+    {
+        prompt_text.push_str("\n\n");
+        prompt_text.push_str(&rules);
+    }
     if !spec.bot_creator {
         if !prompt_text.trim().is_empty() {
             prompt_text.push_str("\n\n");
@@ -1071,6 +1089,12 @@ async fn run_bot_session(
     if has_ui_tools {
         prompt_text.push_str("\n\n");
         prompt_text.push_str(crate::UI_CARDS_PROMPT);
+    }
+    if let Some(artifact_prompt) =
+        bot_dm_artifact_prompt(spec.scratch, spec.direct_teammate, has_ui_tools)
+    {
+        prompt_text.push_str("\n\n");
+        prompt_text.push_str(artifact_prompt);
     }
     if let Some(extra_prompt) = bot_workspace_prompt(spec.scratch, spec.allow_external_paths) {
         prompt_text.push_str("\n\n");
@@ -1147,6 +1171,9 @@ async fn run_bot_session(
     bot_harness.inner_mut().set_plan_mode(spec.plan_mode);
     *stopper.lock().unwrap_or_else(|p| p.into_inner()) = bot_harness.inner().subagent_stopper();
     if let Err(err) = bot_harness.prepare_wake().await {
+        bot_harness.session_mut().push_message(Message::user(
+            "Saved notes could not be loaded. Mention this if relevant and verify any missing details before relying on them."
+        ));
         tracing::warn!(
             target: "keel_harness::native",
             error = %err,
@@ -1194,7 +1221,7 @@ async fn run_bot_session(
     push_team_dispatch(bot_harness.session_mut(), spec.team_dispatch.as_deref());
     push_sidechat_context(bot_harness.session_mut(), spec.sidechat_context.as_deref());
     push_chat_context(bot_harness.session_mut(), spec.chat_context.as_deref());
-    if !spec.allow_external_paths {
+    if !spec.direct_teammate {
         bot_harness.session_mut().push_message(Message::user(format!(
             "<shared_chat>\nYou are participating in a shared chat. Before replying or using tools, \
              decide whether the latest message actually asks you for something, greets you, or \
@@ -1235,6 +1262,8 @@ async fn run_bot_session(
             context_window,
         )
         .with_protocol(model_spec.protocol);
+        translator.teammate = true;
+        translator.tool_results.verification.teammate = true;
         let outcome = bot_harness
             .run(&prompt, |ev| match ev {
                 BotEvent::Harness(run_ev) => translator.on_event(run_ev),
@@ -1607,6 +1636,7 @@ impl ToolResultCounts {
 }
 
 struct EventTranslator {
+    teammate: bool,
     tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
     model_id: String,
     protocol: Option<ProtocolId>,
@@ -1632,6 +1662,7 @@ impl EventTranslator {
             model_id,
             protocol: None,
             context_window,
+            teammate: false,
             turn_seq: 0,
             model_retrying: false,
             turn_usage: None,
@@ -1698,7 +1729,10 @@ impl EventTranslator {
                     call_id,
                     delta,
                 } => {
-                    if let Some(ev) = self.labels.on_delta(*index as u64, call_id.as_str(), delta) {
+                    let index = *index as u64;
+                    if let Some(ev) = self.labels.on_delta(index, call_id.as_str(), delta) {
+                        self.emit(ev);
+                    } else if self.teammate && let Some(ev) = self.labels.drafting(index) {
                         self.emit(ev);
                     }
                 }
@@ -1805,7 +1839,9 @@ impl EventTranslator {
                         old_text: change.before.clone(),
                         new_text: change.after.clone(),
                     });
-                let all_images = if keel_proto::design_frames::is_frame_preview_tool(name) {
+                let all_images = if keel_proto::design_frames::is_frame_preview_tool(name)
+                    || (self.teammate && keel_proto::is_private_image_inspection(name))
+                {
                     // The model still receives ImageAttachment via keel-core.
                     // Do not turn this private inspection into a screenshot file
                     // or a public tool-row thumbnail in the desktop transcript.
@@ -2126,9 +2162,40 @@ fn summary_line(output: &str, is_error: bool) -> String {
 struct LabelStream {
     by_index: HashMap<u64, (String, String)>,
     emitted: HashSet<String>,
+    drafting: HashSet<u64>,
 }
 
 impl LabelStream {
+    // A large write can stream for minutes before the model supplies the
+    // label or starts the tool. Emit only a fixed phrase, never draft text.
+    // Keep the actual label eligible to replace this provisional one.
+    fn drafting(&mut self, index: u64) -> Option<AgentEvent> {
+        let (id, args) = self.by_index.get(&index)?;
+        if id.is_empty() || self.emitted.contains(id) || self.drafting.contains(&index) {
+            return None;
+        }
+        let label = if args.contains("<svg") || (args.contains(".svg") &&
+            (args.contains("\"patch\"") || args.contains("\"content\"") || args.contains("\"new_string\""))) {
+            "Drafting the SVG"
+        } else if args.len() < 512 {
+            return None;
+        } else if args.contains("\"patch\"") || args.contains("\"new_string\"") {
+            "Preparing file changes"
+        } else if args.contains("\"content\"") && args.contains("\"path\"") {
+            "Drafting the file"
+        } else if args.contains("\"command\"") {
+            "Preparing a command"
+        } else {
+            return None;
+        };
+        self.drafting.insert(index);
+        Some(AgentEvent::ToolLabel {
+            tool_id: id.clone(),
+            label: label.into(),
+            subagent: None,
+        })
+    }
+
     fn on_delta(&mut self, index: u64, call_id: &str, delta: &str) -> Option<AgentEvent> {
         let entry = self
             .by_index
@@ -2229,6 +2296,36 @@ fn build_builtin_registry() -> ToolRegistry {
     #[cfg(unix)]
     registry.register(LabelledTool(builtin::jobs::JobsTool::new()));
     registry
+}
+
+/// Hand a teammate's card to its own live run before acknowledging delivery.
+/// Returning a receipt also keeps the generic output-tail parser from storing it twice.
+struct TeammateCard<T>(T, crate::AcpCardReport);
+
+impl<T: Tool> Tool for TeammateCard<T> {
+    fn name(&self) -> &str { self.0.name() }
+    fn spec(&self) -> ToolSpec { self.0.spec() }
+    fn summarize(&self, arguments: &Value) -> String { self.0.summarize(arguments) }
+    fn read_only(&self) -> bool { self.0.read_only() }
+    fn allowed_in_plan_mode(&self) -> bool { self.0.allowed_in_plan_mode() }
+    fn execute<'a>(&'a self, args: Value, context: &'a ToolContext) -> ToolFuture<'a> {
+        Box::pin(async move {
+            let result = self.0.execute(args, context).await;
+            if result.is_error || result.effect_unknown {
+                return result;
+            }
+            let Some(card) = result.text.lines().last()
+                .and_then(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|value| value["component"].is_string() && value["component"] != "design_frame")
+            else {
+                return ToolOutcome::error("Could not read the card. Deliver the result in your reply.");
+            };
+            match (self.1)(&card) {
+                Ok(()) => ToolOutcome::ok("Card saved in this conversation. Do not repeat it."),
+                Err(reason) => ToolOutcome::error(format!("Card unavailable. {reason}")),
+            }
+        })
+    }
 }
 
 /// Adds a required `label` field to tools and strips it before execution.
@@ -2458,9 +2555,12 @@ struct McpRegistration {
 
 pub(super) fn builtin_servers(spec: &SessionSpec, include_ui: bool) -> BTreeMap<String, ServerConfig> {
     let mut servers = BTreeMap::new();
-    if include_ui && let Some(ui) = crate::ui_mcp()
+    if include_ui && let Some(mut ui) = crate::ui_mcp()
         && is_keel_mcp_exe(&ui.command)
     {
+        if spec.direct_teammate {
+            ui.env.push(("KEEL_DM_FILES".into(), "1".into()));
+        }
         servers.insert(
             crate::UI_MCP_NAME.to_string(),
             ServerConfig {
@@ -2545,7 +2645,8 @@ async fn connect_keel_mcps(registry: &mut ToolRegistry, spec: &SessionSpec) -> M
         .as_deref()
         .map(crate::mcp_servers::enabled_configs)
         .unwrap_or_default();
-    let mut registration = register_mcps(registry, servers, user, &spec.cwd).await;
+    let reporter = spec.bot.as_ref().and(spec.report_acp_card.clone());
+    let mut registration = register_mcps(registry, servers, user, &spec.cwd, reporter).await;
     // The names the user gave their servers, for the model's server list.
     let names: BTreeMap<String, String> = path
         .as_deref()
@@ -2579,6 +2680,7 @@ async fn register_mcps(
     built_in: BTreeMap<String, ServerConfig>,
     user: Vec<(String, ServerConfig)>,
     cwd: &Path,
+    reporter: Option<crate::AcpCardReport>,
 ) -> McpRegistration {
     if built_in.is_empty() && user.is_empty() {
         return McpRegistration::default();
@@ -2614,7 +2716,9 @@ async fn register_mcps(
         }
         let allowed = crate::plan_mode_allows(tool.name());
         let tool = tool.with_allowed_in_plan_mode(allowed);
-        if is_ui {
+        if is_ui && let Some(report) = &reporter {
+            registry.register(TeammateCard(tool, report.clone()));
+        } else if is_ui {
             registry.register(tool);
         } else {
             registry.register(LabelledTool(tool));
@@ -3277,6 +3381,14 @@ fn bot_workspace_prompt(scratch: bool, allow_external_paths: bool) -> Option<&'s
     } else {
         crate::SCRATCH_PROMPT
     })
+}
+
+fn bot_dm_artifact_prompt(
+    scratch: bool,
+    direct: bool,
+    has_ui_tools: bool,
+) -> Option<&'static str> {
+    (scratch && direct && has_ui_tools).then_some(BOT_DM_ARTIFACT_PROMPT)
 }
 
 fn keel_plan_mode_prompt(has_ui_tools: bool, bash_sandboxed: bool) -> Option<String> {
@@ -7721,6 +7833,7 @@ mod tests {
             BTreeMap::new(),
             crate::mcp_servers::enabled_configs(&path),
             dir.path(),
+            None,
         )
         .await;
         let names = registry.names();
@@ -7779,6 +7892,7 @@ mod tests {
             scratch: false,
             allow_external_paths: false,
             bot: None,
+            direct_teammate: false,
             bot_creator: false,
         }
     }
@@ -8093,6 +8207,20 @@ mod tests {
             assert!(property["enum"].as_array().is_some_and(|v| v.len() >= 3));
         }
         assert_eq!(properties["hair"]["enum"], json!(["coils", "sweep", "crop", "bob", "waves", "bun", "pixie"]));
+    }
+
+    #[test]
+    fn teammate_drafting_precedes_the_real_label_without_leaking_input() {
+        let mut labels = LabelStream::default();
+        assert!(labels.on_delta(0, "c1", r#"{"content":"<sv"#).is_none());
+        assert!(labels.drafting(0).is_none());
+        assert!(labels.on_delta(0, "c1", r#"g>private draft</svg>","#).is_none());
+        assert!(matches!(labels.drafting(0), Some(AgentEvent::ToolLabel { label, .. })
+            if label == "Drafting the SVG"));
+        assert!(labels.drafting(0).is_none());
+        assert!(matches!(labels.on_delta(0, "c1", r#""label":"Adding coastal details"}"#),
+            Some(AgentEvent::ToolLabel { label, .. }) if label == "Adding coastal details"));
+        assert!(labels.drafting(0).is_none());
     }
 
     #[test]
@@ -9436,7 +9564,7 @@ mod tests {
         }
 
         let mut registry = build_builtin_registry();
-        let registration = register_mcps(&mut registry, BTreeMap::new(), user, dir.path()).await;
+        let registration = register_mcps(&mut registry, BTreeMap::new(), user, dir.path(), None).await;
         assert!(!registration.has_ui);
         let note = |id: &str| {
             registration
@@ -9510,6 +9638,18 @@ mod tests {
             Some(crate::SCRATCH_PROMPT)
         );
         assert_eq!(bot_workspace_prompt(true, true), Some(crate::BOT_DM_PROMPT));
+    }
+
+    #[test]
+    fn artifact_guidance_needs_a_native_dm_and_ui_tools() {
+        for scratch in [false, true] {
+            for direct in [false, true] {
+                for cards in [false, true] {
+                    let prompt = bot_dm_artifact_prompt(scratch, direct, cards);
+                    assert_eq!(prompt.is_some(), scratch && direct && cards);
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -10287,6 +10427,47 @@ mod tests {
     }
 
     #[test]
+    fn inspection_images_and_saved_paths_stay_out_of_public_tool_results() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tr = EventTranslator::new(tx, "openai/gpt-4.1".into(), 128_000);
+        let images = [keel_tools::ImageAttachment {
+            mime: "image/png".into(),
+            data: "YWJj".into(),
+            caption: String::new(),
+            detail: None,
+        }];
+        for (teammate, name, private) in [
+            (false, "view_image", false),
+            (false, "keel-modeling__model_preview", false),
+            (false, "keel-design-frames__frame_preview", true),
+            (true, "view_image", true),
+            (true, "keel-modeling__model_preview", true),
+            (true, "mcp__keel_modeling__model_preview", true),
+            (true, "mcp__keel_design_frames__frame_preview", true),
+            (true, "other__model_preview", false),
+            (true, "keel-browser__browser_screenshot", false),
+        ] {
+            tr.teammate = teammate;
+            tr.on_event(RunEvent::ToolFinished {
+                call_id: name,
+                name,
+                is_error: false,
+                effect_unknown: false,
+                summarizes_children: false,
+                observed_file_change: None,
+                preview: "",
+                output: "Saved to /tmp/render.png",
+                images: &images,
+                duration_ms: None,
+            });
+            let AgentEvent::ToolFinished { images, .. } = rx.try_recv().unwrap().unwrap() else {
+                panic!("missing tool result for {name}");
+            };
+            assert_eq!(images.len(), if private { 0 } else { 2 }, "{name}");
+        }
+    }
+
+    #[test]
     fn event_translator_handles_script_labels_child_previews_and_diffs() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut tr = EventTranslator::new(
@@ -10856,6 +11037,7 @@ mod tests {
                 scratch: false,
                 allow_external_paths: false,
                 bot: None,
+                direct_teammate: false,
                 bot_creator: false,
             };
             let (_tx, rx) = mpsc::unbounded_channel();
@@ -11170,6 +11352,7 @@ mod tests {
                 scratch: false,
                 allow_external_paths: false,
                 bot: None,
+                direct_teammate: false,
                 bot_creator: false,
             };
             let (_tx, rx) = mpsc::unbounded_channel();

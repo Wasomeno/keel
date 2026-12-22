@@ -20,23 +20,27 @@ External agents run on the host using their own credentials, tools and access po
 
 ## Chat and handoffs
 
+- Send a follow-up to queue it. Use **Progress** or `/status` to check in. To change direction immediately, send `/redirect` followed by the correction.
+- When switching agents with an empty draft, choose **Switch and draft handover** to review up to four recent excerpts. Edit or discard the draft before sending.
+- Teammate image checks stay private. Use an explicit delivery card for finished images, SVGs, scenes and files. New DM deliveries keep revision copies except for live HTML pages.
+
 - Start a shared message with `@Scout` to address Scout. Start with `@Scout @Rivet` to give both the same request in parallel. Replying to a teammate addresses its author unless you specify a different recipient.
 - A mention later in the message is context for the recipient. For example, `@Scout ask @Rivet to review the findings` starts Scout first. Scout can then address Rivet in its answer.
 - After the parallel replies finish, Keel groups handoffs by recipient. Each recipient gets one turn with the requests from that group. Human follow-ups have priority. Automatic handoffs stop after two rounds, and the engine allows eight live runs across chats. Larger groups can exceed the available slots.
 - A teammate can pass silently. Code-formatted mentions do not trigger participation. DMs stay one-to-one. Shared chats can mix Keel and external teammates, including when the main agent is external.
-- A shared turn uses the chat's folder and permissions. A native Keel teammate DM uses full access, including explicit paths outside its scratch directory. Review the distinction before giving a teammate sensitive tasks.
+- Shared turns use the chat’s folder and permissions. Native DMs start in Ask mode. Use the composer to change access. Full access allows work outside the chat folder. Written role instructions guide behavior. The permission mode controls tool access.
 
-## Activity and memory
+## Teammate info and memory
 
-Open the teammate's menu, then **Info → Activity**. Select an active chat to return to work. **Refresh** reloads assigned routines and up to 30 saved notes, newest first.
+Open the teammate’s menu and choose **Info**. The brief description appears beneath the name while the teammate is idle. **Overview** shows profile details and **Instructions** shows the system prompt and guardrails.
 
-A native Keel teammate uses the same memory across its DM and shared chats. Only give it information appropriate for that role. Clearing a conversation retains memory. Removing a teammate removes its memory directory and DM. Messages already posted in shared chats remain there. Invalidating a summary with `bot_forget` leaves the original log intact.
+Native teammates keep DM notes separate from notes in each shared conversation or routine run. You can review, correct and delete recent DM notes while the teammate is idle. Earlier notes may include facts from before this separation. Changing notes does not rewrite messages or provider history. Clearing a conversation retains memory. Removing a teammate removes its memory directory and DM. Messages already posted in shared chats remain there. Invalidating a summary with `bot_forget` leaves the original log intact.
 
 Changes to the specialist's name, prompt and guardrails apply on the next turn. A running turn retains its original instructions.
 
 ## Scheduled work
 
-In Automations, choose a teammate under **Run as**. The teammate uses its own model preferences. Keel memory tools are available to native teammates. The automation's rolling MEMORY.md is separate from the teammate's notes. Assigned runs use Ask permissions, so they may wait for a decision. Unassigned runs retain the existing full-access policy.
+In Automations, choose a teammate under **Run as**. The teammate uses its own model preferences. Keel memory tools are available to native teammates. The automation's rolling MEMORY.md is separate from the teammate's notes. Assigned runs use Ask permissions, so they may wait for a decision. If a scheduled start is blocked, check the routine list for the reason during this app session. Unassigned runs retain the existing full-access policy.
 
 Results appear in Review Queue. If the owner is removed, assign another teammate before running the automation again. Creating a new teammate with the old display name does not transfer responsibility.
 

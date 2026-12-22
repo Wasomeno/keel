@@ -667,6 +667,7 @@ impl KeelWindow {
             subagent_info: Default::default(),
             bubble_menu: false,
             bot_theme: None,
+            dm_gutter: None,
             bot_messages: Rc::new(std::collections::HashMap::new()),
             mention_bots: Rc::new(Vec::new()),
             bot_avatars: Rc::new(std::collections::HashMap::new()),

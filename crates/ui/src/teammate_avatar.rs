@@ -1,5 +1,6 @@
 //! Shared teammate portraits, custom media and typing indicators.
 mod ink_portrait;
+pub(crate) use ink_portrait::feature_preview;
 
 use crate::style::{c, zpx};
 use gpui::{AnimationExt as _, AnyElement, Bounds, div, fill, point, prelude::*, px, size};
@@ -125,6 +126,61 @@ pub fn render_bot_stage(
     )
 }
 
+/// Compact neutral 3-dot wave indicator for sidebar inbox rows (iMessage /
+/// Telegram style). Static under Reduce Motion.
+pub(crate) fn render_inline_typing_dots(
+    clock_epoch: Instant,
+    color: gpui::Hsla,
+    reduced: bool,
+) -> AnyElement {
+    let animate = !reduced;
+    gpui::canvas(
+        move |_, _, _| (),
+        move |bounds, _, window, _| {
+            if animate {
+                window.request_animation_frame();
+            }
+            let elapsed = if animate {
+                Instant::now()
+                    .saturating_duration_since(clock_epoch)
+                    .as_secs_f32()
+            } else {
+                0.0
+            };
+            let zoom = crate::style::zoom();
+            let r = 1.9 * zoom;
+            let spacing = 6.2 * zoom;
+            let start_x = f32::from(bounds.origin.x) + r;
+            let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.56;
+            for i in 0..3 {
+                let phase = elapsed * 4.0 - (i as f32) * 0.72;
+                let wave = if animate {
+                    phase.sin().max(0.0).powf(1.5)
+                } else {
+                    0.5
+                };
+                let dot_dy = -wave * 2.0 * zoom;
+                let alpha = 0.34 + 0.56 * wave;
+                let x = start_x + (i as f32) * spacing;
+                let y = cy + dot_dy;
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(x - r), px(y - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        color.opacity(alpha),
+                    )
+                    .corner_radii(px(r)),
+                );
+            }
+        },
+    )
+    .w(zpx(22.))
+    .h(zpx(16.))
+    .into_any_element()
+}
+
 /// Natural height (px) of the Bot typing loader bubble (`pt_2` + `34px` bubble + `pb_1`).
 pub const BOT_LOADER_H: f32 = 46.0;
 
@@ -132,6 +188,7 @@ pub const BOT_LOADER_H: f32 = 46.0;
 /// keep a portrait and the sender's accent beside each typing indicator.
 pub(crate) fn render_bot_typing_loader(
     sender: Option<&crate::transcript::BotChatTheme>,
+    activity: Option<&str>,
     clock_epoch: Instant,
     t: Tokens,
     reduced: bool,
@@ -148,17 +205,33 @@ pub(crate) fn render_bot_typing_loader(
     let dy = if reduced { 0. } else { look.dy };
 
     let bubble = div()
+        .min_w_0()
+        .max_w(gpui::relative(1.))
         .h(zpx(34.))
         .px_3p5()
         .rounded(zpx(16.))
         .rounded_bl(zpx(4.))
         .bg(c(t.surface))
         .border_1()
-        .border_color(accent.map_or_else(|| c(t.border), |color| color.opacity(0.22)))
+        .border_color(accent.map_or_else(gpui::transparent_black, |color| color.opacity(0.22)))
         .flex()
         .items_center()
         .justify_center()
-        .child(
+        .child(if let Some(label) = activity {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(zpx(13.))
+                .text_color(c(t.text_muted))
+                .child(crate::trace_view::live_activity_word(
+                    label, clock_epoch.elapsed(), c(t.text_muted), c(t.text), reduced,
+                ))
+                .when(animate, |d| d.child(gpui::canvas(
+                    |_, _, _| (),
+                    |_, _, window, _| window.request_animation_frame(),
+                ).absolute().size_0()))
+                .into_any_element()
+        } else {
             gpui::canvas(
                 move |_, _, _| (),
                 move |bounds, _, window, _| {
@@ -202,10 +275,12 @@ pub(crate) fn render_bot_typing_loader(
                 },
             )
             .w(zpx(28.))
-            .h(zpx(14.)),
-        );
+            .h(zpx(14.))
+            .into_any_element()
+        });
 
     let content = div()
+        .min_w_0()
         .flex()
         .flex_row()
         .items_center()
@@ -237,6 +312,7 @@ pub(crate) fn render_bot_typing_loader(
         .child(
             div()
                 .relative()
+                .max_w(gpui::relative(1.))
                 .top(zpx(dy))
                 .opacity(look.opacity)
                 .pt_2()

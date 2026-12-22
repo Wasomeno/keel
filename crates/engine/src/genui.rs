@@ -174,7 +174,7 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": show_files,
-            "description": "Show changed files when requested or when clickable paths or an HTML preview help the user. Skip a Files card that would only repeat a brief edit recap. It is not verification. Pass the paths you changed, relative to the working directory. Omit removed documents. The host fills status and line counts. A single HTML file gets a browser preview card.",
+            "description": "Show changed files when requested or when clickable paths or an HTML preview help the user. Skip a Files card that would only repeat a brief edit recap. It is not verification. Pass the paths you changed, relative to the working directory. Omit removed documents. The host only lists Git changes with verified edits in this turn. A single HTML file gets a browser preview card.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -600,106 +600,167 @@ fn documents_spec(args: &Value) -> Result<Value, String> {
     Ok(json!({"component": "documents", "root": root, "files": files}))
 }
 
+/// The MCP process sees the working tree, but only the engine has the
+/// harness's successful before/after observations for this particular run.
+pub(super) struct TurnEdits {
+    root: std::path::PathBuf,
+    // A second edit may overlap the first. Don't sum overlapping previews
+    // or substitute Git's repository-wide counts for this turn's counts.
+    paths: std::collections::HashMap<std::path::PathBuf, Option<(usize, usize)>>,
+}
+
+impl TurnEdits {
+    pub(super) fn new(root: std::path::PathBuf) -> Self {
+        Self {
+            root,
+            paths: Default::default(),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.paths.clear();
+    }
+
+    fn relative<'a>(&self, path: &'a str) -> Option<&'a std::path::Path> {
+        use std::path::{Component, Path};
+        let path = Path::new(path);
+        let path = if path.is_absolute() {
+            path.strip_prefix(&self.root).ok()?
+        } else {
+            path
+        };
+        let path = path.strip_prefix(".").unwrap_or(path);
+        (!path.as_os_str().is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_))))
+        .then_some(path)
+    }
+
+    pub(super) fn record(&mut self, diff: &keel_proto::ToolDiff) {
+        if diff.old_text.as_ref() == Some(&diff.new_text) {
+            return;
+        }
+        let Some(path) = self.relative(&diff.path) else {
+            return;
+        };
+        let added = diff.new_text.lines().count();
+        let removed = diff
+            .old_text
+            .as_deref()
+            .map_or(0, |old| old.lines().count());
+        self.paths
+            .entry(path.to_owned())
+            .and_modify(|counts| *counts = None)
+            .or_insert(Some((added, removed)));
+    }
+
+    pub(super) fn filter_card(&self, spec: &Value) -> Result<Value, String> {
+        let root = spec["root"].as_str().ok_or("Missing Files card root")?;
+        if std::path::Path::new(root) != self.root {
+            return Err("Files card belongs to another workspace".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let files: Vec<_> = spec["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| {
+                let path = self.relative(file["path"].as_str()?)?;
+                let counts = self.paths.get(path)?;
+                if !seen.insert(path) {
+                    return None;
+                }
+                let mut row = json!({"path": path, "status": file["status"]});
+                if let Some((added, removed)) = counts {
+                    row["added"] = json!(added);
+                    row["removed"] = json!(removed);
+                }
+                Some(row)
+            })
+            .collect();
+        if files.is_empty() {
+            return Err(
+                "No requested files have verified edits from this turn. Skip the Files card."
+                    .into(),
+            );
+        }
+        Ok(json!({"component":"files", "root":root, "files":files, "more":0}))
+    }
+}
+
 fn files_spec(args: &Value) -> Result<Value, String> {
     let paths = strings(&args["paths"])
         .filter(|p| !p.is_empty())
         .ok_or("files needs the paths this turn changed")?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-
-    // Host fills git status and line counts against HEAD
-    let mut stats: std::collections::HashMap<String, (char, Option<u32>, Option<u32>)> =
-        std::collections::HashMap::new();
-
-    if let Ok(numstat) = crate::repo::run_git_cmd_sync(&cwd, &["diff", "HEAD", "--numstat", "-z"])
-        .or_else(|_| crate::repo::run_git_cmd_sync(&cwd, &["diff", "--numstat", "-z"]))
-    {
-        let mut records = numstat.split('\0');
-        while let Some(record) = records.next() {
-            let mut fields = record.splitn(3, '\t');
-            let (Some(added), Some(removed), Some(path)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            let path = if path.is_empty() {
-                records.next();
-                records.next().unwrap_or_default()
-            } else {
-                path
-            };
-            stats.insert(
-                path.to_string(),
-                ('M', added.parse().ok(), removed.parse().ok()),
-            );
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    // Status paths are relative to the repository, even for a chat opened
+    // in a subdirectory. Use the same status records as the Changes pane.
+    let prefix = crate::repo::run_git_cmd_sync(&cwd, &["rev-parse", "--show-prefix"]);
+    match prefix {
+        Ok(prefix) => {
+            let changes = crate::files::changes(&cwd)?;
+            changed_files_spec(&cwd, &prefix, paths, changes)
         }
-    }
-
-    if let Ok(status_out) = crate::repo::run_git_cmd_sync(&cwd, &["status", "--porcelain", "-z"]) {
-        let mut entries = status_out.split('\0');
-        while let Some(entry) = entries.next() {
-            if entry.len() < 4 {
-                continue;
+        Err(_) => {
+            // Scratch folders can still deliver previews without Git.
+            if paths
+                .iter()
+                .all(|p| keel_proto::document_type(std::path::Path::new(p)).is_some())
+            {
+                return documents_spec(args);
             }
-            let xy = &entry[..2];
-            let path = entry[3..].to_string();
-            let status = if xy.contains('?') {
-                '?'
-            } else if xy.contains('D') {
-                'D'
-            } else if xy.contains('A') {
-                'A'
-            } else {
-                'M'
-            };
-            if let Some(s) = stats.get_mut(&path) {
-                s.0 = status;
-            } else {
-                let lines = if (status == '?' || status == 'A')
-                    && keel_proto::document_type(std::path::Path::new(&path)).is_none()
+            if let [path] = paths.as_slice() {
+                let full = cwd.join(path);
+                let ext = full
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if (ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+                    && full.is_file()
                 {
-                    std::fs::read_to_string(cwd.join(&path))
-                        .ok()
-                        .map(|c| c.lines().count() as u32)
-                } else {
-                    None
-                };
-                stats.insert(path, (status, lines, Some(0)));
+                    return Ok(
+                        json!({"component":"documents", "root":cwd, "files":[{"path":path}]}),
+                    );
+                }
             }
+            Err("Cannot verify file changes without Git status.".into())
         }
     }
+}
 
-    let files: Vec<Value> = paths
+fn changed_files_spec(
+    cwd: &std::path::Path,
+    prefix: &str,
+    paths: Vec<String>,
+    changes: Vec<crate::files::Change>,
+) -> Result<Value, String> {
+    let mut by_path: std::collections::HashMap<_, _> = changes
         .into_iter()
-        .filter(|path| {
-            let full = cwd.join(path);
-            keel_proto::document_type(&full).is_none()
-                || full.is_file()
-                || matches!(stats.get(path.trim_start_matches("./")), Some(('D', _, _)))
-        })
-        .take(MAX_FILES)
-        .map(|path| {
-            let norm_path = path.trim_start_matches("./");
-            let (status, added, removed) = stats
-                .get(norm_path)
-                .or_else(|| stats.get(&path))
-                .copied()
-                .unwrap_or(('M', None, None));
-            let mut obj = json!({
-                "path": path,
-                "status": status.to_string(),
-            });
-            if let Some(a) = added {
-                obj["added"] = json!(a);
-            }
-            if let Some(r) = removed {
-                obj["removed"] = json!(r);
-            }
-            obj
-        })
+        .map(|change| (std::path::PathBuf::from(&change.path), change))
         .collect();
-
-    let root = cwd.to_string_lossy().into_owned();
-    Ok(json!({"component": "files", "root": root, "files": files, "more": 0}))
+    let mut files = Vec::new();
+    for path in paths {
+        let full = cwd.join(path);
+        let Ok(relative) = full.strip_prefix(cwd) else {
+            continue;
+        };
+        let Some(mut change) = by_path.remove(&std::path::Path::new(prefix).join(relative)) else {
+            continue;
+        };
+        if change.status != 'D' && keel_proto::document_type(&full).is_some() && !full.is_file() {
+            continue;
+        }
+        change.path = relative.to_string_lossy().into_owned();
+        files.push(change);
+        if files.len() == MAX_FILES {
+            break;
+        }
+    }
+    if files.is_empty() {
+        return Err("None of the requested paths have Git changes. Skip the Files card.".into());
+    }
+    Ok(json!({"component": "files", "root": cwd, "files": files, "more": 0}))
 }
 
 fn is_image_ext(path: &str) -> bool {
@@ -924,11 +985,74 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn document_cards_require_live_files_in_show_files() {
-        let missing = format!("removed-{}.pdf", std::process::id());
-        let spec = files_spec(&json!({"paths": [missing, "src/genui.rs"]})).unwrap();
+    fn file_edits_are_scoped_to_the_workspace_and_turn() {
+        let mut edits = TurnEdits::new("/repo".into());
+        let spec = json!({"component":"files", "root":"/repo", "more":8, "files":[
+            {"path":"dirty.rs","status":"M"},
+            {"path":"./edited.rs","status":"M","added":99,"removed":42},
+            {"path":"/repo/edited.rs","status":"M"},
+            {"path":"noop.rs","status":"M"}
+        ]});
+        let edit = |path: &str, new: &str| keel_proto::ToolDiff {
+            path: path.into(),
+            old_text: Some("old".into()),
+            new_text: new.into(),
+        };
+        edits.record(&edit("noop.rs", "old"));
+        edits.record(&edit("/other/dirty.rs", "new"));
+        assert!(edits.filter_card(&spec).is_err());
+        edits.record(&edit("edited.rs", "one\ntwo"));
+        let card = edits.filter_card(&spec).unwrap();
+        assert_eq!(
+            card["files"],
+            json!([{"path":"edited.rs","status":"M","added":2,"removed":1}])
+        );
+        assert_eq!(card["more"], 0);
+        let mut other = spec.clone();
+        other["root"] = json!("/other");
+        assert!(edits.filter_card(&other).is_err());
+        edits.record(&edit("edited.rs", "again"));
+        assert!(
+            edits.filter_card(&spec).unwrap()["files"][0]
+                .get("added")
+                .is_none()
+        );
+        edits.clear();
+        assert!(edits.filter_card(&spec).is_err());
+    }
+
+    #[test]
+    fn files_card_requires_git_evidence_and_keeps_only_requested_changes() {
+        let cwd = std::path::Path::new("/repo/crates/engine");
+        let modified = |name: &str| crate::files::Change {
+            path: format!("crates/engine/src/{name}"),
+            status: 'M',
+            added: None,
+            removed: None,
+        };
+        let card = |paths| {
+            changed_files_spec(
+                cwd,
+                "crates/engine/",
+                paths,
+                vec![
+                    modified("other.rs"),
+                    modified("removed.pdf"),
+                    modified("binary.dat"),
+                ],
+            )
+        };
+        assert!(card(vec!["src/browser.rs".into()]).is_err());
+        let spec = card(vec![
+            "src/browser.rs".into(),
+            "src/removed.pdf".into(),
+            "./src/binary.dat".into(),
+            "/repo/crates/engine/src/binary.dat".into(),
+        ])
+        .unwrap();
         assert_eq!(spec["files"].as_array().unwrap().len(), 1);
-        assert_eq!(spec["files"][0]["path"], "src/genui.rs");
+        assert_eq!(spec["files"][0]["path"], "src/binary.dat");
+        assert_eq!(spec["files"][0]["status"], "M");
     }
 
     #[test]

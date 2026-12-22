@@ -20,16 +20,52 @@ use keel_proto::{ChatStatus, DisplayStatus};
 use keel_theme::Tokens;
 
 use super::sidebar::{filled_button, text_button};
-use super::{KeelWindow, drag_region, icon_button, menu_action, menu_separator, sidebar_menu_at};
+use super::tooltip::TooltipExt;
+use super::{KeelWindow, drag_region, menu_action, menu_separator, sidebar_menu_at};
 use crate::teammate_avatar::{BotMood, render_bot_avatar, render_bot_stage};
 use crate::hover_fade::{Fade, HoverFadeExt, reveal_on_hover};
 use crate::icons::Icon;
-use crate::style::{KeelStyled, c, r_md, r_xl, zpx};
+use crate::style::{KeelStyled, c, r_lg, r_md, r_xl, zpx};
 
-const DM_AVATAR_SIZE: f32 = 54.;
-const DM_NAME_GAP: f32 = 5.;
-const DM_NAME_HEIGHT: f32 = 19.;
-const TEAM_AVATAR_TINT: f32 = 0.12;
+const DM_HEADER_AVATAR_SIZE: f32 = 48.;
+const DM_HEADER_TOP_PAD: f32 = 9.;
+const DM_HEADER_NAME_GAP: f32 = 4.;
+const DM_HEADER_NAME_H: f32 = 18.;
+const DM_HEADER_ACTIVITY_GAP: f32 = 4.;
+const DM_HEADER_ACTIVITY_H: f32 = 21.;
+const DM_HEADER_BOTTOM_PAD: f32 = 10.;
+const TEAM_AVATAR_SIZE: f32 = 42.;
+const TEAM_AVATAR_TINT: f32 = 0.14;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivityTone {
+    Active,
+    Failed,
+}
+
+fn dm_activity_parts(label: &str) -> (ActivityTone, Option<&'static str>, &str) {
+    if let Some(rest) = label.strip_prefix("Failed · ") {
+        (ActivityTone::Failed, Some("Failed"), rest)
+    } else if let Some(rest) = label
+        .strip_prefix("Last step · ")
+        .or_else(|| label.strip_prefix("Mid step · "))
+        .or_else(|| label.strip_prefix("Current step · "))
+    {
+        (ActivityTone::Active, None, rest)
+    } else {
+        (ActivityTone::Active, None, label)
+    }
+}
+
+pub(super) fn contact_about_text(bot: &Bot) -> Option<String> {
+    let about = bot.tagline.trim();
+    (!about.is_empty()).then(|| about.to_owned())
+}
+
+fn teammate_brief(bot: &Bot) -> Option<String> {
+    let brief = bot.tagline.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!brief.is_empty()).then_some(brief)
+}
 
 // Leave room for the shoulders at the narrow lower edge of a circular frame.
 fn framed_avatar_size(diameter: f32, custom_image: bool) -> f32 {
@@ -41,16 +77,57 @@ fn framed_avatar_size(diameter: f32, custom_image: bool) -> f32 {
 }
 
 pub(super) fn dm_header_height() -> gpui::Pixels {
-    crate::style::HEADER_HEIGHT + zpx(DM_AVATAR_SIZE * 0.5 + DM_NAME_GAP + DM_NAME_HEIGHT)
+    zpx(DM_HEADER_TOP_PAD
+        + DM_HEADER_AVATAR_SIZE
+        + DM_HEADER_NAME_GAP
+        + DM_HEADER_NAME_H
+        + DM_HEADER_ACTIVITY_GAP
+        + DM_HEADER_ACTIVITY_H
+        + DM_HEADER_BOTTOM_PAD)
 }
 
-/// Filter tabs on the Bots directory page.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum BotStatusFilter {
-    #[default]
-    All,
-    Active,
-    Ready,
+/// Keep the initial message and Find hits cleanly below the floating portrait and name.
+pub(super) fn dm_transcript_header_clearance() -> gpui::Pixels {
+    dm_header_height()
+}
+
+/// Soft Apple Messages-style scroll-edge feather behind the floating contact header.
+/// Messages dissolve cleanly underneath with zero hard toolbar divider.
+fn dm_header_scroll_fade(t: Tokens) -> gpui::Div {
+    let canvas = c(t.window);
+    let solid_h = dm_header_height() - zpx(DM_HEADER_BOTTOM_PAD + 12.);
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(dm_header_height() + zpx(18.))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(solid_h)
+                .bg(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(canvas.opacity(1.0), 0.),
+                    gpui::linear_color_stop(canvas.opacity(0.94), 1.),
+                )),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(solid_h)
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .bg(gpui::linear_gradient(
+                    180.,
+                    gpui::linear_color_stop(canvas.opacity(0.94), 0.),
+                    gpui::linear_color_stop(canvas.opacity(0.), 1.),
+                )),
+        )
 }
 
 /// Which visual model a bot uses in the Customizer modal.
@@ -225,8 +302,16 @@ pub(super) struct StudioHeightCache {
     pub(super) left_name_h: std::rc::Rc<std::cell::Cell<Option<f32>>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PortraitGroup {
+    Appearance,
+    Features,
+    Details,
+}
+
 /// Active state for the Bot Customization modal.
 pub(super) struct CustomizeDraft {
+    group: PortraitGroup,
     pub(super) bot_id: String,
     pub(super) builtin: bool,
     pub(super) tagline: String,
@@ -254,27 +339,33 @@ pub(super) struct BotsUi {
     pub(super) selected_bot: Option<String>,
     pub(super) right_pane_gen: u64,
     pub(super) page_scroll: ScrollHandle,
-    pub(super) filter: BotStatusFilter,
-    pub(super) filter_gen: u64,
-    pub(super) filter_at: Option<std::time::Instant>,
     pub(super) card_menu_bot: Option<String>,
     pub(super) card_menu_owner: Option<String>,
     pub(super) customize: Option<CustomizeDraft>,
     pub(super) customize_open: bool,
     pub(super) customize_leaving: Option<u64>,
     pub(super) customize_gen: u64,
+    pub(super) customize_fx: crate::motion::Presence,
     pub(super) show_header_menu: bool,
     pub(super) confirming_delete: Option<String>,
     pub(super) delete_gen: u64,
     pub(super) delete_leaving: Option<(u64, String)>,
     pub(super) info_bot: Option<String>,
+    pub(super) info_notes_bot: Option<String>,
+    pub(super) info_instructions_open: bool,
+    pub(super) info_instructions_fold: Option<crate::motion::FoldMotion>,
     pub(super) info_gen: u64,
     pub(super) info_leaving: Option<(u64, String)>,
     info_instructions: bool,
-    info_activity: bool,
-    recent_notes: Option<Result<Vec<String>, String>>,
+    notes: Vec<String>,
+    editing_note: Option<(String, Entity<InputState>)>,
     pub(super) info_scroll: ScrollHandle,
     pub(super) info_copied_at: Option<std::time::Instant>,
+    pub(super) info_id_copied_at: Option<(String, std::time::Instant)>,
+    header_activity_fx: crate::motion::Presence,
+    header_activity_last: Option<(String, String)>,
+    header_activity_prev: Option<(String, std::time::Instant)>,
+    header_activity_seq: u64,
     /// Per-bot presence fade: 1 while `DisplayStatus::Running`, eases to 0
     /// over [`crate::motion::BASE`] when the run ends. Idle bots have no entry.
     presence: HashMap<String, Fade>,
@@ -295,27 +386,33 @@ impl BotsUi {
             selected_bot: None,
             right_pane_gen: 0,
             page_scroll: ScrollHandle::new(),
-            filter: BotStatusFilter::All,
-            filter_gen: 0,
-            filter_at: None,
             card_menu_bot: None,
             card_menu_owner: None,
             customize: None,
             customize_open: false,
             customize_leaving: None,
             customize_gen: 0,
+            customize_fx: crate::motion::studio_modal_presence(),
             show_header_menu: false,
             confirming_delete: None,
             delete_gen: 0,
             delete_leaving: None,
             info_bot: None,
+            info_notes_bot: None,
+            info_instructions_open: false,
+            info_instructions_fold: None,
             info_gen: 0,
             info_leaving: None,
             info_instructions: false,
-            info_activity: false,
-            recent_notes: None,
+            notes: Vec::new(),
+            editing_note: None,
             info_scroll: ScrollHandle::new(),
             info_copied_at: None,
+            info_id_copied_at: None,
+            header_activity_fx: crate::motion::activity_pill_presence(),
+            header_activity_last: None,
+            header_activity_prev: None,
+            header_activity_seq: 0,
             presence: HashMap::new(),
         }
     }
@@ -366,6 +463,7 @@ fn ink_row<T: Copy + PartialEq + 'static>(
     options: &[T],
     label_of: fn(T) -> &'static str,
     current: T,
+    portrait: InkPortrait,
     apply: fn(&mut InkPortrait, T),
     interactive: bool,
     t: Tokens,
@@ -375,11 +473,11 @@ fn ink_row<T: Copy + PartialEq + 'static>(
         .flex_none()
         .flex()
         .flex_row()
-        .items_start()
+        .items_center()
         .gap_2()
         .child(
             div()
-                .w(zpx(56.))
+                .w(zpx(51.))
                 .h(zpx(25.))
                 .flex_none()
                 .flex()
@@ -402,15 +500,24 @@ fn ink_row<T: Copy + PartialEq + 'static>(
                 .children(options.iter().copied().map(|value| {
                     let label = label_of(value);
                     let selected = value == current;
+                    let mut preview = portrait;
+                    apply(&mut preview, value);
                     div()
                         .id(ElementId::Name(format!("ink-portrait-{title}-{label}-{interactive}").into()))
-                        .h(zpx(25.))
-                        .px_2()
+                        .h(zpx(62.))
+                        .min_w(zpx(52.))
+                        .px(zpx(2.))
+                        .border_1()
+                        .border_color(c(if selected { t.accent } else { t.border }))
+                        .bg(c(t.surface))
                         .rounded(r_md())
                         .flex_none()
                         .flex()
                         .items_center()
-                        .t_caption()
+                        .flex_col()
+                        .justify_center()
+                        .text_size(zpx(10.))
+                        .line_height(zpx(15.))
                         .whitespace_nowrap()
                         .text_color(c(if selected { t.text } else { t.text_muted }))
                         .when(selected, |d| {
@@ -432,16 +539,19 @@ fn ink_row<T: Copy + PartialEq + 'static>(
                                         && d.mode == BotModelMode::Ink
                                     {
                                         apply(&mut d.appearance.portrait, value);
+                                        d.pop_at = Some(Instant::now());
                                         cx.notify();
                                     }
                                 }))
                         })
+                        .child(crate::teammate_avatar::feature_preview(preview, title, t))
                         .child(label)
                 })),
         )
 }
 
 fn render_ink_controls(
+    group: PortraitGroup,
     portrait: InkPortrait,
     interactive: bool,
     t: Tokens,
@@ -450,24 +560,26 @@ fn render_ink_controls(
     macro_rules! row {
         ($label:literal, $value:ident, $trait:ident) => {
             ink_row(
-                $label, $value::ALL, $value::label, portrait.$trait,
+                $label, $value::ALL, $value::label, portrait.$trait, portrait,
                 |p, v| p.$trait = v, interactive, t, cx,
             )
         };
     }
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(row!("Face", InkFace, face))
-        .child(row!("Hair", InkHair, hair))
-        .child(row!("Eyes", InkEyes, eyes))
-        .child(row!("Glasses", InkGlasses, glasses))
-        .child(row!("Beard", InkBeard, beard))
-        .child(row!("Nose", InkNose, nose))
-        .child(row!("Mouth", InkMouth, mouth))
-        .child(row!("Collar", InkCollar, collar))
-        .child(row!("Tone", InkTone, tone))
+    let rows = div().flex().flex_col().gap_2();
+    match group {
+        PortraitGroup::Appearance => rows
+            .child(row!("Face", InkFace, face))
+            .child(row!("Hair", InkHair, hair))
+            .child(row!("Tone", InkTone, tone)),
+        PortraitGroup::Features => rows
+            .child(row!("Eyes", InkEyes, eyes))
+            .child(row!("Nose", InkNose, nose))
+            .child(row!("Mouth", InkMouth, mouth)),
+        PortraitGroup::Details => rows
+            .child(row!("Glasses", InkGlasses, glasses))
+            .child(row!("Beard", InkBeard, beard))
+            .child(row!("Collar", InkCollar, collar)),
+    }
 }
 
 fn input_value(input: &Entity<InputState>, cx: &Context<KeelWindow>) -> String {
@@ -478,6 +590,44 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+fn format_bot_created_date(created_at: u64, builtin: bool) -> String {
+    if builtin {
+        return "Built-in".to_string();
+    }
+    if created_at == 0 {
+        return "Unknown".to_string();
+    }
+    let secs = if created_at > 10_000_000_000 {
+        (created_at / 1000) as libc::time_t
+    } else {
+        created_at as libc::time_t
+    };
+    #[cfg(unix)]
+    {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let res = unsafe { libc::localtime_r(&secs, &mut tm) };
+        if !res.is_null() {
+            return format!(
+                "{} {}, {}",
+                MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("Jan"),
+                tm.tm_mday,
+                1900 + tm.tm_year
+            );
+        }
+    }
+    format!("{secs}")
+}
+
+fn short_bot_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() <= 18 {
+        return id.to_string();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
 
 fn format_bot_created_at(created_at: u64, builtin: bool) -> String {
     if builtin {
@@ -604,13 +754,20 @@ pub(super) fn bot_preview_line(text: &str) -> String {
     out
 }
 
-fn bot_room_rank(status: DisplayStatus) -> u8 {
-    match status {
-        DisplayStatus::AwaitingInput => 0,
-        DisplayStatus::Running => 1,
-        DisplayStatus::Aborted => 2,
-        _ => 3,
-    }
+fn matching_team_rooms(
+    store: &BotsStore,
+    searching: bool,
+    matches_query: impl Fn(&Bot) -> bool,
+) -> Vec<Bot> {
+    // The registry appends newly created teammates and keeps everyone else's
+    // position. Share this order between the visible roster and keyboard nav.
+    store
+        .bots
+        .iter()
+        .filter(|bot| !bot.is_creator() || searching)
+        .filter(|bot| !searching || matches_query(bot))
+        .cloned()
+        .collect()
 }
 
 impl KeelWindow {
@@ -714,7 +871,7 @@ impl KeelWindow {
         )
     }
 
-    /// The room row's second line: latest message, else the bot's promise.
+    /// The message preview is separate from the teammate’s persistent brief.
     fn bot_room_preview(&self, bot: &Bot) -> String {
         if let Some(chat) = bot
             .chat_id
@@ -726,12 +883,8 @@ impl KeelWindow {
                 return preview;
             }
         }
-        if bot.is_creator() {
-            return "Tell Dr. Keelee what kind of teammate you need."
-                .to_string();
-        }
         if !bot.tagline.trim().is_empty() {
-            return bot.tagline.clone();
+            return String::new();
         }
         "No messages yet — say hello.".to_string()
     }
@@ -1017,6 +1170,7 @@ impl KeelWindow {
             BotModelMode::Ink
         };
         self.bots.customize = Some(CustomizeDraft {
+            group: PortraitGroup::Appearance,
             bot_id: bot.id,
             builtin: bot.builtin,
             tagline: bot.tagline,
@@ -1035,6 +1189,9 @@ impl KeelWindow {
         self.bots.customize_gen = self.bots.customize_gen.wrapping_add(1);
         self.bots.customize_open = true;
         self.bots.customize_leaving = None;
+        self.bots
+            .customize_fx
+            .set(true, std::time::Instant::now(), self.reduced());
         cx.notify();
     }
 
@@ -1124,11 +1281,21 @@ impl KeelWindow {
                 );
             }
             self.bots.customize_open = false;
+            let reduced = self.reduced();
+            self.bots
+                .customize_fx
+                .set(false, std::time::Instant::now(), reduced);
+            if reduced {
+                self.bots.customize_leaving = None;
+                self.bots.customize = None;
+                cx.notify();
+                return;
+            }
             let m_gen = self.bots.customize_gen;
             self.bots.customize_leaving = Some(m_gen);
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
-                    .timer(crate::motion::FAST + std::time::Duration::from_millis(30))
+                    .timer(crate::motion::STUDIO_MODAL_OUT + std::time::Duration::from_millis(30))
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.bots.customize_leaving == Some(m_gen) {
@@ -1283,49 +1450,543 @@ impl KeelWindow {
         }
     }
 
-    /// Messaging-app contact header for an active bot DM (replaces regular workspace header).
-    pub(super) fn render_bot_header(
+    /// The visible direct conversation, not merely the last subscribed chat.
+    /// In particular the selected inbox row may already have changed while
+    /// its new subscription and draft are still being installed.
+    pub(super) fn current_dm_header_bot(&self) -> Option<&Bot> {
+        use super::main_route::MainRoute;
+        let bot = self.active_bot()?;
+        let chat = bot.chat_id.as_deref()?;
+        if self.state.active_tab.as_deref() != Some(chat)
+            || !self.state.chats.get(chat).is_some_and(|row| !row.tombstoned)
+        {
+            return None;
+        }
+        match self.main_route() {
+            MainRoute::BotChat => Some(bot),
+            MainRoute::Bots if self.bots.selected_bot.as_deref() == Some(bot.id.as_str()) => Some(bot),
+            _ => None,
+        }
+    }
+
+    /// Timers, tab changes and click delivery need not be in the same frame.
+    /// Do not let a retained control open another teammate's history.
+    fn open_history_from_contact(
         &mut self,
-        bot: Bot,
+        id: &str,
+        shared: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.teammate_workbench_covers_titlebar()
+            && self.current_dm_header_bot().is_some_and(|bot| bot.id == id)
+        {
+            self.open_dm_history(shared, window, cx);
+        }
+    }
+
+    /// Compact contact header for an active bot DM. Aligns flush with
+    /// `HEADER_HEIGHT`, keeps the short role description unobstructed beneath
+    /// the name, and opens Teammate Info on click.
+    fn render_bot_header(
+        &mut self,
+        bot: &Bot,
+        welcome: bool,
         t: Tokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let divider = crate::style::HEADER_HEIGHT;
-        let control_top = (divider - zpx(26.)) * 0.5;
+        use super::tooltip::TooltipExt;
+        let titlebar_h = crate::style::HEADER_HEIGHT;
         let reduced = self.reduced();
-        let mood = match self.bot_display_status(&bot) {
+        let bound = self.current_dm_header_bot().is_some_and(|owner| owner.id == bot.id);
+
+        // Empty DMs showcase the full portrait and role description on the welcome canvas.
+        if welcome {
+            if bound {
+                self.bots.header_activity_fx.cut();
+                self.bots.header_activity_last = None;
+                self.bots.header_activity_prev = None;
+            }
+            return div()
+                .id("bot-dm-header")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(titlebar_h)
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(drag_region("bot-header-drag"))
+                .when(!bound && !self.teammate_workbench_covers_titlebar(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .pr(zpx(8.))
+                            .child(self.render_dm_header_actions(bot, false, t, cx)),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let status = self.bot_display_status(bot);
+        let mood = match status {
             DisplayStatus::Running => BotMood::Working,
             DisplayStatus::AwaitingInput => BotMood::Awaiting,
             _ => BotMood::Idle,
         };
-        let avatar_path = self.bot_avatar_path(&bot);
+        let avatar_path = self.bot_avatar_path(bot);
         let accent = c(bot.appearance.color.accent_rgba());
+        let brief = teammate_brief(bot);
+        let live_activity = bound.then(|| self.dm_progress_label()).flatten();
+        let now = std::time::Instant::now();
+        let (activity_shown, activity_look, activity_leaving, activity_swap) = if bound {
+            if self
+                .bots
+                .header_activity_last
+                .as_ref()
+                .is_some_and(|(id, _)| id != &bot.id)
+            {
+                self.bots.header_activity_fx.cut();
+                self.bots.header_activity_last = None;
+                self.bots.header_activity_prev = None;
+            }
+            let was_shown = self.bots.header_activity_fx.shown();
+            if let Some(label) = live_activity.as_ref() {
+                let prev_label = self
+                    .bots
+                    .header_activity_last
+                    .as_ref()
+                    .map(|(_, prev)| prev.clone());
+                if prev_label.as_deref() != Some(label.as_str()) {
+                    self.bots.header_activity_seq =
+                        self.bots.header_activity_seq.wrapping_add(1);
+                    if was_shown && !reduced {
+                        if let Some(old) = prev_label {
+                            self.bots.header_activity_prev = Some((old, now));
+                        }
+                    } else {
+                        self.bots.header_activity_prev = None;
+                    }
+                    self.bots.header_activity_last = Some((bot.id.clone(), label.clone()));
+                }
+                self.bots.header_activity_fx.set(true, now, reduced);
+            } else {
+                self.bots.header_activity_fx.set(false, now, reduced);
+                self.bots.header_activity_prev = None;
+                if !self.bots.header_activity_fx.mounted(now) {
+                    self.bots.header_activity_last = None;
+                }
+            }
+            let swap_state = self.bots.header_activity_prev.clone().and_then(|(old, at)| {
+                if reduced {
+                    return None;
+                }
+                let frame = crate::motion::activity_text_swap_frame(now.saturating_duration_since(at));
+                if frame.4 {
+                    Some((old, frame))
+                } else {
+                    None
+                }
+            });
+            if swap_state.is_none() {
+                self.bots.header_activity_prev = None;
+            }
+            if !reduced
+                && (self.bots.header_activity_fx.animating(now) || swap_state.is_some())
+            {
+                window.request_animation_frame();
+            }
+            let look = if reduced {
+                if self.bots.header_activity_fx.shown() {
+                    crate::motion::Look::REST
+                } else {
+                    crate::motion::Look {
+                        opacity: 0.,
+                        dy: 0.,
+                        scale: 1.,
+                    }
+                }
+            } else {
+                self.bots.header_activity_fx.look_at(now)
+            };
+            let shown = self
+                .bots
+                .header_activity_fx
+                .mounted(now)
+                .then(|| {
+                    self.bots
+                        .header_activity_last
+                        .as_ref()
+                        .map(|(_, label)| label.clone())
+                })
+                .flatten();
+            (
+                shown,
+                look,
+                self.bots.header_activity_fx.leaving(now),
+                swap_state,
+            )
+        } else {
+            (None, crate::motion::Look::REST, false, None)
+        };
+
+        let info_id = bot.id.clone();
+        let pill_info_id = bot.id.clone();
+        let tip_text = match live_activity.as_ref().or(brief.as_ref()) {
+            Some(desc) => format!("{} — {desc}", bot.name),
+            None => format!("Contact info for {}", bot.name),
+        };
+        // Keep warning/aborted badges, omit the dot while actively working.
+        let dot_color = match status {
+            DisplayStatus::AwaitingInput => Some(c(t.warning)),
+            DisplayStatus::Aborted => Some(c(t.danger)),
+            DisplayStatus::Running | DisplayStatus::Idle | DisplayStatus::Unknown => None,
+        };
         let portrait = div()
+            .relative()
             .flex_none()
-            .size(zpx(DM_AVATAR_SIZE))
-            .rounded_full()
-            .bg(c(t.window))
+            .size(zpx(DM_HEADER_AVATAR_SIZE))
             .child(
                 div()
                     .size_full()
                     .rounded_full()
-                    .bg(accent.opacity(TEAM_AVATAR_TINT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_bot_avatar(
-                        &bot.id,
-                        bot.appearance,
-                        avatar_path.as_deref(),
-                        bot.is_creator(),
-                        mood,
-                        framed_avatar_size(DM_AVATAR_SIZE, avatar_path.is_some()),
-                        self.clock_epoch,
-                        t,
-                        reduced,
-                    )),
+                    .bg(c(t.window))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded_full()
+                            .bg(accent.opacity(TEAM_AVATAR_TINT))
+                            .border_1()
+                            .border_color(accent.opacity(0.28))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(render_bot_avatar(
+                                &bot.id,
+                                bot.appearance,
+                                avatar_path.as_deref(),
+                                bot.is_creator(),
+                                mood,
+                                framed_avatar_size(DM_HEADER_AVATAR_SIZE, avatar_path.is_some()),
+                                self.clock_epoch,
+                                t,
+                                reduced,
+                            )),
+                    ),
+            )
+            .when_some(dot_color, |d, color| {
+                let core = div().size(zpx(7.5)).rounded_full().bg(color);
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(zpx(0.5))
+                        .right(zpx(0.5))
+                        .size(zpx(12.5))
+                        .rounded_full()
+                        .bg(c(t.window))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if status == DisplayStatus::Running && !reduced {
+                            core.with_animation(
+                                ElementId::Name(format!("dm-hdr-pulse-{}", bot.id).into()),
+                                gpui::Animation::new(crate::motion::PULSE)
+                                    .repeat()
+                                    .with_easing(gpui::pulsating_between(0.4, 1.0)),
+                                |el, v| el.opacity(v),
+                            )
+                            .into_any_element()
+                        } else {
+                            core.into_any_element()
+                        }),
+                )
+            });
+
+        let identity = div()
+            .id("dm-contact-identity")
+            .role(gpui::Role::Button)
+            .aria_label(format!("Contact info for {}", bot.name))
+            .focusable()
+            .tab_stop(true)
+            .max_w(zpx(240.))
+            .px(zpx(12.))
+            .py(zpx(3.))
+            .rounded(zpx(14.))
+            .cursor_pointer()
+            .hover_fade(c(t.hover), None)
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+            .keel_tooltip(move |_, cx| {
+                cx.new(|_| super::tooltip::Tip::new(tip_text.clone(), t)).into()
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if this.current_dm_header_bot().is_some_and(|owner| owner.id == info_id) {
+                    this.toggle_dm_contact_info(window, cx);
+                } else {
+                    this.open_bot_info(&info_id, cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(zpx(DM_HEADER_NAME_GAP))
+            .child(portrait)
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(zpx(13.5))
+                    .line_height(zpx(DM_HEADER_NAME_H))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child(bot.name.clone()),
             );
 
+        let dark = super::controls::is_dark(t);
+        let activity_pill = activity_shown.map(|label| {
+            let (tone, prefix, detail) = dm_activity_parts(&label);
+            let is_failed = tone == ActivityTone::Failed;
+            let (border_col, tint_bg) = if is_failed {
+                (
+                    c(t.danger).opacity(0.38),
+                    c(t.danger).opacity(if dark { 0.11 } else { 0.09 }),
+                )
+            } else {
+                (
+                    c(t.text).opacity(if dark { 0.15 } else { 0.13 }),
+                    c(t.text).opacity(if dark { 0.035 } else { 0.028 }),
+                )
+            };
+            let render_label_row = |text: &str| {
+                let (_, pfx, body) = dm_activity_parts(text);
+                let mut row = div()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(4.));
+                if let Some(tag) = pfx {
+                    row = row
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(zpx(11.))
+                                .line_height(zpx(14.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.danger))
+                                .child(tag),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(zpx(11.))
+                                .line_height(zpx(14.))
+                                .text_color(c(t.text_faint))
+                                .child("·"),
+                        );
+                }
+                row.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(zpx(11.))
+                        .line_height(zpx(14.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(if is_failed && pfx.is_some() {
+                            t.text_muted
+                        } else {
+                            t.text
+                        }))
+                        .child(body.to_owned()),
+                )
+            };
+            let text_slot: AnyElement = if let Some((old_label, (out_op, out_dy, in_op, in_dy, _))) =
+                activity_swap
+            {
+                let mut stack = div()
+                    .relative()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .relative()
+                            .top(zpx(in_dy))
+                            .opacity(in_op)
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .child(render_label_row(&label)),
+                    );
+                if out_op > 0.01 {
+                    stack = stack.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .top(zpx(out_dy))
+                            .opacity(out_op)
+                            .flex()
+                            .items_center()
+                            .child(render_label_row(&old_label)),
+                    );
+                }
+                stack.into_any_element()
+            } else {
+                render_label_row(&label).into_any_element()
+            };
+            let shimmer_el = (!is_failed).then(|| {
+                let (body_peak, edge_glint) = if dark {
+                    (gpui::white().opacity(0.15), gpui::white().opacity(0.63))
+                } else {
+                    (c(t.text).opacity(0.105), c(t.text).opacity(0.42))
+                };
+                crate::motion::activity_pill_shimmer(
+                    ElementId::Name(format!("dm-act-shimmer-{}", bot.id).into()),
+                    body_peak,
+                    edge_glint,
+                    reduced,
+                )
+            });
+            let pill_tip = if prefix.is_some() {
+                label.clone()
+            } else {
+                detail.to_owned()
+            };
+            let mut pill = div()
+                .id("dm-header-activity-pill")
+                .relative()
+                .h(zpx(DM_HEADER_ACTIVITY_H))
+                .max_w(zpx(300.))
+                .rounded_full()
+                // Opaque floating base prevents scrolled chat bubbles from bleeding through.
+                .bg(c(t.floating))
+                .border_1()
+                .border_color(border_col)
+                .shadow(crate::style::elevation_control(t))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(div().absolute().inset_0().bg(tint_bg))
+                .children(shimmer_el)
+                .child(
+                    div()
+                        .relative()
+                        .min_w_0()
+                        .px(zpx(11.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(6.))
+                        .when(is_failed, |d| {
+                            d.child(
+                                div()
+                                    .size(zpx(5.5))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(c(t.danger)),
+                            )
+                        })
+                        .child(text_slot),
+                );
+            if !activity_leaving {
+                pill = pill
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .hover_fade(c(t.hover), None)
+                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| super::tooltip::Tip::new(pill_tip.clone(), t))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if this
+                            .current_dm_header_bot()
+                            .is_some_and(|owner| owner.id == pill_info_id)
+                        {
+                            this.toggle_dm_contact_info(window, cx);
+                        } else {
+                            this.open_bot_info(&pill_info_id, cx);
+                        }
+                    }));
+            }
+            div()
+                .relative()
+                .top(zpx(activity_look.dy))
+                .opacity(activity_look.opacity)
+                .flex()
+                .justify_center()
+                .child(pill)
+        });
+
+        div()
+            .id("bot-dm-header")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(dm_header_height() + zpx(18.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(dm_header_scroll_fade(t))
+            .child(
+                drag_region("bot-header-drag")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(titlebar_h),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .pt(zpx(DM_HEADER_TOP_PAD - 3.))
+                    .px(zpx(96.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(zpx(DM_HEADER_ACTIVITY_GAP))
+                    .child(identity)
+                    .child(
+                        div()
+                            .h(zpx(DM_HEADER_ACTIVITY_H))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .children(activity_pill),
+                    ),
+            )
+            .when(!bound && !self.teammate_workbench_covers_titlebar(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top((titlebar_h - zpx(26.)) * 0.5)
+                        .right(zpx(8.))
+                        .child(self.render_dm_header_actions(bot, false, t, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Shared chrome for the Team inbox and a standalone teammate conversation.
+    /// The window places these controls immediately before the right panel toggle.
+    pub(super) fn render_dm_header_actions(
+        &mut self,
+        bot: &Bot,
+        bound: bool,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        use super::tooltip::TooltipExt;
+        let reduced = self.reduced();
         let bot_id_info = bot.id.clone();
         let bot_id_cust = bot.id.clone();
         let bot_id_reset = bot.id.clone();
@@ -1338,16 +1999,36 @@ impl KeelWindow {
             .map(|leaving| {
                 let mut items: Vec<AnyElement> = vec![
                     menu_action("bot-menu-info", Icon::Info.el(zpx(14.)), false, t)
-                        .child("Info")
+                        .child("Contact info")
                         .on_click(cx.listener({
                             let id = bot_id_info.clone();
-                            move |this, _: &ClickEvent, _, cx| {
+                            move |this, _: &ClickEvent, window, cx| {
                                 this.bots.show_header_menu = false;
-                                this.open_bot_info(&id, cx);
+                                if this.current_dm_header_bot().is_some_and(|b| b.id == id) {
+                                    this.open_dm_history(true, window, cx);
+                                } else {
+                                    this.open_bot_info(&id, cx);
+                                }
                             }
                         }))
                         .into_any_element(),
                 ];
+                if bound {
+                    let owner = bot.id.clone();
+                    let find = menu_action("bot-menu-find", Icon::Search.el(zpx(14.)), false, t)
+                        .role(gpui::Role::MenuItem)
+                        .aria_label("Find in conversation")
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.bg(c(t.selected)))
+                        .child("Find in conversation")
+                        .child(super::menu_hint("⌘F", t))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_history_from_contact(&owner, false, window, cx);
+                        }))
+                        .into_any_element();
+                    items.splice(0..0, [find, menu_separator(t).into_any_element()]);
+                }
                 if !is_creator {
                     items.push(
                         menu_action("bot-menu-customize", Icon::PenLine.el(zpx(14.)), false, t)
@@ -1362,15 +2043,6 @@ impl KeelWindow {
                             .into_any_element(),
                     );
                 }
-                items.push(
-                    menu_action("bot-menu-agent", Icon::LogoKeel.el(zpx(14.)), false, t)
-                        .child("Choose agent and model")
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.bots.show_header_menu = false;
-                            this.open_picker_with_search(super::composer_view::Picker::Model, window, cx);
-                        }))
-                        .into_any_element(),
-                );
                 items.push(
                     menu_action("bot-menu-reset", Icon::Reset.el(zpx(14.)), false, t)
                         .child("Clear conversation")
@@ -1408,68 +2080,65 @@ impl KeelWindow {
                 )
             });
 
+        let owner = bot.id.clone();
+        let shared_label = format!("Info & shared with {}", bot.name);
+        let shared_visible = self.dm_shared_open()
+            && !self.right_panel_open()
+            && !self.right_panel_toggling();
         div()
-            .id("bot-dm-header")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .h(dm_header_height())
-            .occlude()
+            .id("dm-header-actions")
+            .flex_none()
             .flex()
-            .flex_row()
-            .bg(c(t.window))
+            .items_center()
+            .gap(zpx(4.))
             .child(
                 div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(divider)
-                    .bg(c(t.floating))
-                    .border_b_1()
-                    .border_color(c(t.border).opacity(0.72)),
-            )
-            .child(
-                drag_region("bot-header-drag")
-                    .px(zpx(48.))
-                    .pt(divider - zpx(DM_AVATAR_SIZE * 0.5))
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(zpx(DM_NAME_GAP))
-                    .child(portrait)
+                    .relative()
                     .child(
-                        div()
-                            .max_w(relative(1.))
-                            .text_size(zpx(14.))
-                            .line_height(zpx(DM_NAME_HEIGHT))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .truncate()
-                            .child(bot.name.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(control_top)
-                    .right(zpx(14.))
-                    .child(
-                        icon_button("bot-header-more-btn", Icon::Ellipsis, t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                if this.menu_just_dismissed("bot-header-menu") {
+                        super::controls::toggle_icon_button(
+                            "bot-header-more-btn", Icon::Ellipsis, menu_open, t,
+                        )
+                            .focusable()
+                            .tab_stop(true)
+                            .aria_label("Teammate options")
+                            .when(menu_open, |b| b.bg(c(t.selected)))
+                            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+                            .keel_tooltip(move |_, cx| {
+                                cx.new(|_| super::tooltip::Tip::new("Teammate options", t))
+                                    .into()
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if this.teammate_workbench_covers_titlebar()
+                                    || this.menu_just_dismissed("bot-header-menu")
+                                {
                                     return;
                                 }
                                 this.bots.show_header_menu = !this.bots.show_header_menu;
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     )
                     .children(more_menu),
             )
-            .into_any_element()
+            .when(bound, |d| {
+                d.child(
+                    super::controls::toggle_icon_button(
+                        "dm-shared-btn", Icon::Info, shared_visible, t,
+                    )
+                        .focusable()
+                        .tab_stop(true)
+                        .aria_label(shared_label.clone())
+                        .when(shared_visible, |b| b.bg(c(t.selected)))
+                        .focus_visible(|b| b.shadow(super::controls::settings_focus_outline(t)))
+                        .keel_tooltip(move |_, cx| {
+                            cx.new(|_| super::tooltip::Tip::new(shared_label.clone(), t)).into()
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            if this.current_dm_header_bot().is_some_and(|b| b.id == owner) {
+                                this.toggle_dm_contact_info(window, cx);
+                            }
+                        })),
+                )
+            })
     }
 
     /// Messaging-app empty DM welcome view shown when a bot conversation has no messages yet.
@@ -1566,6 +2235,7 @@ impl KeelWindow {
                             .when(!bot.tagline.is_empty(), |d| {
                                 d.child(
                                     div()
+                                        .max_w(zpx(360.))
                                         .t_body()
                                         .text_color(c(t.text_muted))
                                         .text_center()
@@ -1622,7 +2292,7 @@ impl KeelWindow {
             .items_center()
             .justify_center()
             .pb(zpx(120.))
-            .pt(dm_header_height() + zpx(10.))
+            .pt(dm_transcript_header_clearance() + zpx(10.))
             .px_6()
             .child(crate::motion::appear(
                 card,
@@ -1648,6 +2318,7 @@ impl KeelWindow {
             _ => return None,
         };
         let draft = self.bots.customize.as_ref()?;
+        let group = draft.group;
         let bot_id_stage = draft.bot_id.clone();
         let name_input = draft.name_input.clone();
         let appearance = draft.appearance;
@@ -2210,7 +2881,7 @@ impl KeelWindow {
             ("Image / GIF", BotModelMode::CustomMedia),
         ];
         let model_subtext = |which: BotModelMode| match which {
-            BotModelMode::Ink => "Customize facial features and clothing",
+            BotModelMode::Ink => "Choose a feature below",
             BotModelMode::CustomMedia => "PNG, JPEG, WebP, GIF, or HEIC",
         };
         let model_caption = match swap_frame {
@@ -2254,7 +2925,7 @@ impl KeelWindow {
                     .flex()
                     .flex_col()
                     .gap(zpx(2.))
-                    .child(section_label("MODEL"))
+                    .child(section_label("PORTRAIT"))
                     .child(model_caption),
             )
             .child(self.render_segmented_control(
@@ -2350,22 +3021,38 @@ impl KeelWindow {
                     None => div().flex_none().w_full().h(zpx(0.)).into_any_element(),
                 }
             } else {
-                let portrait = appearance.portrait;
+                let tabs = self.render_segmented_control(
+                    if interactive { "ink-group" } else { "ink-group-out" },
+                    &[
+                        ("Appearance", PortraitGroup::Appearance),
+                        ("Features", PortraitGroup::Features),
+                        ("Details", PortraitGroup::Details),
+                    ],
+                    group, 100., t, cx, move |this, next, _| {
+                        if interactive && let Some(draft) = &mut this.bots.customize {
+                            draft.group = next;
+                        }
+                    },
+                );
+                let rows = render_ink_controls(group, appearance.portrait, interactive, t, cx);
                 div()
                     .flex_none()
                     .w_full()
                     .pt_3p5()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
+                    .child(tabs)
                     .child(
                         div()
                             .id(("bot-ink-controls", interactive as usize))
-                            .max_h(zpx(276.))
+                            .max_h(zpx(214.))
                             .when(interactive, |d| d.overflow_y_scroll())
                             .when(!interactive, |d| d.overflow_hidden())
                             .pr_1p5()
-                            .child(render_ink_controls(portrait, interactive, t, cx)),
+                            .child(crate::motion::fade_in(
+                                rows, ("ink-options", group as usize), reduced || !interactive,
+                            )),
                     )
                     .into_any_element()
             }
@@ -2523,7 +3210,7 @@ impl KeelWindow {
                             .child("Customize teammate"),
                     )
                     .child(div().t_small().text_color(c(t.text_muted)).child(
-                        "Edit the name, accent color and ink portrait, or upload an image or GIF.",
+                        "Choose a look or upload an image or GIF.",
                     )),
             )
             .child(
@@ -2589,7 +3276,7 @@ impl KeelWindow {
 
         let card = div()
             .id(("bot-cust-modal-card", modal_gen as usize))
-            .w(zpx(760.))
+            .w(zpx(788.))
             .max_w(relative(0.94))
             .p_5()
             .floating_surface(t)
@@ -2628,36 +3315,59 @@ impl KeelWindow {
                     ),
             );
 
-        let card_motion = crate::motion::modal_card(
-            card,
-            (if leaving { "bot-cust-card-out" } else { "bot-cust-card-in" }, modal_gen as usize),
-            leaving,
-            reduced,
-        );
-
-        let scrim = div()
+        if !reduced && self.bots.customize_fx.animating(now) {
+            window.request_animation_frame();
+        }
+        let look = if reduced {
+            if leaving {
+                return None;
+            }
+            crate::motion::Look::REST
+        } else {
+            self.bots.customize_fx.look_at(now)
+        };
+        let scrim_wash = gpui::Hsla {
+            h: 0.,
+            s: 0.,
+            l: 0.,
+            a: crate::motion::MODAL_SCRIM_ALPHA * look.opacity,
+        };
+        // Keep scrim and card as siblings so the card does not inherit a second fade.
+        let mut root = div()
             .id(("bot-cust-scrim", modal_gen as usize))
             .absolute()
             .inset_0()
             .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.dismiss_bot_customizer(cx);
-            }));
-
-        let scrim_id = if leaving {
-            "bot-cust-scrim-out"
-        } else {
-            "bot-cust-scrim-in"
-        };
-        Some(crate::motion::modal_scrim(
-            scrim.child(card_motion),
-            (scrim_id, modal_gen as usize),
-            leaving,
-            reduced,
-        ))
+            .child(
+                div()
+                    .id(("bot-cust-scrim-wash", modal_gen as usize))
+                    .absolute()
+                    .inset_0()
+                    .bg(scrim_wash)
+                    .when(!leaving, |d| {
+                        d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dismiss_bot_customizer(cx);
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .top(zpx(look.dy))
+                    .opacity(look.opacity)
+                    .max_w(relative(0.94))
+                    .flex()
+                    .justify_center()
+                    .child(card),
+            );
+        if leaving {
+            root = root.child(div().absolute().inset_0().occlude());
+        }
+        Some(root.into_any_element())
     }
 
     /// Delete confirmation modal for retiring a non-builtin bot.
@@ -2787,28 +3497,6 @@ impl KeelWindow {
         (coworkers, running, awaiting)
     }
 
-    fn recent_bot_filter_nav(&self) -> bool {
-        !self.reduced()
-            && self
-                .bots
-                .filter_at
-                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(180))
-    }
-
-    fn set_bot_filter(&mut self, next: BotStatusFilter, cx: &mut Context<Self>) {
-        if self.bots.filter == next {
-            return;
-        }
-        self.bots.filter = next;
-        self.bots.card_menu_bot = None;
-        self.bots.filter_gen = self.bots.filter_gen.wrapping_add(1);
-        self.bots.filter_at = Some(std::time::Instant::now());
-        self.bots
-            .page_scroll
-            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
-        cx.notify();
-    }
-
     /// The roster lives in the shared sidebar, leaving the whole pane for the DM.
     pub(super) fn render_bots_page(
         &mut self,
@@ -2823,111 +3511,15 @@ impl KeelWindow {
             .as_deref()
             .and_then(|id| self.bots.store.by_id(id).cloned())
         {
-            return self.render_teammate_chat(bot, question_dock, t, window, cx);
+            return self.render_dm_session(bot, question_dock, t, window, cx);
         }
         self.render_teammate_creation(t, cx)
     }
 
     pub(super) fn render_team_sidebar(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let mut coworkers = 0usize;
-        let mut active_total = 0usize;
-        for bot in self.bots.store.bots.iter().filter(|bot| !bot.is_creator()) {
-            coworkers += 1;
-            if matches!(
-                self.bot_display_status(bot),
-                DisplayStatus::Running | DisplayStatus::AwaitingInput
-            ) {
-                active_total += 1;
-            }
-        }
-        let ready_count = coworkers.saturating_sub(active_total);
-
-        let query = self.bots_filter.read(cx).value().to_string();
-        let has_query = !query.trim().is_empty();
-        let filter = self.bots.filter;
-        let show_filters = active_total > 0 || filter != BotStatusFilter::All;
-        let compact = px(self.state.sidebar_width()) < zpx(260.);
-        let make_filter =
-            |id: &'static str, label: &'static str, count: usize, target: BotStatusFilter| {
-                let selected = filter == target;
-                div()
-                    .id(id)
-                    .flex_1()
-                    .h(zpx(24.))
-                    .px(zpx(3.))
-                    .rounded_full()
-                    .when(selected, |d| d.bg(c(t.surface)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(zpx(5.))
-                    .cursor_pointer()
-                    .t_caption()
-                    .font_weight(if selected {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .text_color(c(if selected { t.text } else { t.text_muted }))
-                    .when(!selected, |d| d.hover(|s| s.text_color(c(t.text))))
-                    .active(|s| s.opacity(0.72))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_bot_filter(target, cx);
-                    }))
-                    .child(label)
-                    .when(!compact, |d| {
-                        d.child(
-                            div()
-                                .t_caption()
-                                .text_color(c(if selected { t.text_muted } else { t.text_faint }))
-                                .child(count.to_string()),
-                        )
-                    })
-            };
-        let filter_bar = show_filters.then(|| {
-            div()
-                .w_full()
-                .p(zpx(2.))
-                .rounded_full()
-                .bg(c(t.input))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(2.))
-                .child(make_filter(
-                    "bots-filter-all",
-                    "All",
-                    coworkers,
-                    BotStatusFilter::All,
-                ))
-                .child(make_filter(
-                    "bots-filter-active",
-                    "Active",
-                    active_total,
-                    BotStatusFilter::Active,
-                ))
-                .child(make_filter(
-                    "bots-filter-ready",
-                    "Ready",
-                    ready_count,
-                    BotStatusFilter::Ready,
-                ))
-        });
-
-        let controls_bar = div()
-            .w_full()
-            .flex_none()
-            .px(zpx(12.))
-            .pb(zpx(10.))
-            .flex()
-            .flex_col()
-            .gap(zpx(8.))
-            .border_b_1()
-            .border_color(c(t.border).opacity(0.6))
-            .children(filter_bar);
-
-        let creator_room = (!has_query && filter == BotStatusFilter::All).then(|| {
+        let has_query = !self.bots_filter.read(cx).value().trim().is_empty();
+        let has_teammates = self.bots.store.bots.iter().any(|bot| !bot.is_creator());
+        let creator_room = (!has_query).then(|| {
             let creator = self
                 .bots
                 .store
@@ -2936,8 +3528,7 @@ impl KeelWindow {
                 .unwrap_or_else(Bot::dr_keelee);
             self.render_bot_room(creator, true, t, cx)
         });
-        let directory = (coworkers > 0 || has_query || filter != BotStatusFilter::All)
-            .then(|| self.render_bots_directory(t, cx));
+        let directory = (has_teammates || has_query).then(|| self.render_bots_directory(t, cx));
         div()
             .flex_1()
             .min_h_0()
@@ -2945,7 +3536,6 @@ impl KeelWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(show_filters, |d| d.child(controls_bar))
             .child(
                 div()
                     .id("bots-page-scroll")
@@ -2959,19 +3549,16 @@ impl KeelWindow {
                     .flex()
                     .flex_col()
                     .children(creator_room)
-                    .when_some(directory, |d, list| {
+                    .when(!has_query && has_teammates, |d| {
                         d.child(
                             div()
-                                .px(zpx(9.))
-                                .pt(zpx(14.))
-                                .pb(zpx(6.))
-                                .t_caption()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(c(t.text_muted))
-                                .child("Teammates"),
+                                .flex_none()
+                                .px(zpx(8.))
+                                .py(zpx(7.))
+                                .child(div().w_full().h(px(1.)).bg(c(t.border).opacity(0.6))),
                         )
-                        .child(list)
-                    }),
+                    })
+                    .children(directory),
             )
             .into_any_element()
     }
@@ -3131,7 +3718,7 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    fn render_teammate_chat(
+    pub(super) fn render_teammate_chat(
         &mut self,
         bot: Bot,
         question_dock: super::question::DockFrame,
@@ -3139,8 +3726,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let chat_bound = bot.chat_id.as_deref().is_some()
-            && bot.chat_id.as_deref() == self.current_chat.as_deref();
+        let chat_bound = self.current_dm_header_bot().is_some_and(|owner| owner.id == bot.id);
         let hydrated = chat_bound
             && self.chat_stream.is_some()
             && !self.parse_in_flight
@@ -3148,6 +3734,7 @@ impl KeelWindow {
         let empty_dm = hydrated
             && self.messages.is_empty()
             && self.transcript.items.is_empty()
+            && self.queued_sends.count == 0
             && !self.awaiting_first_output
             && !self.dev_live
             && !self.bot_loader_presence.mounted(std::time::Instant::now())
@@ -3199,15 +3786,18 @@ impl KeelWindow {
             .when(chat_bound && self.transcript.items.is_empty(), |d| {
                 d.children(self.render_thinking(t, window))
             })
-            .child(self.render_bot_header(bot.clone(), t, cx));
+            .child(self.render_bot_header(&bot, empty_dm, t, window, cx));
 
-        if chat_bound {
+        if chat_bound && !self.floating_chat_full_view() {
             self.sync_chat_timeline(t, cx);
-            let composer =
-                (!question_dock.show_card || question_dock.moving).then(|| {
-                    self.render_bot_composer(&bot, t, window, cx)
-                        .into_any_element()
-                });
+            let composer = (!question_dock.show_card || question_dock.moving).then(|| {
+                let gutter = self.teammate_message_rail(window, false).map(|rail| rail.gutter);
+                let composer = self.render_bot_composer(&bot, t, window, cx).into_any_element();
+                div()
+                    .children(self.render_queued_sends(t, false, gutter))
+                    .child(composer)
+                    .into_any_element()
+            });
             pane = pane.child(self.render_chat_dock(
                 question_dock,
                 composer,
@@ -3265,6 +3855,7 @@ impl KeelWindow {
         } else {
             has_thread && bot.chat_id.as_deref() == self.current_chat.as_deref()
         };
+        let brief = teammate_brief(&bot);
         let preview = self.bot_room_preview(&bot);
         let time = self.bot_room_time(&bot);
         let unread = self.bot_unread_mark(&bot, t);
@@ -3285,10 +3876,15 @@ impl KeelWindow {
                     let id_del = bot.id.clone();
                     let mut items: Vec<AnyElement> = vec![
                         menu_action("bot-card-menu-info", Icon::Info.el(zpx(14.)), false, t)
-                            .child("Info")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .child("Contact info")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.bots.card_menu_bot = None;
-                                this.open_bot_info(&id_info, cx);
+                                this.open_bot(&id_info, cx);
+                                if this.current_dm_header_bot().is_some_and(|b| b.id == id_info) {
+                                    this.open_dm_history(true, window, cx);
+                                } else {
+                                    this.open_bot_info(&id_info, cx);
+                                }
                             }))
                             .into_any_element(),
                         menu_action("bot-card-menu-cust", Icon::PenLine.el(zpx(14.)), false, t)
@@ -3329,8 +3925,8 @@ impl KeelWindow {
                         "bot-card-menu",
                         t,
                         184.,
-                        -160.,
-                        28.,
+                        -184.,
+                        26.,
                         leaving,
                         reduced,
                         dismiss,
@@ -3342,10 +3938,91 @@ impl KeelWindow {
         };
 
         let has_unread = unread.is_some();
-        let avatar_size = 44.;
+        let avatar_size = TEAM_AVATAR_SIZE;
         let group = format!("bot-room-{}", bot.id);
         let room_id = format!("bot-room-row-{}", bot.id);
-        let (presence_run, presence_fading) = self.bot_presence_run(&bot.id, working, reduced);
+        let (presence_run, presence_fading) = self.bot_presence_run(&bot.id, false, reduced);
+        let status_line: Option<(&'static str, gpui::Hsla)> = if awaiting {
+            Some(("Waiting for reply", c(t.warning)))
+        } else if aborted {
+            Some(("Stopped", c(t.danger)))
+        } else {
+            None
+        };
+        // True 2-line messaging inbox: live state (sleek `•••` when working) > last message snippet > bio.
+        let second_line: Option<(String, gpui::Hsla, gpui::FontWeight)> = if working {
+            None
+        } else if let Some((label, color)) = status_line {
+            Some((label.to_string(), color, gpui::FontWeight::MEDIUM))
+        } else if !preview.is_empty() {
+            Some((
+                preview.clone(),
+                c(if has_unread { t.text } else { t.text_muted }),
+                if has_unread {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                },
+            ))
+        } else {
+            brief
+                .clone()
+                .map(|text| (text, c(t.text_muted), gpui::FontWeight::NORMAL))
+        };
+        let more_btn = (!pinned).then(|| {
+            let btn = super::settings::icon_button(
+                format!("bot-room-more-btn-{}", bot.id),
+                Icon::Ellipsis,
+                t,
+            )
+            .size(zpx(22.))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if this.menu_just_dismissed("bot-card-menu") {
+                    return;
+                }
+                if this.bots.card_menu_bot.as_deref() == Some(menu_toggle_id.as_str()) {
+                    this.bots.card_menu_bot = None;
+                } else {
+                    this.bots.card_menu_owner = Some(menu_toggle_id.clone());
+                    this.bots.card_menu_bot = Some(menu_toggle_id.clone());
+                }
+                cx.notify();
+            }));
+            if menu_is_open {
+                btn.bg(c(t.selected)).into_any_element()
+            } else {
+                reveal_on_hover(
+                    ElementId::Name(format!("bot-room-more-{}", bot.id).into()),
+                    group.clone(),
+                    0.,
+                    1.,
+                    btn,
+                )
+                .into_any_element()
+            }
+        });
+        let time_el: AnyElement = {
+            let label = div()
+                .tabular_figures()
+                .t_caption()
+                .text_color(c(if has_unread { t.accent } else { t.text_faint }))
+                .child(time);
+            if pinned {
+                label.into_any_element()
+            } else if menu_is_open {
+                label.opacity(0.).into_any_element()
+            } else {
+                reveal_on_hover(
+                    ElementId::Name(format!("bot-room-time-{}", bot.id).into()),
+                    group.clone(),
+                    1.,
+                    0.,
+                    label,
+                )
+                .into_any_element()
+            }
+        };
 
         let row = div()
             .id(ElementId::Name(room_id.into()))
@@ -3356,13 +4033,19 @@ impl KeelWindow {
             .flex()
             .flex_row()
             .items_center()
-            .gap(zpx(9.))
-            .px(zpx(8.))
-            .py(zpx(7.))
-            .min_h(zpx(58.))
+            .gap(zpx(11.))
+            .px(zpx(10.))
+            .py(zpx(9.))
             .flex_none()
             .role(gpui::Role::Button)
-            .aria_label(bot.name.clone())
+            .aria_label(if working {
+                format!("{}, working", bot.name)
+            } else {
+                match &brief {
+                    Some(text) => format!("{}, {text}", bot.name),
+                    None => bot.name.clone(),
+                }
+            })
             .aria_selected(active)
             .focusable()
             .tab_stop(true)
@@ -3411,17 +4094,19 @@ impl KeelWindow {
                                 )
                             }),
                     )
-                    .child(room_presence_dot(
-                        &bot.id,
-                        accent,
-                        presence_run,
-                        awaiting,
-                        aborted,
-                        active,
-                        t,
-                        reduced,
-                        presence_fading,
-                    )),
+                    .when(awaiting || aborted, |d| {
+                        d.child(room_presence_dot(
+                            &bot.id,
+                            accent,
+                            presence_run,
+                            awaiting,
+                            aborted,
+                            active,
+                            t,
+                            reduced,
+                            presence_fading,
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -3429,20 +4114,20 @@ impl KeelWindow {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(zpx(3.))
+                    .gap(zpx(2.))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(zpx(8.))
+                            .gap(zpx(6.))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(zpx(14.))
-                                    .line_height(zpx(19.))
+                                    .text_size(zpx(13.5))
+                                    .line_height(zpx(18.))
                                     .font_weight(if active || has_unread {
                                         gpui::FontWeight::SEMIBOLD
                                     } else {
@@ -3453,79 +4138,76 @@ impl KeelWindow {
                             )
                             .child(
                                 div()
+                                    .relative()
                                     .flex_none()
-                                    .t_caption()
-                                    .text_color(c(if has_unread { t.accent } else { t.text_faint }))
-                                    .child(time),
+                                    .min_w(zpx(22.))
+                                    .h(zpx(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(time_el)
+                                    .when_some(more_btn, |d, btn| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .right(zpx(-2.))
+                                                .top(zpx(-2.))
+                                                .flex()
+                                                .items_center()
+                                                .child(btn),
+                                        )
+                                    }),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(zpx(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .t_small()
-                                    .text_color(c(if has_unread {
-                                        t.text
-                                    } else if has_thread {
-                                        t.text_muted
-                                    } else {
-                                        t.text_faint
-                                    }))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(preview),
-                            )
-                            .children(unread),
-                    ),
-            )
-            .when(!pinned, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right(zpx(12.))
-                        .bottom(zpx(8.))
-                        .child(
-                            reveal_on_hover(
-                                ElementId::Name(format!("bot-room-more-{}", bot.id).into()),
-                                group.clone(),
-                                0.,
-                                1.,
-                                super::settings::icon_button(
-                                    format!("bot-room-more-btn-{}", bot.id),
-                                    Icon::Ellipsis,
-                                    t,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        if this.menu_just_dismissed("bot-card-menu") {
-                                            return;
-                                        }
-                                        if this.bots.card_menu_bot.as_deref()
-                                            == Some(menu_toggle_id.as_str())
-                                        {
-                                            this.bots.card_menu_bot = None;
-                                        } else {
-                                            this.bots.card_menu_owner =
-                                                Some(menu_toggle_id.clone());
-                                            this.bots.card_menu_bot = Some(menu_toggle_id.clone());
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .with_offset(4., 0.),
+                    .when(working || second_line.is_some() || has_unread, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(zpx(8.))
+                                .child(if working {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(zpx(16.))
+                                        .flex()
+                                        .items_center()
+                                        .child(crate::teammate_avatar::render_inline_typing_dots(
+                                            self.clock_epoch,
+                                            c(t.text_muted),
+                                            reduced,
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(zpx(12.))
+                                        .line_height(zpx(16.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .map(|el| match &second_line {
+                                            Some((text, color, weight)) => el
+                                                .text_color(*color)
+                                                .font_weight(*weight)
+                                                .child(text.clone()),
+                                            None => el,
+                                        })
+                                        .into_any_element()
+                                })
+                                .children(unread),
                         )
-                        .children(card_menu),
-                )
-            });
+                    }),
+            )
+            .children(card_menu.map(|menu| {
+                div()
+                    .absolute()
+                    .top(zpx(6.))
+                    .right(zpx(8.))
+                    .child(menu)
+            }));
 
         row.into_any_element()
     }
@@ -3534,31 +4216,11 @@ impl KeelWindow {
     pub(super) fn team_rooms(&self, cx: &gpui::App) -> Vec<Bot> {
         let query = self.bots_filter.read(cx).value().to_string();
         let needle = query.trim().to_lowercase();
-        let filter = self.bots.filter;
 
-        let mut rooms: Vec<(Bot, DisplayStatus, i64)> = self
-            .bots
-            .store
-            .bots
-            .iter()
-            .filter(|bot| {
-                !bot.is_creator() || (!needle.is_empty() && filter == BotStatusFilter::All)
-            })
-            .filter(|bot| {
-                let status = self.bot_display_status(bot);
-                let is_active = matches!(
-                    status,
-                    DisplayStatus::Running | DisplayStatus::AwaitingInput
-                );
-                match filter {
-                    BotStatusFilter::All => {}
-                    BotStatusFilter::Active if !is_active => return false,
-                    BotStatusFilter::Ready if is_active => return false,
-                    _ => {}
-                }
-                if needle.is_empty() {
-                    return true;
-                }
+        matching_team_rooms(
+            &self.bots.store,
+            !needle.is_empty(),
+            |bot| {
                 let in_name = bot.name.to_lowercase().contains(&needle);
                 let in_tag = bot.tagline.to_lowercase().contains(&needle);
                 let in_rules = bot
@@ -3571,27 +4233,8 @@ impl KeelWindow {
                     .and_then(|id| self.state.chats.get(id))
                     .is_some_and(|chat| chat.last_message_preview.to_lowercase().contains(&needle));
                 in_name || in_tag || in_rules || in_preview
-            })
-            .map(|bot| {
-                let status = self.bot_display_status(bot);
-                let at = bot
-                    .chat_id
-                    .as_deref()
-                    .and_then(|id| self.state.chats.get(id))
-                    .map(|chat| chat.last_message_at)
-                    .unwrap_or(0);
-                (bot.clone(), status, at)
-            })
-            .collect();
-
-        rooms.sort_by(|a, b| {
-            bot_room_rank(a.1)
-                .cmp(&bot_room_rank(b.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()))
-        });
-
-        rooms.into_iter().map(|(bot, _, _)| bot).collect()
+            },
+        )
     }
 
     fn render_bots_directory(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -3629,11 +4272,8 @@ impl KeelWindow {
                         .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                         .child("Clear search")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.bots.filter = BotStatusFilter::All;
                             this.bots_filter
                                 .update(cx, |s, cx| s.set_value("", window, cx));
-                            this.bots.filter_gen = this.bots.filter_gen.wrapping_add(1);
-                            this.bots.filter_at = Some(std::time::Instant::now());
                             cx.notify();
                         })),
                 )
@@ -3644,17 +4284,7 @@ impl KeelWindow {
                 let creator = bot.is_creator();
                 list = list.child(self.render_bot_room(bot, creator, t, cx));
             }
-            let filter_gen = self.bots.filter_gen as usize;
-            let filter_anim = self.recent_bot_filter_nav();
-            list.with_animation(
-                ("bots-grid-filter", filter_gen),
-                gpui::Animation::new(std::time::Duration::from_millis(160))
-                    .with_easing(crate::motion::ease_out_strong),
-                move |el, delta| {
-                    if filter_anim { el.opacity(delta) } else { el }
-                },
-            )
-            .into_any_element()
+            list.into_any_element()
         };
 
         content
@@ -3750,7 +4380,23 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    /// Open the Bot Info modal showing created timestamp, system prompt, and guardrails.
+    /// Ensure private notes are loaded for `bot_id` when shown inside the Contact info side panel.
+    pub(super) fn ensure_contact_info_notes(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if self.bots.info_notes_bot.as_deref() == Some(bot_id) {
+            return;
+        }
+        self.bots.info_gen = self.bots.info_gen.wrapping_add(1);
+        self.bots.info_notes_bot = Some(bot_id.to_string());
+        self.bots.info_instructions_open = false;
+        self.bots.info_instructions_fold = None;
+        self.bots.notes.clear();
+        self.bots.editing_note = None;
+        self.bots.info_copied_at = None;
+        self.bots.info_id_copied_at = None;
+        self.load_teammate_notes(bot_id.to_string(), None, cx);
+    }
+
+    /// Open the fallback Bot Info modal (used only when a teammate has no bound DM yet).
     pub(super) fn open_bot_info(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         if self.bots.store.by_id(bot_id).is_none() {
             return;
@@ -3758,9 +4404,11 @@ impl KeelWindow {
         self.close_menus(cx);
         self.bots.info_gen = self.bots.info_gen.wrapping_add(1);
         self.bots.info_bot = Some(bot_id.to_string());
+        self.bots.info_notes_bot = Some(bot_id.to_string());
         self.bots.info_instructions = false;
-        self.bots.info_activity = false;
-        self.bots.recent_notes = None;
+        self.bots.notes.clear();
+        self.bots.editing_note = None;
+        self.load_teammate_notes(bot_id.to_string(), None, cx);
         self.bots.info_leaving = None;
         self.bots.info_copied_at = None;
         self.bots
@@ -3794,197 +4442,607 @@ impl KeelWindow {
         }
     }
 
-    fn teammate_id_front(&self, bot: &Bot, t: Tokens) -> AnyElement {
-        let accent = c(bot.appearance.color.accent_rgba());
-        let label = |text: &'static str| {
-            div()
-                .text_size(zpx(10.))
-                .line_height(zpx(14.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(c(t.text_muted))
-                .child(text)
-        };
-        let field = |title: &'static str, value: String| {
-            div()
-                .min_w_0()
-                .flex_1()
+    pub(super) fn load_teammate_notes(&self, id: String, change: Option<(String, Option<String>)>, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let generation = self.bots.info_gen;
+        cx.spawn(async move |this, cx| {
+            let response = if let Some((expected, replacement)) = change {
+                client.call("revise_bot_note", serde_json::json!({
+                    "id":id, "expected":expected, "replacement":replacement, "delete":replacement.is_none()
+                })).await
+            } else {
+                client.call("bot_activity", serde_json::json!({"id":id})).await
+            };
+            let _ = this.update(cx, |this, cx| {
+                let owns_notes = this.bots.info_gen == generation
+                    && (this.bots.info_bot.as_ref() == Some(&id)
+                        || this.bots.info_notes_bot.as_ref() == Some(&id));
+                if !owns_notes {
+                    return;
+                }
+                match response {
+                    Ok(reply) => {
+                        this.bots.notes = reply["notes"].as_array().into_iter().flatten()
+                            .filter_map(|note| note.as_str().map(str::to_owned)).collect();
+                        this.bots.editing_note = None;
+                    }
+                    Err(reason) => this.report("Teammate memory unavailable", reason),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Grouped inset Private notes card embedded directly in the Contact info side panel.
+    pub(super) fn render_contact_notes_section(
+        &self,
+        bot: &Bot,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let card_bg = super::dm_history::contact_card_bg(t);
+        let card_border = super::dm_history::contact_card_border(t);
+        let divider = super::dm_history::contact_card_divider(t);
+
+        if self.bots.notes.is_empty() {
+            return div()
+                .id("contact-notes-empty-card")
+                .w_full()
+                .flex_none()
+                .min_h(zpx(40.))
+                .px(zpx(12.))
+                .py(zpx(10.))
+                .rounded(r_lg())
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(zpx(10.))
+                .keel_tooltip(move |_, cx| {
+                    cx.new(|_| {
+                        super::tooltip::Tip::new(
+                            "Private notes stay local in Keel and leave conversations unchanged.",
+                            t,
+                        )
+                    })
+                    .into()
+                })
+                .child(
+                    div()
+                        .text_size(zpx(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(c(t.text))
+                        .child("Private notes"),
+                )
+                .child(
+                    div()
+                        .text_size(zpx(11.5))
+                        .text_color(c(t.text_faint))
+                        .child("None · Keel only"),
+                )
+                .into_any_element();
+        }
+
+        let mut list = div()
+            .w_full()
+            .rounded(r_lg())
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+        for (i, note) in self.bots.notes.iter().enumerate() {
+            let original = note.clone();
+            let text = note.splitn(3, ' ').nth(2).unwrap_or(note).to_owned();
+            let group_name = format!("contact-note-row-{i}");
+            let mut row = div()
+                .id(("contact-note", i))
+                .group(group_name.clone())
+                .w_full()
+                .px(zpx(12.))
+                .py(zpx(10.))
                 .flex()
                 .flex_col()
-                .gap(zpx(2.))
-                .child(label(title))
-                .child(div().t_small().text_color(c(t.text)).child(value))
-        };
-
-        // Fine interlaced lines behind the portrait echo printed ID stock.
-        let engraving = gpui::canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let at = |x: f32, y: f32| {
-                    gpui::point(
-                        bounds.origin.x + bounds.size.width * x,
-                        bounds.origin.y + bounds.size.height * y,
-                    )
-                };
-                let mut lines = gpui::PathBuilder::stroke(zpx(0.65));
-                for i in -6..=32 {
-                    let y = i as f32 / 26.;
-                    for bend in [-0.42, 0.42] {
-                        lines.move_to(at(0., y));
-                        lines.cubic_bezier_to(at(1., y), at(0.35, y + bend), at(0.65, y - bend));
-                    }
-                }
-                if let Ok(path) = lines.build() {
-                    window.paint_path(path, accent.opacity(0.24));
-                }
-            },
-        )
-        .absolute()
-        .inset_0()
-        .size_full();
-
-        let portrait = div()
-            .relative()
-            .flex_none()
-            .w(zpx(146.))
-            .h(zpx(182.))
-            .overflow_hidden()
-            .rounded(r_md())
-            .border_1()
-            .border_color(accent.opacity(0.32))
-            .bg(accent.opacity(TEAM_AVATAR_TINT))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(engraving)
-            .child(match self.bot_avatar_path(bot) {
-                Some(path) => gpui::img(path)
-                    .size_full()
-                    .object_fit(gpui::ObjectFit::Cover)
-                    .into_any_element(),
-                None => render_bot_avatar(
-                    &bot.id,
-                    bot.appearance,
-                    None,
-                    bot.is_creator(),
-                    BotMood::Idle,
-                    142.,
-                    self.clock_epoch,
-                    t,
-                    self.reduced(),
-                ),
-            });
-
-        let kind = if bot.builtin { "Built-in" } else { "Teammate" };
-        let chat = if bot.chat_id.is_some() {
-            "Active DM"
-        } else {
-            "Not started"
-        };
-        // Keep the seal in its own column so longer names and dates can wrap.
-        let stamp = div()
-            .relative()
-            .size(zpx(72.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(accent)
-            .opacity(0.8)
-            .child(Icon::StampRing.el(zpx(72.)).absolute().inset_0())
-            .child(
-                Icon::LogoKeel
-                    .el(zpx(40.))
-                    .with_transformation(gpui::Transformation::rotate(gpui::radians(
-                        -12_f32.to_radians(),
-                    ))),
-            );
-        let details = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(zpx(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(zpx(2.))
+                .gap(zpx(6.));
+            if let Some((_, input)) = self.bots.editing_note.as_ref().filter(|(key, _)| key == note) {
+                input.update(cx, |s, _| {
+                    s.set_editor_style(super::editor_style(t));
+                });
+                let id = bot.id.clone();
+                let input = input.clone();
+                let key = original.clone();
+                let remove_id = id.clone();
+                row = row
                     .child(
                         div()
-                            .text_size(zpx(25.))
-                            .line_height(zpx(30.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(c(t.text))
-                            .child(bot.name.clone()),
+                            .w_full()
+                            .px(zpx(8.))
+                            .py(zpx(5.))
+                            .rounded(r_md())
+                            .bg(c(t.input))
+                            .border_1()
+                            .border_color(c(t.border))
+                            .child(input.clone()),
                     )
-                    .when(!bot.tagline.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .t_body()
-                                .text_color(c(t.text_muted))
-                                .child(bot.tagline.clone()),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_1()
                             .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_3()
-                                    .child(field("TYPE", kind.to_string()))
-                                    .child(field("CONVERSATION", chat.to_string())),
-                            )
-                            .child(div().flex().child(field(
-                                "CREATED",
-                                format_bot_created_at(bot.created_at, bot.builtin),
-                            ))),
-                    )
-                    .child(stamp),
-            )
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(c(t.border))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(label("TEAMMATE ID"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .t_small()
-                            .font_family(crate::style::MONO)
-                            .text_color(c(t.text))
-                            .child(bot.id.clone()),
-                    ),
-            );
+                            .items_center()
+                            .gap(zpx(6.))
+                            .child(text_button("contact-note-save", "Save", t).on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.load_teammate_notes(
+                                        id.clone(),
+                                        Some((key.clone(), Some(input_value(&input, cx)))),
+                                        cx,
+                                    );
+                                },
+                            )))
+                            .child(text_button("contact-note-cancel", "Cancel", t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.bots.editing_note = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(text_button("contact-note-delete", "Delete", t).on_click(
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.confirm_delete_bot_note(
+                                        remove_id.clone(),
+                                        original.clone(),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    );
+            } else {
+                row = row.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap(zpx(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(zpx(12.5))
+                                .line_height(zpx(17.5))
+                                .text_color(c(t.text))
+                                .child(text.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(("contact-note-edit", i))
+                                .role(gpui::Role::Button)
+                                .aria_label("Edit private note")
+                                .focusable()
+                                .tab_stop(true)
+                                .flex_none()
+                                .px(zpx(6.))
+                                .py(zpx(2.))
+                                .rounded(zpx(5.))
+                                .cursor_pointer()
+                                .text_size(zpx(11.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text_muted))
+                                .opacity(0.)
+                                .group_hover(group_name, |s| s.opacity(1.))
+                                .hover(|s| s.text_color(c(t.text)))
+                                .hover_fade(c(t.hover), None)
+                                .focus_visible(|s| {
+                                    s.opacity(1.)
+                                        .shadow(super::controls::settings_focus_outline(t))
+                                })
+                                .child("Edit")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    let input = cx.new(|cx| {
+                                        let mut field = InputState::new(window, cx);
+                                        field.set_value(text.clone(), window, cx);
+                                        field
+                                    });
+                                    this.bots.editing_note = Some((original.clone(), input));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            if i > 0 {
+                list = list.child(div().mx(zpx(12.)).h(px(1.)).bg(divider));
+            }
+            list = list.child(row);
+        }
 
         div()
             .w_full()
-            .min_h(relative(1.))
             .flex_none()
             .flex()
-            .items_center()
-            .gap(zpx(22.))
-            .child(portrait)
-            .child(details)
+            .flex_col()
+            .gap(zpx(6.))
+            .child(
+                div()
+                    .w_full()
+                    .px(zpx(4.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(super::dm_history::contact_section_label("Private notes", t))
+                    .child(
+                        div()
+                            .text_size(zpx(10.5))
+                            .text_color(c(t.text_faint))
+                            .child("Keel only"),
+                    ),
+            )
+            .child(list)
             .into_any_element()
     }
 
-    fn teammate_instructions(&self, bot: &Bot, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// Grouped inset Details card combining collapsible Instructions & guardrails
+    /// (with smooth `FoldMotion` chevron rotation) and calm metadata rows.
+    pub(super) fn render_contact_details_section(
+        &mut self,
+        bot: &Bot,
+        t: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = std::time::Instant::now();
+        let reduced = self.reduced();
+        let open = self.bots.info_instructions_open;
+        let chevron_frac = if reduced {
+            if open { 1. } else { 0. }
+        } else if let Some(fold) = self.bots.info_instructions_fold.as_mut() {
+            fold.start(now);
+            let frac = fold.chevron(now);
+            if !fold.done(now) {
+                window.request_animation_frame();
+            } else {
+                self.bots.info_instructions_fold = None;
+            }
+            frac
+        } else if open {
+            1.
+        } else {
+            0.
+        };
+
+        let card_bg = super::dm_history::contact_card_bg(t);
+        let card_border = super::dm_history::contact_card_border(t);
+        let divider = super::dm_history::contact_card_divider(t);
+
+        let rules_hint = if !bot.anti_jobs.is_empty() {
+            let n = bot.anti_jobs.len();
+            Some(format!("{n} rule{}", if n == 1 { "" } else { "s" }))
+        } else if !bot.system_prompt.trim().is_empty() {
+            Some("Custom".to_string())
+        } else {
+            None
+        };
+
+        let id_copied = self
+            .bots
+            .info_id_copied_at
+            .as_ref()
+            .is_some_and(|(copied_id, at)| {
+                copied_id == &bot.id && at.elapsed() < std::time::Duration::from_millis(1600)
+            });
+        let full_id = bot.id.clone();
+        let full_id_tip = bot.id.clone();
+        let short_id = short_bot_id(&bot.id);
+        let full_created_tip = format_bot_created_at(bot.created_at, bot.builtin);
+        let short_created = format_bot_created_date(bot.created_at, bot.builtin);
+
+        let disclosure_row = div()
+            .id("contact-info-instructions-toggle")
+            .role(gpui::Role::Button)
+            .aria_expanded(open)
+            .focusable()
+            .tab_stop(true)
+            .w_full()
+            .min_h(zpx(40.))
+            .px(zpx(12.))
+            .py(zpx(9.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(zpx(10.))
+            .cursor_pointer()
+            .hover_fade(c(t.hover), None)
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+            .child(
+                div()
+                    .text_size(zpx(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(c(t.text))
+                    .child("Instructions & guardrails"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .when_some(rules_hint, |d, hint| {
+                        d.child(
+                            div()
+                                .tabular_figures()
+                                .text_size(zpx(11.5))
+                                .text_color(c(t.text_faint))
+                                .child(hint),
+                        )
+                    })
+                    .child(
+                        Icon::ChevronDown
+                            .el(zpx(12.))
+                            .text_color(c(t.text_faint))
+                            .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                                crate::motion::chevron_radians(chevron_frac),
+                            ))),
+                    ),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let opening = !this.bots.info_instructions_open;
+                this.bots.info_instructions_open = opening;
+                if !this.reduced() {
+                    let now = std::time::Instant::now();
+                    let fold = match this.bots.info_instructions_fold.as_mut() {
+                        Some(existing) if !existing.done(now) => {
+                            existing.reverse(now);
+                            *existing
+                        }
+                        _ => crate::motion::FoldMotion::new(opening),
+                    };
+                    this.bots.info_instructions_fold = Some(fold);
+                } else {
+                    this.bots.info_instructions_fold = None;
+                }
+                cx.notify();
+            }));
+
+        let kv_row = |label: &'static str, value: String, tip: Option<String>| {
+            let row = div()
+                .w_full()
+                .min_h(zpx(38.))
+                .px(zpx(12.))
+                .py(zpx(8.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(zpx(12.))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(zpx(12.5))
+                        .text_color(c(t.text_muted))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(zpx(12.5))
+                        .text_color(c(t.text))
+                        .child(value),
+                );
+            if let Some(tip_text) = tip {
+                row.id(format!("contact-detail-{label}"))
+                    .keel_tooltip(move |_, cx| {
+                        cx.new(|_| super::tooltip::Tip::new(tip_text.clone(), t)).into()
+                    })
+                    .into_any_element()
+            } else {
+                row.into_any_element()
+            }
+        };
+
+        let id_row = div()
+            .id("contact-info-copy-id")
+            .role(gpui::Role::Button)
+            .aria_label("Copy teammate ID")
+            .focusable()
+            .tab_stop(true)
+            .w_full()
+            .min_h(zpx(38.))
+            .px(zpx(12.))
+            .py(zpx(8.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(zpx(12.))
+            .cursor_pointer()
+            .hover_fade(c(t.hover), None)
+            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+            .keel_tooltip(move |_, cx| {
+                cx.new(|_| super::tooltip::Tip::new(format!("Copy {full_id_tip}"), t))
+                    .into()
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(zpx(12.5))
+                    .text_color(c(t.text_muted))
+                    .child("ID"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(zpx(6.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(zpx(11.5))
+                            .font_family(crate::style::MONO)
+                            .text_color(c(if id_copied { t.success } else { t.text_muted }))
+                            .child(if id_copied {
+                                "Copied".to_string()
+                            } else {
+                                short_id
+                            }),
+                    )
+                    .child(
+                        (if id_copied { Icon::Check } else { Icon::Copy })
+                            .el(zpx(12.))
+                            .flex_none()
+                            .text_color(c(if id_copied { t.success } else { t.text_faint })),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let copied = full_id.clone();
+                let at = std::time::Instant::now();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()));
+                this.bots.info_id_copied_at = Some((copied.clone(), at));
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(1650))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this
+                            .bots
+                            .info_id_copied_at
+                            .as_ref()
+                            .is_some_and(|(id, stamp)| id == &copied && *stamp == at)
+                        {
+                            this.bots.info_id_copied_at = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }));
+
+        let card = div()
+            .w_full()
+            .rounded(r_lg())
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(disclosure_row)
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .px(zpx(12.))
+                        .pt(zpx(2.))
+                        .pb(zpx(12.))
+                        .child(self.teammate_instructions(bot, true, t, cx)),
+                )
+            })
+            .child(div().mx(zpx(12.)).h(px(1.)).bg(divider))
+            .child(kv_row(
+                "Type",
+                if bot.builtin { "Built-in" } else { "Custom" }.into(),
+                None,
+            ))
+            .when(!bot.builtin, |d| {
+                d.child(div().mx(zpx(12.)).h(px(1.)).bg(divider))
+                    .child(kv_row("Created", short_created, Some(full_created_tip)))
+            })
+            .child(div().mx(zpx(12.)).h(px(1.)).bg(divider))
+            .child(id_row);
+
+        div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(zpx(6.))
+            .child(
+                div()
+                    .w_full()
+                    .px(zpx(4.))
+                    .child(super::dm_history::contact_section_label("Details", t)),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
+    fn teammate_overview(&self, bot: &Bot, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let field = |label: &'static str, value: String| {
+            div().flex().items_start().gap_3().py_2().t_small()
+                .child(div().w(zpx(112.)).flex_none().text_color(c(t.text_muted)).child(label))
+                .child(div().flex_1().min_w_0().text_color(c(t.text)).child(value))
+        };
+        div().w_full().flex_none().flex().flex_col().gap_3()
+            .child(div().rounded(r_md()).bg(c(t.surface)).px_3().py_1()
+                .child(field("Type", if bot.builtin { "Built-in" } else { "Custom" }.into()))
+                .child(field("Conversation", if bot.chat_id.is_some() { "Direct chat" } else { "Not started" }.into()))
+                .when(!bot.builtin, |d| d.child(field("Created", format_bot_created_at(bot.created_at, false))))
+                .child(field("Teammate ID", bot.id.clone())))
+            .child(div().t_small().text_color(c(t.text_muted))
+                .child("Recent private notes · Keel only. Editing these notes leaves past conversations and provider history intact."))
+            .children(self.bots.notes.iter().enumerate().map(|(i, note)| {
+                let original = note.clone();
+                let text = note.splitn(3, ' ').nth(2).unwrap_or(note).to_owned();
+                let mut row = div().id(("teammate-note", i)).w_full().flex().flex_col().gap_1().py_1().t_small();
+                if let Some((_, input)) = self.bots.editing_note.as_ref().filter(|(key, _)| key == note) {
+                    let id = bot.id.clone();
+                    let input = input.clone();
+                    let key = original.clone();
+                    let remove_id = id.clone();
+                    row = row.child(input.clone()).child(div().flex().gap_2()
+                        .child(text_button("note-save", "Save", t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.load_teammate_notes(id.clone(), Some((key.clone(), Some(input_value(&input, cx)))), cx);
+                        })))
+                        .child(text_button("note-cancel", "Cancel", t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.bots.editing_note = None;
+                            cx.notify();
+                        })))
+                        .child(text_button("note-delete", "Delete", t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.confirm_delete_bot_note(remove_id.clone(), original.clone(), cx);
+                        }))));
+                } else {
+                    row = row.cursor_pointer().child(text.clone()).child(div().t_caption().text_color(c(t.accent)).child("Edit note"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            let input = cx.new(|cx| {
+                                let mut field = InputState::new(window, cx);
+                                field.set_value(text.clone(), window, cx);
+                                field
+                            });
+                            this.bots.editing_note = Some((original.clone(), input));
+                            cx.notify();
+                        }));
+                }
+                row
+            }))
+            .into_any_element()
+    }
+
+    fn teammate_instructions(
+        &self,
+        bot: &Bot,
+        nested_in_card: bool,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let box_bg = if nested_in_card {
+            if super::controls::is_dark(t) {
+                c(t.window)
+            } else {
+                c(t.surface)
+            }
+        } else {
+            c(t.surface)
+        };
         let is_creator = bot.is_creator();
         let prompt_text = if !bot.system_prompt.trim().is_empty() {
             bot.system_prompt.trim().to_string()
@@ -4006,6 +5064,8 @@ impl KeelWindow {
             .flex()
             .flex_col()
             .gap(zpx(14.))
+            .child(div().t_small().text_color(c(t.text_muted))
+                .child("These instructions guide the teammate. Tool access depends on chat permissions and the selected agent’s settings."))
             .child(
                 div()
                     .flex()
@@ -4022,7 +5082,7 @@ impl KeelWindow {
                                     .t_caption()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(c(t.text_muted))
-                                    .child("SYSTEM PROMPT"),
+                                    .child("System prompt"),
                             )
                             .when(has_prompt, |d| {
                                 d.child(
@@ -4074,9 +5134,9 @@ impl KeelWindow {
                             .w_full()
                             .p(zpx(12.))
                             .rounded(r_md())
-                            .bg(c(t.surface))
+                            .bg(box_bg)
                             .border_1()
-                            .border_color(c(t.border).opacity(0.8))
+                            .border_color(c(t.border).opacity(0.65))
                             .t_small()
                             .text_color(c(if has_prompt { t.text } else { t.text_muted }))
                             .child(prompt_text),
@@ -4098,7 +5158,7 @@ impl KeelWindow {
                                     .t_caption()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(c(t.text_muted))
-                                    .child("GUARDRAILS (ANTI-JOBS)"),
+                                    .child("Guardrails"),
                             )
                             .when(!bot.anti_jobs.is_empty(), |d| {
                                 d.child(
@@ -4115,9 +5175,9 @@ impl KeelWindow {
                             .w_full()
                             .p(zpx(12.))
                             .rounded(r_md())
-                            .bg(c(t.surface))
+                            .bg(box_bg)
                             .border_1()
-                            .border_color(c(t.border).opacity(0.8))
+                            .border_color(c(t.border).opacity(0.65))
                             .t_small()
                             .text_color(c(t.text_muted))
                             .child("No guardrails configured.")
@@ -4126,9 +5186,9 @@ impl KeelWindow {
                             .w_full()
                             .p(zpx(12.))
                             .rounded(r_md())
-                            .bg(c(t.surface))
+                            .bg(box_bg)
                             .border_1()
-                            .border_color(c(t.border).opacity(0.8))
+                            .border_color(c(t.border).opacity(0.65))
                             .flex()
                             .flex_col()
                             .gap(zpx(6.))
@@ -4150,76 +5210,6 @@ impl KeelWindow {
             .into_any_element()
     }
 
-    fn show_bot_activity(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.bots.info_bot.clone() else { return };
-        self.bots.info_activity = true;
-        self.bots.info_instructions = false;
-        self.bots.recent_notes = None;
-        self.bots.info_scroll.set_offset(gpui::point(px(0.), px(0.)));
-        self.load_automations(cx);
-        cx.notify();
-        let Some(client) = self.client.clone() else {
-            self.bots.recent_notes = Some(Err("Reconnect to view memory.".into()));
-            return;
-        };
-        let generation = self.bots.info_gen;
-        cx.spawn(async move |this, cx| {
-            let notes = client.call("bot_activity", serde_json::json!({"id": id})).await
-                .ok().and_then(|data| serde_json::from_value(data["notes"].clone()).ok())
-                .ok_or_else(|| "Could not load saved notes.".to_owned());
-            let _ = this.update(cx, |this, cx| {
-                if this.bots.info_gen == generation && this.bots.info_bot.as_ref() == Some(&id) {
-                    this.bots.recent_notes = Some(notes);
-                    cx.notify();
-                }
-            });
-        }).detach();
-    }
-
-    fn teammate_activity(&self, bot: &Bot, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let heading = |title: &'static str| div().pt_2().t_caption()
-            .font_weight(gpui::FontWeight::SEMIBOLD).text_color(c(t.text_muted)).child(title);
-        let hint = |label: String| div().t_small().text_color(c(t.text_muted)).child(label);
-        let mut chats: Vec<_> = self.state.chats.values().filter(|chat| {
-            !chat.tombstoned && (bot.chat_id.as_ref() == Some(&chat.id)
-                || self.bots.active.get(&chat.id).is_some_and(|runs| runs.iter().any(|(id, _)| id == &bot.id)))
-                && matches!(chat.status, ChatStatus::Running | ChatStatus::AwaitingInput)
-        }).collect();
-        chats.sort_by_key(|chat| std::cmp::Reverse(chat.last_message_at));
-        let routines: Vec<_> = self.automations.entries.iter()
-            .filter(|entry| entry.config.teammate_id.as_ref() == Some(&bot.id)).collect();
-        let mut body = div().w_full().flex_none().flex().flex_col().gap_2().text_color(c(t.text))
-            .child(heading("ACTIVE CHATS"))
-            .when(chats.is_empty(), |d| d.child(hint("No work in progress.".into())))
-            .children(chats.into_iter().enumerate().map(|(index, chat)| {
-                let id = chat.id.clone();
-                let status = if chat.status == ChatStatus::AwaitingInput { "Needs input" } else { "Working" };
-                div().id(("team-activity", index)).p_2().rounded(r_md()).bg(c(t.surface))
-                    .cursor_pointer().hover_fade(c(t.hover), None).t_small()
-                    .child(format!("{status} · {}", chat.title))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.dismiss_bot_info(cx);
-                        this.open_from_banner(&id, window, cx);
-                    }))
-            }))
-            .child(heading("ROUTINES"))
-            .when(routines.is_empty(), |d| d.child(hint("Assign a routine in Automations.".into())))
-            .children(routines.into_iter().map(|entry| {
-                let cfg = &entry.config;
-                let schedule = if cfg.enabled { cfg.schedule.summary() } else { "Paused".into() };
-                hint(format!("{} · {schedule}", cfg.name))
-            }))
-            .child(heading("RECENT MEMORY"));
-        body = match &self.bots.recent_notes {
-            None => body.child(hint("Loading notes…".into())),
-            Some(Err(reason)) => body.child(hint(reason.clone())),
-            Some(Ok(notes)) if notes.is_empty() => body.child(hint("No saved notes yet.".into())),
-            Some(Ok(notes)) => body.child(hint("Latest 30 notes. Clearing a conversation keeps these notes.".into()))
-                .children(notes.iter().map(|note| div().p_2().rounded(r_md()).bg(c(t.surface)).t_small().child(note.clone()))),
-        };
-        body.into_any_element()
-    }
-
     /// Modal displaying a bot's details, creation timestamp, system prompt, and guardrails.
     pub(super) fn render_bot_info_modal(
         &mut self,
@@ -4234,135 +5224,55 @@ impl KeelWindow {
         let bot = self.bots.store.by_id(&bot_id).cloned()?;
         let reduced = self.reduced();
         let is_creator = bot.is_creator();
-        let activity = self.bots.info_activity;
         let instructions = self.bots.info_instructions;
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .pb_3()
-            .border_b_1()
-            .border_color(c(t.border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .t_caption()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(c(t.text_muted))
-                    .child(if activity {
-                        format!("{} · Activity", bot.name)
-                    } else if instructions {
-                        bot.name.clone()
-                    } else {
-                        "TEAM IDENTITY CARD".to_string()
-                    }),
-            )
-            .child(
-                super::controls::close_icon_button("bot-info-close-x", t).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.dismiss_bot_info(cx);
-                    },
-                )),
-            );
+        let status = match self.bot_display_status(&bot) {
+            DisplayStatus::Running => "Working",
+            DisplayStatus::AwaitingInput => "Waiting for input",
+            DisplayStatus::Aborted => "Stopped",
+            DisplayStatus::Unknown => "Status unavailable",
+            DisplayStatus::Idle => bot.tagline.trim(),
+        };
+        let accent = c(bot.appearance.color.accent_rgba());
+        let header = div().flex_none().flex().items_center().gap_3()
+            .child(div().size(zpx(56.)).flex_none().rounded_full().overflow_hidden()
+                .bg(accent.opacity(TEAM_AVATAR_TINT))
+                .child(render_bot_avatar(&bot.id, bot.appearance, self.bot_avatar_path(&bot).as_deref(),
+                    is_creator, BotMood::Idle, 56., self.clock_epoch, t, reduced)))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                .child(div().truncate().text_size(zpx(18.)).font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(c(t.text)).child(bot.name.clone()))
+                .when(!status.is_empty(), |d| {
+                    d.child(div().t_small().text_color(c(t.text_muted)).child(status.to_owned()))
+                }))
+            .child(super::controls::close_icon_button("bot-info-close-x", t)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_bot_info(cx))));
 
+        let tabs = self.render_segmented_control(
+            "bot-info-tabs",
+            &[("Overview", false), ("Instructions", true)],
+            instructions,
+            100.,
+            t,
+            cx,
+            |this, next, _| {
+                this.bots.info_instructions = next;
+                this.bots.info_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            },
+        );
         let body_scroll = div()
             .id("bot-info-scroll")
             .track_scroll(&self.bots.info_scroll)
-            .w_full()
-            .min_h_0()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .pr(zpx(4.))
-            .child(if activity {
-                self.teammate_activity(&bot, t, cx)
-            } else if instructions {
-                self.teammate_instructions(&bot, t, cx)
+            .w_full().min_h_0().flex_1().flex().flex_col().overflow_y_scroll().pr_1()
+            .child(if instructions {
+                self.teammate_instructions(&bot, false, t, cx)
             } else {
-                self.teammate_id_front(&bot, t)
+                self.teammate_overview(&bot, t, cx)
             });
-
-        let footer = div()
-            .flex_none()
-            .pt_2()
-            .border_t_1()
-            .border_color(c(t.border).opacity(0.7))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                text_button(
-                    "bot-info-side",
-                    if instructions || activity {
-                        "Back to ID card"
-                    } else {
-                        "Prompt & guardrails"
-                    },
-                    t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.bots.info_instructions = !this.bots.info_instructions && !this.bots.info_activity;
-                    this.bots.info_activity = false;
-                    this.bots
-                        .info_scroll
-                        .set_offset(gpui::point(px(0.), px(0.)));
-                    cx.notify();
-                })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(zpx(8.))
-                    .child(text_button("bot-activity", if activity { "Refresh" } else { "Activity" }, t)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_bot_activity(cx))))
-                    .when(!is_creator, |d| {
-                        let cust_id = bot.id.clone();
-                        d.child(
-                            div()
-                                .id("bot-info-customize-btn")
-                                .h(zpx(28.))
-                                .px(zpx(10.))
-                                .rounded(r_md())
-                                .border_1()
-                                .border_color(c(t.border))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(zpx(5.))
-                                .cursor_pointer()
-                                .t_small()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(c(t.text))
-                                .hover_fade(c(t.hover), None)
-                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-                                .child(Icon::PenLine.el(zpx(12.)))
-                                .child("Customize")
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.dismiss_bot_info(cx);
-                                    this.open_bot_customizer(&cust_id, window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        text_button("bot-info-done-btn", "Done", t).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.dismiss_bot_info(cx);
-                            },
-                        )),
-                    ),
-            );
 
         let card = div()
             .id(("bot-info-modal-card", info_gen as usize))
             .w(zpx(560.))
-            .h(zpx(354.))
+            .h(zpx(320.))
             .max_h(relative(0.92))
             .max_w(relative(0.92))
             .p_5()
@@ -4375,8 +5285,8 @@ impl KeelWindow {
             .cursor_default()
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             .child(header)
-            .child(body_scroll)
-            .child(footer);
+            .child(tabs)
+            .child(crate::motion::fade_in(body_scroll, ("bot-info-tab", instructions as usize), reduced));
 
         let card_motion = crate::motion::modal_card(
             card,
@@ -4463,7 +5373,11 @@ fn room_presence_dot(
     reduced: bool,
     fade_moving: bool,
 ) -> AnyElement {
-    let ring = c(if row_active { t.surface } else { t.window });
+    let ring = if row_active {
+        c(t.sidebar).blend(c(t.selected))
+    } else {
+        c(t.sidebar)
+    };
     let core = presence_core_color(t, live, run, awaiting, aborted);
     let breathe = !reduced && run > 0.005 && !awaiting && !aborted;
     // Hang the 12px ring at the same bottom-right as before; the 16px halo
@@ -4527,6 +5441,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn teammate_brief_keeps_one_line_and_omits_blank_descriptions() {
+        let mut bot = Bot::dr_keelee();
+        bot.tagline = "  Precise SVG\n illustration  ".into();
+        assert_eq!(teammate_brief(&bot).as_deref(), Some("Precise SVG illustration"));
+        bot.tagline = "  \n ".into();
+        assert_eq!(teammate_brief(&bot), None);
+    }
+
+    #[test]
     fn preview_takes_the_first_line_and_marks_engine_clipping() {
         assert_eq!(bot_preview_line("\n  hello\nworld"), "hello");
         assert_eq!(bot_preview_line("short"), "short");
@@ -4548,12 +5471,38 @@ mod tests {
         assert_eq!(bot_preview_line("---"), "");
     }
 
+    fn example_team_store() -> BotsStore {
+        let mut store = BotsStore::default();
+        for name in ["Zuri", "Amir", "Nadia"] {
+            let mut bot = Bot::dr_keelee();
+            bot.id = name.to_lowercase();
+            bot.name = name.into();
+            bot.builtin = false;
+            store.bots.push(bot);
+        }
+        store
+    }
+
     #[test]
-    fn room_rank_floats_waiting_then_running() {
-        assert!(
-            bot_room_rank(DisplayStatus::AwaitingInput) < bot_room_rank(DisplayStatus::Running)
-        );
-        assert!(bot_room_rank(DisplayStatus::Running) < bot_room_rank(DisplayStatus::Idle));
+    fn team_roster_keeps_registry_order_and_leaves_creator_pinned_separately() {
+        let store = example_team_store();
+        let ids: Vec<_> = matching_team_rooms(&store, false, |_| unreachable!())
+            .into_iter()
+            .map(|bot| bot.id)
+            .collect();
+        assert_eq!(ids, ["zuri", "amir", "nadia"]);
+    }
+
+    #[test]
+    fn team_search_includes_matching_creator_and_preserves_roster_order() {
+        let store = example_team_store();
+        let ids: Vec<_> =
+            matching_team_rooms(&store, true, |bot| bot.is_creator() || bot.id != "amir")
+                .into_iter()
+                .map(|bot| bot.id)
+                .collect();
+        assert_eq!(ids, [DR_KEELEE_ID, "zuri", "nadia"]);
+        assert!(matching_team_rooms(&store, true, |_| false).is_empty());
     }
 
     #[test]
@@ -4610,5 +5559,38 @@ mod tests {
         assert!(swap.frame(BotModelMode::Ink, mid, true).is_none());
         let done = mid + MODE_SWAP_DURATION;
         assert!(swap.frame(BotModelMode::Ink, done, false).is_none());
+    }
+
+    #[test]
+    fn short_bot_id_keeps_short_slugs_and_truncates_uuids() {
+        assert_eq!(short_bot_id("dr-keelee"), "dr-keelee");
+        assert_eq!(
+            short_bot_id("bot-22c84d08-cafc-4fc3-806a-e606d1bd1747"),
+            "bot-22c8…1747"
+        );
+    }
+
+    #[test]
+    fn dm_activity_parts_parses_failed_last_step_and_active_labels() {
+        assert_eq!(
+            dm_activity_parts("Failed · Confirming dimensions from the SVG"),
+            (
+                ActivityTone::Failed,
+                Some("Failed"),
+                "Confirming dimensions from the SVG"
+            )
+        );
+        assert_eq!(
+            dm_activity_parts("Last step · Reading the project files"),
+            (ActivityTone::Active, None, "Reading the project files")
+        );
+        assert_eq!(
+            dm_activity_parts("Mid step · Checking colors"),
+            (ActivityTone::Active, None, "Checking colors")
+        );
+        assert_eq!(
+            dm_activity_parts("Thinking through the request"),
+            (ActivityTone::Active, None, "Thinking through the request")
+        );
     }
 }

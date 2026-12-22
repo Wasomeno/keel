@@ -56,6 +56,7 @@ async fn keel_harness_answers_a_real_read_only_prompt() {
         scratch: false,
         allow_external_paths: false,
         bot: None,
+        direct_teammate: false,
         bot_creator: false,
     };
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();

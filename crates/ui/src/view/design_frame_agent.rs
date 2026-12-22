@@ -1,6 +1,6 @@
 //! Local UI endpoint for the authenticated engine's Design Frames lease. The
 //! request only uses the current native editor and never navigates the window.
-use gpui::{AppContext, Context, PromptLevel, Window};
+use gpui::{AppContext, Context, Window};
 use keel_proto::{
     SubscribeEvent,
     design_frames::{FrameOp, PreviewArgs},
@@ -82,11 +82,8 @@ impl KeelWindow {
         let detail = req.confirm.then(|| confirmation_detail(req.op, &req.args));
         let request = decode_native_request(req.op, req.args);
         let confirmation = if req.confirm && request.is_ok() {
-            Some(window.prompt(
-                PromptLevel::Warning,
-                "Allow this Design Frames edit?",
-                detail.as_deref(),
-                &["Cancel", "Allow once"],
+            Some(self.confirm_design_frame_edit(
+                detail.unwrap_or_else(|| "Allow access to your local Design Frames board?".into()),
                 cx,
             ))
         } else {
@@ -98,7 +95,7 @@ impl KeelWindow {
                 Err(error) => return reply(&client, &req.id, Err(error)).await,
             };
             let confirmed = if let Some(answer) = confirmation {
-                if answer.await.ok() != Some(1) {
+                if answer.await.ok() != Some(true) {
                     return reply(
                         &client,
                         &req.id,

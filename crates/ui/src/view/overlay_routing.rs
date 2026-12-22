@@ -85,11 +85,17 @@ fn cut_dismissed_tail<T>(live: bool, tail: &mut Option<T>) -> bool {
     !live && tail.take().is_some()
 }
 
+pub(super) fn cut_dismissed_tail_pub<T>(live: bool, tail: &mut Option<T>) -> bool {
+    cut_dismissed_tail(live, tail)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum BlockingOverlay {
+    Confirm,
     AutomationMemory,
     Automation,
     DeleteBot,
+    SwitchBotAgent,
     BotInfo,
     BotCustomize,
     DeleteProjects,
@@ -127,15 +133,30 @@ impl KeelWindow {
     /// Leave the original generation-guarded expiry callbacks in place; empty
     /// tails are no-ops and reopening still gives any later tail a new generation.
     pub(super) fn cut_other_reduced_motion_modal_tails(&mut self) {
+        self.cut_reduced_motion_confirm_tail();
         cut_dismissed_tail(
             self.bots.confirming_delete.is_some(),
             &mut self.bots.delete_leaving,
         );
+        if cut_dismissed_tail(
+            self.model_menu.acp.switch_confirm.is_some(),
+            &mut self.model_menu.acp.switch_leaving,
+        ) {
+            if let Some(fx) = self.model_menu.acp.switch_fx.as_mut() {
+                fx.cut();
+            }
+            self.model_menu.acp.switch_fx = None;
+        }
         cut_dismissed_tail(self.bots.info_bot.is_some(), &mut self.bots.info_leaving);
         if cut_dismissed_tail(self.bots.customize_open, &mut self.bots.customize_leaving) {
             // Dismissal already pruned temporary avatars. This is the same
             // draft drop the settled exit would have performed.
+            self.bots.customize_fx.cut();
             self.bots.customize = None;
+        }
+        if self.dm_find_fx.leaving(std::time::Instant::now()) {
+            self.dm_find_fx.cut();
+            self.dm_find = None;
         }
         cut_dismissed_tail(
             self.confirming_delete_projects.is_some(),
@@ -171,6 +192,10 @@ impl KeelWindow {
         });
         topmost(&[
             (
+                Confirm,
+                mounted(self.confirm.is_open(), self.confirm.is_leaving()),
+            ),
+            (
                 AutomationMemory,
                 mounted(
                     self.automations.memory_draft.is_some(),
@@ -189,6 +214,13 @@ impl KeelWindow {
                 mounted(
                     self.bots.confirming_delete.is_some(),
                     self.bots.delete_leaving.is_some(),
+                ),
+            ),
+            (
+                SwitchBotAgent,
+                mounted(
+                    self.model_menu.acp.switch_confirm.is_some(),
+                    self.model_menu.acp.switch_leaving.is_some(),
                 ),
             ),
             (
@@ -274,9 +306,11 @@ impl KeelWindow {
     fn blocking_is_live(&self, overlay: BlockingOverlay) -> bool {
         use BlockingOverlay::*;
         match overlay {
+            Confirm => self.confirm.is_open(),
             AutomationMemory => self.automations.memory_draft.is_some(),
             Automation => self.automations.draft.is_some(),
             DeleteBot => self.bots.confirming_delete.is_some(),
+            SwitchBotAgent => self.model_menu.acp.switch_confirm.is_some(),
             BotInfo => self.bots.info_bot.is_some(),
             BotCustomize => self.bots.customize_open,
             DeleteProjects => self.confirming_delete_projects.is_some(),
@@ -505,6 +539,7 @@ impl KeelWindow {
         use BlockingOverlay::*;
         self.menus_cut = true;
         match self.topmost_blocking_overlay() {
+            Some(Confirm) => self.cut_confirm_modal(),
             Some(AutomationMemory) => {
                 self.automations.memory_draft = None;
                 self.automations.memory_leaving = None;
@@ -519,12 +554,14 @@ impl KeelWindow {
                 self.dismiss_delete_bot(cx);
                 self.bots.delete_leaving = None;
             }
+            Some(SwitchBotAgent) => self.cut_switch_agent_modal(),
             Some(BotInfo) => {
                 self.dismiss_bot_info(cx);
                 self.bots.info_leaving = None;
             }
             Some(BotCustomize) => {
                 self.dismiss_bot_customizer(cx);
+                self.bots.customize_fx.cut();
                 self.bots.customize_leaving = None;
                 self.bots.customize = None;
             }
@@ -663,6 +700,9 @@ impl KeelWindow {
             || std::mem::take(&mut self.show_projects_menu)
         {
             cx.notify();
+            return true;
+        }
+        if self.dm_history_back(window, cx) {
             return true;
         }
         if self.project_select_mode || !self.selected_projects.is_empty() {

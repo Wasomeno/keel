@@ -541,7 +541,7 @@ impl KeelWindow {
     /// controls, with folder, branch and machine above the panel; in a chat it
     /// is one row: attach, input, model, send.
     /// Dedicated messaging-app composer for Bot 1:1 DMs:
-    /// no autocomplete suggestions, no permission picker (always FullAccess),
+    /// no autocomplete suggestions, a permission picker for external agents,
     /// no `/` skill calls, and no `@` file referencing.
     pub(super) fn render_bot_composer(
         &mut self,
@@ -610,7 +610,7 @@ impl KeelWindow {
                         .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                 })
                 .child(icon.el(zpx(if icon == Icon::Stop { 10. } else { 15. })))
-                .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
+                .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(if running && has_content { "Queue after this task. Use /redirect followed by a correction to interrupt, or /status for progress." } else { action.label() }, t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.handle_primary_button(window, cx)
                 }))
@@ -626,7 +626,25 @@ impl KeelWindow {
         let input = self.ease_input_height(input, false, false, window);
         let reply = self.render_reply_preview(t, accent, window, cx);
         let pending_images = self.render_pending_images(t, false, cx);
+        // This renderer is also used by the Team directory's split inbox.
+        // Only the fully opened, hydrated DM can show its active turn's tasks.
+        let show_todo = self.main_route() == super::main_route::MainRoute::BotChat
+            && self.active_bot().is_some_and(|active| active.id == bot.id)
+            && self.chat_stream.is_some()
+            && self.chat_reveal.is_none()
+            && !self.awaiting_first_output
+            && running;
+        let (todo_tray, todo_expand_h) = show_todo
+            .then(|| self.render_composer_todo(t, window, cx))
+            .flatten()
+            .map_or((None, 0.), |(el, h)| (Some(el), h));
 
+        let permission = if self.active_bot().is_some_and(|active| active.id == bot.id)
+        {
+            self.permission_chip(false, false, t, window, cx)
+        } else {
+            None
+        };
         let bottom_bar = div()
             .w_full()
             .min_w_0()
@@ -635,6 +653,34 @@ impl KeelWindow {
             .items_center()
             .gap_1()
             .child(attach.ml(zpx(-ATTACH_GLYPH_PAD)))
+            .children(permission)
+            .when(show_todo, |bar| {
+                bar.child(div().id("bot-progress").t_caption().text_color(c(t.text_muted))
+                    .cursor_pointer().child(if text.trim().is_empty() { "Progress" } else { "Redirect" })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        if this.active_bot().is_none() || this.active_status() != Some(ChatStatus::Running) {
+                            return;
+                        }
+                        let draft = this.composer.read(cx).value().to_string();
+                        if !draft.trim().is_empty() {
+                            if this.attaching != 0 || this.reply_draft.is_some() {
+                                this.stage_notice("Finish attaching files and close the reply before redirecting.".into());
+                                cx.notify();
+                                return;
+                            }
+                            if !draft.trim_start().starts_with("/redirect ") {
+                                this.composer.update(cx, |input, cx| {
+                                    input.set_value(format!("/redirect {draft}"), window, cx);
+                                });
+                            }
+                            this.handle_primary_button(window, cx);
+                            return;
+                        }
+                        let activity = this.dm_progress_label().unwrap_or_else(|| "Replying".into());
+                        this.stage_notice(format!("{activity} · {} queued", this.queued_sends.count));
+                        cx.notify();
+                    })))
+            })
             .child(
                 div()
                     .flex_1()
@@ -643,7 +689,7 @@ impl KeelWindow {
                     .text_color(c(t.text_muted))
                     .truncate()
                     .child(crate::composer::external_agent_setup(&self.selected_harness)
-                        .map_or("Full local access", |(name, _)| name)),
+                        .map_or("", |(name, _)| name)),
             )
             .child(model_effort)
             .child(primary.ml(zpx(6.)));
@@ -664,27 +710,37 @@ impl KeelWindow {
             .border_color(c(t.border))
             .flex()
             .flex_col()
-            .px_3p5()
-            .pt_2p5()
-            .pb_2()
-            .gap_2()
+            .when(todo_expand_h > 0., |panel| panel.mt(zpx(-todo_expand_h)))
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.border_color(accent))
             .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
+            .children(todo_tray)
             .child(
-                div().flex().flex_col().children(reply).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(pending_images)
-                        .child(input),
-                ),
-            )
-            .child(div().h(zpx(1.)).w_full().bg(c(t.border)).opacity(0.35))
-            .child(bottom_bar);
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .px_3p5()
+                    .pt_2p5()
+                    .pb_2()
+                    .gap_2()
+                    .child(
+                        div().flex().flex_col().children(reply).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(pending_images)
+                                .child(input),
+                        ),
+                    )
+                    .child(div().h(zpx(1.)).w_full().bg(c(t.border)).opacity(0.35))
+                    .child(bottom_bar),
+            );
 
+        let floating_canvas = self.floating_chat_full_view();
+        let dm_rail = self.teammate_message_rail(window, floating_canvas);
         let cap = f32::from(self.column_max() - crate::style::column_gutter());
         let pane_w = self.pane_width(window).unwrap_or_else(|| {
             let viewport = f32::from(window.viewport_size().width);
@@ -692,16 +748,20 @@ impl KeelWindow {
             (viewport - sidebar).max(200.)
         });
         let gutters = f32::from(crate::style::column_gutter());
-        let max = px((pane_w - gutters).min(cap).max(200.));
+        let max = dm_rail.map_or_else(
+            || px((pane_w - gutters).min(cap).max(200.)),
+            |rail| rail.content_w,
+        );
         self.composer_max.set(f32::from(max));
 
         div()
             .flex_none()
             .w_full()
             .children(model_menu)
-            .px_4()
+            .when(dm_rail.is_none(), |d| d.px_4())
+            .when_some(dm_rail, |d, rail| d.px(rail.gutter))
             .pb(zpx(16.))
-            .pt(zpx(16.))
+            .pt(zpx(if dm_rail.is_some() && !floating_canvas { 0. } else { 16. }))
             .flex()
             .justify_center()
             .child(
@@ -844,61 +904,8 @@ impl KeelWindow {
         let (model_effort, model_menu) =
             self.model_effort_chip("model-picker-btn", model_cap, t, window, cx);
 
-        // Permission mode: unified chip in bottom row for both hero and docked modes.
-        let permission_chip_bounds = self.permission_chip_bounds.clone();
-        let show_permission_timing = !hero && self.current_chat.is_some();
-        let mut permission_chip = (self.permission_modes().len() > 1).then(|| {
-            let is_open = self.show_permission_menu;
-            let menu = self
-                .menu_phase(PERMISSION_MENU_ID, is_open, cx)
-                .map(|leaving| self.render_permission_menu(leaving, show_permission_timing, t, cx));
-            let planning = self.plan_on();
-            let label = if planning {
-                div()
-                    .flex()
-                    .items_center()
-                    .whitespace_nowrap()
-                    .child(Icon::ListChecks.el(zpx(PERMISSION_ICON)))
-                    .when(hero || fit.compact < 1, |d| {
-                        d.child(div().ml(zpx(PERMISSION_GAP)).child("Plan"))
-                    })
-                    .into_any_element()
-            } else {
-                self.permission_roll_label(
-                    "composer-permission-chip-roll",
-                    window,
-                    !hero && fit.compact >= 1,
-                )
-            };
-            div()
-                .relative()
-                .flex_none()
-                .child(
-                    gpui::canvas(
-                        move |bounds, _, _| {
-                            permission_chip_bounds.set(Some(bounds));
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .children(menu)
-                .child(
-                    chip("permission-picker-btn", t, is_open)
-                        .child(label)
-                        .child(Icon::ChevronDown.el(zpx(10.)).text_color(c(t.text_faint)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            if this.menu_just_dismissed(PERMISSION_MENU_ID) {
-                                return;
-                            }
-                            let open = !this.show_permission_menu;
-                            this.set_picker(None, cx);
-                            this.show_permission_menu = open;
-                            cx.notify();
-                        })),
-                )
-        });
+        let mut permission_chip =
+            self.permission_chip(hero, !hero && fit.compact >= 1, t, window, cx);
 
         let mut scope_chip = self.project_scope_chip(t, if hero { 0 } else { fit.compact }, cx);
 
@@ -2640,6 +2647,66 @@ impl KeelWindow {
             .into_any_element()
     }
 
+    fn permission_chip(
+        &mut self,
+        hero: bool,
+        compact: bool,
+        t: Tokens,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let permission_chip_bounds = self.permission_chip_bounds.clone();
+        let show_permission_timing = !hero && self.current_chat.is_some();
+        (self.permission_modes().len() > 1).then(|| {
+            let is_open = self.show_permission_menu;
+            let menu = self
+                .menu_phase(PERMISSION_MENU_ID, is_open, cx)
+                .map(|leaving| self.render_permission_menu(leaving, show_permission_timing, t, cx));
+            let planning = self.plan_on();
+            let label = if planning {
+                div()
+                    .flex()
+                    .items_center()
+                    .whitespace_nowrap()
+                    .child(Icon::ListChecks.el(zpx(PERMISSION_ICON)))
+                    .when(!compact, |d| {
+                        d.child(div().ml(zpx(PERMISSION_GAP)).child("Plan"))
+                    })
+                    .into_any_element()
+            } else {
+                self.permission_roll_label("composer-permission-chip-roll", window, compact)
+            };
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            permission_chip_bounds.set(Some(bounds));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .children(menu)
+                .child(
+                    chip("permission-picker-btn", t, is_open)
+                        .child(label)
+                        .child(Icon::ChevronDown.el(zpx(10.)).text_color(c(t.text_faint)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if this.menu_just_dismissed(PERMISSION_MENU_ID) {
+                                return;
+                            }
+                            let open = !this.show_permission_menu;
+                            this.set_picker(None, cx);
+                            this.show_permission_menu = open;
+                            cx.notify();
+                        })),
+                )
+        })
+    }
+
     fn render_permission_menu(
         &mut self,
         leaving: Option<u64>,
@@ -2678,7 +2745,7 @@ impl KeelWindow {
                 !planning && mode == current,
             )
             .child(permission_icon(mode).el(zpx(PERMISSION_ICON)))
-            .child(div().flex_1().child(permission_label(mode)))
+            .child(div().flex_1().child(composer_permission_label(mode, external)))
             .child(
                 div()
                     .flex_none()
@@ -2802,14 +2869,19 @@ impl KeelWindow {
         window: &gpui::Window,
         icon_only: bool,
     ) -> AnyElement {
-        let row = |mode: PermissionMode| {
+        let external = self.selected_harness_is_external();
+        let row = move |mode: PermissionMode| {
             div()
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
                 .child(permission_icon(mode).el(zpx(PERMISSION_ICON)))
                 .when(!icon_only, |d| {
-                    d.child(div().ml(zpx(PERMISSION_GAP)).child(permission_label(mode)))
+                    d.child(
+                        div()
+                            .ml(zpx(PERMISSION_GAP))
+                            .child(composer_permission_label(mode, external)),
+                    )
                 })
         };
         let current = self.effective_permission();
@@ -2818,7 +2890,11 @@ impl KeelWindow {
             f32::from(zpx(PERMISSION_ICON))
         } else {
             f32::from(zpx(PERMISSION_ICON + PERMISSION_GAP))
-                + measure_label(window, permission_label(current), gpui::FontWeight::NORMAL)
+                + measure_label(
+                    window,
+                    composer_permission_label(current, external),
+                    gpui::FontWeight::NORMAL,
+                )
         };
         let rank = |m: PermissionMode| PermissionMode::ALL.iter().position(|x| *x == m);
         let up = rank(current) >= rank(prev);
@@ -3512,6 +3588,14 @@ impl PillMotion {
     /// Whether another frame is needed.
     fn animating(&self) -> bool {
         self.enter.is_some() || self.leave.is_some()
+    }
+}
+
+fn composer_permission_label(mode: PermissionMode, external: bool) -> &'static str {
+    match (external, mode) {
+        (true, PermissionMode::Ask) => "Ask first",
+        (true, PermissionMode::FullAccess) => "Auto-approve",
+        _ => permission_label(mode),
     }
 }
 

@@ -1209,9 +1209,13 @@ pub(super) struct BrowserTab {
     preview: Option<std::path::PathBuf>,
     /// Ignore older file reads, even if the same card was clicked twice.
     preview_seq: u64,
+    teammate_preview_chat: Option<String>,
+    /// Manually opened web tab for one teammate conversation. Not an agent tab.
+    teammate_user_chat: Option<String>,
     /// A local modeling canvas belongs to one chat, like its agent tab.
     pub(super) modeling_chat: Option<String>,
     modeling_poster: Option<std::path::PathBuf>,
+    modeling_revision: Option<std::path::PathBuf>,
     _modeling: Option<gpui::Task<()>>,
     pub(super) native: Option<std::rc::Rc<crate::browser::NativePage>>,
     _events: Option<gpui::Task<()>>,
@@ -1234,6 +1238,8 @@ pub(super) struct BrowserTab {
     layout_line: Option<(u64, Option<Instant>)>,
 }
 
+const TEAMMATE_PREVIEW_POLICY: &str = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; script-src 'none'">"#;
+
 impl BrowserTab {
     fn new(id: u64) -> Self {
         Self {
@@ -1244,8 +1250,11 @@ impl BrowserTab {
             error: None,
             preview: None,
             preview_seq: 0,
+            teammate_preview_chat: None,
+            teammate_user_chat: None,
             modeling_chat: None,
             modeling_poster: None,
+            modeling_revision: None,
             _modeling: None,
             native: None,
             _events: None,
@@ -1286,10 +1295,21 @@ impl BrowserTab {
     /// True while this tab is still an unused empty placeholder.
     pub(super) fn is_empty_scratch(&self) -> bool {
         self.agent.is_none()
-            && self.modeling_chat.is_none()
+            && self.artifact_owner().is_none()
             && self.page.url.is_none()
             && self.preview.is_none()
             && self.error.is_none()
+    }
+
+    pub(super) fn artifact_owner(&self) -> Option<&str> {
+        self.teammate_preview_chat
+            .as_deref()
+            .or(self.modeling_chat.as_deref())
+            .or(self.teammate_user_chat.as_deref())
+    }
+
+    pub(super) fn is_teammate_user_browser(&self) -> bool {
+        self.teammate_user_chat.is_some()
     }
 
     pub(super) fn is_agent(&self) -> bool {
@@ -1449,8 +1469,8 @@ impl BrowserPanel {
 
     /// Tabs the strip shows: the user's, and the open chat's agent tab.
     pub(super) fn visible_in_strip(&self, tab: &BrowserTab, chat: Option<&str>) -> bool {
-        if let Some(owner) = &tab.modeling_chat {
-            return Some(owner.as_str()) == chat;
+        if let Some(owner) = tab.artifact_owner() {
+            return Some(owner) == chat;
         }
         tab.agent
             .as_ref()
@@ -1473,6 +1493,39 @@ impl BrowserPanel {
 }
 
 impl KeelWindow {
+    /// The DM workbench may open a user's own web tab, never claim a global
+    /// placeholder or take over a page belonging to an agent or another DM.
+    pub(super) fn acquire_teammate_user_browser_tab(&mut self, owner: &str) -> Option<u64> {
+        if self.teammate_artifact_owner() != Some(owner) {
+            return None;
+        }
+        if let Some(tab) = self
+            .browser
+            .tabs
+            .iter()
+            .find(|tab| tab.teammate_user_chat.as_deref() == Some(owner))
+        {
+            return Some(tab.id);
+        }
+        let ix = self.browser.push_tab();
+        self.browser.tabs[ix].teammate_user_chat = Some(owner.to_owned());
+        Some(self.browser.tabs[ix].id)
+    }
+
+    fn teammate_web_tab_showing(&self, ix: usize) -> bool {
+        self.browser.tabs.get(ix).is_some_and(|tab| {
+            tab.is_teammate_user_browser()
+                && tab.artifact_owner() == self.teammate_artifact_owner()
+                && self.is_browser_tab_showing(ix)
+                && !self.has_blocking_overlay()
+        })
+    }
+
+    fn browser_user_control_allowed(&self) -> bool {
+        (self.right_panel_allowed() && !self.browser.tab().is_teammate_user_browser())
+            || self.teammate_web_tab_showing(self.browser.active)
+    }
+
     /// True when the live web viewport (not the address bar or chat composer) has focus.
     pub(super) fn browser_viewport_focused(&self, window: &Window) -> bool {
         self.browser.focus.is_focused(window)
@@ -1522,7 +1575,7 @@ impl KeelWindow {
 
     /// ⌘L: the address field, opening or focusing a Browser tab if needed.
     pub(super) fn focus_browser_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.right_panel_allowed() {
+        if !self.right_panel_allowed() && !self.teammate_web_tab_showing(self.browser.active) {
             return;
         }
         if !self.right_panel.open
@@ -1716,15 +1769,39 @@ impl KeelWindow {
         if !self.right_panel_allowed() {
             return;
         }
+        self.browser_file_preview(path, None, window, cx);
+    }
+
+    pub(super) fn teammate_browser_preview(
+        &mut self,
+        owner: String,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.teammate_artifact_owner() == Some(owner.as_str()) {
+            self.browser_file_preview(path, Some(owner), window, cx);
+        }
+    }
+
+    fn browser_file_preview(
+        &mut self,
+        path: std::path::PathBuf,
+        owner: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let b = &mut self.browser;
-        let active_is_empty = b.tabs.get(b.active).is_some_and(|t| t.is_empty_scratch());
+        let active_is_empty =
+            owner.is_none() && b.tabs.get(b.active).is_some_and(|t| t.is_empty_scratch());
         let ix = match b
             .tabs
             .iter()
-            .position(|t| t.preview.as_ref() == Some(&path))
+            .position(|t| t.preview.as_ref() == Some(&path) && t.teammate_preview_chat == owner)
         {
             Some(ix) => ix,
             None if active_is_empty => b.active,
+            None if owner.is_some() => b.push_tab(),
             None => {
                 if let Some(ix) = b.tabs.iter().position(|t| t.is_empty_scratch()) {
                     ix
@@ -1733,6 +1810,7 @@ impl KeelWindow {
                 }
             }
         };
+        b.tabs[ix].teammate_preview_chat = owner.clone();
         let tab = &mut b.tabs[ix];
         let bid = tab.id;
         let cold = tab.native.is_none();
@@ -1742,6 +1820,7 @@ impl KeelWindow {
 
         let painted = cold.then(|| Self::after_panel_paint(window));
         let t = self.browser_tokens(window);
+        let scoped = owner.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let file = path.clone();
             let url = cx
@@ -1750,6 +1829,13 @@ impl KeelWindow {
                         return None;
                     }
                     let html = crate::files::preview_html(&file, t.window, t.text)?;
+                    let html = if scoped {
+                        // Only static, self-contained HTML; the preview cannot
+                        // run scripts, submit forms or fetch remote resources.
+                        format!("<!doctype html>{TEAMMATE_PREVIEW_POLICY}{html}")
+                    } else {
+                        html
+                    };
                     Some(crate::browser::NativePage::html_data_url(&html))
                 })
                 .await;
@@ -1763,7 +1849,9 @@ impl KeelWindow {
                 let Some(ix) = this.browser.tab_ix(bid) else {
                     return;
                 };
-                if !this.browser.tabs[ix].accepts_preview(seq, &path) {
+                if (scoped && this.teammate_artifact_owner() != owner.as_deref())
+                    || !this.browser.tabs[ix].accepts_preview(seq, &path)
+                {
                     return;
                 }
                 let Some(url) = url else {
@@ -1775,7 +1863,7 @@ impl KeelWindow {
                         tab.error = Some("Couldn’t preview this file.".into());
                         cx.notify();
                     }
-                    if this.current_chat == chat && this.is_browser_tab_showing(ix) {
+                    if !scoped && this.current_chat == chat && this.is_browser_tab_showing(ix) {
                         let tab_id = this.right_panel.tabs[this.right_panel.active].id;
                         this.show_file(path.to_string_lossy().into_owned(), window, cx);
                         if cold {
@@ -1795,7 +1883,11 @@ impl KeelWindow {
                 if !cold && native.has_url(&url) {
                     return;
                 }
-                native.load(&url);
+                if scoped {
+                    native.load_local_preview(&url);
+                } else {
+                    native.load(&url);
+                }
                 if !cold {
                     tab.loading(crate::files::file_url(&path));
                 }
@@ -1827,6 +1919,9 @@ impl KeelWindow {
         ) {
             Ok(native) => {
                 let id = tab.id;
+                if tab.is_teammate_user_browser() {
+                    native.restrict_to_teammate_user_web();
+                }
                 tab.native = Some(std::rc::Rc::new(native));
                 tab._events = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Some(event) = rx.recv().await {
@@ -1934,6 +2029,7 @@ impl KeelWindow {
         let Some(native) = self.browser.tabs.get(ix).and_then(|t| t.native.clone()) else {
             return;
         };
+        let tab_id = self.browser.tabs[ix].id;
         self.browser.tabs[ix]._pump = Some(cx.spawn_in(window, async move |this, cx| {
             // About 20s. After that the external timer keeps the loop alive.
             for _ in 0..1200 {
@@ -1943,7 +2039,9 @@ impl KeelWindow {
                 native.spin_soon();
                 let keep_going = this
                     .read_with(cx, |this, _| {
-                        this.browser.tabs.get(ix).is_some_and(|t| t.page.loading)
+                        this.browser
+                            .tab_ix(tab_id)
+                            .is_some_and(|index| this.browser.tabs[index].page.loading)
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -1966,6 +2064,16 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.browser_user_control_allowed() {
+            return;
+        }
+        if self.browser.tab().is_teammate_user_browser()
+            && !crate::browser::teammate_web_address(&url)
+        {
+            self.stage_notice("Enter an http:// or https:// address.".into());
+            cx.notify();
+            return;
+        }
         self.browser
             .address
             .update(cx, |s, cx| s.set_value(url.clone(), window, cx));
@@ -2016,7 +2124,14 @@ impl KeelWindow {
             .agent
             .as_ref()
             .is_some_and(|a| !a.user_takeover);
-        let shown = ix == self.browser.active;
+        let teammate_web = self.browser.tabs[ix].is_teammate_user_browser();
+        let shown = ix == self.browser.active
+            && (!teammate_web || self.teammate_web_tab_showing(ix));
+        if teammate_web && let NativeEvent::Dialog { held: true, .. } = &event {
+            // No agent runs this dialog queue. Don't leave a confirm/prompt hung.
+            native.answer_dialog(false, None);
+            return;
+        }
         // Script results, dialogs, file choosers, console: the agent side.
         let mut event = Some(event);
         self.on_agent_event(ix, &mut event, window, cx);
@@ -2128,12 +2243,25 @@ impl KeelWindow {
             }
             // A link that asks for a new window: a new tab, shown.
             NativeEvent::Open(url) => {
+                if teammate_web {
+                    if shown && crate::browser::teammate_web_address(&url) {
+                        // A link requesting a fresh window stays in this room's tab.
+                        self.browser_load(url, window, cx);
+                    }
+                    return;
+                }
+                if self.browser.tabs[ix].artifact_owner().is_some() {
+                    return;
+                }
                 // An agent's page keeps to its own tab: the link opens there.
                 if is_agent {
                     native.load(&url);
                     self.browser.tabs[ix].loading(url);
                     self.pump_load(ix, window, cx);
                     return cx.notify();
+                }
+                if !self.right_panel_allowed() {
+                    return;
                 }
                 let ix = self.browser.push_tab();
                 if !self.ensure_native_page(ix, window, cx) {
@@ -2155,9 +2283,23 @@ impl KeelWindow {
                 );
             }
             NativeEvent::Key(key) => {
+                if teammate_web && !shown {
+                    return;
+                }
                 native.focus_parent();
                 window.focus(&self.browser.focus, cx);
+                let origin = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
+                    if teammate_web && !origin
+                        .read_with(cx, |this, _| {
+                            this.browser.tab_ix(tab_id).is_some_and(|ix| {
+                                this.browser.active == ix && this.teammate_web_tab_showing(ix)
+                            })
+                        })
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
                     window.dispatch_keystroke(key, cx);
                 });
             }
@@ -2295,6 +2437,12 @@ impl KeelWindow {
     /// ⌘⇧W and the toolbar's power button: tear every tab down (pages,
     /// processes, history, anything playing) and reset to one fresh Browser tab.
     pub(super) fn end_browser_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.right_panel_allowed() {
+            if self.teammate_web_tab_showing(self.browser.active) {
+                self.right_close_active_tab(window, cx);
+            }
+            return;
+        }
         self.browser.release_focus();
         for ix in 0..self.browser.tabs.len() {
             self.drop_agent_tab(ix, "the user ended the browser session", cx);
@@ -2305,7 +2453,8 @@ impl KeelWindow {
         let b = &mut self.browser;
         // Dropping a page removes its native view; the frame callbacks hold
         // it weakly, so nothing outlives this.
-        b.tabs.clear();
+        // This reset belongs to the ordinary workspace, not other DMs.
+        b.tabs.retain(BrowserTab::is_teammate_user_browser);
         b.spinners.clear();
         b.active = b.push_tab();
         b.sessions += 1;
@@ -2329,6 +2478,9 @@ impl KeelWindow {
 
     /// ⌘R and the toolbar button: reload, or stop a load in progress.
     pub(super) fn browser_reload(&mut self, cx: &mut Context<Self>) {
+        if !self.browser_user_control_allowed() {
+            return;
+        }
         let tab = self.browser.tab_mut();
         tab.preview_seq = tab.preview_seq.wrapping_add(1);
         if let Some(native) = &tab.native {
@@ -2346,6 +2498,9 @@ impl KeelWindow {
 
     /// ⌘[ / ⌘] and the toolbar arrows.
     pub(super) fn browser_history(&mut self, forward: bool) {
+        if !self.browser_user_control_allowed() {
+            return;
+        }
         let tab = self.browser.tab_mut();
         if let Some(native) = &tab.native {
             tab.preview_seq = tab.preview_seq.wrapping_add(1);
@@ -2362,7 +2517,9 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.browser.tab().modeling_chat.is_some() {
+        if self.browser.tab().artifact_owner().is_some()
+            && !self.browser.tab().is_teammate_user_browser()
+        {
             return self.render_browser_page(panel_width, t, window, cx).into_any_element();
         }
         div()
@@ -2471,9 +2628,15 @@ impl KeelWindow {
             .child(self.right_tip_target(
                 nav("browser-external", Icon::External, has_page).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
+                        if !this.browser_user_control_allowed() {
+                            return;
+                        }
                         if let Some(path) = this.browser.tab().preview.clone() {
                             cx.open_with_system(&path);
-                        } else if let Some(url) = this.browser.tab().page.url.clone() {
+                        } else if let Some(url) = this.browser.tab().page.url.clone()
+                            && (!this.browser.tab().is_teammate_user_browser()
+                                || crate::browser::teammate_web_address(&url))
+                        {
                             cx.open_url(&url);
                         }
                     },
@@ -3291,6 +3454,17 @@ mod host_tests {
         assert!(tab.accepts_preview(second, file));
         tab.preview = None; // The user typed a new address.
         assert!(!tab.accepts_preview(second, file));
+    }
+
+    #[test]
+    fn an_empty_teammate_web_tab_is_never_reusable_by_an_agent() {
+        let mut tab = BrowserTab::new(1);
+        assert!(tab.is_empty_scratch());
+        tab.teammate_user_chat = Some("room-a".into());
+        assert_eq!(tab.artifact_owner(), Some("room-a"));
+        assert!(!tab.is_empty_scratch());
+        assert!(tab.is_teammate_user_browser());
+        assert!(!tab.is_agent());
     }
 
     #[test]

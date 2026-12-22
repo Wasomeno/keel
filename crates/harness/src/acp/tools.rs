@@ -16,6 +16,7 @@ const SKILLS: &str = "keel-skills";
 
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct Selection {
+    provider: Option<AcpProvider>,
     prefs: Option<AgentTools>,
     user: Vec<crate::McpServer>,
     creator: bool,
@@ -54,6 +55,7 @@ impl Selection {
             Vec::new()
         };
         Ok(Self {
+            provider: Some(provider),
             creator: spec.bot_creator,
             prefs: Some(prefs),
             user,
@@ -162,6 +164,8 @@ impl Bridge {
             {
                 bridge.hint = Some(hint);
             }
+            let image_roots =
+                extra_image_roots(bridge.selection.provider, spec.data_dir.as_deref());
             for (name, backend) in servers {
                 let path = dir.join(bridge.endpoints.len().to_string());
                 let listener = tokio::net::UnixListener::bind(&path)
@@ -170,10 +174,12 @@ impl Bridge {
                     .descriptors
                     .push(json!({"name":name,"command":"/usr/bin/nc","args":["-U",path],"env":[]}));
                 let cwd = spec.cwd.clone();
+                let image_roots = image_roots.clone();
                 let active = rx.clone();
                 let task = tokio::spawn(async move {
                     while let Ok((stream, _)) = listener.accept().await {
-                        let _ = serve(stream, &name, &backend, &cwd, active.clone()).await;
+                        let _ = serve(stream, &name, &backend, &cwd, &image_roots, active.clone())
+                            .await;
                     }
                 });
                 bridge.endpoints.push((path, task));
@@ -214,6 +220,7 @@ async fn serve(
     name: &str,
     backend: &Backend,
     cwd: &std::path::Path,
+    extra_image_roots: &[PathBuf],
     mut active: watch::Receiver<Option<ActiveTurn>>,
 ) -> std::io::Result<()> {
     let (reader, mut writer) = stream.into_split();
@@ -293,8 +300,15 @@ async fn serve(
                     } else {
                         args.clone()
                     };
-                    if name == UI_MCP_NAME && !workspace_paths_allowed(tool, &args, cwd) {
-                        json!({"isError":true,"content":[{"type":"text","text":"Use paths inside this chat’s workspace."}]})
+                    if name == UI_MCP_NAME
+                        && !workspace_paths_allowed(tool, &args, cwd, extra_image_roots)
+                    {
+                        let msg = if tool == "show_images" {
+                            "Use image paths inside this chat’s workspace, temp directory, or agent artifact directory."
+                        } else {
+                            "Use paths inside this chat’s workspace."
+                        };
+                        json!({"isError":true,"content":[{"type":"text","text":msg}]})
                     } else {
                         tokio::select! {
                             biased;
@@ -351,19 +365,78 @@ fn publish_card(text: &str, report: Option<&AcpCardReport>) -> Result<(), String
     report.ok_or("Card delivery unavailable")?(&spec)
 }
 
-fn workspace_paths_allowed(tool: &str, args: &Value, cwd: &std::path::Path) -> bool {
+fn extra_image_roots(
+    provider: Option<AcpProvider>,
+    data_dir: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut roots = vec![std::env::temp_dir()];
+    #[cfg(unix)]
+    roots.push(PathBuf::from("/tmp"));
+    if let Some(dir) = data_dir {
+        roots.push(dir.join("screenshots"));
+    }
+    if provider == Some(AcpProvider::Antigravity)
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        roots.push(PathBuf::from(home).join(".gemini/antigravity-cli/brain"));
+    }
+    roots
+}
+
+fn is_image_file(path: &std::path::Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" | "svg"
+                )
+            })
+}
+
+fn workspace_paths_allowed(
+    tool: &str,
+    args: &Value,
+    cwd: &std::path::Path,
+    extra_image_roots: &[PathBuf],
+) -> bool {
+    let cwd_canon = cwd.canonicalize().ok();
+    let in_cwd = |p: &std::path::Path| {
+        cwd_canon.as_deref().is_some_and(|root| p.starts_with(root)) || p.starts_with(cwd)
+    };
+    let in_image_roots = |p: &std::path::Path| {
+        tool == "show_images"
+            && is_image_file(p)
+            && extra_image_roots.iter().any(|root| {
+                root.canonicalize()
+                    .ok()
+                    .is_some_and(|canon| p.starts_with(canon))
+            })
+    };
     let allowed = |value: &Value| {
         let Some(path) = value.as_str() else {
             return false;
         };
         let path = path.trim().trim_matches('`');
         let path = path.strip_prefix("file://").unwrap_or(path);
-        if path.starts_with("~/") || path.contains("://") {
+        if path.contains("://") {
             return false;
         }
-        let target = cwd.join(path);
+        let target = if let Some(rest) = path.strip_prefix("~/") {
+            if tool != "show_images" {
+                return false;
+            }
+            let Some(home) = std::env::var_os("HOME") else {
+                return false;
+            };
+            PathBuf::from(home).join(rest)
+        } else {
+            cwd.join(path)
+        };
         match target.canonicalize() {
-            Ok(full) => full.starts_with(cwd),
+            Ok(full) => in_cwd(&full) || in_image_roots(&full),
             Err(_) if tool == "show_files" => {
                 // Deleted files are valid. Check the nearest surviving ancestor.
                 !target
@@ -372,7 +445,7 @@ fn workspace_paths_allowed(tool: &str, args: &Value, cwd: &std::path::Path) -> b
                     && target
                         .ancestors()
                         .find_map(|p| p.canonicalize().ok())
-                        .is_some_and(|p| p.starts_with(cwd))
+                        .is_some_and(|p| in_cwd(&p))
             }
             Err(_) => false,
         }
@@ -390,7 +463,7 @@ fn workspace_paths_allowed(tool: &str, args: &Value, cwd: &std::path::Path) -> b
             .flatten()
             .all(|section| {
                 section["component"] != "video"
-                    || workspace_paths_allowed("show_video", &section["args"], cwd)
+                    || workspace_paths_allowed("show_video", &section["args"], cwd, &[])
             }),
         // The engine checks the canonical show_model poster against the chat's board.
         _ => true,
@@ -420,14 +493,92 @@ mod tests {
         assert!(workspace_paths_allowed(
             "show_files",
             &json!({"paths":["Cargo.toml"]}),
-            &cwd
+            &cwd,
+            &[],
         ));
         assert!(!workspace_paths_allowed(
             "show_images",
             &json!({"paths":["../../Cargo.toml"]}),
-            &cwd
+            &cwd,
+            &[],
         ));
         let args = json!({"sections":[{"component":"video","args":{"path":"Cargo.toml","poster":"../../Cargo.toml"}}]});
-        assert!(!workspace_paths_allowed("show_dashboard", &args, &cwd));
+        assert!(!workspace_paths_allowed("show_dashboard", &args, &cwd, &[]));
+    }
+
+    #[test]
+    fn show_images_allows_extra_image_roots_without_widening_other_tools() {
+        let base = std::env::temp_dir().join(format!("keel-acp-img-{}", uuid::Uuid::new_v4()));
+        let workspace = base.join("ws");
+        let artifact_root = base.join("artifacts");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&artifact_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let shot = artifact_root.join("shot.png");
+        let note = artifact_root.join("note.txt");
+        let secret = outside.join("secret.png");
+        std::fs::write(&shot, b"png").unwrap();
+        std::fs::write(&note, b"txt").unwrap();
+        std::fs::write(&secret, b"png").unwrap();
+
+        let extra = vec![artifact_root.clone()];
+        assert!(workspace_paths_allowed(
+            "show_images",
+            &json!({"paths":[shot]}),
+            &workspace,
+            &extra,
+        ));
+        assert!(workspace_paths_allowed(
+            "show_images",
+            &json!({"paths":[format!("file://{}", shot.display())]}),
+            &workspace,
+            &extra,
+        ));
+        assert!(!workspace_paths_allowed(
+            "show_images",
+            &json!({"paths":[note]}),
+            &workspace,
+            &extra,
+        ));
+        assert!(!workspace_paths_allowed(
+            "show_images",
+            &json!({"paths":[&secret]}),
+            &workspace,
+            &extra,
+        ));
+        assert!(!workspace_paths_allowed(
+            "show_files",
+            &json!({"paths":[shot]}),
+            &workspace,
+            &extra,
+        ));
+        assert!(!workspace_paths_allowed(
+            "show_documents",
+            &json!({"paths":[shot]}),
+            &workspace,
+            &extra,
+        ));
+        #[cfg(unix)]
+        {
+            let link = artifact_root.join("escape.png");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(!workspace_paths_allowed(
+                "show_images",
+                &json!({"paths":[link]}),
+                &workspace,
+                &extra,
+            ));
+        }
+
+        let data = base.join("data");
+        let ag_roots = extra_image_roots(Some(AcpProvider::Antigravity), Some(&data));
+        let claude_roots = extra_image_roots(Some(AcpProvider::Claude), Some(&data));
+        assert!(ag_roots.contains(&data.join("screenshots")));
+        assert!(ag_roots.iter().any(|p| p.ends_with(".gemini/antigravity-cli/brain")));
+        assert!(!claude_roots.iter().any(|p| p.ends_with(".gemini/antigravity-cli/brain")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -26,6 +26,13 @@ pub fn allowed_navigation(url: &str) -> bool {
         .any(|s| lower.starts_with(s))
 }
 
+/// Explicit top-level addresses in a teammate's user-operated web tab.
+pub(crate) fn teammate_web_address(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+    })
+}
+
 /// Typed address → URL. Loopback hosts get `http://`, other hosts
 /// `https://`, and anything that isn't an address becomes a search.
 pub fn normalize_address(input: &str) -> Option<String> {
@@ -167,6 +174,18 @@ mod tests {
         assert!(!allowed_navigation("file:///etc/hosts"));
         assert!(!allowed_navigation("vscode://open"));
         assert!(!allowed_navigation("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn teammate_address_is_http_or_https_with_a_host() {
+        assert!(teammate_web_address("https://example.com/shared"));
+        assert!(teammate_web_address("HTTP://localhost:3000"));
+        for value in [
+            "about:blank", "data:text/html,test", "blob:https://example.com/token",
+            "file:///tmp/index.html", "javascript:alert(1)", "https://", "",
+        ] {
+            assert!(!teammate_web_address(value), "unexpected address: {value}");
+        }
     }
 
     #[test]

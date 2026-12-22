@@ -11,8 +11,15 @@ use keel_proto::UI_MCP_NAME as NAME;
 use serde_json::{Value, json};
 
 pub fn run() -> i32 {
+    let direct = std::env::var("KEEL_DM_FILES").as_deref() == Ok("1");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    let mut tools = keel_engine::ui_tools();
+    if direct && let Some(items) = tools.as_array_mut()
+        && let Some(files) = items.iter_mut().find(|tool| tool["name"] == "show_files")
+    {
+        files["description"] = json!("Deliver finished files in this conversation's workspace, including CSV, ZIP and HTML. Use show_images for images. No Git repository required.");
+    }
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -41,12 +48,17 @@ pub fn run() -> i32 {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": keel_engine::ui_tools() }
+                "result": { "tools": tools }
             }),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match keel_engine::ui_call(name, &args) {
+                let result = if direct && name == "show_files" {
+                    Some(keel_engine::teammate_files(&args))
+                } else {
+                    keel_engine::ui_call(name, &args)
+                };
+                match result {
                     Some(Ok(spec)) => json!({
                         "jsonrpc": "2.0",
                         "id": id,

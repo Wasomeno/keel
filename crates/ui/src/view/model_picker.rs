@@ -829,7 +829,7 @@ pub(super) struct ModelMenu {
     pinned_width: Option<f32>,
     /// Recent can reorder after a pick; retain the model rather than the row index.
     rehighlight: Option<String>,
-    acp: acp::PickerState,
+    pub(super) acp: acp::PickerState,
 }
 
 /// How open a fold is (0..1) at `now`, or its settled state in Reduce Motion.

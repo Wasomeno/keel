@@ -98,6 +98,33 @@ impl Terminals {
         cols: u16,
         rows: u16,
     ) -> Result<String, TerminalError> {
+        self.open_inner(cwd, chat_id, cols, rows, false)
+    }
+
+    /// Open a user-requested chat terminal, without the PTY library's HOME fallback.
+    pub fn open_in_chat_folder(
+        &self,
+        cwd: &Path,
+        chat_id: Option<String>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<String, TerminalError> {
+        if !cfg!(unix) || chat_id.is_none() || !cwd.is_absolute() {
+            return Err(TerminalError::Spawn(
+                "this conversation has no supported local working folder".into(),
+            ));
+        }
+        self.open_inner(cwd, chat_id, cols, rows, true)
+    }
+
+    fn open_inner(
+        &self,
+        cwd: &Path,
+        chat_id: Option<String>,
+        cols: u16,
+        rows: u16,
+        require_cwd: bool,
+    ) -> Result<String, TerminalError> {
         let size = PtySize {
             rows: rows.max(2),
             cols: cols.max(10),
@@ -111,9 +138,23 @@ impl Terminals {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bin/zsh".to_string());
-        let mut cmd = CommandBuilder::new(&shell);
-        cmd.arg("-l");
-        cmd.cwd(cwd);
+        let mut cmd = if require_cwd {
+            // portable-pty may silently select HOME if cwd disappears. Start a
+            // fixed non-interactive setup in /; the login shell never runs
+            // unless cd into this chat's exact folder succeeds. The path and
+            // user's configured shell are arguments, never script text.
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.args(["-c", r#"cd "$1" || exit 125; exec "$2" -l"#, "keel-terminal"]);
+            cmd.arg(cwd);
+            cmd.arg(&shell);
+            cmd.cwd("/");
+            cmd
+        } else {
+            let mut cmd = CommandBuilder::new(&shell);
+            cmd.arg("-l");
+            cmd.cwd(cwd);
+            cmd
+        };
         // The engine's own variables never reach a user shell.
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("KEEL_") {

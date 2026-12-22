@@ -307,6 +307,7 @@ impl KeelWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let dm_rail = self.teammate_message_rail(window, false);
         let composer_layer = composer.map(|composer| {
             let opacity = 1. - frame.card;
             dock_layer()
@@ -320,6 +321,7 @@ impl KeelWindow {
                         .relative()
                         .top(frame.offset(opacity))
                         .opacity(opacity)
+                        .when(dm_rail.is_some(), |d| d.pt(zpx(16.)))
                         .child(composer),
                 )
                 .when(!frame.composer_interactive(), |d| {
@@ -342,24 +344,31 @@ impl KeelWindow {
                 }
                 _ => self.render_orphan_card(live, t, cx),
             };
+            let panel = div()
+                .id("question-dock-panel")
+                .relative()
+                .top(frame.offset(frame.card))
+                .opacity(frame.card)
+                .max_h((window.viewport_size().height - HEADER_HEIGHT * 2.).max(zpx(80.)))
+                .overflow_y_scroll()
+                .when(dm_rail.is_none(), |d| d.px_4().pt_1())
+                .when_some(dm_rail, |d, rail| d.px(rail.gutter))
+                .pb(zpx(16.))
+                .flex()
+                .justify_center()
+                .child(card);
+            // Reserve the clear strip outside the scrollable approval. It
+            // contributes to the same measured dock blend, without making
+            // a long question lose 16pt of usable scroll area.
+            let panel = if dm_rail.is_some() {
+                div().pt(zpx(16.)).child(panel).into_any_element()
+            } else {
+                panel.into_any_element()
+            };
             dock_layer()
                 .child(dock_backdrop(t, frame.card))
                 .child(measure_height(self.question_dock.card_height.clone()))
-                .child(
-                    div()
-                        .id("question-dock-panel")
-                        .relative()
-                        .top(frame.offset(frame.card))
-                        .opacity(frame.card)
-                        .max_h((window.viewport_size().height - HEADER_HEIGHT * 2.).max(zpx(80.)))
-                        .overflow_y_scroll()
-                        .px_4()
-                        .pt_1()
-                        .pb(zpx(16.))
-                        .flex()
-                        .justify_center()
-                        .child(card),
-                )
+                .child(panel)
         });
         div()
             .absolute()

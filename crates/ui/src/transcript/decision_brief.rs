@@ -386,7 +386,7 @@ pub(super) fn render(brief: &DecisionBrief, item: &TranscriptRowItem, rc: &RowCo
     div()
         .w_full()
         .min_w_0()
-        .py(zpx(5.))
+        .when(rc.dm_gutter.is_none(), |d| d.py(zpx(5.)))
         .flex()
         .flex_col()
         .gap(zpx(14.))

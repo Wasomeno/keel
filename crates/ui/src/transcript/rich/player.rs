@@ -15,19 +15,22 @@ use std::path::Path;
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {}
 
-pub(super) fn open(path: &Path, title: &str, window: &gpui::Window) {
+pub(super) fn open(path: &Path, title: &str, window: &gpui::Window) -> bool {
+    if !path.is_file() {
+        return false;
+    }
     let Some(RawWindowHandle::AppKit(handle)) = HasWindowHandle::window_handle(window)
         .ok()
         .map(|h| h.as_raw())
     else {
-        return;
+        return true;
     };
     // SAFETY: GPUI owns the AppKit view for the lifetime of this window.
     let Some(parent) = unsafe { handle.ns_view.cast::<NSView>().as_ref() }.window() else {
-        return;
+        return true;
     };
     let Some(url) = NSURL::from_file_path(path) else {
-        return;
+        return false;
     };
     // SAFETY: GPUI click handlers run on the AppKit main thread. The alert
     // owns the AVPlayerView until AppKit dismisses the sheet.
@@ -35,13 +38,6 @@ pub(super) fn open(path: &Path, title: &str, window: &gpui::Window) {
         let alert: Retained<AnyObject> = msg_send![class!(NSAlert), new];
         let _: () = msg_send![&*alert,setMessageText:&*NSString::from_str(title)];
         let _: *mut AnyObject = msg_send![&*alert,addButtonWithTitle:&*NSString::from_str("Done")];
-        if !path.is_file() {
-            let _: () = msg_send![&*alert,setInformativeText:&*NSString::from_str("The video file is no longer available.")];
-            let done = RcBlock::new(|_: isize| {});
-            let _: () =
-                msg_send![&*alert,beginSheetModalForWindow:&*parent, completionHandler:&*done];
-            return;
-        }
         let player: Retained<AnyObject> = msg_send![class!(AVPlayer),playerWithURL:&*url];
         let allocated: Allocated<AnyObject> = msg_send![class!(AVPlayerView), alloc];
         let size = parent.frame().size;
@@ -60,6 +56,7 @@ pub(super) fn open(path: &Path, title: &str, window: &gpui::Window) {
         });
         let _: () = msg_send![&*alert,beginSheetModalForWindow:&*parent, completionHandler:&*done];
     }
+    true
 }
 
 // Quick Look generates one cached poster without reading the entire movie into RAM.

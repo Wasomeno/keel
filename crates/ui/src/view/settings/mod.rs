@@ -8,6 +8,7 @@ mod general;
 mod integrations;
 mod memory;
 mod notifications;
+mod permissions;
 mod shortcuts;
 
 use gpui::{
@@ -40,6 +41,7 @@ pub(super) enum SettingsTab {
     Notifications,
     Shortcuts,
     Accounts,
+    Permissions,
     // Retained for the debug socket, not shown in the Settings rail.
     Memory,
     Integrations,
@@ -51,7 +53,7 @@ const SETTINGS_NAV_GROUPS: [&[SettingsTab]; 2] = [
         SettingsTab::Notifications,
         SettingsTab::Shortcuts,
     ],
-    &[SettingsTab::Accounts],
+    &[SettingsTab::Accounts, SettingsTab::Permissions],
 ];
 
 impl SettingsTab {
@@ -61,6 +63,7 @@ impl SettingsTab {
             Self::Notifications => "Notifications",
             Self::Shortcuts => "Shortcuts",
             Self::Accounts => "Accounts",
+            Self::Permissions => "Permissions",
             Self::Memory => "Memory",
             Self::Integrations => "Integrations",
         }
@@ -72,6 +75,7 @@ impl SettingsTab {
             Self::Notifications => Icon::SettingsNotificationsOutline,
             Self::Shortcuts => Icon::SettingsShortcutsOutline,
             Self::Accounts => Icon::SettingsAccountsOutline,
+            Self::Permissions => Icon::LayerLock,
             Self::Memory => Icon::Brain,
             Self::Integrations => Icon::Globe,
         }
@@ -83,6 +87,7 @@ impl SettingsTab {
             "notifications" | "notify" => Some(Self::Notifications),
             "shortcuts" | "keys" | "keybindings" | "keyboard" => Some(Self::Shortcuts),
             "accounts" | "providers" => Some(Self::Accounts),
+            "permissions" => Some(Self::Permissions),
             "memory" => Some(Self::Memory),
             "integrations" | "browser" | "connections" => Some(Self::Integrations),
             _ => None,
@@ -797,6 +802,7 @@ impl KeelWindow {
             SettingsTab::Notifications => self.render_notifications_tab(t, cx),
             SettingsTab::Shortcuts => self.render_shortcuts_tab(t, cx),
             SettingsTab::Accounts => self.render_accounts_tab(t, cx),
+            SettingsTab::Permissions => self.render_permissions_tab(t, cx),
             SettingsTab::Memory => self.render_memory_tab(t, cx),
             SettingsTab::Integrations => self.render_integrations_tab(t, cx),
         };
@@ -861,6 +867,8 @@ mod tests {
         assert_eq!(SettingsTab::Notifications.rail_y(), Some(32.));
         assert_eq!(SettingsTab::Shortcuts.rail_y(), Some(64.));
         assert_eq!(SettingsTab::Accounts.rail_y(), Some(106.));
+        assert_eq!(SettingsTab::Permissions.rail_y(), Some(138.));
+        assert_eq!(SettingsTab::from_name("permissions"), Some(SettingsTab::Permissions));
         assert_eq!(SettingsTab::Integrations.rail_y(), None);
         assert_eq!(SettingsTab::Memory.rail_y(), None);
         assert_eq!(

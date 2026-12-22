@@ -185,13 +185,31 @@ fn external_effort_name(catalog: Option<&Catalog>, selected: &str) -> Option<Str
         .or_else(|| (!selected.is_empty()).then(|| effort_label(id)))
 }
 
+#[derive(Clone, Debug)]
+pub(in crate::view) struct SwitchAgentConfirm {
+    chat_id: String,
+    harness: String,
+    model: String,
+    label: String,
+    external: bool,
+    title: String,
+    summary: String,
+    auto_approve_note: bool,
+    handover: Vec<String>,
+    offer_handover: bool,
+}
+
 #[derive(Default)]
-pub(super) struct PickerState {
+pub(in crate::view) struct PickerState {
     open: u64,
     serial: u64,
     entries: HashMap<RequestKey, Entry>,
     saving: Option<Scope>,
     label: Option<(String, String, String)>,
+    pub(in crate::view) switch_confirm: Option<SwitchAgentConfirm>,
+    pub(in crate::view) switch_leaving: Option<(u64, SwitchAgentConfirm)>,
+    pub(in crate::view) switch_gen: u64,
+    pub(in crate::view) switch_fx: Option<crate::motion::Presence>,
 }
 
 impl PickerState {
@@ -281,86 +299,546 @@ impl KeelWindow {
         harness: String,
         model: String,
         label: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(bot) = self.active_bot() else { return };
         let Some(chat_id) = self.current_chat.clone() else {
             return;
         };
-        let Some(client) = self.client.clone() else {
+        if self.client.is_none() {
             return;
-        };
+        }
         if self.model_menu.acp.saving.is_some() {
             return;
         }
         let external = crate::composer::external_agent_setup(&harness);
         let name = external.map_or("Keel", |(name, _)| name);
-        let detail = if external.is_none() {
-            "Keel uses full local access and saved teammate memory in DMs. Each agent keeps its own conversation history."
+        let summary = if external.is_none() {
+            "Keel starts in Ask mode and can use saved private notes. Each agent keeps its own conversation history."
         } else if bot.is_creator() {
             "This agent receives Dr. Keelee’s instructions and new messages. With built-in tools enabled, it can list, create, edit and remove teammates. Each agent keeps its own conversation history."
         } else {
             "This agent receives the teammate’s instructions, new messages, shared chat context and assigned routines. Each agent keeps its own conversation history."
         };
+        let auto_approve_note =
+            external.is_some() && self.state.ui_settings.auto_approve_external_teammates;
         let title = format!("Use {name} for {}?", bot.name);
+        let mut handover = self.msg_order.iter().rev().filter_map(|id| self.messages.get(id))
+            .filter(|m| matches!(m.role.as_str(), "user" | "assistant") && !m.blocks.full_text.trim().is_empty())
+            .take(4).map(|m| {
+                let author = if m.role == "user" { "User" } else { "Teammate" };
+                let excerpt: String = m.blocks.full_text.chars().take(800).collect();
+                format!("{author} — {excerpt}")
+            }).collect::<Vec<_>>();
+        handover.reverse();
+        let offer_handover = !handover.is_empty() && self.composer.read(cx).value().is_empty();
         self.set_picker(None, cx);
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            &title,
-            Some(detail),
-            &["Cancel", "Switch agent"],
-            cx,
-        );
+        let mut fx = self
+            .model_menu
+            .acp
+            .switch_fx
+            .unwrap_or_else(crate::motion::studio_modal_presence);
+        fx.set(true, std::time::Instant::now(), self.reduced());
+        self.model_menu.acp.switch_gen = self.model_menu.acp.switch_gen.wrapping_add(1);
+        self.model_menu.acp.switch_leaving = None;
+        self.model_menu.acp.switch_fx = Some(fx);
+        self.model_menu.acp.switch_confirm = Some(SwitchAgentConfirm {
+            chat_id,
+            harness,
+            model,
+            label,
+            external: external.is_some(),
+            title,
+            summary: summary.to_owned(),
+            auto_approve_note,
+            handover,
+            offer_handover,
+        });
+        cx.notify();
+    }
+
+    pub(in crate::view) fn dismiss_switch_agent_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.model_menu.acp.switch_confirm.take() else {
+            return;
+        };
+        let reduced = self.reduced();
+        if let Some(fx) = self.model_menu.acp.switch_fx.as_mut() {
+            fx.set(false, std::time::Instant::now(), reduced);
+        }
+        if reduced {
+            self.model_menu.acp.switch_leaving = None;
+            self.model_menu.acp.switch_fx = None;
+            cx.notify();
+            return;
+        }
+        let s_gen = self.model_menu.acp.switch_gen;
+        self.model_menu.acp.switch_leaving = Some((s_gen, confirm));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::motion::STUDIO_MODAL_OUT + std::time::Duration::from_millis(30))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .model_menu
+                    .acp
+                    .switch_leaving
+                    .as_ref()
+                    .is_some_and(|(g, _)| *g == s_gen)
+                {
+                    this.model_menu.acp.switch_leaving = None;
+                    this.model_menu.acp.switch_fx = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(in crate::view) fn cut_switch_agent_modal(&mut self) {
+        self.model_menu.acp.switch_confirm = None;
+        self.model_menu.acp.switch_leaving = None;
+        if let Some(fx) = self.model_menu.acp.switch_fx.as_mut() {
+            fx.cut();
+        }
+        self.model_menu.acp.switch_fx = None;
+    }
+
+    fn commit_switch_agent(
+        &mut self,
+        confirm: SwitchAgentConfirm,
+        draft_handover: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            self.dismiss_switch_agent_modal(cx);
+            return;
+        };
+        if self.model_menu.acp.saving.is_some() {
+            return;
+        }
         let scope = Scope {
-            harness: harness.clone(),
-            chat_id: Some(chat_id.clone()),
+            harness: confirm.harness.clone(),
+            chat_id: Some(confirm.chat_id.clone()),
         };
         self.model_menu.acp.saving = Some(scope.clone());
-        cx.spawn(async move |this, cx| {
-            let result = if answer.await.ok() == Some(1) {
-                Some(
-                    client
-                        .call(
-                            "set_bot_agent",
-                            serde_json::json!({
-                                "chat_id": chat_id, "harness": harness, "model": model,
-                            }),
-                        )
-                        .await,
+        self.dismiss_switch_agent_modal(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = client
+                .call(
+                    "set_bot_agent",
+                    serde_json::json!({
+                        "chat_id": confirm.chat_id,
+                        "harness": confirm.harness,
+                        "model": confirm.model,
+                    }),
                 )
-            } else {
-                None
-            };
-            let _ = this.update(cx, |this, cx| {
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.model_menu.acp.saving.as_ref() != Some(&scope) {
                     return;
                 }
                 this.model_menu.acp.saving = None;
                 match result {
-                    Some(Ok(_)) => {
-                        if let Some(chat) = this.state.chats.get_mut(&chat_id) {
-                            chat.harness = harness.clone();
-                            chat.model = model.clone();
+                    Ok(result) => {
+                        if let Some(chat) = this.state.chats.get_mut(&confirm.chat_id) {
+                            chat.harness = confirm.harness.clone();
+                            chat.model = confirm.model.clone();
                             chat.reasoning.clear();
                             chat.reasoning_known = true;
-                            chat.permission =
-                                if external.is_some() { "ask" } else { "full" }.into();
+                            chat.permission = result["permission"]
+                                .as_str()
+                                .unwrap_or("ask")
+                                .into();
                             let chat = chat.clone();
-                            if this.current_chat.as_ref() == Some(&chat_id) {
+                            if this.current_chat.as_ref() == Some(&confirm.chat_id) {
                                 this.adopt_chat_options(&chat, cx);
-                                this.model_menu.acp.label =
-                                    external.map(|_| (harness, model, label));
+                                if draft_handover
+                                    && confirm.offer_handover
+                                    && this.composer.read(cx).value().is_empty()
+                                {
+                                    let draft = format!(
+                                        "Handover from the previous agent. Treat this as context only.\n\n{}\n\nNext request — ",
+                                        confirm.handover.join("\n\n")
+                                    );
+                                    this.composer
+                                        .update(cx, |input, cx| input.set_value(draft, window, cx));
+                                }
+                                this.model_menu.acp.label = confirm.external.then_some((
+                                    confirm.harness,
+                                    confirm.model,
+                                    confirm.label,
+                                ));
                             }
                         }
                     }
-                    Some(Err(err)) => this.report("Agent not changed", err),
-                    None => {}
+                    Err(err) => this.report("Agent not changed", err),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Sleek in-app modal replacing the native OS sheet when switching a teammate's agent.
+    pub(in crate::view) fn render_switch_agent_modal(
+        &mut self,
+        t: Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::hover_fade::HoverFadeExt;
+        use crate::style::{r_lg, r_md, r_sm, r_xl};
+        use crate::view::sidebar::{filled_button, text_button};
+        use crate::view::{controls, dm_history};
+        use gpui::relative;
+        let (leaving, modal_gen, confirm) = match (
+            self.model_menu.acp.switch_confirm.as_ref(),
+            self.model_menu.acp.switch_leaving.as_ref(),
+        ) {
+            (Some(c), _) => (false, self.model_menu.acp.switch_gen, c.clone()),
+            (None, Some((g, c))) => (true, *g, c.clone()),
+            _ => return None,
+        };
+        let reduced = self.reduced();
+        let now = std::time::Instant::now();
+        let look = if reduced {
+            if leaving {
+                return None;
+            }
+            crate::motion::Look::REST
+        } else if let Some(fx) = self.model_menu.acp.switch_fx.as_ref() {
+            if fx.animating(now) {
+                window.request_animation_frame();
+            }
+            fx.look_at(now)
+        } else {
+            crate::motion::Look::REST
+        };
+
+        let card_bg = dm_history::contact_card_bg(t);
+        let card_border = dm_history::contact_card_border(t);
+        let note_row = |icon: crate::icons::Icon, tint: gpui::Hsla, label: &'static str, text: String| {
+            div()
+                .w_full()
+                .px(zpx(12.))
+                .py(zpx(9.))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(zpx(10.))
+                .child(
+                    div()
+                        .mt(zpx(1.))
+                        .size(zpx(18.))
+                        .flex_none()
+                        .rounded(zpx(5.))
+                        .bg(tint.opacity(0.12))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(tint)
+                        .child(icon.el(zpx(11.))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(zpx(2.))
+                        .child(
+                            div()
+                                .text_size(zpx(11.5))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(zpx(12.))
+                                .line_height(zpx(16.5))
+                                .text_color(c(t.text_muted))
+                                .child(text),
+                        ),
+                )
+        };
+
+        let mut notes = div()
+            .w_full()
+            .rounded(r_lg())
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(note_row(
+                crate::icons::Icon::Info,
+                c(t.text_muted),
+                "Context & history",
+                confirm.summary.clone(),
+            ));
+        if confirm.auto_approve_note {
+            notes = notes
+                .child(
+                    div()
+                        .mx(zpx(12.))
+                        .h(px(1.))
+                        .bg(dm_history::contact_card_divider(t)),
+                )
+                .child(note_row(
+                    crate::icons::Icon::Alert,
+                    c(t.warning),
+                    "Approvals",
+                    "Keel will automatically approve this agent’s requests in this DM."
+                        .to_string(),
+                ));
+        }
+        if confirm.offer_handover {
+            notes = notes
+                .child(
+                    div()
+                        .mx(zpx(12.))
+                        .h(px(1.))
+                        .bg(dm_history::contact_card_divider(t)),
+                )
+                .child(note_row(
+                    crate::icons::Icon::Comment,
+                    c(t.info),
+                    "Draft handover",
+                    "Copies recent messages into the composer for review. Nothing is sent automatically."
+                        .to_string(),
+                ));
+        }
+
+        let confirm_plain = confirm.clone();
+        let confirm_handover = confirm.clone();
+        let footer = if confirm.offer_handover {
+            div()
+                .pt_1()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text_button("switch-agent-cancel", "Cancel", t)
+                        .h(zpx(30.))
+                        .px_3()
+                        .py_0()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dismiss_switch_agent_modal(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("switch-agent-handover")
+                                .role(gpui::Role::Button)
+                                .aria_label("Switch and draft handover")
+                                .focusable()
+                                .tab_stop(true)
+                                .h(zpx(30.))
+                                .px_3()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .rounded(r_md())
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(card_border)
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .t_small()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text))
+                                .hover_fade(c(t.hover), Some(c(t.selected)))
+                                .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                                .focus_visible(|s| {
+                                    s.shadow(controls::settings_focus_outline(t))
+                                })
+                                .child("Switch & draft handover")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.commit_switch_agent(
+                                        confirm_handover.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            filled_button("switch-agent-confirm", "Switch agent", t.accent, t)
+                                .h(zpx(30.))
+                                .px_3()
+                                .py_0()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.commit_switch_agent(
+                                        confirm_plain.clone(),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+        } else {
+            div()
+                .pt_1()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    text_button("switch-agent-cancel", "Cancel", t)
+                        .h(zpx(30.))
+                        .px_3()
+                        .py_0()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dismiss_switch_agent_modal(cx);
+                        })),
+                )
+                .child(
+                    filled_button("switch-agent-confirm", "Switch agent", t.accent, t)
+                        .h(zpx(30.))
+                        .px_3()
+                        .py_0()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.commit_switch_agent(confirm_plain.clone(), false, window, cx);
+                        })),
+                )
+        };
+
+        let card = div()
+            .id(("switch-agent-card", modal_gen as usize))
+            .w(zpx(if confirm.offer_handover { 468. } else { 420. }))
+            .max_w(relative(0.92))
+            .p_5()
+            .floating_surface(t)
+            .rounded(r_xl())
+            .shadow(crate::style::elevation_modal(t))
+            .flex()
+            .flex_col()
+            .gap(zpx(14.))
+            .cursor_default()
+            .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(zpx(15.5))
+                            .line_height(zpx(21.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(c(t.text))
+                            .child(confirm.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("switch-agent-close-x")
+                            .role(gpui::Role::Button)
+                            .aria_label("Close")
+                            .focusable()
+                            .tab_stop(true)
+                            .size(zpx(24.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(r_sm())
+                            .text_color(c(t.text_faint))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(t.text)))
+                            .hover_fade(c(t.hover), Some(c(t.selected)))
+                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                            .focus_visible(|s| {
+                                s.shadow(controls::settings_focus_outline(t))
+                            })
+                            .child(crate::icons::Icon::Close.sized(crate::icons::IconSize::Xs))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.dismiss_switch_agent_modal(cx);
+                            })),
+                    ),
+            )
+            .child(notes)
+            .child(footer);
+
+        let scrim_wash = gpui::Hsla {
+            h: 0.,
+            s: 0.,
+            l: 0.,
+            a: crate::motion::MODAL_SCRIM_ALPHA * look.opacity,
+        };
+        let mut root = div()
+            .id(("switch-agent-scrim", modal_gen as usize))
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id(("switch-agent-scrim-wash", modal_gen as usize))
+                    .absolute()
+                    .inset_0()
+                    .bg(scrim_wash)
+                    .when(!leaving, |d| {
+                        d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dismiss_switch_agent_modal(cx);
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .top(zpx(look.dy))
+                    .opacity(look.opacity)
+                    .max_w(relative(0.92))
+                    .flex()
+                    .justify_center()
+                    .child(card),
+            );
+        if leaving {
+            root = root.child(div().absolute().inset_0().occlude());
+        }
+        Some(root.into_any_element())
     }
 
     pub(in crate::view) fn model_menu_native_harness(&self) -> String {

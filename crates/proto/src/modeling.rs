@@ -28,6 +28,13 @@ pub fn preview_name(revision: u64) -> String {
     format!("preview-{revision}.glb")
 }
 
+/// A delivered 3D revision belongs directly under its chat board.
+pub fn is_saved_revision(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("delivery-"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

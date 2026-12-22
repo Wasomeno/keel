@@ -64,6 +64,7 @@ fn spec(f: &Fixture, text: &str, resume: Option<&str>, report: AcpSessionReport)
         scratch: true,
         allow_external_paths: false,
         bot: None,
+        direct_teammate: false,
         bot_creator: false,
     }
 }

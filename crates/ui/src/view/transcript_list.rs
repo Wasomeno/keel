@@ -22,8 +22,8 @@ use gpui::{
 };
 use keel_theme::Tokens;
 
-use super::main_pane::{InlineLoader, TAIL_ROOM};
-use crate::style::{HEADER_HEIGHT, zpx};
+use super::main_pane::{InlineLoader, TAIL_ROOM, dm_find_clearance};
+use crate::style::{HEADER_HEIGHT, c, zpx};
 use crate::transcript::{OnRowAction, RowContext, TranscriptRowItem, TranscriptState, render_row};
 
 /// Keep the hover fade local to the message's control instead of redrawing the list.
@@ -166,6 +166,8 @@ pub(super) struct TranscriptListProps {
     pub(super) loader: Option<InlineLoader>,
     pub(super) handoff_row: Option<usize>,
     pub(super) ordinary_exit: Option<crate::trace_view::ActivityExit>,
+    pub(super) dm_find_open: bool,
+    pub(super) dm_find_row: Option<String>,
 }
 
 pub(super) struct TranscriptListView {
@@ -310,6 +312,12 @@ impl Render for TranscriptListView {
         let loader = props.loader.clone();
         let handoff_row = props.handoff_row;
         let ordinary_exit = props.ordinary_exit.clone();
+        let dm_find_row = props.dm_find_row.clone();
+        let dm_find_pad = if props.dm_find_open {
+            dm_find_clearance()
+        } else {
+            px(0.)
+        };
         let hover_cell = self.hovered_row.clone();
         if items.is_empty() {
             self.action_views.borrow_mut().clear();
@@ -497,17 +505,41 @@ impl Render for TranscriptListView {
                     let hover = hover_cell.clone();
                     let head_pad = (ix == 0).then(|| {
                         let header = if rc.bot_theme.is_some() {
-                            super::bots::dm_header_height()
+                            super::bots::dm_transcript_header_clearance()
                         } else {
                             HEADER_HEIGHT
                         };
-                        header + zpx(24.)
+                        header + dm_find_pad + zpx(if rc.dm_gutter.is_some() { 12. } else { 24. })
                     });
-                    let tail_pad = (ix + 1 == items.len()).then(|| zpx(TAIL_ROOM) + px(dock_h));
+                    let tail_pad = (ix + 1 == items.len()).then(|| {
+                        // In the DM, the measured dock already includes the
+                        // transparent 16pt before the composer. Preserve that
+                        // reservation without adding main chat's scroll room.
+                        let extra = if rc.dm_gutter.is_some() { 0. } else { TAIL_ROOM };
+                        zpx(extra) + px(dock_h)
+                    });
+                    let found = dm_find_row
+                        .as_deref()
+                        .is_some_and(|selected| row_id_key.as_deref() == Some(selected));
                     let content = div()
                         .relative()
                         .w_full()
                         .max_w(column)
+                        .when(found, |d| {
+                            // Decoration behind the row: no reflow, hit target, or
+                            // selection layer to interfere with text and card controls.
+                            let ink = c(rc.tokens.accent);
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .mx(zpx(4.))
+                                    .rounded(zpx(10.))
+                                    .border_1()
+                                    .border_color(ink.opacity(0.48))
+                                    .bg(ink.opacity(0.07)),
+                            )
+                        })
                         .child(row)
                         .children((ix + 1 == items.len()).then_some(ordinary_exit.as_ref()).flatten()
                             .and_then(|exit| exit.render(rc.tokens, rc.now, rc.clock_epoch, rc.reduced, 14.)));
@@ -645,6 +677,7 @@ mod tests {
             subagent_info: std::rc::Rc::new(HashMap::new()),
             bubble_menu: false,
             bot_theme: None,
+            dm_gutter: None,
             bot_messages: std::rc::Rc::new(std::collections::HashMap::new()),
             mention_bots: std::rc::Rc::new(Vec::new()),
             bot_avatars: std::rc::Rc::new(HashMap::new()),
@@ -663,6 +696,8 @@ mod tests {
             loader: None,
             handoff_row: None,
             ordinary_exit: None,
+            dm_find_open: false,
+            dm_find_row: None,
         };
 
         // Mid-animation: is_animating is true and Fold progresses toward open.

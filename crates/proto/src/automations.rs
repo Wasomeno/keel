@@ -357,6 +357,8 @@ pub struct AutomationRunSource {
 /// Engine-computed runtime view returned by `automations_list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
     pub config: AutomationConfig,
     #[serde(default)]
     pub next_run_at: Option<i64>,

@@ -102,6 +102,41 @@ pub(super) fn render(
     .into_any_element()
 }
 
+/// Frame a still detail using the same paths and complexion as the editor.
+/// The viewport clips the rest of the portrait, including the shoulders.
+pub(crate) fn feature_preview(mut portrait: InkPortrait, feature: &str, t: Tokens) -> AnyElement {
+    let (center_y, span) = match feature {
+        "Eyes" => {
+            portrait.glasses = InkGlasses::None;
+            (53., 66.)
+        }
+        "Glasses" => (54., 84.),
+        "Nose" => {
+            portrait.glasses = InkGlasses::None;
+            (62., 28.)
+        }
+        "Mouth" => (75., 36.),
+        "Beard" => (76., 85.),
+        "Collar" => (103., 92.),
+        "Hair" => (42., 114.),
+        _ => (54., 136.),
+    };
+    let dark = is_dark(t.window);
+    div().w(zpx(46.)).h(zpx(38.)).flex_none().overflow_hidden().rounded(zpx(6.))
+        .child(gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let scale = f32::from(bounds.size.width) / span;
+                let center = bounds.center();
+                let side = px(scale * 128.);
+                let origin = point(center.x - side / 2., center.y - px(scale * center_y));
+                paint(window, Bounds::new(origin, gpui::size(side, side)),
+                    portrait, false, dark, Pose::default(), 64.);
+            },
+        ).size_full())
+        .into_any_element()
+}
+
 #[derive(Clone, Copy)]
 struct Grid {
     origin: Point<Pixels>,

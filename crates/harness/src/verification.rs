@@ -155,6 +155,9 @@ fn workspace_write(name: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct Verification {
     pending_checks: HashMap<String, (Runner, bool)>,
+    pub(crate) teammate: bool,
+    commands: HashMap<String, String>,
+    prior_checks: HashMap<String, Vec<Result>>,
     pending_writes: HashSet<String>,
     pub(crate) observed_write: bool,
     pub(crate) counts: VerificationCounts,
@@ -173,6 +176,9 @@ impl Verification {
                 .and_then(Value::as_str)
                 .and_then(Runner::recognize)
         {
+            if self.teammate && let Some(command) = arguments["command"].as_str() {
+                self.commands.insert(id.to_owned(), command.to_owned());
+            }
             let overlapped_write = !self.pending_writes.is_empty();
             self.pending_checks
                 .insert(id.to_owned(), (runner, overlapped_write));
@@ -190,6 +196,11 @@ impl Verification {
         if workspace_write(name) && self.pending_writes.remove(id) && (!is_error || effect_unknown)
         {
             self.observed_write = true;
+            for result in self.prior_checks.values_mut().flatten() {
+                if matches!(*result, Result::Passed | Result::Failed | Result::Zero) {
+                    *result = Result::Stale;
+                }
+            }
             stale(&mut self.counts);
         }
         if name == "bash"
@@ -203,6 +214,25 @@ impl Verification {
             } else {
                 result
             };
+            // Only a proven pass for the exact same command resolves an
+            // earlier attempt. Keep unrelated failures and partial checks.
+            if let Some(command) = self.commands.remove(id) {
+                let prior = self.prior_checks.entry(command).or_default();
+                if result == Result::Passed {
+                    for old in prior.drain(..) {
+                        let count = match old {
+                            Result::Passed => &mut self.counts.passed,
+                            Result::Failed => &mut self.counts.failed,
+                            Result::Zero => &mut self.counts.zero,
+                            Result::NotRun => &mut self.counts.not_run,
+                            Result::Unknown => &mut self.counts.unknown,
+                            Result::Stale => &mut self.counts.stale,
+                        };
+                        *count = count.saturating_sub(1);
+                    }
+                }
+                prior.push(result);
+            }
             let count = match result {
                 Result::Passed => &mut self.counts.passed,
                 Result::Failed => &mut self.counts.failed,
@@ -250,6 +280,25 @@ fn stale(counts: &mut VerificationCounts) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn teammate_recheck_resolves_only_the_matching_command() {
+        for teammate in [false, true] {
+            let mut checks = Verification { teammate, ..Default::default() };
+            for cmd in ["cargo test first", "cargo test second", "cargo test first"] {
+                let passing = checks.counts.failed == 2;
+                checks.started("test", "bash", &json!({"command":cmd}));
+                let output = if passing {
+                    "exit: 0\nstdout:\ntest result: ok. 1 passed; 0 failed; 4 ignored"
+                } else {
+                    "exit: 1\nstdout:\ntest result: FAILED. 0 passed; 1 failed; 4 ignored"
+                };
+                checks.finished("test", "bash", output, !passing, false);
+            }
+            assert_eq!(checks.counts.passed, 1);
+            assert_eq!(checks.counts.failed, if teammate { 1 } else { 2 });
+        }
+    }
 
     #[test]
     fn reports_test_execution_and_never_confuses_exit_zero_with_a_pass() {

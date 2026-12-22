@@ -148,6 +148,18 @@ impl Engine {
         run_id: &str,
         spec: &Value,
     ) -> Result<(), String> {
+        let (direct, workspace) = {
+            let state = self.lock();
+            let run = state.live_run(chat_id, run_id).filter(|r| !r.interrupt_sent)
+                .ok_or("This turn has ended")?;
+            if run.direct_teammate || run.bot_id.is_some() {
+                (run.direct_teammate, Some(state.store.session(chat_id).ok_or("Missing conversation")?.view().meta.cwd.clone()))
+            } else if run.harness_id.is_external() {
+                (false, None)
+            } else {
+                return Err("No teammate owns this delivery".into());
+            }
+        };
         let sections = spec["sections"].as_array().into_iter().flatten();
         for card in std::iter::once(spec).chain(sections) {
             if card["component"] != "model" {
@@ -163,23 +175,33 @@ impl Engine {
                 .and_then(|s| s.to_str())
                 .and_then(|s| s.strip_prefix("render-"))
                 .and_then(|s| s.strip_suffix(".png"));
+            if workspace.is_some() && (!path.is_file()
+                || path.canonicalize().ok().as_deref() != Some(path)
+                || !board.join(keel_proto::modeling::STATE_FILE).is_file())
+            {
+                return Err("Save a 3D scene and render it in this chat first.".into());
+            }
             if path.parent() != Some(board.as_path())
                 || !hash.is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 return Err("Use the preview path returned by model_preview in this chat".into());
             }
         }
+        let prepared = workspace.as_ref()
+            .map(|cwd| teammate_delivery::prepare(Path::new(cwd), spec, direct))
+            .transpose()?;
+        let spec = prepared.as_ref().unwrap_or(spec);
         let mut state = self.lock();
         if !state
             .live_run(chat_id, run_id)
-            .is_some_and(|run| run.harness_id.is_external() && !run.interrupt_sent)
+            .is_some_and(|run| (workspace.is_some() || run.harness_id.is_external()) && !run.interrupt_sent)
         {
-            return Err("This external turn has ended".into());
+            return Err("This turn has ended".into());
         }
         let now = self.now();
         self.flush_folds(&mut state, chat_id, now, true);
         let message_id = self.assistant_message(&mut state, chat_id, run_id, now);
-        self.store_ui_card(&state, chat_id, &message_id, spec)?;
+        self.store_ui_card(&state, chat_id, run_id, &message_id, spec)?;
         state.dirty = true;
         self.push_message(&state, chat_id, &message_id);
         Ok(())
@@ -760,6 +782,7 @@ impl Engine {
         let mut context = Vec::new();
         if let Some(bot) = dm.or(target) {
             context.push(bot.effective_system_prompt());
+            context.push("Check applicable project rules before editing. Keep private notes and intermediate previews out of shared work. Verify final outputs before delivery. Report blocked checks and failed deliveries. Confirm scope and consequences before irreversible actions.".to_owned());
         }
         if target.is_some() {
             context.push(
@@ -830,6 +853,7 @@ impl Engine {
                 interrupt_sent: false,
                 interrupt_at: None,
                 watchdog: false,
+                direct_teammate: dm.is_some(),
                 bot_id: tagged.clone(),
                 handoff_messages: Vec::new(),
                 pending_bot_reply: tagged.as_ref().map(|_| PendingBotReply::default()),
@@ -837,6 +861,7 @@ impl Engine {
                 segments: Segments::default(),
                 open_children: Default::default(),
                 turn_messages: Vec::new(),
+                file_edits: genui::TurnEdits::new(cwd.clone()),
                 pending_frame_refs: frame_agent::PendingFrameRefs::default(),
                 tool_outcome_summary: None,
                 bots_requested: dm.is_none() && bots_requested,
@@ -856,7 +881,9 @@ impl Engine {
         }
         self.set_status(state, chat_id, ChatStatus::Running);
         if !handoff {
-            self.push_message(state, chat_id, &command.message_id);
+            if append || dm.is_none() {
+                self.push_message(state, chat_id, &command.message_id);
+            }
             self.touch_preview(state, chat_id, now, &command.text);
         }
 
@@ -927,6 +954,7 @@ impl Engine {
                 scratch: false,
                 allow_external_paths: false,
                 bot: None,
+                direct_teammate: dm.is_some(),
                 bot_creator: dm.is_some_and(|bot| bot.is_creator()),
             },
             inbound,

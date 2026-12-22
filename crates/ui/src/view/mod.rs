@@ -3,11 +3,13 @@
 mod attached_menu;
 mod automations;
 mod bots;
+mod dm_history;
 mod browser_panel;
 mod chat_timeline;
 mod composer_todo;
 mod composer_images;
 mod composer_view;
+mod confirm_modal;
 pub(crate) mod controls;
 mod design_chat;
 mod design_frame_agent;
@@ -413,6 +415,7 @@ pub struct KeelWindow {
     confirming_delete_projects: Option<projects::ProjectRemoval>,
     pub(super) delete_projects_confirm_gen: u64,
     delete_projects_confirm_leaving: Option<(u64, projects::ProjectRemoval)>,
+    confirm: confirm_modal::ConfirmState,
 
     pub(super) project_modal_open: bool,
     pub(super) project_modal_leaving: Option<u64>,
@@ -425,15 +428,14 @@ pub struct KeelWindow {
     resizing_sidebar: bool,
     // Logical positions, offsets and shared entrance times for visible sidebar rows.
     row_order: HashMap<String, f32>,
-    row_nested: std::collections::HashSet<String>,
     row_order_filter: Option<Option<String>>,
     row_glide: HashMap<String, (f32, std::time::Instant)>,
     row_enter: HashMap<String, std::time::Instant>,
-    active_rail_slide: Option<sidebar::ActiveRailSlide>,
     sidebar_folds: HashMap<String, crate::motion::FoldMotion>,
     sidebar_chat_menu: Option<String>,
     sidebar_chat_menu_last: Option<String>,
     sidebar_search_open: bool,
+    sidebar_search_trigger: FocusHandle,
     sidebar_compact: bool,
     sidebar_plus_menu: bool,
     peek_motion: Option<crate::motion::FoldMotion>,
@@ -620,6 +622,11 @@ pub struct KeelWindow {
     chats_filter: Entity<InputState>,
     chat_list_scroll: gpui::ScrollHandle,
     bots_filter: Entity<InputState>,
+    dm_history: Option<dm_history::History>,
+    dm_find: Option<dm_history::History>,
+    dm_find_fx: crate::motion::Presence,
+    dm_find_gen: u64,
+    dm_shared_motion: Option<main_pane::DmSharedMotion>,
     /// Settings → Memory.
     memory: settings::MemoryPage,
     /// Settings → Updates and the relaunch flow (`updates.rs`).
@@ -781,6 +788,7 @@ pub struct KeelWindow {
     browser: browser_panel::BrowserPanel,
     files: files_panel::FilesPanel,
     right_panel: right_panel::RightPanel,
+    teammate_artifacts: right_panel::TeammateArtifacts,
     sidechats: sidechat::Sidechats,
     /// The docked composer's slot width last frame.
     composer_slot: std::rc::Rc<std::cell::Cell<f32>>,
@@ -1050,6 +1058,13 @@ impl KeelWindow {
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => {
+                        if this.active_bot().is_some()
+                            && this.composer.read(cx).value().trim().is_empty()
+                            && this.pending_images.is_empty()
+                            && this.pending_refs.is_empty()
+                        {
+                            return;
+                        }
                         this.handle_primary_button(window, cx)
                     }
                     InputEvent::Change => this.on_composer_changed(cx),
@@ -1877,6 +1892,7 @@ impl KeelWindow {
             confirming_delete_projects: None,
             delete_projects_confirm_gen: 0,
             delete_projects_confirm_leaving: None,
+            confirm: Default::default(),
             project_modal_open: false,
             project_modal_leaving: None,
             project_modal_gen: 0,
@@ -1885,15 +1901,14 @@ impl KeelWindow {
             dev_motion_override: dev_motion::MotionOverride::default(),
             resizing_sidebar: false,
             row_order: HashMap::new(),
-            row_nested: std::collections::HashSet::new(),
             row_order_filter: None,
             row_glide: HashMap::new(),
             row_enter: HashMap::new(),
-            active_rail_slide: None,
             sidebar_folds: HashMap::new(),
             sidebar_chat_menu: None,
             sidebar_chat_menu_last: None,
             sidebar_search_open: false,
+            sidebar_search_trigger: cx.focus_handle().tab_stop(true),
             sidebar_compact: true,
             sidebar_plus_menu: false,
             peek_motion: None,
@@ -2015,6 +2030,11 @@ impl KeelWindow {
             chats_filter,
             chat_list_scroll: gpui::ScrollHandle::new(),
             bots_filter,
+            dm_history: None,
+            dm_find: None,
+            dm_find_fx: crate::motion::find_bar_presence(),
+            dm_find_gen: 0,
+            dm_shared_motion: None,
             memory: settings::MemoryPage::default(),
             updates: updates::UpdateUi::default(),
             memory_desc,
@@ -2109,6 +2129,7 @@ impl KeelWindow {
             browser,
             files,
             right_panel: right_panel::RightPanel::new(cx.focus_handle()),
+            teammate_artifacts: Default::default(),
             sidechats: Default::default(),
             composer_slot: Default::default(),
             composer_max: Default::default(),
@@ -2281,7 +2302,7 @@ impl KeelWindow {
 
     /// Whether the unified right side panel is currently open and allowed.
     pub(super) fn right_panel_open(&self) -> bool {
-        self.right_panel_allowed() && self.right_panel.open
+        self.right_panel_surface_allowed() && self.right_panel.open
     }
 
     /// Target open fraction for the right side panel (0.0 or 1.0).
@@ -2673,6 +2694,8 @@ impl KeelWindow {
         // GPUI dispatches focus loss after rendering; settle the outgoing
         // board before that same render can drop its editor.
         self.finish_design_board_switch(want.as_deref(), window, cx);
+        let artifact_owner = want.as_ref().filter(|id| self.bots.store.is_bot_chat(id)).cloned();
+        self.sync_teammate_artifacts(artifact_owner, window, cx);
         let next_project = self.projects.home.clone().filter(|_| want.is_none());
         if want == self.current_chat && next_project == self.draft_project {
             return;
@@ -2727,6 +2750,9 @@ impl KeelWindow {
         self.draft_save = None;
         self.mention = None;
 
+        self.dm_history = None;
+        self.dm_find = None;
+        self.dm_find_fx.cut();
         self.current_chat = want.clone();
         self.draft_project = next_project;
         let incoming = self.draft_owner();
@@ -2866,6 +2892,7 @@ impl KeelWindow {
 
     /// Pickers follow the active chat when its options are known.
     fn adopt_chat_options(&mut self, chat: &ChatItem, cx: &mut Context<Self>) {
+        let switching_harness = !chat.harness.is_empty() && chat.harness != self.selected_harness;
         if !chat.harness.is_empty() {
             self.selected_harness = chat.harness.clone();
             self.ensure_models(chat.harness.clone(), cx);
@@ -2879,6 +2906,15 @@ impl KeelWindow {
         }
         if !chat.model.is_empty() {
             self.selected_model = chat.model.clone();
+        } else if switching_harness && self.bots.store.by_chat_id(&chat.id).is_some() {
+            self.selected_model.clear();
+            self.selected_effort.clear();
+            self.apply_harness_prefs();
+            if self.selected_model.is_empty()
+                && let Some(list) = self.models.get(&self.selected_harness)
+            {
+                self.selected_model = list.initial_model();
+            }
         }
         // An older row has no reasoning field. Leave the chip alone rather
         // than treating that absence as the harness default.
@@ -2934,11 +2970,7 @@ impl KeelWindow {
             .unwrap_or(&[keel_proto::PermissionMode::Ask])
     }
 
-    /// The picked mode if this harness has it, else Ask. Bot DMs always run with FullAccess.
     fn effective_permission(&self) -> keel_proto::PermissionMode {
-        if self.active_bot().is_some() {
-            return keel_proto::PermissionMode::FullAccess;
-        }
         Some(self.selected_permission)
             .filter(|m| self.permission_modes().contains(m))
             .unwrap_or_default()
@@ -2950,7 +2982,7 @@ impl KeelWindow {
         if self.selected_harness_is_external() {
             self.selected_model.clear();
             self.selected_effort.clear();
-            self.selected_permission = keel_proto::PermissionMode::Ask;
+            self.selected_permission = self.state.ui_settings.external_chat_permission();
             return;
         }
         let Some(prefs) = self
@@ -2977,7 +3009,7 @@ impl KeelWindow {
 
     /// Saves the pickers as this harness's last choice.
     fn remember_harness_prefs(&mut self) {
-        if self.selected_harness.is_empty() || self.selected_harness_is_external() {
+        if self.active_bot().is_some() || self.selected_harness.is_empty() || self.selected_harness_is_external() {
             return;
         }
         let old = self
@@ -3820,8 +3852,9 @@ impl KeelWindow {
         let last_turn = end + 1 == self.msg_order.len();
         let status = self.active_status();
         let streaming = last_turn && (status == Some(ChatStatus::Running) || self.dev_live);
-        let show_file_changes =
-            !is_bot_turn && file_changes_ready(last_turn, status, self.dev_live);
+        let output_ready = file_changes_ready(last_turn, status, self.dev_live);
+        let show_file_changes = !is_bot_turn && output_ready;
+        let show_direct_documents = is_bot_turn && output_ready;
         let mut turn_runs: Vec<&(String, crate::runnable::Run)> = Vec::new();
         for m in turn {
             let Some(entry) = self.messages.get(m) else {
@@ -3850,6 +3883,18 @@ impl KeelWindow {
             // Thinking, tools and text interleaved, in the order they streamed.
             crate::turn::push_rows(m, &entry.steps, &expanded, &mut rows);
         }
+        if layout == TurnLayout::Direct && output_ready
+            && let Some(todo) = composer_todo::extract_latest(turn, &self.messages)
+            && !todo.all_done()
+            && let Some(item) = todo.first_error().or_else(|| todo.active_item().map(|(_, item)| item))
+                .or_else(|| todo.first_pending())
+        {
+            rows.push(TranscriptBlock::Paragraph {
+                id: format!("{head}#unfinished"),
+                content: format!("Still unchecked — {}", item.label),
+                spans: Vec::new(),
+            });
+        }
         // Pair `show_commands` specs even when emitted in a different message of the same turn.
         crate::turn::attach_runs(&turn_runs, &mut rows);
         if !streaming {
@@ -3868,7 +3913,12 @@ impl KeelWindow {
             // older stored preview reference into an in-progress reply.
             rows.retain(|row| !matches!(row, TranscriptBlock::DesignFrames { .. }));
         }
-        self.resolve_reply_images(turn, &mut rows);
+        if is_bot_turn && last_turn
+            && matches!(status, Some(ChatStatus::AwaitingInput | ChatStatus::Aborted))
+        {
+            rows.retain(|row| !teammate_media(row));
+        }
+        self.resolve_reply_images(turn, &mut rows, is_bot_turn);
         #[cfg(debug_assertions)]
         if self.dev_live && last_turn {
             if self.dev_step.as_deref() == Some("") {
@@ -3897,7 +3947,8 @@ impl KeelWindow {
                 }
             }
         }
-        let mut file_changes = take_file_changes(&mut rows, show_file_changes);
+        let mut file_changes =
+            take_file_changes(&mut rows, show_file_changes || show_direct_documents);
         if show_file_changes && file_changes.is_empty() {
             let key = TurnChipKey {
                 finished,
@@ -3927,7 +3978,9 @@ impl KeelWindow {
             };
         // Only the last turn owns the live line: republishing an older turn
         // (opening its steps) must not cut a swap in flight.
-        let mut summary = worked_summary(&rows, summary_id, open, streaming);
+        let mut summary = (!is_bot_turn)
+            .then(|| worked_summary(&rows, summary_id, open, streaming))
+            .flatten();
         if let Some(TranscriptBlock::TurnSummary {
             live: true, label, ..
         }) = &mut summary
@@ -3945,7 +3998,16 @@ impl KeelWindow {
         } else if last_turn && !streaming {
             self.step_line = None;
         }
-        rows.extend(document_rows(file_changes));
+        if show_direct_documents {
+            let cwd = self
+                .current_chat
+                .as_ref()
+                .and_then(|id| self.state.chats.get(id))
+                .map(|chat| chat.cwd.as_str());
+            rows.extend(direct_document_rows(file_changes, cwd));
+        } else {
+            rows.extend(document_rows(file_changes));
+        }
         rows = present_turn_rows(&head, rows, summary, layout, open, streaming);
         if open {
             group_trace_notes(&mut rows, &head, &self.expanded_tools);
@@ -4170,6 +4232,15 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) {
         use crate::files::FileKind;
+        if self.active_bot().is_some() {
+            if self.teammate_artifact_owner().is_none() {
+                self.report("Could not open artifact", "Open the teammate’s conversation first.");
+                cx.notify();
+                return;
+            }
+            self.open_teammate_file_result(path, window, cx);
+            return;
+        }
         let previewable = matches!(
             FileKind::of(&path),
             FileKind::Image | FileKind::Svg | FileKind::Html
@@ -4189,7 +4260,7 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if line.is_none() {
+        if line.is_none() || self.active_bot().is_some() {
             self.open_file_result(path, window, cx);
             return;
         }
@@ -5221,6 +5292,15 @@ impl KeelWindow {
             return;
         };
         let is_running = self.active_status() == Some(ChatStatus::Running);
+        if is_running && self.active_bot().is_some() && !has_images
+            && self.reply_draft.is_none() && text.eq_ignore_ascii_case("/status")
+        {
+            let activity = self.dm_progress_label().unwrap_or_else(|| "Replying".into());
+            self.clear_composer(window, cx);
+            self.stage_notice(format!("{activity} · {} queued", self.queued_sends.count));
+            cx.notify();
+            return;
+        }
         // A chat keeps its harness; picking another one and sending starts a
         // new chat with it.
         let chat_harness = self
@@ -5734,6 +5814,8 @@ impl KeelWindow {
         if shown {
             self.submitted_sends
                 .insert(message_id.clone(), target_bot.clone());
+            self.dm_find = None;
+            self.dm_find_fx.cut();
             self.transcript.on_own_send();
         } else if self.active_status() != Some(ChatStatus::Running) {
             self.last_sent_prompt = Some((chat_id.to_string(), text.clone()));
@@ -5747,9 +5829,27 @@ impl KeelWindow {
             shown,
             target_bot,
         };
+        // Dr. Keelee can create a DM without a model. Save the chip's pick
+        // before queueing so the first turn cannot race a detached options RPC.
+        let options = self.state.chats.get(chat_id).and_then(|chat| {
+            initial_dm_options(
+                chat,
+                self.current_chat.as_deref() == Some(chat_id) && self.active_bot().is_some(),
+                &self.selected_harness,
+                self.selected_harness_is_external(),
+                &self.selected_model,
+                &self.selected_effort,
+            )
+        });
         let chat_id = chat_id.to_string();
         cx.spawn(async move |this, cx| {
-            let sent = client.queue_command(&chat_id, cmd).await;
+            let sent = async {
+                if let Some(params) = options {
+                    client.call("set_chat_options", params).await?;
+                }
+                client.queue_command(&chat_id, cmd).await
+            }
+            .await;
             let error = match sent {
                 Ok(status) if status == "rejected" => {
                     Some("the engine rejected the message".into())
@@ -5822,7 +5922,7 @@ impl KeelWindow {
 
     /// A choice button: sends its option as the next message, if the chat is
     /// still idle (a click can race a turn the user started another way).
-    pub(super) fn choose(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(super) fn choose(&mut self, text: String, teammate_message: Option<String>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.current_chat.clone() else {
             return;
         };
@@ -5832,7 +5932,15 @@ impl KeelWindow {
         ) {
             return;
         }
-        self.send_text(&chat_id, text, true, None, cx);
+        let recipient = if let Some(id) = teammate_message {
+            if !self.choice_turn().is_some_and(|turn| turn.ready && turn.message_id == id) {
+                return;
+            }
+            self.messages.get(&id).and_then(|m| m.bot_id.clone())
+        } else {
+            None
+        };
+        self.send_text(&chat_id, text, true, recipient, cx);
         cx.notify();
     }
 
@@ -8224,6 +8332,29 @@ fn replace_mention_query(
     input.replace(text, window, cx);
 }
 
+fn initial_dm_options(
+    chat: &ChatItem,
+    active_dm: bool,
+    harness: &str,
+    external: bool,
+    model: &str,
+    effort: &str,
+) -> Option<serde_json::Value> {
+    if !active_dm
+        || external
+        || chat.harness != harness
+        || !chat.model.is_empty()
+        || model.is_empty()
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "chat_id": chat.id,
+        "model": model,
+        "reasoning": effort,
+    }))
+}
+
 /// Direct single-bot target for a send.
 ///
 /// Explicit recipients take precedence over the author of a quoted bot reply.
@@ -8416,6 +8547,72 @@ fn document_rows(changes: Vec<TranscriptBlock>) -> Vec<TranscriptBlock> {
         rows.push(row);
     }
     rows
+}
+
+/// A DM can deliver explicit documents without exposing Git changes. The engine
+/// uses the validated component name as the UI part id, so `#ui-documents` is
+/// distinct from both verified `#ui-files` and heuristically discovered edits.
+fn direct_document_rows(
+    cards: Vec<TranscriptBlock>,
+    cwd: Option<&str>,
+) -> Vec<TranscriptBlock> {
+    use std::path::Path;
+
+    let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()).map(Path::new) else {
+        return Vec::new();
+    };
+    let Ok(canonical_root) = cwd.canonicalize() else {
+        return Vec::new();
+    };
+    let explicit = cards
+        .into_iter()
+        .filter_map(|mut row| {
+            let TranscriptBlock::FileChanges { id, card, .. } = &mut row else {
+                return None;
+            };
+            if !id.ends_with("#ui-documents") && !id.contains("#ui-documents-") && !id.contains("#ui-delivery-") {
+                return None;
+            }
+            let allows_html = card.files.len() == 1 && card.more == 0;
+            let root = Path::new(&card.root);
+            card.files.retain_mut(|file| {
+                let target = root.join(&file.path);
+                if !target.starts_with(cwd) && !target.starts_with(&canonical_root) {
+                    return false;
+                }
+                let Ok(path) = target.canonicalize() else {
+                    return false;
+                };
+                if !path.starts_with(&canonical_root)
+                    || (!id.contains("#ui-delivery-") && !allows_html && keel_proto::document_type(&path).is_none())
+                {
+                    return false;
+                }
+                file.path = path.to_string_lossy().into_owned();
+                true
+            });
+            Some(row)
+        })
+        .collect();
+    let mut results = Vec::new();
+    for row in document_rows(explicit) {
+        match row {
+            TranscriptBlock::Document { .. } => results.push(row),
+            TranscriptBlock::FileChanges { id, card, .. } if id.contains("#ui-delivery-") => {
+                for file in &card.files {
+                    let path = card.abs(file);
+                    if let Ok(meta) = Path::new(&path).metadata() && meta.is_file() {
+                        results.push(TranscriptBlock::Document {
+                            id: format!("{id}#document-{path}"),
+                            document: crate::file_changes::Document { path, kind: "File", bytes: meta.len() },
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    results
 }
 
 /// Pull cards out before folding the turn so they can only land after the reply.
@@ -9364,6 +9561,61 @@ mod turn_tests {
     }
 
     #[test]
+    fn teammate_inspections_are_private_and_agent_previews_are_unchanged() {
+        use super::{TranscriptBlock, TurnLayout, present_turn_rows};
+        let image = |id: &str| TranscriptBlock::Shots {
+            id: id.into(), paths: vec!["first.png".into(), "second.png".into()],
+        };
+        for live in [true, false] {
+            for layout in [TurnLayout::Direct, TurnLayout::SharedBot] {
+                let rows = vec![image("m#tools0#shots"), image("m#ui-images")];
+                let result = present_turn_rows("m", rows, None, layout, false, live);
+                if live {
+                    assert!(result.is_empty());
+                } else {
+                    assert_eq!(result.len(), 1);
+                    assert_eq!(result[0].id(), "m#ui-images");
+                }
+            }
+            let rows = vec![image("m#tools0#shots")];
+            let result = present_turn_rows("m", rows, None, TurnLayout::Agent, false, live);
+            assert_eq!(result[0].id(), "m#tools0#shots");
+        }
+    }
+
+    #[test]
+    fn dm_work_has_no_disclosure_or_counts_even_with_expand_steps() {
+        use super::{TranscriptBlock, TurnLayout, present_turn_rows, worked_summary};
+        let rows = vec![
+            TranscriptBlock::ToolOutcomeSummary {
+                id: "outcome".into(), label: "3 calls".into(),
+            },
+            TranscriptBlock::Reasoning {
+                id: "notes".into(), content: "private".into(), expanded: false,
+            },
+            TranscriptBlock::ToolGroup {
+                id: "tool".into(),
+                tools: vec![crate::markdown::ToolEntry {
+                    tool_id: "t".into(), name: "bash".into(), state: "running".into(),
+                    ..Default::default()
+                }],
+                expanded: false, overrides: vec![],
+            },
+        ];
+        for streaming in [false, true] {
+            for open in [false, true] {
+                let summary = worked_summary(&rows, "m#worked".into(), open, streaming);
+                let projected = present_turn_rows(
+                    "m", rows.clone(), summary, TurnLayout::Direct, open, streaming,
+                );
+                assert_eq!(projected.len(), 1);
+                assert_eq!(projected[0].id(), "tool");
+                assert!(crate::transcript::is_bot_hidden_trace_block(&projected[0]));
+            }
+        }
+    }
+
+    #[test]
     fn bot_preamble_stays_visible_before_during_and_after_tools() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let preamble = TranscriptBlock::Paragraph {
@@ -10059,6 +10311,54 @@ mod turn_tests {
     }
 
     #[test]
+    fn direct_documents_are_explicit_available_and_in_the_dm_workspace() {
+        use crate::file_changes::FileChanges;
+        use crate::markdown::TranscriptBlock;
+        use serde_json::json;
+
+        let fixture = std::env::temp_dir().join(format!("keel-dm-docs-{}", uuid::Uuid::new_v4()));
+        let cwd = fixture.join("chat");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let outside = fixture.join("other.pdf");
+        for path in [cwd.join("guide.pdf"), cwd.join("preview.html"), outside.clone()] {
+            std::fs::write(path, b"test fixture").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, cwd.join("escape.pdf")).unwrap();
+
+        let card = |component: &str, paths: Vec<serde_json::Value>| {
+            TranscriptBlock::FileChanges {
+                id: format!("m#ui-{component}"),
+                card: FileChanges::from_spec(&json!({
+                    "component": component, "root": cwd, "files": paths
+                }))
+                .unwrap(),
+                expanded: false,
+            }
+        };
+        let output = super::direct_document_rows(
+            vec![
+                card("documents", vec![json!({"path": "guide.pdf"})]),
+                card("documents", vec![json!({"path": "preview.html"})]),
+                card("documents", vec![json!({"path": "guide.pdf"})]),
+                card("files", vec![json!({"path": "guide.pdf", "status": "M"})]),
+                card("documents", vec![json!({"path": outside})]),
+                card("documents", vec![json!({"path": "escape.pdf"})]),
+                card("documents", vec![json!({"path": "missing.pdf"})]),
+            ],
+            cwd.to_str(),
+        );
+        let root = cwd.canonicalize().unwrap();
+        assert!(matches!(
+            output.as_slice(),
+            [TranscriptBlock::Document { document: pdf, .. }, TranscriptBlock::Document { document: html, .. }]
+                if pdf.path == root.join("guide.pdf").to_string_lossy()
+                    && html.path == root.join("preview.html").to_string_lossy()
+        ));
+        std::fs::remove_dir_all(&fixture).unwrap();
+    }
+
+    #[test]
     fn file_changes_defaults_to_collapsed() {
         use crate::file_changes::FileChanges;
         use crate::markdown::TranscriptBlock;
@@ -10136,6 +10436,27 @@ mod refs_tests {
             "/brandkit make a logo\n\n@src/a.json"
         );
         assert_eq!(with_refs("", &[command]), "/brandkit");
+    }
+
+    #[test]
+    fn first_teammate_send_uses_the_displayed_native_model_only_for_an_unset_dm() {
+        let mut chat = ChatItem::test("pare", "", "Pare", ChatStatus::Idle, 0, 0);
+        chat.harness = "keel".into();
+        let options = |chat: &ChatItem, dm, harness: &str, external, model: &str| {
+            initial_dm_options(chat, dm, harness, external, model, "high")
+        };
+        assert_eq!(
+            options(&chat, true, "keel", false, "gemini/helium"),
+            Some(serde_json::json!({
+                "chat_id": "pare", "model": "gemini/helium", "reasoning": "high"
+            }))
+        );
+        assert!(options(&chat, false, "keel", false, "other").is_none());
+        assert!(options(&chat, true, "mock", false, "other").is_none());
+        assert!(options(&chat, true, "keel", true, "other").is_none());
+        assert!(options(&chat, true, "keel", false, "").is_none());
+        chat.model = "saved".into();
+        assert!(options(&chat, true, "keel", false, "other").is_none());
     }
 
     #[test]
@@ -10442,7 +10763,7 @@ impl KeelWindow {
 
     /// Resolve relative image paths in reply `Shots` blocks and synthesize inline
     /// image squares for reply prose/lists that reference real local image files.
-    fn resolve_reply_images(&self, turn: &[String], rows: &mut Vec<TranscriptBlock>) {
+    fn resolve_reply_images(&self, turn: &[String], rows: &mut Vec<TranscriptBlock>, teammate: bool) {
         let roots = self.file_roots();
         let (dir_hints, known_images) = self.chat_image_context(turn);
         let mut shown: HashSet<String> = HashSet::new();
@@ -10492,7 +10813,7 @@ impl KeelWindow {
                         resolved_paths.push(resolved);
                     }
                 }
-                if resolved_paths.is_empty() && had_deleted_shot {
+                if !teammate && resolved_paths.is_empty() && had_deleted_shot {
                     for p in &turn_written_images {
                         if !resolved_paths.contains(p) {
                             shown.insert(p.clone());
@@ -10512,7 +10833,7 @@ impl KeelWindow {
         let mut out: Vec<TranscriptBlock> = Vec::with_capacity(rows.len() + 2);
         for (ix, row) in rows.drain(..).enumerate() {
             let block_id = row.id().to_string();
-            let extra = if ix >= reply_start {
+            let extra = if !teammate && ix >= reply_start {
                 extract_block_image_paths(&row, &roots, &dir_hints, &known_images, &mut shown)
             } else {
                 Vec::new()
@@ -11367,6 +11688,16 @@ fn subagent_running(name: &str) -> String {
     }
 }
 
+fn teammate_media(row: &TranscriptBlock) -> bool {
+    match row {
+        TranscriptBlock::Images { .. } | TranscriptBlock::Shots { .. } => true,
+        TranscriptBlock::Rich { spec, .. } => matches!(spec["component"].as_str(), Some("model" | "video"))
+            || spec["sections"].as_array().is_some_and(|sections| sections.iter()
+                .any(|s| matches!(s["component"].as_str(), Some("model" | "video")))),
+        _ => false,
+    }
+}
+
 fn present_turn_rows(
     head: &str,
     mut rows: Vec<TranscriptBlock>,
@@ -11400,7 +11731,23 @@ fn present_turn_rows(
         frame_tags = crate::turn::attach_reply_frame_links(&mut rows[reply_start..], frame_tags);
     }
     if layout != TurnLayout::Agent {
+        // Tool screenshots are private work, including in old journals. Explicit
+        // image cards and Markdown image attachments have separate row IDs.
+        rows.retain(|row| !matches!(row, TranscriptBlock::Shots { id, .. }
+            if crate::turn::is_tool_preview_row(id) || crate::turn::is_dm_work_previews(id)));
+        if streaming {
+            rows.retain(|row| !teammate_media(row));
+        }
         rows = group_bot_reply_rows(head, rows, layout);
+        if layout == TurnLayout::Direct {
+            // Hidden operations drive the live footer and reply handoff.
+            // Never persist a summary, count or reasoning row in the DM list.
+            rows.retain(|row| !matches!(row,
+                TranscriptBlock::Reasoning { .. }
+                | TranscriptBlock::TurnSummary { .. }
+            ) && !matches!(row, TranscriptBlock::ToolOutcomeSummary { id, .. }
+                if !id.ends_with("#verification")));
+        }
     } else if let Some(summary) = summary {
         rows = fold_turn_rows(rows, summary, open, streaming);
     } else if streaming && opening_is_provisional(&rows) {
@@ -11416,6 +11763,9 @@ fn present_turn_rows(
             });
         }
         rows.extend(callouts);
+    }
+    if layout == TurnLayout::Direct {
+        crate::turn::present_dm_artifacts(head, &mut rows, streaming);
     }
     rows
 }

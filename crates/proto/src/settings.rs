@@ -77,6 +77,11 @@ pub struct UiSettings {
     pub harness_prefs: BTreeMap<String, HarnessPrefs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_tools: BTreeMap<String, AgentTools>,
+    /// External agent requests only. Existing chats keep their own permission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_approve_external_chats: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_approve_external_teammates: bool,
     /// The model menu's "Recent": the last few model ids picked per
     /// harness id, newest first.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -225,6 +230,22 @@ pub enum ThemeChoice {
 }
 
 impl UiSettings {
+    pub fn external_chat_permission(&self) -> crate::PermissionMode {
+        if self.auto_approve_external_chats {
+            crate::PermissionMode::FullAccess
+        } else {
+            crate::PermissionMode::Ask
+        }
+    }
+
+    pub fn external_teammate_permission(&self) -> crate::PermissionMode {
+        if self.auto_approve_external_teammates {
+            crate::PermissionMode::FullAccess
+        } else {
+            crate::PermissionMode::Ask
+        }
+    }
+
     pub fn keep_cache_warm(&self) -> bool {
         self.keep_cache_warm.unwrap_or(true)
     }

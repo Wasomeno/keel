@@ -428,6 +428,8 @@ struct FrameState {
 
 struct SharedState {
     navigation_locked: bool,
+    local_preview_url: Option<String>,
+    teammate_user_web: bool,
     url: Option<String>,
     title: String,
     loading: bool,
@@ -643,6 +645,7 @@ wrap_display_handler! {
 wrap_life_span_handler! {
     struct KeelLifeSpanHandler {
         tx: Sender,
+        shared: Arc<Mutex<SharedState>>,
     }
     impl LifeSpanHandler {
         fn on_before_popup(
@@ -653,7 +656,7 @@ wrap_life_span_handler! {
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
@@ -661,6 +664,15 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
+            {
+                let state = self.shared.lock().unwrap();
+                if state.navigation_locked || state.local_preview_url.is_some() {
+                    return 1;
+                }
+                if state.teammate_user_web && user_gesture == 0 {
+                    return 1;
+                }
+            }
             if let Some(url) = target_url {
                 let _ = self.tx.send(NativeEvent::Open(url.to_string()));
             }
@@ -723,7 +735,7 @@ wrap_request_handler! {
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _user_gesture: ::std::os::raw::c_int,
             _is_redirect: ::std::os::raw::c_int,
@@ -731,8 +743,21 @@ wrap_request_handler! {
             let Some(req) = request else { return 0 };
             let raw_url = req.url();
             let url = CefString::from(&raw_url).to_string();
-            if self.shared.lock().unwrap().navigation_locked {
-                return 1;
+            {
+                let state = self.shared.lock().unwrap();
+                if state.navigation_locked
+                    || state.local_preview_url.as_ref().is_some_and(|allowed| allowed != &url)
+                {
+                    return 1;
+                }
+                // Leave ordinary subframes and the internal blank startup page alone.
+                if state.teammate_user_web
+                    && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+                    && url != "about:blank"
+                    && !super::teammate_web_address(&url)
+                {
+                    return 1;
+                }
             }
             tracing::debug!(target: "keel_ui::browser::cef", url = ?url, "on_before_browse");
             if !url.is_empty() && !allowed_navigation(&url) {
@@ -976,6 +1001,8 @@ impl NativePage {
         }));
         let shared_state = Arc::new(Mutex::new(SharedState {
             navigation_locked: false,
+            local_preview_url: None,
+            teammate_user_web: false,
             url: None,
             title: String::new(),
             loading: false,
@@ -995,7 +1022,7 @@ impl NativePage {
         let load = KeelLoadHandler::new(shared_state.clone(), tx.clone());
         let display =
             KeelDisplayHandler::new(shared_state.clone(), tx.clone(), std::time::Instant::now());
-        let life_span = KeelLifeSpanHandler::new(tx.clone());
+        let life_span = KeelLifeSpanHandler::new(tx.clone(), shared_state.clone());
         let jsdialog = KeelJsdialogHandler::new(held_dialog.clone(), tx.clone());
         let request = KeelRequestHandler::new(shared_state.clone(), tx.clone());
         let context_menu = KeelContextMenuHandler::new();
@@ -1124,9 +1151,22 @@ impl NativePage {
         self.spin_soon();
     }
 
+    /// Only the host-provided static document can load in this artifact view.
+    pub(crate) fn load_local_preview(&self, url: &str) {
+        if !url.starts_with("data:text/html;charset=utf-8,") {
+            return;
+        }
+        self.shared_state.lock().unwrap().local_preview_url = Some(url.to_owned());
+        self.load(url);
+    }
+
     /// Freeze the renderer on its local shell before handing it document data.
     pub(crate) fn lock_navigation(&self) {
         self.shared_state.lock().unwrap().navigation_locked = true;
+    }
+
+    pub(crate) fn restrict_to_teammate_user_web(&self) {
+        self.shared_state.lock().unwrap().teammate_user_web = true;
     }
 
     /// Pure encoding: preparing a file preview need not block the UI thread.

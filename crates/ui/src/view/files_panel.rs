@@ -185,6 +185,15 @@ impl FilesPanel {
         }
     }
 
+    /// Async work that completed while this owner was parked could not apply its
+    /// reply here. Keep dirty edits and selections; allow owned refreshes to retry.
+    pub(super) fn resume_room(&mut self) {
+        self.refreshing = false;
+        self.refresh_again = false;
+        self.opening = None;
+        self.dirs.retain(|_, state| !matches!(state, Load::Loading));
+    }
+
     /// The open file's editor (restyled when the theme changes).
     pub(super) fn editor(&self) -> Option<Entity<EditorState>> {
         self.file.as_ref().map(|f| f.editor.clone())
@@ -555,6 +564,12 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.teammate_artifact_drawer_active() {
+            if self.teammate_artifact_owner().is_some() {
+                self.open_teammate_file_result(std::path::PathBuf::from(path), window, cx);
+            }
+            return;
+        }
         if !self.right_panel_allowed() {
             return;
         }
@@ -631,6 +646,25 @@ impl KeelWindow {
         cx.notify();
     }
 
+    pub(super) fn select_teammate_document(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.teammate_artifact_owner().is_none() {
+            return;
+        }
+        self.open_right_tab(super::right_panel::RightTabKind::File, window, cx);
+        self.files_select(path.to_string_lossy().into_owned(), window, cx);
+    }
+
+    /// A teammate's Files/Changes tabs work from the owner-bound engine cwd.
+    /// Never substitute workspace-wide project aliases or a last-used folder.
+    fn panel_file_roots(&self, chat: Option<&str>) -> Vec<(String, String)> {
+        if self.teammate_artifact_drawer_active() { Vec::new() } else { self.projects.file_roots(chat) }
+    }
+
     /// The open chat's id, when its files can be shown.
     fn files_chat(&self) -> Option<String> {
         self.current_chat.clone()
@@ -661,9 +695,9 @@ impl KeelWindow {
     /// one runs once it lands), and with them the open diff, and the open
     /// file when it has no edits.
     pub(super) fn files_refresh(&mut self, cx: &mut Context<Self>) {
-        if !self.right_panel.open {
-            return;
-        }
+        if !self.right_panel.open || !self.right_panel_surface_allowed()
+            || (self.teammate_artifact_drawer_active() && self.teammate_artifact_owner().is_none())
+        { return; }
         self.files_sync_chat(cx);
         let (Some(chat), Some(client)) = (self.files.chat.clone(), self.client.clone()) else {
             return;
@@ -676,7 +710,8 @@ impl KeelWindow {
         if self.files.changes.is_none() {
             self.files.changes = Some(Load::Loading);
         }
-        let roots = self.projects.file_roots(Some(chat.as_str()));
+        let scoped = self.teammate_artifact_owner().is_some();
+        let roots = self.panel_file_roots(Some(chat.as_str()));
         let queries: Vec<String> = if roots.is_empty() {
             vec![String::new()]
         } else {
@@ -720,6 +755,7 @@ impl KeelWindow {
                     Ok(list) => {
                         any_ok = true;
                         for mut change in list {
+                            if scoped && change.path.starts_with('@') { continue; }
                             if !root.is_empty() {
                                 change.path = format!("{root}/{}", change.path);
                             }
@@ -732,10 +768,10 @@ impl KeelWindow {
             let _ = this.update(cx, |this, cx| {
                 let old = {
                     let f = &mut this.files;
-                    f.refreshing = false;
                     if f.chat.as_deref() != Some(chat.as_str()) {
                         return;
                     }
+                    f.refreshing = false;
                     let old = match &f.changes {
                         Some(Load::Ready(list)) => Some(list.clone()),
                         _ => None,
@@ -821,7 +857,13 @@ impl KeelWindow {
                     serde_json::from_value::<Vec<Entry>>(v["entries"].clone())
                         .map_err(|e| e.to_string())
                 }) {
-                    Ok(list) => Load::Ready(list),
+                    Ok(mut list) => {
+                        // An @alias path is an engine project-root selector, not a relative filename.
+                        if this.teammate_artifact_owner().is_some() && rel.is_empty() {
+                            list.retain(|entry| !entry.name.starts_with('@'));
+                        }
+                        Load::Ready(list)
+                    }
                     Err(err) => Load::Failed(err),
                 };
                 let opening = this.files.tree_fold.as_ref().is_some_and(|m| m.key == rel);
@@ -919,7 +961,7 @@ impl KeelWindow {
                 .await;
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    if this.files.opening.as_deref() != Some(path.as_str()) {
+                    if this.files.chat.as_deref() != Some(chat.as_str()) || this.files.opening.as_deref() != Some(path.as_str()) {
                         return;
                     }
                     this.files.opening = None;
@@ -961,6 +1003,7 @@ impl KeelWindow {
         // The extension names the grammar (`rs`, `json`, `tsx`…); none, plain.
         let lang = path.rsplit_once('.').map_or("", |(_, e)| e).to_string();
         let target_line = self.files.pending_line.take();
+        let read_only = self.teammate_artifact_drawer_active();
         let editor = cx.new(|cx| {
             let mut s = EditorState::new(window, cx)
                 .line_number(true)
@@ -969,6 +1012,7 @@ impl KeelWindow {
                 .language(lang);
             s.set_editor_style(style);
             s.set_value(text, window, cx);
+            s.set_readonly(read_only, cx);
             // set_value resets the highlighter. Attach afterwards so the first
             // render can keep its parse instead of discarding one during load.
             crate::syntax::EditorHighlighter::attach(&mut s, cx);
@@ -1033,6 +1077,7 @@ impl KeelWindow {
             };
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
+                    if this.files.chat.as_deref() != Some(chat.as_str()) { return; }
                     let Some(file) = this
                         .files
                         .file
@@ -1062,6 +1107,9 @@ impl KeelWindow {
     /// ⌘S in the pane and the Save button. `force` writes over a file that
     /// changed on disk (after the user said so).
     pub(super) fn files_save(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.teammate_artifact_drawer_active() {
+            return; // The file pane in a teammate conversation is a read-only viewer.
+        }
         let (Some(chat), Some(client)) = (self.files.chat.clone(), self.client.clone()) else {
             return;
         };
@@ -1091,9 +1139,10 @@ impl KeelWindow {
                 .call("chat_write_file", serde_json::json!({ "chat_id": chat, "path": path, "content": content, "base": base }))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let Some(file) = this.files.file.as_mut().filter(|f| f.path == path) else {
-                    return;
-                };
+                let visible = this.files.chat.as_deref() == Some(chat.as_str());
+                let target = if visible { Some(&mut this.files) } else { this.parked_regular_files() };
+                let Some(file) = target.filter(|f| f.chat.as_deref() == Some(chat.as_str()))
+                    .and_then(|f| f.file.as_mut()).filter(|f| f.path == path) else { return; };
                 file.saving = false;
                 match res {
                     Ok(v) => {
@@ -1112,7 +1161,7 @@ impl KeelWindow {
                     Err(err) if err == keel_proto::FILE_CHANGED => file.conflict = true,
                     Err(err) => file.error = Some(err),
                 }
-                this.files_refresh(cx);
+                if visible { this.files_refresh(cx); }
                 cx.notify();
             });
         })
@@ -1247,7 +1296,10 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let stacked = width < STACK_BELOW;
-        let folder = self.mention_root().and_then(|root| {
+        let root = if let Some(owner) = self.teammate_artifact_owner() {
+            self.state.chats.get(owner).map(|chat| chat.cwd.clone())
+        } else { self.mention_root() };
+        let folder = root.and_then(|root| {
             std::path::Path::new(&root).file_name()?.to_str().map(str::to_owned)
         }).unwrap_or_else(|| "Explorer".to_string());
         self.files.viewer.narrow = stacked;
@@ -1398,11 +1450,13 @@ impl KeelWindow {
         if let Some(rows) = &self.files.tree_cache {
             return rows.clone();
         }
-        let roots = self.projects.file_roots(self.files.chat.as_deref());
+        let roots = self.panel_file_roots(self.files.chat.as_deref());
         let f = &self.files;
         // Project changes already use `@alias/…`, the same paths the tree uses.
         let changed: HashMap<String, char> = match &f.changes {
-            Some(Load::Ready(list)) => list.iter().map(|c| (c.path.clone(), c.status)).collect(),
+            Some(Load::Ready(list)) if !self.teammate_artifact_drawer_active() => {
+                list.iter().map(|c| (c.path.clone(), c.status)).collect()
+            }
             _ => HashMap::new(),
         };
         fn walk(
@@ -1508,8 +1562,7 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rooted = !self
-            .projects
-            .file_roots(self.files.chat.as_deref())
+            .panel_file_roots(self.files.chat.as_deref())
             .is_empty();
         if !rooted {
             match self.files.dirs.get("") {
@@ -1795,13 +1848,15 @@ impl KeelWindow {
                 .child(empty_state(
                     Icon::FileText,
                     "Nothing selected",
-                    "Pick a file to preview or edit it.",
+                    if self.teammate_artifact_drawer_active() { "Pick a file to preview it." } else { "Pick a file to preview or edit it." },
                     t,
                 ))
                 .into_any_element();
         };
         let reduced = self.reduced();
-        let change = self.files.change(&path).cloned();
+        let change = (!self.teammate_artifact_drawer_active())
+            .then(|| self.files.change(&path).cloned())
+            .flatten();
         let kind = crate::files::FileKind::of(std::path::Path::new(&path));
         let markdown = kind == crate::files::FileKind::Markdown;
         let file = self.files.file.as_ref().filter(|f| f.path == path);

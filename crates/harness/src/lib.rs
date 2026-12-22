@@ -10,6 +10,8 @@ pub mod mcp_servers;
 mod mock;
 mod native;
 mod verification;
+mod teammate_notes;
+pub use teammate_notes::revise_bot_note;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -390,6 +392,8 @@ pub struct SessionSpec {
     pub bot: Option<BotSessionSpec>,
     /// True only for Dr. Keelee, exposing `create_bot`, `list_bots`, `update_bot`, and `delete_bot`.
     pub bot_creator: bool,
+    /// Independent of the provider and file permissions.
+    pub direct_teammate: bool,
 }
 
 /// Identity and isolated OptMem path for a teammate DM session.

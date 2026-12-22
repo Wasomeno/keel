@@ -523,6 +523,7 @@ mod tests {
             scratch: false,
             allow_external_paths: false,
             bot: None,
+            direct_teammate: false,
             bot_creator: false,
         }
     }

@@ -17,6 +17,41 @@ const RENDERER: &str = include_str!("../modeling/viewer.min.js");
 const CHUNK: usize = 768 * 1024;
 const MAX_STATE: u64 = 8 * 1024 * 1024;
 
+/// A finished model card is permission to view this chat's saved canvas, not
+/// to run a modeling tool. The pose may be from an earlier saved revision.
+fn saved_teammate_model_poster(data_dir: &Path, chat: &str, poster: &Path) -> Result<PathBuf, &'static str> {
+    const NO_BOARD: &str = "This teammate’s saved 3D scene is no longer available.";
+    const NOT_OWNED: &str = "This image isn’t a saved 3D preview from this conversation.";
+    let board_path = keel_proto::modeling::board_dir(data_dir, chat).ok_or(NO_BOARD)?;
+    let canonical_parent = board_path.parent().ok_or(NO_BOARD)?
+        .canonicalize().map_err(|_| NO_BOARD)?;
+    let board = board_path.canonicalize().map_err(|_| NO_BOARD)?;
+    // A board path cannot redirect to another chat's board even when the
+    // redirected poster would also resolve inside it.
+    if board != canonical_parent.join(board_path.file_name().ok_or(NO_BOARD)?) {
+        return Err(NO_BOARD);
+    }
+    if !poster.is_absolute() {
+        return Err(NOT_OWNED);
+    }
+    let image = poster.canonicalize().map_err(|_| NOT_OWNED)?;
+    let host_render = image.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("render-"))
+        .and_then(|name| name.strip_suffix(".png"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    let folder = image.parent().ok_or(NOT_OWNED)?;
+    let revision = folder.parent() == Some(board.as_path()) && keel_proto::modeling::is_saved_revision(folder);
+    if !host_render || (folder != board && !revision) || !image.is_file() {
+        return Err(NOT_OWNED);
+    }
+    let state = std::fs::symlink_metadata(folder.join(keel_proto::modeling::STATE_FILE))
+        .map_err(|_| NO_BOARD)?;
+    if !state.is_file() || state.len() == 0 || state.len() > MAX_STATE {
+        return Err(NO_BOARD);
+    }
+    Ok(image)
+}
+
 /// Match the browser pane's short settle window between agent tool calls.
 fn modeling_tool_active(tool: &crate::markdown::ToolEntry, running: bool, now_ms: i64) -> bool {
     let name = tool.name.strip_prefix("mcp__").unwrap_or(&tool.name);
@@ -99,7 +134,25 @@ fn snapshot(
     board: &Path,
     previous: Option<Stamp>,
 ) -> Result<Option<(Stamp, u64, Option<Vec<u8>>)>, String> {
+    snapshot_with_scope(board, previous, false)
+}
+
+fn snapshot_with_scope(
+    board: &Path,
+    previous: Option<Stamp>,
+    owned: bool,
+) -> Result<Option<(Stamp, u64, Option<Vec<u8>>)>, String> {
     let path = board.join(keel_proto::modeling::STATE_FILE);
+    if owned {
+        let canonical = board.canonicalize().map_err(|_| "The saved 3D board is unavailable.")?;
+        let parent = board.parent().and_then(|path| path.canonicalize().ok())
+            .ok_or("The saved 3D board is unavailable.")?;
+        if canonical != parent.join(board.file_name().ok_or("Invalid 3D board.")?)
+            || !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+        {
+            return Err("The saved 3D board is unavailable.".into());
+        }
+    }
     let metadata = match std::fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -130,7 +183,11 @@ fn snapshot(
     let bytes = match state.get("preview") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) if *name == keel_proto::modeling::preview_name(revision) => {
-            let file = std::fs::File::open(board.join(name))
+            let preview = board.join(name);
+            if owned && !std::fs::symlink_metadata(&preview).is_ok_and(|meta| meta.is_file()) {
+                return Err("The saved 3D preview does not belong to this board.".into());
+            }
+            let file = std::fs::File::open(preview)
                 .map_err(|e| format!("Could not read the 3D preview: {e}"))?;
             let mut bytes = Vec::new();
             file.take(keel_proto::modeling::MAX_PREVIEW_BYTES + 1)
@@ -243,16 +300,52 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.right_launch(
-            crate::view::right_panel::LauncherAction::Modeling,
-            window,
-            cx,
-        );
-        let tab = self.browser.tab_mut();
-        if tab.native.is_none()
-            && tab.modeling_chat.is_some()
-            && tab.modeling_chat == self.current_chat
-        {
+        let poster = if self.active_bot().is_some() {
+            let checked = self.teammate_artifact_owner()
+                .ok_or("Open the teammate’s conversation to view its 3D scene.")
+                .and_then(|owner| saved_teammate_model_poster(&self.state.data_dir, owner, &poster));
+            let poster = match checked {
+                Ok(poster) => poster,
+                Err(reason) => {
+                    self.report("Could not open the 3D canvas", reason);
+                    cx.notify();
+                    return;
+                }
+            };
+            let mounted = if self.teammate_artifact_owner().is_some() {
+                self.open_right_panel(window, cx);
+                let revision = poster.parent().filter(|dir| keel_proto::modeling::is_saved_revision(dir))
+                    .map(Path::to_path_buf);
+                self.open_model_board(revision, window, cx);
+                self.right_panel_open() && match self.right_panel_active_kind() {
+                    Some(RightTabKind::Browser(id)) => self.browser.tab_ix(*id).is_some_and(|ix| {
+                        self.browser.tabs[ix].modeling_chat == self.current_chat
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !mounted {
+                self.report("Could not open the 3D canvas", "The conversation’s artifact panel is unavailable.");
+                cx.notify();
+                return;
+            }
+            poster
+        } else {
+            self.right_launch(
+                crate::view::right_panel::LauncherAction::Modeling,
+                window,
+                cx,
+            );
+            poster
+        };
+        let saved = poster.parent().filter(|dir| self.active_bot().is_some() && keel_proto::modeling::is_saved_revision(dir));
+        if let Some(tab) = self.browser.tabs.iter_mut().find(|tab| {
+            tab.native.is_none() && tab.modeling_chat.is_some()
+                && tab.modeling_revision.as_deref() == saved
+                && tab.modeling_chat == self.current_chat
+        }) {
             tab.modeling_poster = Some(poster);
         }
     }
@@ -262,30 +355,44 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_model_board(None, window, cx);
+    }
+
+    fn open_model_board(&mut self, revision: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat) = self.current_chat.clone() else {
             return;
         };
         let Some(board) = keel_proto::modeling::board_dir(&self.state.data_dir, &chat) else {
             return;
         };
+        let saved_teammate = self.teammate_artifact_owner().is_some();
+        let board = revision.clone().unwrap_or(board);
         let existing = self
             .browser
             .tabs
             .iter()
-            .position(|tab| tab.modeling_chat.as_deref() == Some(chat.as_str()));
+            .position(|tab| tab.modeling_chat.as_deref() == Some(chat.as_str())
+                && tab.modeling_revision == revision);
         let ix = match existing {
             Some(ix) => ix,
             None => {
-                let id = self.acquire_user_browser_tab();
+                let id = if saved_teammate {
+                    let ix = self.browser.push_tab();
+                    self.browser.tabs[ix].id
+                } else {
+                    self.acquire_user_browser_tab()
+                };
                 let Some(ix) = self.browser.tab_ix(id) else {
                     return;
                 };
                 self.browser.tabs[ix].modeling_chat = Some(chat.clone());
+                self.browser.tabs[ix].modeling_revision = revision;
                 ix
             }
         };
         let id = self.browser.tabs[ix].id;
-        self.right_ensure_kind(RightTabKind::Browser(id), true, true, Some(window), cx);
+        let replace_launcher = !saved_teammate;
+        self.right_ensure_kind(RightTabKind::Browser(id), true, replace_launcher, Some(window), cx);
         if existing.is_some() && self.browser.tabs[ix].native.is_some() {
             return;
         }
@@ -394,18 +501,42 @@ impl KeelWindow {
                     shown_activity = Some(activity);
                 }
                 let path: PathBuf = board.clone();
-                let loaded = cx.background_spawn(async move { snapshot(&path, applied) }).await;
+                let loaded = cx.background_spawn(async move {
+                    snapshot_with_scope(&path, applied, saved_teammate)
+                }).await;
+                let mut unavailable = None;
                 match loaded {
+                    Ok(Some((_, _, None))) | Ok(None) if loading && saved_teammate => {
+                        unavailable = Some("The saved 3D scene has no interactive preview.");
+                    }
                     Ok(Some((stamp, revision, bytes))) => {
                         last_error = false;
-                        if show_snapshot(&page, revision, bytes).await.is_ok() { applied = Some(stamp); }
+                        if show_snapshot(&page, revision, bytes).await.is_ok() {
+                            applied = Some(stamp);
+                        } else if loading && saved_teammate {
+                            unavailable = Some("The 3D canvas couldn’t load this saved scene.");
+                        }
                     }
                     Ok(None) => { last_error = false; }
                     Err(error) if !last_error => {
                         tracing::warn!(target: "keel_ui::modeling", %error, "3D preview refresh failed");
                         last_error = true;
+                        if loading && saved_teammate {
+                            unavailable = Some("The interactive preview for this 3D scene is unavailable.");
+                        }
                     }
                     Err(_) => {}
+                }
+                if let Some(reason) = unavailable {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        if let Some(ix) = this.browser.tab_ix(id) {
+                            let tab = &mut this.browser.tabs[ix];
+                            tab.page.loading = false;
+                            tab.error = Some(reason.into());
+                            cx.notify();
+                        }
+                    });
+                    break;
                 }
                 if loading {
                     let _ = evaluate(&page, "document.documentElement.removeAttribute('data-loading')").await;
@@ -425,6 +556,42 @@ impl KeelWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_teammate_model_requires_its_own_board_and_render() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("keel-saved-model-{}", uuid::Uuid::new_v4()));
+        let chat = "c49e8ca7-d171-4d99-80b1-07d89f85d427";
+        let other_chat = "c49e8ca7-d171-4d99-80b1-07d89f85d428";
+        let board = keel_proto::modeling::board_dir(&root, chat).unwrap();
+        let other = keel_proto::modeling::board_dir(&root, other_chat).unwrap();
+        fs::create_dir_all(&board).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let render = format!("render-{}.png", "a".repeat(64));
+        let delivered = board.join(&render);
+        let foreign = other.join(&render);
+        fs::write(&delivered, "poster").unwrap();
+        fs::write(&foreign, "foreign poster").unwrap();
+        assert!(saved_teammate_model_poster(&root, chat, &delivered).is_err());
+        fs::write(board.join("scene.json"), r#"{"revision":5,"preview":"preview-5.glb"}"#).unwrap();
+        assert_eq!(saved_teammate_model_poster(&root, chat, &delivered).unwrap(), delivered.canonicalize().unwrap());
+        assert!(saved_teammate_model_poster(&root, chat, &foreign).is_err());
+        let arbitrary = board.join("not-a-model.png");
+        fs::write(&arbitrary, "not a host poster").unwrap();
+        assert!(saved_teammate_model_poster(&root, chat, &arbitrary).is_err());
+        assert!(saved_teammate_model_poster(&root, chat, Path::new(&render)).is_err());
+        #[cfg(unix)]
+        {
+            let link = board.join(format!("render-{}.png", "b".repeat(64)));
+            std::os::unix::fs::symlink(foreign, &link).unwrap();
+            assert!(saved_teammate_model_poster(&root, chat, &link).is_err());
+            let foreign_preview = other.join("preview-5.glb");
+            fs::write(&foreign_preview, "foreign model").unwrap();
+            std::os::unix::fs::symlink(foreign_preview, board.join("preview-5.glb")).unwrap();
+            assert!(snapshot_with_scope(&board, None, true).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn agent_indicator_tracks_only_current_modeling_tools_and_settles() {

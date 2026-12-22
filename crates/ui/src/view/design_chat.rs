@@ -102,10 +102,12 @@ impl KeelWindow {
                 .child(question)
                 .into_any_element()
         } else {
-            let composer = self
-                .render_composer(t, window, false, cx)
-                .into_any_element();
-            let queued = self.render_queued_sends(t, true);
+            let composer = if let Some(bot) = self.active_bot().cloned() {
+                self.render_bot_composer(&bot, t, window, cx).into_any_element()
+            } else {
+                self.render_composer(t, window, false, cx).into_any_element()
+            };
+            let queued = self.render_queued_sends(t, true, None);
             div()
                 .w_full()
                 .flex_none()

@@ -2,6 +2,7 @@
 //! Closing the right panel detaches the view; the shells keep running.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use base64::Engine as _;
@@ -27,6 +28,8 @@ pub(super) struct TermTab {
     pub(super) id: String,
     /// The chat whose folder it started in.
     pub(super) chat: Option<String>,
+    /// Direct teammate shells are never visible/selected in the regular workbench.
+    teammate: bool,
     /// The `subscribe_terminal` stream, once known.
     stream: Option<String>,
     pub(super) emu: Emulator,
@@ -40,6 +43,10 @@ impl TermTab {
             .title()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("Terminal {}", ix + 1))
+    }
+
+    pub(super) fn teammate_owner(&self) -> Option<&str> {
+        if self.teammate { self.chat.as_deref() } else { None }
     }
 }
 
@@ -70,6 +77,8 @@ pub(super) struct TerminalPanel {
     pub(super) busy: bool,
     /// The busy poll is running.
     polling: bool,
+    /// Duplicate launcher clicks must not create multiple shells for the same DM.
+    pending_teammate_shells: HashSet<String>,
 }
 
 impl TerminalPanel {
@@ -83,6 +92,7 @@ impl TerminalPanel {
             cell_width: None,
             busy: false,
             polling: false,
+            pending_teammate_shells: HashSet::new(),
         }
     }
 
@@ -109,9 +119,8 @@ impl KeelWindow {
 
         let chat = self.current_chat.clone();
         let existing_ix =
-            pick_tab(&self.terminal.tabs, self.terminal.active, &chat).or_else(|| {
-                (!self.terminal.tabs.is_empty())
-                    .then(|| self.terminal.active.min(self.terminal.tabs.len() - 1))
+            pick_tab(&self.terminal.tabs, self.terminal.active, &chat, false).or_else(|| {
+                pick_regular_fallback(&self.terminal.tabs, self.terminal.active)
             });
 
         if let Some(ix) = existing_ix {
@@ -212,9 +221,59 @@ impl KeelWindow {
         .detach();
     }
 
-    /// Start a shell in the active chat's folder and attach to it.
+    pub(super) fn can_launch_teammate_terminal(&self) -> bool {
+        cfg!(unix) && self.client.is_some()
+            && self.teammate_artifact_owner()
+                .and_then(|owner| self.state.chats.get(owner))
+                .is_some_and(|row| std::path::Path::new(&row.cwd).is_absolute())
+    }
+
+    /// Explicit user launcher in the full DM. Reattach an existing shell when
+    /// returning to this conversation, never a terminal from another workspace.
+    pub(super) fn launch_teammate_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_launch_teammate_terminal() {
+            return;
+        }
+        let Some(owner) = self.teammate_artifact_owner().map(str::to_owned) else { return };
+        let chat = Some(owner.clone());
+        if let Some(ix) = pick_tab(&self.terminal.tabs, self.terminal.active, &chat, true) {
+            let id = self.terminal.tabs[ix].id.clone();
+            self.open_right_tab(RightTabKind::Terminal(id), window, cx);
+            return;
+        }
+        // Do not steal focus until the new shell is mounted in this drawer.
+        if !self.right_panel.open {
+            self.open_right_panel(window, cx);
+        }
+        if self.terminal.pending_teammate_shells.insert(owner.clone()) {
+            let cwd = self.state.chats[&owner].cwd.clone();
+            self.new_terminal_running(Then::Nothing, Some((owner, cwd)), cx);
+        }
+    }
+
+    fn terminal_origin_is_mounted(
+        &self,
+        panel: &FocusHandle,
+        teammate: Option<&(String, String)>,
+    ) -> bool {
+        if &self.right_panel.focus != panel {
+            return false;
+        }
+        if let Some((owner, cwd)) = teammate {
+            self.teammate_artifact_owner() == Some(owner.as_str())
+                && self.state.chats.get(owner).is_some_and(|row| &row.cwd == cwd)
+        } else {
+            !self.teammate_artifact_drawer_active()
+                && !matches!(
+                    self.main_route(),
+                    super::main_route::MainRoute::BotChat | super::main_route::MainRoute::Bots
+                )
+        }
+    }
+
+    /// Start a regular shell in the active chat's folder and attach to it.
     pub(super) fn new_terminal(&mut self, cx: &mut Context<Self>) {
-        self.new_terminal_running(Then::Nothing, cx);
+        self.new_terminal_running(Then::Nothing, None, cx);
     }
 
     /// Show the panel with a fresh shell that runs `command`. The user
@@ -233,7 +292,7 @@ impl KeelWindow {
         }
         self.arm_pending_terminal_launcher();
         window.focus(&self.terminal.focus, cx);
-        self.new_terminal_running(Then::Run(command), cx);
+        self.new_terminal_running(Then::Run(command), None, cx);
     }
 
     /// Show the panel and type `text` at the prompt of this chat's shell
@@ -249,7 +308,7 @@ impl KeelWindow {
             return;
         }
         let chat = self.current_chat.clone();
-        match pick_tab(&self.terminal.tabs, self.terminal.active, &chat) {
+        match pick_tab(&self.terminal.tabs, self.terminal.active, &chat, false) {
             Some(ix) => {
                 self.terminal.active = ix;
                 let tab = &mut self.terminal.tabs[ix];
@@ -267,51 +326,82 @@ impl KeelWindow {
                 }
                 self.arm_pending_terminal_launcher();
                 window.focus(&self.terminal.focus, cx);
-                self.new_terminal_running(Then::Insert(text), cx);
+                self.new_terminal_running(Then::Insert(text), None, cx);
             }
         }
     }
 
-    fn new_terminal_running(&mut self, then: Then, cx: &mut Context<Self>) {
+    fn new_terminal_running(
+        &mut self,
+        then: Then,
+        teammate: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let expected_panel = self.right_panel.focus.clone();
+        if !self.terminal_origin_is_mounted(&expected_panel, teammate.as_ref())
+            || (teammate.is_none() && !self.right_panel_allowed())
+        {
+            return;
+        }
         let (cols, rows) = self.terminal_fit().unwrap_or((100, 15));
-        let chat_id = self.current_chat.clone();
+        let chat_id = teammate.as_ref().map(|(owner, _)| owner.clone())
+            .or_else(|| self.current_chat.clone());
         let expected_nav = self.right_panel.nav_seq;
+        let replace_id = if teammate.is_none() {
+            self.right_panel.pending_terminal_launcher.take()
+        } else {
+            None
+        };
+        // Use a separate RPC so that an older engine fails rather than silently
+        // starting a regular terminal in its fallback directory.
+        let (method, params) = match &teammate {
+            Some((owner, cwd)) => ("terminal_open_chat", serde_json::json!({
+                "chat_id": owner, "expected_cwd": cwd, "cols": cols, "rows": rows
+            })),
+            None => ("terminal_open", serde_json::json!({
+                "chat_id": chat_id, "cols": cols, "rows": rows
+            })),
+        };
         cx.spawn(async move |this, cx| {
-            let opened = client
-                .call(
-                    "terminal_open",
-                    serde_json::json!({ "chat_id": chat_id, "cols": cols, "rows": rows }),
-                )
-                .await;
+            let opened = client.call(method, params).await;
+            let _ = this.update(cx, |this, _| {
+                if let Some((owner, _)) = &teammate {
+                    this.terminal.pending_teammate_shells.remove(owner);
+                }
+            });
             let id = match opened.as_ref().ok().and_then(|v| v["terminal_id"].as_str()) {
                 Some(id) => id.to_string(),
                 None => {
                     let _ = this.update(cx, |this, cx| {
-                        this.right_panel.pending_terminal_launcher = None;
-                        this.report("can't open a terminal", opened.err().unwrap_or_default());
-                        cx.notify();
+                        if this.terminal_origin_is_mounted(&expected_panel, teammate.as_ref()) {
+                            this.report("Can’t open Terminal", opened.err()
+                                .unwrap_or_else(|| "The engine did not return a terminal.".into()));
+                            cx.notify();
+                        }
                     });
                     return;
                 }
             };
             let focus_info = this.update(cx, |this, cx| {
+                if !this.terminal_origin_is_mounted(&expected_panel, teammate.as_ref()) {
+                    return None;
+                }
                 let panel = &mut this.terminal;
                 panel.tabs.push(TermTab {
                     id: id.clone(),
                     chat: chat_id.clone(),
+                    teammate: teammate.is_some(),
                     stream: None,
                     emu: Emulator::new(cols, rows),
                     exited: None,
                     busy: false,
                 });
-                let user_stayed = this.right_panel.nav_seq == expected_nav;
-                if user_stayed {
-                    panel.active = panel.tabs.len() - 1;
-                }
-                let replace_id = this.right_panel.pending_terminal_launcher.take();
+                let user_stayed = this.right_panel.open
+                    && this.right_panel.nav_seq == expected_nav
+                    && this.current_chat == chat_id;
                 let kind = RightTabKind::Terminal(id.clone());
                 if user_stayed
                     && let Some(lid) = replace_id
@@ -324,21 +414,31 @@ impl KeelWindow {
                     this.right_panel.tabs[pos].kind = kind;
                     this.right_panel.active = pos;
                     this.right_panel.nav_seq = this.right_panel.nav_seq.wrapping_add(1);
-                    this.normalize_right_tabs();
-                } else {
-                    this.right_ensure_kind(kind, user_stayed, user_stayed, None, cx);
+                    this.sync_active_right_tab_on_enter(None, cx);
+                } else if this.right_ensure_kind(kind, user_stayed, user_stayed && teammate.is_none(), None, cx) == 0 {
+                    this.terminal.tabs.pop();
+                    return None;
                 }
                 this.poll_terminals(cx);
                 cx.notify();
-                (
-                    this.browser.handle,
-                    this.terminal.focus.clone(),
-                    this.right_panel.open && user_stayed,
-                )
+                Some((this.browser.handle, user_stayed))
             });
-            if let Ok((handle, focus, true)) = focus_info {
+            let Ok(Some((handle, auto_focus))) = focus_info else {
+                // The user left the drawer during launch. No orphan shell and
+                // never mount or insert it into whichever drawer replaced it.
+                let _ = client.call("terminal_close", serde_json::json!({ "terminal_id": id })).await;
+                return;
+            };
+            if auto_focus {
                 let _ = handle.update(cx, |_, window, cx| {
-                    window.focus(&focus, cx);
+                    let _ = this.update(cx, |this, cx| {
+                        if this.terminal_origin_is_mounted(&expected_panel, teammate.as_ref())
+                            && this.right_panel_open()
+                            && matches!(this.right_panel_active_kind(), Some(RightTabKind::Terminal(active)) if active == &id)
+                        {
+                            window.focus(&this.terminal.focus, cx);
+                        }
+                    });
                 });
             }
             let subscribed = client
@@ -360,14 +460,25 @@ impl KeelWindow {
                         for event in early {
                             this.apply_terminal_event(&id, event, cx);
                         }
-                        match &then {
-                            Then::Nothing => {}
-                            Then::Run(command) => {
-                                this.terminal_send(id.clone(), format!("{command}\r"), cx)
+                        // DM terminals only ever attach an interactive shell.
+                        if teammate.is_none() {
+                            match &then {
+                                Then::Nothing => {}
+                                Then::Run(command) => {
+                                    this.terminal_send(id.clone(), format!("{command}\r"), cx)
+                                }
+                                Then::Insert(text) => {
+                                    this.insert_when_ready(id.clone(), text.clone(), cx)
+                                }
                             }
-                            Then::Insert(text) => {
-                                this.insert_when_ready(id.clone(), text.clone(), cx)
-                            }
+                        }
+                    }
+                    None if teammate.is_some() => {
+                        if let Some(ix) = this.terminal.tab_ix(&id) {
+                            this.teardown_terminal_tab(ix, cx);
+                        }
+                        if this.terminal_origin_is_mounted(&expected_panel, teammate.as_ref()) {
+                            this.report("Can’t attach to Terminal", "The shell didn’t connect. Try opening Terminal again.");
                         }
                     }
                     None => this.report("can't attach to the terminal", "subscribe failed"),
@@ -484,11 +595,21 @@ impl KeelWindow {
         .detach();
     }
 
+    fn active_terminal_input_index(&self) -> Option<usize> {
+        if !self.right_panel_open() {
+            return None;
+        }
+        match self.right_panel_active_kind()? {
+            RightTabKind::Terminal(id) => self.terminal.tab_ix(id),
+            _ => None,
+        }
+    }
+
     /// Keys typed into a focused terminal go to its shell. ⌘ shortcuts and ⌃Tab
     /// stay with the app.
     fn on_terminal_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let panel = &mut self.terminal;
-        let Some(tab) = panel.tabs.get_mut(panel.active) else {
+        let Some(active) = self.active_terminal_input_index() else { return };
+        let Some(tab) = self.terminal.tabs.get_mut(active) else {
             return;
         };
         if tab.exited.is_some() {
@@ -546,9 +667,13 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        if let Some(ix) = self.terminal.tab_ix(term_id) {
-            self.terminal.active = ix;
-        }
+        let Some(ix) = self.terminal.tab_ix(term_id).filter(|&ix| {
+            let tab = &self.terminal.tabs[ix];
+            match tab.teammate_owner() {
+                Some(owner) => self.teammate_artifact_owner() == Some(owner),
+                None => !self.teammate_artifact_drawer_active(),
+            }
+        }) else { return div().into_any_element() };
         // Measure the monospace cell once.
         if self.terminal.cell_width.is_none() {
             let text = window.text_system();
@@ -560,8 +685,7 @@ impl KeelWindow {
         }
         // Fit the active shell to the space it got last frame.
         if let Some((cols, rows)) = self.terminal_fit() {
-            let active = self.terminal.active;
-            if let Some(tab) = self.terminal.tabs.get_mut(active)
+            if let Some(tab) = self.terminal.tabs.get_mut(ix)
                 && tab.emu.resize(cols, rows)
             {
                 let id = tab.id.clone();
@@ -614,8 +738,8 @@ impl KeelWindow {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
                 let lines = (dy / LINE_HEIGHT).round() as i32;
-                let active = this.terminal.active;
                 if lines != 0
+                    && let Some(active) = this.active_terminal_input_index()
                     && let Some(tab) = this.terminal.tabs.get_mut(active)
                 {
                     tab.emu.scroll(lines);
@@ -689,12 +813,19 @@ fn bracketed(emu: &Emulator) -> bool {
 
 /// Where an insert for `chat` goes: the active tab if it's that chat's and
 /// still running, else that chat's latest running one. `None`: start one.
-fn pick_tab(tabs: &[TermTab], active: usize, chat: &Option<String>) -> Option<usize> {
-    let fits = |t: &TermTab| t.exited.is_none() && &t.chat == chat;
+fn pick_tab(tabs: &[TermTab], active: usize, chat: &Option<String>, teammate: bool) -> Option<usize> {
+    let fits = |t: &TermTab| t.teammate == teammate && t.exited.is_none() && &t.chat == chat;
     if tabs.get(active).is_some_and(fits) {
         return Some(active);
     }
     tabs.iter().rposition(fits)
+}
+
+fn pick_regular_fallback(tabs: &[TermTab], active: usize) -> Option<usize> {
+    if tabs.get(active).is_some_and(|t| !t.teammate) {
+        return Some(active);
+    }
+    tabs.iter().rposition(|t| !t.teammate)
 }
 
 #[cfg(test)]
@@ -705,6 +836,7 @@ mod tests {
         TermTab {
             id: id.into(),
             chat: Some(chat.into()),
+            teammate: false,
             stream: None,
             emu: Emulator::new(20, 5),
             exited: exited.then_some(Some(0)),
@@ -721,12 +853,27 @@ mod tests {
             tab("3", "a", true),
         ];
         // The active tab when it's this chat's.
-        assert_eq!(pick_tab(&tabs, 0, &chat), Some(0));
+        assert_eq!(pick_tab(&tabs, 0, &chat, false), Some(0));
         // Another chat's tab is active: this chat's latest running one.
-        assert_eq!(pick_tab(&tabs, 1, &chat), Some(0));
+        assert_eq!(pick_tab(&tabs, 1, &chat, false), Some(0));
         // Exited shells don't count; none left: start a new one.
-        assert_eq!(pick_tab(&tabs[2..], 0, &chat), None);
-        assert_eq!(pick_tab(&tabs, 0, &Some("c".into())), None);
-        assert_eq!(pick_tab(&[], 0, &chat), None);
+        assert_eq!(pick_tab(&tabs[2..], 0, &chat, false), None);
+        assert_eq!(pick_tab(&tabs, 0, &Some("c".into()), false), None);
+        assert_eq!(pick_tab(&[], 0, &chat, false), None);
+    }
+
+    #[test]
+    fn teammate_shells_never_match_a_regular_fallback_or_another_chat() {
+        let mut dm_a = tab("dm-a", "a", false);
+        dm_a.teammate = true;
+        let mut dm_b = tab("dm-b", "b", false);
+        dm_b.teammate = true;
+        let tabs = [dm_a, dm_b, tab("regular", "a", false)];
+        let a = Some("a".into());
+        assert_eq!(pick_tab(&tabs, 0, &a, false), Some(2));
+        assert_eq!(pick_tab(&tabs, 1, &a, true), Some(0));
+        assert_eq!(pick_tab(&tabs, 2, &Some("c".into()), true), None);
+        assert_eq!(pick_regular_fallback(&tabs, 1), Some(2));
+        assert_eq!(pick_regular_fallback(&tabs[..2], 1), None);
     }
 }

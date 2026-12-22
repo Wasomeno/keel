@@ -607,7 +607,11 @@ impl KeelWindow {
                 if self.bots.store.by_id(arg).is_none() {
                     return format!("error: no bot {arg:?}");
                 }
-                self.open_bot_info(arg, cx);
+                if self.current_dm_header_bot().is_some_and(|b| b.id == arg) {
+                    self.open_dm_history(true, window, cx);
+                } else {
+                    self.open_bot_info(arg, cx);
+                }
                 "ok"
             }
             "sidebar_section" if matches!(arg, "tools" | "projects" | "spaces" | "chats") => {
@@ -1523,6 +1527,7 @@ impl KeelWindow {
             "chat": self.current_chat,
             "title": chat.map(|c| c.title.clone()),
             "status": chat.map(|c| format!("{:?}", c.status)),
+            "dm_activity": self.dm_progress_label(),
             "prompt_suggestion": self.prompt_suggestion,
             "harness": self.selected_harness,
             "model": self.selected_model,

@@ -226,6 +226,9 @@ pub struct SessionView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Processed,
+    /// Accepted during DM cancellation. Several messages can share one
+    /// continuation, or Stop may cancel it before any new journal exists.
+    Redirected,
     Rejected,
     Error,
     Superseded,
@@ -236,6 +239,7 @@ impl Outcome {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Processed => "processed",
+            Self::Redirected => "redirected",
             Self::Rejected => "rejected",
             Self::Error => "error",
             Self::Superseded => "superseded",

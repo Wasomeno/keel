@@ -71,6 +71,13 @@ impl MainRoute {
     pub(super) fn allows_right_panel(self) -> bool {
         self == Self::Chat
     }
+
+}
+
+/// Direct messages use the same conversation's panel in-place in both layouts.
+/// The Team inbox must point at that exact teammate, not a pending/creator slot.
+pub(super) fn allows_teammate_panel(route: MainRoute, selected_owner: bool, is_creator: bool) -> bool {
+    route == MainRoute::BotChat || (route == MainRoute::Bots && selected_owner && !is_creator)
 }
 
 impl KeelWindow {
@@ -145,6 +152,19 @@ mod tests {
     }
 
     #[test]
+    fn teammate_panel_requires_an_owned_conversation_not_just_the_team_page() {
+        for route in [MainRoute::Chat, MainRoute::NewChat, MainRoute::Skills, MainRoute::Mcp,
+            MainRoute::ProjectHome, MainRoute::Automations] {
+            assert!(!allows_teammate_panel(route, true, false));
+        }
+        assert!(!allows_teammate_panel(MainRoute::Bots, false, false));
+        assert!(!allows_teammate_panel(MainRoute::Bots, true, true));
+        assert!(allows_teammate_panel(MainRoute::Bots, true, false));
+        assert!(allows_teammate_panel(MainRoute::BotChat, false, false));
+        assert!(allows_teammate_panel(MainRoute::BotChat, false, true));
+    }
+
+    #[test]
     fn sidebar_switches_keep_the_conversation_pane_stationary() {
         for route in [MainRoute::NewChat, MainRoute::Bots, MainRoute::BotChat] {
             assert_eq!(route.motion_rank(), MainRoute::Chat.motion_rank());
@@ -152,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_ordinary_chat_can_mount_the_right_panel() {
+    fn only_an_ordinary_chat_has_unscoped_workbench_shortcuts() {
         assert!(
             MainPage::Chat
                 .resolve(false, false, false)

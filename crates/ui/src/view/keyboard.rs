@@ -1,16 +1,42 @@
 //! Window-level keyboard actions and the hold-⌘ key-cap hints.
 
-use gpui::{Context, Div, prelude::*};
+use gpui::{Context, Div, Focusable as _, prelude::*};
 use keel_proto::ChatStatus;
 
 use super::KeelWindow;
 use crate::keys::{self, *};
 
 impl KeelWindow {
+    /// Find belongs to the visible direct conversation, never an editor in the
+    /// side panel, the sidebar filter, or a teammate left behind by navigation.
+    fn find_in_visible_dm(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) -> bool {
+        if self.is_recording_shortcut()
+            || self.has_blocking_overlay()
+            || self.floating_chat_full_view()
+            || self.browser_viewport_focused(window)
+            || self.right_panel.focus.contains_focused(window, cx)
+            || self.chats_filter.read(cx).focus_handle(cx).is_focused(window)
+            || self.bots_filter.read(cx).focus_handle(cx).is_focused(window)
+            || self.current_dm_header_bot().is_none()
+        {
+            return false;
+        }
+        self.open_dm_find(false, window, cx);
+        true
+    }
+
     /// Attach every window action to the root element.
     pub(super) fn bind_actions(&mut self, root: Div, cx: &mut Context<Self>) -> Div {
         root.key_context(keys::CONTEXT)
             .child(self.menu_click_lifecycle(cx))
+            // InputState binds Cmd-F itself. Capture the semantic action before
+            // the multiline draft can consume it; bare transcript focus uses
+            // the raw key fallback below.
+            .capture_action(cx.listener(|this, _: &gpui_base::input::Search, window, cx| {
+                if this.find_in_visible_dm(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             // Before a focused input's own Cmd-C, which swallows it even when
             // empty: selected transcript text wins (unless the browser page has focus).
             .capture_action(cx.listener(|this, _: &gpui_base::input::Copy, window, cx| {
@@ -161,7 +187,13 @@ impl KeelWindow {
                 }
                 let key = event.keystroke.key.as_str();
                 let m = event.keystroke.modifiers;
-                if !this.has_blocking_overlay() && this.dotify_key(event, window, cx) {
+                if key == "f"
+                    && m.secondary(cx)
+                    && !m.shift && !m.alt && !m.function && !(m.control && m.platform)
+                    && this.find_in_visible_dm(window, cx)
+                {
+                    cx.stop_propagation();
+                } else if !this.has_blocking_overlay() && this.dotify_key(event, window, cx) {
                     cx.stop_propagation();
                 } else if let Some(super::Lightbox::Images { .. }) =
                     this.lightbox.as_ref().filter(|_| this.lightbox_fx.shown())
@@ -253,9 +285,7 @@ impl KeelWindow {
         let team = self.team_sidebar_active();
         let (rows, current) = if team {
             let mut ids = Vec::new();
-            if self.bots_filter.read(cx).value().trim().is_empty()
-                && self.bots.filter == super::bots::BotStatusFilter::All
-            {
+            if self.bots_filter.read(cx).value().trim().is_empty() {
                 ids.push(keel_proto::bots::DR_KEELEE_ID.to_owned());
             }
             ids.extend(self.team_rooms(cx).into_iter().map(|bot| bot.id));
@@ -339,7 +369,12 @@ impl KeelWindow {
         let diagram_menu = self.diagram_menu.take().is_some();
         let scope_menu = self.projects.close_scope();
         let project_sheet = self.projects.close_sheet();
-        let open = timer_menu
+        // Close transient Find bar on menu dismissal, leaving the docked
+        // Contact info side panel open when opening Customize or menus.
+        let dm_find = self.dm_find.take().is_some();
+        self.dm_find_fx.cut();
+        let open = dm_find
+            || timer_menu
             || diagram_menu
             || scope_menu
             || project_sheet
@@ -360,7 +395,9 @@ impl KeelWindow {
             || self.automations.run_menu
             || self.bots.customize_open
             || self.bots.info_bot.is_some()
+            || self.confirm.is_open()
             || self.bots.confirming_delete.is_some()
+            || self.model_menu.acp.switch_confirm.is_some()
             || self.bots.show_header_menu
             || self.bots.card_menu_bot.is_some()
             || self.confirming_delete_projects.is_some()
@@ -377,8 +414,14 @@ impl KeelWindow {
         if self.bots.info_bot.is_some() {
             self.dismiss_bot_info(cx);
         }
+        if self.confirm.is_open() {
+            self.dismiss_confirm_modal(cx);
+        }
         if self.bots.confirming_delete.is_some() {
             self.dismiss_delete_bot(cx);
+        }
+        if self.model_menu.acp.switch_confirm.is_some() {
+            self.dismiss_switch_agent_modal(cx);
         }
         self.bots.show_header_menu = false;
         self.bots.card_menu_bot = None;

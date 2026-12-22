@@ -51,33 +51,26 @@ impl ModeSlide {
     }
 }
 
-/// Live presentation state for the nested active tree rail (`2px` flat bar).
-/// Glides between nested rows with distance-scaled duration and fades in/out
-/// cleanly when crossing between nested rows and ungrouped top-level chats.
-#[derive(Clone, Copy)]
-pub(super) struct ActiveRailSlide {
-    started: Instant,
-    duration: std::time::Duration,
-    from_y: f32,
-    to_y: f32,
-    from_opacity: f32,
-    to_opacity: f32,
-    row_h: f32,
+/// A closing search has geometry but no live editor. Non-pointer state
+/// changes (a restored query, a tab change, Reduce Motion) don't start a reveal.
+struct SearchFrame {
+    mounted: bool,
+    live: bool,
+    animating: bool,
+    amount: f32,
 }
 
-impl ActiveRailSlide {
-    fn sample(self, now: Instant) -> (f32, f32) {
-        let t = (now.saturating_duration_since(self.started).as_secs_f32()
-            / self.duration.as_secs_f32().max(0.001))
-        .clamp(0., 1.);
-        let eased = crate::motion::glide_curve(t);
-        let y = self.from_y + (self.to_y - self.from_y) * eased;
-        let opacity = self.from_opacity + (self.to_opacity - self.from_opacity) * eased;
-        (y, opacity)
-    }
-
-    fn done(self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started) >= self.duration
+impl SearchFrame {
+    fn sample(motion: &mut crate::motion::Presence, show: bool, reduced: bool, now: Instant) -> Self {
+        if reduced || motion.shown() != show {
+            motion.set(show, now, true);
+        }
+        Self {
+            mounted: motion.mounted(now),
+            live: show,
+            animating: motion.animating(now),
+            amount: motion.look_at(now).opacity,
+        }
     }
 }
 
@@ -86,6 +79,9 @@ impl ActiveRailSlide {
 #[derive(Default)]
 pub(super) struct SidebarHistory {
     slide: Option<ModeSlide>,
+    search_motion: crate::motion::Presence,
+    // Keep only paintable text while closing, never a live hidden input.
+    search_exit_text: Option<String>,
     pub(super) last_chat: Option<String>,
     pub(super) last_bot: Option<String>,
     pub(super) new_chat_draft: Option<gpui_base::input::InputContent>,
@@ -703,12 +699,18 @@ impl KeelWindow {
             !self.chats_filter.read(cx).value().is_empty()
         };
         let show_search = self.sidebar_search_open || has_query;
+        let search = SearchFrame::sample(
+            &mut self.sidebar_history.search_motion, show_search, reduced, now,
+        );
+        if !search.mounted {
+            self.sidebar_history.search_exit_text = None;
+        }
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .when(slide.is_some(), |d| {
+            .when(slide.is_some() || search.animating, |d| {
                 d.child(
                     gpui::canvas(
                         |_, _, _| (),
@@ -733,8 +735,8 @@ impl KeelWindow {
                 )
             })
             .child(self.render_sidebar_modes(team, position, t, cx))
-            .when(show_search, |d| {
-                d.child(self.render_sidebar_search(team, t, cx))
+            .when(search.mounted, |d| {
+                d.child(self.render_sidebar_search(team, search.live, search.amount, t, cx))
             })
             .when(!team, |d| d.children(self.render_rename_prompt(t, cx)))
             .child(
@@ -816,23 +818,18 @@ impl KeelWindow {
             .items_center()
             .gap(zpx(2.))
             .child(
-                icon_btn("sidebar-search-btn", Icon::Search, search_active, search_tip).on_click(
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.sidebar_search_open = !this.sidebar_search_open;
-                        if this.sidebar_search_open {
-                            let input = if team {
-                                &this.bots_filter
-                            } else {
-                                &this.chats_filter
-                            };
-                            input.update(cx, |s, cx| s.focus(window, cx));
-                        } else {
+                icon_btn("sidebar-search-btn", Icon::Search, search_active, search_tip)
+                    .track_focus(&self.sidebar_search_trigger)
+                    .aria_expanded(search_active)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.set_sidebar_search(
+                            !search_active, team, event.is_keyboard(), window, cx,
+                        );
+                        if search_active {
                             this.chats_filter.update(cx, |s, cx| s.set_value("", window, cx));
                             this.bots_filter.update(cx, |s, cx| s.set_value("", window, cx));
                         }
-                        cx.notify();
-                    }),
-                ),
+                    })),
             )
             .child(
                 icon_btn(
@@ -867,9 +864,36 @@ impl KeelWindow {
             )
     }
 
+    fn set_sidebar_search(
+        &mut self,
+        open: bool,
+        team: bool,
+        keyboard: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = if team { &self.bots_filter } else { &self.chats_filter };
+        let snap = keyboard || self.reduced();
+        let value = input.read(cx).value();
+        self.sidebar_history.search_exit_text =
+            (!open && !snap && !value.is_empty()).then(|| value.to_string());
+        self.sidebar_search_open = open;
+        self.sidebar_history.search_motion.set(open, Instant::now(), snap);
+        if open {
+            // Typing belongs to the input from the very first frame.
+            input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            // Dismissal returns focus before the visual tail plays.
+            window.focus(&self.sidebar_search_trigger, cx);
+        }
+        cx.notify();
+    }
+
     fn render_sidebar_search(
         &self,
         team: bool,
+        live: bool,
+        amount: f32,
         t: Tokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -879,9 +903,15 @@ impl KeelWindow {
             &self.chats_filter
         };
         let has_query = !input.read(cx).value().is_empty();
+        const FIELD_H: f32 = 28.;
+        const GAP: f32 = 8.;
         let search = div()
+            .relative()
+            .top(zpx(-2. * (1. - amount)))
+            .opacity(amount)
             .w_full()
-            .h(zpx(28.))
+            .h(zpx(FIELD_H))
+            .flex_none()
             .px(zpx(8.))
             .flex()
             .flex_row()
@@ -898,39 +928,66 @@ impl KeelWindow {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(input.clone().into_any_element()),
+                    .overflow_hidden()
+                    .map(|d| {
+                        if live {
+                            d.child(input.clone().into_any_element())
+                        } else {
+                            let label = self.sidebar_history.search_exit_text.as_deref().unwrap_or(
+                                if team { "Search teammates" } else { "Search chats" },
+                            );
+                            d.truncate().child(label.to_owned())
+                        }
+                    }),
             )
             .child(
                 div()
-                    .id("sidebar-search-clear-btn")
                     .size(zpx(18.))
                     .flex_none()
                     .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
                     .text_color(sidebar_meta_color(t))
-                    .hover(|s| s.text_color(c(t.text)))
-                    .hover_fade(c(t.hover), None)
-                    .active(|s| s.opacity(crate::style::PRESS_OPACITY))
                     .child(Icon::Close.sized(crate::icons::IconSize::Xs))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        let input = if team {
-                            &this.bots_filter
-                        } else {
-                            &this.chats_filter
-                        };
-                        if has_query {
-                            input.update(cx, |s, cx| s.set_value("", window, cx));
-                        } else {
-                            this.sidebar_search_open = false;
+                    .map(|d| {
+                        if !live {
+                            return d.into_any_element();
                         }
-                        cx.notify();
-                    })),
+                        d.id("sidebar-search-clear-btn")
+                            .role(gpui::Role::Button)
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.shadow(super::controls::settings_focus_outline(t)))
+                            .aria_label(if has_query { "Clear search" } else { "Close search" })
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(t.text)))
+                            .hover_fade(c(t.hover), None)
+                            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                if has_query {
+                                    let input = if team { &this.bots_filter } else { &this.chats_filter };
+                                    input.update(cx, |s, cx| {
+                                        s.set_value("", window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                } else {
+                                    this.set_sidebar_search(false, team, event.is_keyboard(), window, cx);
+                                }
+                            }))
+                            .into_any_element()
+                    }),
             );
 
-        div().flex_none().px(zpx(10.)).pb(zpx(8.)).child(search)
+        // Reveal a full-sized, top-anchored field; never squash its text.
+        // The list below moves by the same amount, including the bottom gap.
+        div()
+            .flex_none()
+            .h(zpx((FIELD_H + GAP) * amount))
+            .overflow_hidden()
+            .px(zpx(10.))
+            .child(search)
     }
 
     fn render_top_nav_row(
@@ -1977,14 +2034,6 @@ impl KeelWindow {
             })
             .collect();
         self.plan_glides(&positions);
-        self.row_nested = items
-            .iter()
-            .filter_map(|(key, _, item)| match item {
-                SidebarItem::Row(_, _, true) => Some(key.clone()),
-                _ => None,
-            })
-            .collect();
-
         let selecting =
             self.select_mode || !self.selected_chats.is_empty() || self.select_leaving.is_some();
         let select_leaving = self.select_leaving.is_some();
@@ -1993,7 +2042,6 @@ impl KeelWindow {
         if self.sidebar_toggling() {
             self.row_glide.clear();
             self.row_enter.clear();
-            self.active_rail_slide = None;
         }
         if selecting
             || self
@@ -2010,32 +2058,7 @@ impl KeelWindow {
         }
         let reduced = self.reduced();
         let glide_now = std::time::Instant::now();
-        let active_row_h = row_pitch - 1.;
-        let rail_state = if reduced || selecting || self.resizing_sidebar || searching {
-            self.active_rail_slide = None;
-            None
-        } else {
-            self.active_rail_slide
-                .filter(|s| !s.done(glide_now) && (s.row_h - active_row_h).abs() < 0.5)
-                .map(|mut s| {
-                    // Keep target synced if the active row repositioned during flight.
-                    if let Some(id) = self.state.active_tab.as_deref()
-                        && self.row_nested.contains(id)
-                        && let Some(&y) = self.row_order.get(id)
-                    {
-                        s.to_y = y;
-                    }
-                    self.active_rail_slide = Some(s);
-                    s.sample(glide_now)
-                })
-                .or_else(|| {
-                    self.active_rail_slide = None;
-                    None
-                })
-        };
-        let rail_moving = rail_state.is_some();
-        let gliding =
-            !reduced && (!self.row_glide.is_empty() || !self.row_enter.is_empty() || rail_moving);
+        let gliding = !reduced && (!self.row_glide.is_empty() || !self.row_enter.is_empty());
         let mut row_ix = 0;
         let children: Vec<AnyElement> = items
             .into_iter()
@@ -2114,7 +2137,6 @@ impl KeelWindow {
                             select_gen,
                             select_leaving,
                             nested,
-                            rail_moving,
                             chat_menu_phase,
                             t,
                             cx,
@@ -2195,19 +2217,7 @@ impl KeelWindow {
                             .flex()
                             .flex_col()
                             .gap_px()
-                            .children(children)
-                            .when_some(rail_state, |d, (rail_y, rail_opacity)| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .left(zpx(14.))
-                                        .top(zpx(rail_y - 1.))
-                                        .h(zpx(active_row_h + 2.))
-                                        .w(px(2.))
-                                        .opacity(rail_opacity)
-                                        .bg(c(t.text)),
-                                )
-                            }),
+                            .children(children),
                     )
                     .when(gliding, |d| {
                         d.child(
@@ -2549,7 +2559,6 @@ impl KeelWindow {
         select_gen: u64,
         select_leaving: bool,
         nested: bool,
-        rail_moving: bool,
         chat_menu_phase: Option<Option<u64>>,
         t: Tokens,
         cx: &mut Context<Self>,
@@ -2921,27 +2930,17 @@ impl KeelWindow {
             .flex_row()
             .items_center()
             .cursor_pointer()
-            // Tree rail sits in the left gutter outside the inset pill; the active
-            // row replaces the 1px guide with a crisp flat 2px segment on the same axis.
-            // While `rail_moving` is true, one floating bar glides across rows instead.
+            // Nesting guides describe the tree; selection is shown by the row fill.
             .when(nested, |d| {
-                d.child(if active && !selecting && !rail_moving {
-                    div()
-                        .absolute()
-                        .left(zpx(14.))
-                        .top(zpx(-1.))
-                        .bottom(zpx(-1.))
-                        .w(px(2.))
-                        .bg(c(t.text))
-                } else {
+                d.child(
                     div()
                         .absolute()
                         .left(zpx(14.5))
                         .top(zpx(-1.))
                         .bottom(zpx(-1.))
                         .w(px(1.))
-                        .bg(c(t.border).opacity(0.7))
-                })
+                        .bg(c(t.border).opacity(0.7)),
+                )
             })
             // ⌘-click toggles, ⇧-click selects a range; while in select mode or
             // anything is selected a plain click toggles too. Otherwise it opens.
@@ -2972,7 +2971,6 @@ impl KeelWindow {
                         }
                     }
                     None => {
-                        this.begin_active_rail_slide(&open_id, !event.is_keyboard());
                         this.close_menus(cx);
                         this.close_pages();
                         this.finish_settings_exit(cx);
@@ -3046,68 +3044,6 @@ impl KeelWindow {
             }),
             items,
         )
-    }
-
-    /// Retarget the sliding 2px active track segment from its live position
-    /// to `next_id`. Skipped on keyboard navigation and reduced motion.
-    fn begin_active_rail_slide(&mut self, next_id: &str, animate: bool) {
-        if !animate || self.reduced() || self.resizing_sidebar {
-            self.active_rail_slide = None;
-            return;
-        }
-        let prev_id = self.state.active_tab.as_deref();
-        if prev_id == Some(next_id) {
-            return;
-        }
-        let now = Instant::now();
-        let row_h = self.chat_row_pitch() - 1.;
-        let current = self
-            .active_rail_slide
-            .filter(|s| !s.done(now) && (s.row_h - row_h).abs() < 0.5)
-            .map(|s| s.sample(now))
-            .or_else(|| {
-                let id = prev_id?;
-                let y = *self.row_order.get(id)?;
-                let op = if self.row_nested.contains(id) { 1. } else { 0. };
-                Some((y, op))
-            });
-        let target_nested = self.row_nested.contains(next_id);
-        let target_y = self.row_order.get(next_id).copied();
-        let (Some((mut from_y, from_opacity)), target_op) =
-            (current, if target_nested { 1. } else { 0. })
-        else {
-            self.active_rail_slide = None;
-            return;
-        };
-        let Some(mut to_y) = target_y else {
-            self.active_rail_slide = None;
-            return;
-        };
-        // Fade cleanly in/out in place when crossing between nested and ungrouped rows.
-        if from_opacity <= 0.01 && target_op <= 0.01 {
-            self.active_rail_slide = None;
-            return;
-        }
-        if from_opacity <= 0.01 {
-            from_y = to_y;
-        } else if target_op <= 0.01 {
-            to_y = from_y;
-        }
-        let dist = (to_y - from_y).abs();
-        let ms = if from_opacity == target_op {
-            (150. + dist * 0.45).clamp(150., 260.)
-        } else {
-            140.
-        };
-        self.active_rail_slide = Some(ActiveRailSlide {
-            started: now,
-            duration: std::time::Duration::from_millis(ms as u64),
-            from_y,
-            to_y,
-            from_opacity,
-            to_opacity: target_op,
-            row_h,
-        });
     }
 
     /// Compare this frame's layout with the last one. An item that moved
@@ -3446,26 +3382,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_rail_slide_eases_and_completes() {
-        let start = Instant::now();
-        let dur = std::time::Duration::from_millis(180);
-        let slide = ActiveRailSlide {
-            started: start,
-            duration: dur,
-            from_y: 100.,
-            to_y: 160.,
-            from_opacity: 1.,
-            to_opacity: 1.,
-            row_h: 29.,
-        };
-        let (y0, op0) = slide.sample(start);
-        assert_eq!((y0, op0), (100., 1.));
-        let (ym, _) = slide.sample(start + dur / 3);
-        assert!(ym > 130. && ym < 160., "steep ease-out leads early: {ym}");
-        assert!(!slide.done(start + dur / 2));
-        assert!(slide.done(start + dur));
-        let (y1, op1) = slide.sample(start + dur);
-        assert_eq!((y1, op1), (160., 1.));
+    fn sidebar_search_reverses_without_a_jump_or_hidden_editor() {
+        use crate::motion::{PILL_IN, PILL_OUT, Presence};
+        let now = Instant::now();
+        let mut motion = Presence::hidden();
+        motion.set(true, now, false);
+        let entering = SearchFrame::sample(&mut motion, true, false, now);
+        assert!(entering.live && entering.mounted && entering.animating);
+        let mid = now + PILL_IN / 3;
+        let x = SearchFrame::sample(&mut motion, true, false, mid).amount;
+        assert!(x > 0. && x < 1.);
+        motion.set(false, mid, false);
+        let leaving = SearchFrame::sample(&mut motion, false, false, mid);
+        assert!(!leaving.live && leaving.mounted && leaving.animating);
+        assert_eq!(leaving.amount, x);
+        let mid_exit = mid + PILL_OUT / 4;
+        let y = SearchFrame::sample(&mut motion, false, false, mid_exit).amount;
+        motion.set(true, mid_exit, false);
+        assert_eq!(SearchFrame::sample(&mut motion, true, false, mid_exit).amount, y);
+        let open = mid_exit + PILL_IN;
+        assert_eq!(SearchFrame::sample(&mut motion, true, false, open).amount, 1.);
+        motion.set(false, open, false);
+        let gone = SearchFrame::sample(&mut motion, false, false, open + PILL_OUT);
+        assert!(!gone.live && !gone.mounted && !gone.animating);
+        assert_eq!(gone.amount, 0.);
+    }
+
+    #[test]
+    fn sidebar_search_keyboard_query_and_reduce_motion_snap() {
+        use crate::motion::Presence;
+        let now = Instant::now();
+        let mut motion = Presence::hidden();
+        // An existing query revealing the field on a tab change is immediate.
+        let query = SearchFrame::sample(&mut motion, true, false, now);
+        assert!(query.live && !query.animating);
+        assert_eq!(query.amount, 1.);
+        // Keyboard dismissal has neither an exit hitbox nor a layout tail.
+        motion.set(false, now, true);
+        assert!(!SearchFrame::sample(&mut motion, false, false, now).mounted);
+        // OS preference changes cut a pointer animation already in flight.
+        motion.set(true, now, false);
+        let reduced = SearchFrame::sample(&mut motion, true, true, now);
+        assert!(reduced.live && !reduced.animating);
+        assert_eq!(reduced.amount, 1.);
+        motion.set(false, now, false);
+        assert!(!SearchFrame::sample(&mut motion, false, true, now).mounted);
     }
 
     #[test]

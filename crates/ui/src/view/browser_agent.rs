@@ -462,6 +462,7 @@ impl KeelWindow {
                 let for_current_chat =
                     self.current_chat.as_deref() == Some(req.chat.as_str()) || req.chat.is_empty();
                 let should_focus_browser = for_current_chat
+                    && !self.teammate_artifact_drawer_active()
                     && (!self.right_panel.open
                         || matches!(
                             self.right_panel_active_kind(),
