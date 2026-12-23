@@ -87,7 +87,7 @@ impl KeelWindow {
         } else if self.projects.home.is_some() {
             "What would you like to work on?"
         } else {
-            "Do anything…"
+            "Reply, @file, or /command…"
         };
         if self.composer_placeholder != placeholder {
             self.composer_placeholder = placeholder.to_string();

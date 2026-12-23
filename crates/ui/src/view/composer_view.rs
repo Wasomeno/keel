@@ -16,6 +16,78 @@ use crate::icons::Icon;
 use crate::style::{KeelStyled, c};
 use suggestion_flow::{SuggestionBadge, SuggestionFlow};
 
+fn subagent_pill_tip(active: usize, running: usize) -> String {
+    match (running, active.saturating_sub(running)) {
+        (0, 0) => "View subagents".into(),
+        (0, _) => "Waiting for input".into(),
+        (_, 0) => "View running subagents".into(),
+        (_, waiting) => format!("{running} running · {waiting} waiting for input"),
+    }
+}
+
+// Match the transcript wave without restarting when the pill count changes.
+fn subagent_node_opacities(elapsed: std::time::Duration) -> [f32; 3] {
+    let phase = (elapsed.as_secs_f64() / crate::motion::DOT_GRID_PERIOD.as_secs_f64()).fract() as f32;
+    [0., 1. / 3., 2. / 3.].map(|offset| {
+        let wave = ((phase - offset) * std::f32::consts::TAU).cos();
+        (0.5 + 0.5 * wave).powi(2)
+    })
+}
+
+fn subagent_indicator_content(
+    label: String,
+    t: Tokens,
+    running: bool,
+    reduced: bool,
+    clock_epoch: std::time::Instant,
+    turn_epoch: std::time::Instant,
+) -> AnyElement {
+    use gpui::AnimationExt as _;
+
+    let size = zpx(13.);
+    let row = div().flex().items_center().gap_1p5();
+    if !running || reduced {
+        let icon = if running { Icon::NetworkActive } else { Icon::Network };
+        return row.child(icon.el(size)).child(label).into_any_element();
+    }
+
+    // One frame request drives both the network pulse and the transcript shimmer.
+    row.with_animation(
+        "subagent-network",
+        gpui::Animation::new(crate::motion::DOT_GRID_PERIOD).repeat(),
+        move |row, _| {
+            let now = std::time::Instant::now();
+            let levels = subagent_node_opacities(now.saturating_duration_since(clock_epoch));
+            // Overlay only the nodes in network-active.svg's 24-unit viewBox.
+            let unit = size / 24.;
+            let nodes = [(8.5, 1.5), (1.5, 15.5), (15.5, 15.5)];
+            let mark = div()
+                .relative()
+                .flex_none()
+                .size(size)
+                .child(Icon::NetworkActive.el(size))
+                .children(nodes.into_iter().zip(levels).map(|((x, y), level)| {
+                    div()
+                        .absolute()
+                        .left(unit * x)
+                        .top(unit * y)
+                        .size(unit * 7.)
+                        .rounded(unit * 1.7)
+                        .bg(c(t.text).opacity(level))
+                }));
+            row.child(mark).child(crate::trace_view::live_activity_word_with_strength(
+                &label,
+                now.saturating_duration_since(turn_epoch),
+                c(t.text_muted),
+                c(t.text),
+                false,
+                0.68,
+            ))
+        },
+    )
+    .into_any_element()
+}
+
 // Preparing and ready images occupy the identical tile without a layout jump.
 fn image_tile(t: Tokens) -> gpui::Div {
     div().relative().flex_none().size(zpx(56.))
@@ -65,15 +137,19 @@ fn image_loading_face(
         )
 }
 
-/// Send button disc and icon ink: the same dark disc whether or not it can
-/// send; disabled only dims the whole button. Swaps at once (it follows
-/// typing, and keyboard changes don't animate).
+/// Send button disc, icon ink, and opacity. Quiet recessed disc while disabled
+/// so an empty button never competes with the composer; crisp ink when ready.
 pub(super) fn send_look(enabled: bool, t: Tokens) -> (gpui::Hsla, gpui::Hsla, f32) {
-    (
-        c(t.text),
-        c(t.text_on_accent),
-        if enabled { 1. } else { SEND_DISABLED },
-    )
+    if enabled {
+        return (c(t.text), c(t.text_on_accent), 1.);
+    }
+    if t == Tokens::dark() {
+        (c(0x24242AFF), c(0x6A6A76FF), 1.)
+    } else if t == Tokens::light() {
+        (c(0xE6E4DFFF), c(0x8A8680FF), 1.)
+    } else {
+        (c(t.surface), c(t.text_faint), 1.)
+    }
 }
 
 pub(super) fn composer_frame(
@@ -81,8 +157,8 @@ pub(super) fn composer_frame(
     t: Tokens,
 ) -> gpui::Stateful<gpui::Div> {
     panel
-        .rounded(zpx(18.))
-        .bg(c(t.floating))
+        .rounded(zpx(14.))
+        .bg(c(t.input))
         .border_1()
         .border_color(c(t.border))
         .flex()
@@ -90,7 +166,7 @@ pub(super) fn composer_frame(
 }
 
 pub(super) fn docked_composer_body(
-    t: Tokens,
+    _t: Tokens,
     pending_images: impl IntoIterator<Item = AnyElement>,
     input: impl IntoElement,
     controls: impl IntoElement,
@@ -102,18 +178,17 @@ pub(super) fn docked_composer_body(
         .pb_2()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap_1p5()
         .children(pending_images)
         .child(
             div()
                 .w_full()
-                .px_1()
-                .min_h(zpx(32.))
+                .px(zpx(2.))
+                .min_h(zpx(28.))
                 .flex()
                 .items_center()
                 .child(div().flex_1().min_w_0().child(input)),
         )
-        .child(div().h(zpx(1.)).w_full().bg(c(t.border)).opacity(0.35))
         .child(controls)
 }
 
@@ -920,21 +995,27 @@ impl KeelWindow {
                 Icon::Send
             };
             let (bg, fg, opacity) = send_look(enabled, t);
+            let is_stop = icon == Icon::Stop;
             div()
                 .id("composer-primary-btn")
                 .relative()
                 .children(super::dev::GeoTrace::probe(&self.geo_trace, |g| &g.send))
-                .size(zpx(30.))
+                .size(zpx(28.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_full()
+                .when(is_stop, |s| s.rounded(zpx(8.)))
+                .when(!is_stop, |s| s.rounded_full())
                 .bg(bg)
                 .text_color(fg)
                 .opacity(opacity)
-                .when(enabled, |s| s.cursor_pointer().hover(|s| s.opacity(0.85)))
-                .child(icon.el(zpx(if icon == Icon::Stop { 10. } else { 15. })))
+                .when(enabled, |s| {
+                    s.cursor_pointer()
+                        .hover(|s| s.opacity(0.88))
+                        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+                })
+                .child(icon.el(zpx(if is_stop { 9.5 } else { 14. })))
                 .keel_tooltip(move |_, cx| cx.new(|_| Tip::new(action.label(), t)).into())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.handle_primary_button(window, cx)
@@ -1191,7 +1272,7 @@ impl KeelWindow {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(attach)
+                    .child(attach.ml(zpx(-ATTACH_GLYPH_PAD)))
                     .children(permission_chip.take())
                     .children(scope_chip.take())
                     .child(div().flex_1())
@@ -1311,7 +1392,10 @@ impl KeelWindow {
                 )
             })
             .flatten();
-        let reserve_tab = tab.is_some() || dropping;
+        // The outgoing hero tab is mounted `.absolute()` outside layout flow
+        // mid-drop, so reserving `TAB_HEIGHT` only inflated `dock_h` and snapped
+        // the dock down 34px when the drop settled.
+        let reserve_tab = tab.is_some();
         div()
             .flex_none()
             .w_full()
@@ -1432,51 +1516,55 @@ impl KeelWindow {
                 self.right_panel_active_kind(),
                 Some(super::right_panel::RightTabKind::Subagents)
             );
-        let tip_label = "View subagents";
+        if panel_active {
+            return None;
+        }
+        let running = self.running_subagent_count();
+        let tip_label = subagent_pill_tip(active_count, running);
 
         // Reduced motion: gentle opacity fade only, no spatial travel or scale.
         let dy = if reduced { 0.0 } else { 6.0 * (1.0 - pill_p) };
         let pill_scale = if reduced { 1.0 } else { 0.92 + 0.08 * pill_p };
 
-        // Keep the sweep in phase with the transcript, even as the count changes.
         let label = if count == 1 {
             "1 subagent".to_string()
         } else {
             format!("{count} subagents")
         };
-        let shimmering = !reduced && self.running_subagent_count() > 0;
-        let base = c(if shimmering { t.text_muted } else { t.text });
-        if shimmering {
-            self.kick_motion(cx);
-        }
-        let elapsed = now.saturating_duration_since(self.loader_seed.0);
-
         let pill = div()
             .id("composer-subagents-pill")
             .hover_probe("composer-subagents-pill")
             .group("composer-subagents-pill")
-            .h(zpx(32. * pill_scale))
-            .px_3()
-            .floating_surface(t)
-            .rounded_full()
-            .when(panel_active, |d| d.border_color(c(t.accent).opacity(0.65)))
+            .role(gpui::Role::Button).aria_label(format!("{label}, {tip_label}"))
+            .focusable()
+            .tab_stop(true)
+            .border_b_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(move |s| s.border_color(c(t.focus)))
+            .h(zpx(28. * pill_scale))
+            .px_2p5()
             .flex()
             .flex_row()
             .items_center()
             .opacity(pill_p)
             .when(active_count > 0, |d| {
                 d.cursor_pointer()
-                    .hover_fade(c(t.hover), Some(c(t.selected)))
+                    .hover(move |s| s.text_color(c(t.text)))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         this.open_subagents_panel(window, cx);
                     }))
             })
-            .t_small()
+            .t_caption()
             .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(base)
-            .child(crate::trace_view::live_activity_word(
-                &label, elapsed, base, c(t.text), !shimmering,
+            .text_color(c(t.text_muted))
+            .child(subagent_indicator_content(
+                label,
+                t,
+                running > 0,
+                reduced,
+                self.clock_epoch,
+                self.loader_seed.0,
             ));
 
         let bubble = div()
@@ -2663,6 +2751,7 @@ impl KeelWindow {
                 .menu_phase(PERMISSION_MENU_ID, is_open, cx)
                 .map(|leaving| self.render_permission_menu(leaving, show_permission_timing, t, cx));
             let planning = self.plan_on();
+            let full_access = !planning && self.effective_permission() == PermissionMode::FullAccess;
             let label = if planning {
                 div()
                     .flex()
@@ -2691,9 +2780,15 @@ impl KeelWindow {
                 )
                 .children(menu)
                 .child(
-                    chip("permission-picker-btn", t, is_open)
+                    chip_with_tone("permission-picker-btn", t, is_open, full_access)
                         .child(label)
-                        .child(Icon::ChevronDown.el(zpx(10.)).text_color(c(t.text_faint)))
+                        .child(
+                            Icon::ChevronDown.el(zpx(10.)).text_color(if full_access {
+                                c(t.danger).opacity(0.75)
+                            } else {
+                                c(t.text_faint)
+                            }),
+                        )
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if this.menu_just_dismissed(PERMISSION_MENU_ID) {
                                 return;
@@ -4082,6 +4177,23 @@ impl KeelWindow {
 }
 
 fn chip(id: &'static str, t: Tokens, active: bool) -> gpui::Stateful<gpui::Div> {
+    chip_with_tone(id, t, active, false)
+}
+
+fn chip_with_tone(
+    id: &'static str,
+    t: Tokens,
+    active: bool,
+    danger: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let fg = if danger {
+        c(t.danger)
+    } else if active {
+        c(t.text)
+    } else {
+        c(t.text_muted)
+    };
+    let hover_fg = if danger { c(t.danger) } else { c(t.text) };
     div()
         .id(id)
         .h(zpx(26.))
@@ -4092,10 +4204,11 @@ fn chip(id: &'static str, t: Tokens, active: bool) -> gpui::Stateful<gpui::Div> 
         .gap_1()
         .rounded(crate::style::r_md())
         .t_small()
-        .text_color(c(if active { t.text } else { t.text_muted }))
+        .text_color(fg)
         .cursor_pointer()
+        .when(danger, |s| s.font_weight(gpui::FontWeight::MEDIUM))
         .when(active, |s| s.bg(c(t.selected)))
-        .hover(|s| s.text_color(c(t.text)))
+        .hover(move |s| s.text_color(hover_fg))
         .hover_fade(c(t.hover), None)
 }
 
@@ -4138,6 +4251,26 @@ fn target_tab(t: Tokens) -> gpui::Div {
 #[cfg(test)]
 mod slider_tests {
     use super::*;
+
+    #[test]
+    fn subagent_pill_distinguishes_waiting_from_running() {
+        assert_eq!(subagent_pill_tip(3, 3), "View running subagents");
+        assert_eq!(subagent_pill_tip(3, 2), "2 running · 1 waiting for input");
+        assert_eq!(subagent_pill_tip(3, 0), "Waiting for input");
+        assert_eq!(subagent_pill_tip(0, 0), "View subagents");
+    }
+
+    #[test]
+    fn subagent_nodes_take_turns_and_loop_on_the_chat_clock() {
+        let period = crate::motion::DOT_GRID_PERIOD;
+        let start = subagent_node_opacities(std::time::Duration::ZERO);
+        assert_eq!(start, subagent_node_opacities(period));
+        for i in 0..3 {
+            let levels = subagent_node_opacities(period * i / 3);
+            assert_eq!(levels[i as usize], 1.);
+            assert!(levels.iter().filter(|&&v| v < 0.1).count() == 2);
+        }
+    }
 
     #[test]
     fn the_suggestion_pill_rises_in_and_sinks_out_faster() {
@@ -4194,14 +4327,15 @@ mod slider_tests {
     }
 
     #[test]
-    fn a_disabled_send_is_the_same_disc_only_dimmed() {
+    fn a_disabled_send_uses_recessed_surface_and_quiet_ink() {
         for dark in [false, true] {
             let t = keel_theme::resolve_theme(None, dark);
             let (on_bg, on_fg, on) = send_look(true, t);
             let (off_bg, off_fg, off) = send_look(false, t);
-            assert_eq!((on_bg, on_fg), (off_bg, off_fg));
-            assert_eq!(on, 1.);
-            assert!(off > 0.3 && off < 0.6, "{off}");
+            assert_eq!((on_bg, on_fg, on), (c(t.text), c(t.text_on_accent), 1.));
+            assert_ne!(off_bg, on_bg);
+            assert_ne!(off_fg, on_fg);
+            assert_eq!(off, 1.);
         }
     }
 

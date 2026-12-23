@@ -6,7 +6,7 @@
 //! the view's motion ticker repaints while any of those windows is open.
 //! Standalone activity outside a trace uses one repaint animation.
 
-use crate::hover_fade::{HoverFadeExt, reveal_on_hover};
+use crate::hover_fade::HoverFadeExt;
 use gpui::{
     Animation, AnimationExt, AnyElement, Element, ElementId, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
@@ -1775,7 +1775,9 @@ impl ActivityExit {
         let p = crate::motion::activity_progress(now.saturating_duration_since(self.at), reduced)?;
         Some(
             div()
-                .opacity(0.56 * (1. - p))
+                .relative()
+                .top(zpx(-3. * p))
+                .opacity(1. - p)
                 .child(live_status_chrome_with_indicator(
                     div().whitespace_nowrap().child(self.label.clone()).into_any_element(),
                     None,
@@ -1835,7 +1837,7 @@ fn quiet_label_weight(x: f32, advance: f32, phase: f32) -> f32 {
     if d.abs() >= wing {
         0.
     } else {
-        0.47 * (0.5 + 0.5 * (std::f32::consts::PI * d / wing).cos())
+        0.5 + 0.5 * (std::f32::consts::PI * d / wing).cos()
     }
 }
 
@@ -1848,12 +1850,23 @@ pub(crate) fn live_activity_word(
     peak: gpui::Hsla,
     reduced: bool,
 ) -> AnyElement {
+    live_activity_word_with_strength(label, elapsed, base, peak, reduced, 0.47)
+}
+
+pub(crate) fn live_activity_word_with_strength(
+    label: &str,
+    elapsed: std::time::Duration,
+    base: gpui::Hsla,
+    peak: gpui::Hsla,
+    reduced: bool,
+    strength: f32,
+) -> AnyElement {
     let plain = gpui::StyledText::new(label.to_owned());
     if let Some(phase) = quiet_label_playback_phase(
         elapsed,
         reduced || label.trim().is_empty() || base == peak,
     ) {
-        QuietLabel { plain, phase, base, peak }.into_any_element()
+        QuietLabel { plain, phase, base, peak, strength }.into_any_element()
     } else {
         plain.into_any_element()
     }
@@ -1868,6 +1881,7 @@ struct QuietLabel {
     phase: f32,
     base: gpui::Hsla,
     peak: gpui::Hsla,
+    strength: f32,
 }
 
 impl IntoElement for QuietLabel {
@@ -1944,7 +1958,8 @@ impl Element for QuietLabel {
                 let len = ch.len_utf8();
                 let x0 = f32::from(shaped.x_for_index(i));
                 let x1 = f32::from(shaped.x_for_index(i + len));
-                let weight = quiet_label_weight((x0 + x1) / (2. * zoom), advance, self.phase);
+                let weight = self.strength
+                    * quiet_label_weight((x0 + x1) / (2. * zoom), advance, self.phase);
                 let color = if weight == 0. || ch.is_whitespace() {
                     self.base
                 } else {
@@ -1980,11 +1995,15 @@ impl Element for QuietLabel {
     }
 }
 
+fn is_subagents_only_summary(label: &str) -> bool {
+    label.contains("subagent") && !label.contains("tool call") && !label.contains("step")
+}
+
 /// A turn's steps, folded into an editorial byline.
 pub fn render_turn_summary(
     item: &TranscriptRowItem,
     label: &str,
-    _failed: bool,
+    failed: bool,
     expanded: bool,
     live: bool,
     rc: &RowContext,
@@ -2028,7 +2047,6 @@ pub fn render_turn_summary(
                     t,
                     activity_dots(muted, elapsed, rc.reduced),
                 )
-                .opacity(transition.map_or(1., |(_, p)| 0.85 + 0.15 * p))
                 .id(ElementId::Name(group.clone()))
                 .group(group)
                 .w_full()
@@ -2041,23 +2059,33 @@ pub fn render_turn_summary(
                 rc,
             ));
     }
-    let has_errors = label.contains(" failed");
     let (title, timing) = label
         .rsplit_once(" · ")
         .filter(|(_, tail)| {
-            tail.starts_with(|ch: char| ch.is_ascii_digit()) && !tail.ends_with("failed")
+            tail.starts_with(|ch: char| ch.is_ascii_digit()) && !tail.contains("subagent")
         })
         .map_or((label, None), |(title, time)| (title, Some(time)));
     let label_color = if expanded { t.text } else { t.text_muted };
     let settled = transition.and_then(|(motion, p)| match motion {
-        crate::transcript::ActivityPaint::Settling { label, at } => Some((label, *at, p)),
+        crate::transcript::ActivityPaint::Settling { label, at } => {
+            let in_p = crate::motion::ease_out_strong(p);
+            let out_p = ease_out((p / 0.65).min(1.));
+            Some((label, *at, in_p, out_p))
+        }
         _ => None,
     });
+    let subagents_only = is_subagents_only_summary(label);
     let mark = div()
         .flex_none()
-        .text_color(c(if has_errors { t.danger } else { t.success }))
-        .child(if has_errors { Icon::Alert } else { Icon::Check }.el(zpx(12.)))
+        .text_color(c(t.text_faint))
+        .child(if subagents_only {
+            Icon::Network.el(zpx(12.5))
+        } else {
+            Icon::List.el(zpx(12.))
+        })
         .into_any_element();
+    // Show quiet failure status only on tool/mixed turn collapsibles, never on subagents-only rows.
+    let status_suffix = (!subagents_only && failed && !expanded).then_some("Failed");
     div()
         .w_full()
         .h(zpx(LINE_H))
@@ -2070,7 +2098,10 @@ pub fn render_turn_summary(
                 div()
                     .id(ElementId::Name(group.clone()))
                     .group(group.clone())
-                    .opacity(settled.map_or(1., |(_, _, p)| 0.78 + 0.22 * p))
+                    .relative()
+                    .when_some(settled, |d, (_, _, in_p, _)| {
+                        d.top(zpx(3. * (1. - in_p))).opacity(in_p)
+                    })
                     .w_full()
                     .h(zpx(LINE_H))
                     .max_w_full()
@@ -2111,6 +2142,13 @@ pub fn render_turn_summary(
                     .text_color(c(t.text_muted))
                     .child(time.to_owned())
             }))
+            .children(status_suffix.map(|status| {
+                div()
+                    .flex_none()
+                    .t_caption()
+                    .text_color(c(t.danger).opacity(0.88))
+                    .child(format!("· {status}"))
+            }))
             .child(
                 div()
                     .flex_none()
@@ -2123,16 +2161,16 @@ pub fn render_turn_summary(
                     )),
             ),
         )
-        .when_some(settled, |d, (outgoing, at, p)| {
+        .when_some(settled, |d, (outgoing, at, _, out_p)| {
             d.child(
                 div()
                     .absolute()
-                    .top_0()
+                    .top(zpx(-3. * out_p))
                     .left_0()
                     .right_0()
                     .h(zpx(LINE_H))
                     .overflow_hidden()
-                    .opacity((1. - p) * 0.40)
+                    .opacity(1. - out_p)
                     .child(live_status_chrome_with_indicator(
                         div()
                             .whitespace_nowrap()
@@ -2243,8 +2281,19 @@ impl StepSwap {
         let width = match (self.from_w, self.to_w) {
             (Some(a), Some(b)) => {
                 let age = now.saturating_duration_since(self.width_at).as_secs_f32();
-                let span = STEP_TOTAL.as_secs_f32();
-                Some(a + (b - a) * crate::motion::glide_curve((age / span.max(1e-3)).clamp(0., 1.)))
+                // Lead slightly ahead when growing so incoming glyphs aren't sliced mid-swap.
+                let span = if b > a {
+                    0.160
+                } else {
+                    STEP_TOTAL.as_secs_f32()
+                };
+                let t = (age / span.max(1e-3)).clamp(0., 1.);
+                let curve = if b > a {
+                    crate::motion::ease_out_strong(t)
+                } else {
+                    crate::motion::glide_curve(t)
+                };
+                Some(a + (b - a) * curve)
             }
             (Some(a), None) => Some(a),
             (_, b) => b,
@@ -2326,7 +2375,7 @@ fn fading_content(
         .h(zpx(LINE_H))
         .overflow_hidden()
         .map(|d| match width {
-            Some(w) => d.w(gpui::px(w)),
+            Some(w) => d.w(gpui::px(w.ceil())),
             // Not measured yet: the new wording sets the width.
             None => d.child(word(label).opacity(0.)),
         })
@@ -2349,8 +2398,41 @@ fn fading_content(
         .into_any_element()
 }
 
-/// A spawned subagent: "Running explore agent", live active step or concise
-/// completion stats, and `↗` to drill into its session.
+/// One status glyph across the transcript, list and detail view. Use the
+/// window clock so parallel rows never start independent animation loops.
+pub(crate) fn child_mark(
+    state: crate::subagent_state::ChildState,
+    t: keel_theme::Tokens,
+    elapsed: std::time::Duration,
+    reduced: bool,
+) -> gpui::Div {
+    use crate::subagent_state::ChildState::*;
+    let (icon, color) = match state {
+        Running => (Icon::Spinner, t.text_muted),
+        Waiting => (Icon::Comment, t.warning),
+        Done => (Icon::Check, t.success),
+        Failed => (Icon::Alert, t.danger),
+        NotStarted => (Icon::Alert, t.warning),
+        Stopped | Interrupted => (Icon::Stop, t.text_muted),
+        Unknown => (Icon::Circle, t.text_muted),
+    };
+    let mut glyph = icon.el(zpx(13.));
+    if state == Running && !reduced {
+        let phase = (elapsed.as_secs_f32() / crate::motion::SPIN.as_secs_f32()).fract();
+        glyph = glyph.with_transformation(gpui::Transformation::rotate(gpui::percentage(phase)));
+    }
+    div()
+        .size(zpx(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(c(color))
+        .child(glyph)
+}
+
+/// Keep the task legible and the action targets separate. Full output and
+/// diagnostic details belong to the session opened from this row.
 pub fn render_subagent(
     item: &TranscriptRowItem,
     subagent_id: &str,
@@ -2359,135 +2441,88 @@ pub fn render_subagent(
     summary: &str,
     rc: &RowContext,
 ) -> gpui::Div {
+    use crate::subagent_state::{ChildState, child_caption, child_duration};
     let t = rc.tokens;
-    use crate::subagent_state::ChildState;
-    let child_state = ChildState::parse(state);
-    let status = match child_state {
-        ChildState::Running => StepStatus::Running,
-        ChildState::Waiting => StepStatus::Pending,
-        ChildState::Done => StepStatus::Done,
-        ChildState::NotStarted | ChildState::Failed => StepStatus::Error,
-        ChildState::Stopped | ChildState::Interrupted | ChildState::Unknown => StepStatus::Cancelled,
-    };
-    let mut step = TraceStep::plan(item.row_id().to_string(), Vec::new(), status);
-    step.kind = StepKind::Subagent;
-    step.verb = crate::trace::verb_for(StepKind::Subagent, "agent");
-    let label = name.trim();
-    let live = rc.subagent_info.get(subagent_id);
-    // A fresh subagent the main agent summoned (`spawn_subagents`): titled by
-    // its brief, with live elapsed time and tool count.
-    let fresh = label == FRESH_SUBAGENT;
-    step.subject = if fresh {
-        String::new()
-    } else if label.is_empty() || keel_proto::bots::bot_id_from_subagent(label).is_some() {
-        "subagent".into()
-    } else if label.ends_with("agent") {
-        label.to_string()
-    } else {
-        format!("{label} agent")
-    };
-    let compact = |raw: &str, max_chars: usize| -> String {
-        let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        if single.chars().count() <= max_chars {
-            single
-        } else {
-            let head: String = single.chars().take(max_chars.saturating_sub(1)).collect();
-            format!("{head}…")
-        }
-    };
-    step.description = if child_state.live() && live.is_some_and(|i| i.stop_requested) {
-        Some("stopping".to_owned())
-    } else if child_state == ChildState::NotStarted {
-        Some(child_state.label().into())
-    } else if matches!(child_state, ChildState::Waiting | ChildState::Interrupted | ChildState::Unknown) {
-        Some(child_state.label().to_string())
-    } else if fresh {
-        Some(fresh_stats(status, live, summary, rc.now_ms))
-    } else {
-        match status {
-            StepStatus::Running => live
-                .and_then(|info| {
-                    if !info.active_tool.trim().is_empty() {
-                        Some(compact(&info.active_tool, 46))
-                    } else if !info.description.trim().is_empty() {
-                        Some(compact(&info.description, 46))
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| (!summary.trim().is_empty()).then(|| compact(summary, 46))),
-            StepStatus::Done | StepStatus::Cancelled => {
-                let stats = live.and_then(|info| {
-                    let mut bits = Vec::new();
-                    if info.turns > 0 {
-                        bits.push(if info.turns == 1 {
-                            "1 turn".to_string()
-                        } else {
-                            format!("{} turns", info.turns)
-                        });
-                    }
-                    if let Some(ms) = info.duration_ms {
-                        bits.push(format_short_duration(ms));
-                    }
-                    (!bits.is_empty()).then(|| bits.join(" · "))
-                });
-                stats.or_else(|| {
-                    live.filter(|i| !i.description.trim().is_empty())
-                        .map(|i| compact(&i.description, 46))
-                        .or_else(|| (!summary.trim().is_empty()).then(|| compact(summary, 46)))
-                })
+    let state = ChildState::parse(state);
+    let info = rc.subagent_info.get(subagent_id);
+    let stopping = state.live() && info.is_some_and(|i| i.stop_requested);
+    let title = info
+        .map(|i| i.description.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (name.trim() == "subagent" && !summary.trim().is_empty() && state != ChildState::Failed)
+                .then_some(summary.trim())
+        })
+        .unwrap_or_else(|| {
+            if name.trim().is_empty()
+                || name == "subagent"
+                || keel_proto::bots::bot_id_from_subagent(name).is_some()
+            {
+                "Subagent"
+            } else {
+                name
             }
-            StepStatus::Error => live
-                .and_then(|i| i.duration_ms.map(format_short_duration))
-                .or_else(|| Some("failed".to_string())),
-            StepStatus::Pending => None,
-        }
-    };
-    step.body = if status == StepStatus::Error && !summary.is_empty() {
-        StepBody::Output {
-            tail: summary.to_string(),
-            error: true,
-        }
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = if title == "Subagent"
+        && state == ChildState::Failed
+        && !summary.trim().is_empty()
+        && !crate::subagent_state::round_limit(summary)
+    {
+        summary.split_whitespace().collect::<Vec<_>>().join(" ")
     } else {
-        StepBody::None
+        title
     };
-    let id = subagent_id.to_string();
-    let on_action = rc.on_action.clone();
-    let mut lc = LineCtx::new(item.row_id().to_string(), "agent");
-    if fresh {
-        let title = live
-            .map(|info| info.description.as_str())
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or(summary);
-        lc.title = Some(if title.trim().is_empty() {
-            "Subagent".to_string()
-        } else {
-            compact(title, 60)
-        });
+    let caption = child_caption(state, stopping, summary);
+    let show_status = !matches!(state, ChildState::Running | ChildState::Done) || stopping;
+    let mut facts = Vec::new();
+    if let Some(i) = info {
+        if i.tools > 0 && rc.column_w >= (if show_status { 610. } else { 480. }) {
+            facts.push(crate::subagent_state::tool_label(i.tools));
+        }
+        if let Some(time) = child_duration(state, i.created_at, i.duration_ms, rc.now_ms) {
+            facts.push(time);
+        }
     }
-    if !fresh && matches!(child_state, ChildState::NotStarted | ChildState::Waiting | ChildState::Interrupted | ChildState::Unknown) {
-        lc.title = Some(step.subject.clone());
-    }
-    let line = render_line(&step, lc, 0, rc);
-    let stop = (child_state.live() && live.is_some_and(|i| i.can_stop && !i.stop_requested)).then(|| {
-        let on_stop = rc.on_action.clone();
+    let id = subagent_id.to_owned();
+    let open = rc.on_action.clone();
+    let ax_open = open.clone();
+    let ax_id = id.clone();
+    let stop = (state.live() && info.is_some_and(|i| i.can_stop) && !stopping).then(|| {
+        let action = rc.on_action.clone();
+        let ax_action = action.clone();
         let stop_id = id.clone();
+        let ax_id = id.clone();
         div()
             .id(ElementId::Name(format!("subagent-stop-{id}").into()))
-            .size(zpx(18.))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Stop {title}"))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(c(t.selected)))
+            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                ax_action(
+                    RowAction::StopSubagent {
+                        subagent_id: ax_id.clone(),
+                    },
+                    cx,
+                )
+            })
+            .flex_none()
+            .size(zpx(24.))
             .flex()
             .items_center()
             .justify_center()
             .rounded(crate::style::r_sm())
             .cursor_pointer()
-            .text_color(c(t.text_faint))
-            .hover(|s| s.text_color(c(t.text)))
+            .text_color(c(t.text_muted))
+            .hover(|s| s.text_color(c(t.danger)))
             .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                on_stop(
+                action(
                     RowAction::StopSubagent {
                         subagent_id: stop_id.clone(),
                     },
@@ -2496,122 +2531,101 @@ pub fn render_subagent(
             })
             .child(Icon::Stop.el(zpx(10.)))
     });
-    let group: gpui::SharedString = format!("sub-{id}").into();
-    let open = rc.on_action.clone();
-    let accessible_id = id.clone();
-    div().w_full().ml(zpx(-INSET)).child(
-        div()
-            .id(ElementId::Name(format!("subagent-{id}").into()))
-            .role(gpui::Role::Button)
-            .aria_label(format!("Open subagent: {}", live.map_or(summary, |info| info.description.as_str())))
-            .focusable().tab_stop(true)
-            .focus_visible(move |s| s.bg(c(t.hover)))
-            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
-                open(RowAction::OpenSubagent { subagent_id: accessible_id.clone() }, cx)
-            })
-            .hover_probe(group.clone())
-            .group(group.clone())
-            .relative()
-            .w_full()
-            .pr(zpx(20.))
-            .rounded(crate::style::r_md())
-            .cursor_pointer()
-            .hover_fade(c(t.hover), None)
-            .on_click(move |_, _, cx| {
-                on_action(
-                    RowAction::OpenSubagent {
-                        subagent_id: id.clone(),
-                    },
-                    cx,
-                )
-            })
-            .child(line)
-            .child(reveal_on_hover(
-                "external-reveal",
-                group,
-                0.,
-                1.,
+    let group: gpui::SharedString = format!("sub-{}", item.row_id()).into();
+    let row = div()
+        .id(ElementId::Name(format!("subagent-{id}").into()))
+        .role(gpui::Role::Button)
+        .aria_label(format!("Open {title}, {caption}"))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.bg(c(t.selected)))
+        .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+            ax_open(
+                RowAction::OpenSubagent {
+                    subagent_id: ax_id.clone(),
+                },
+                cx,
+            )
+        })
+        .group(group.clone())
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .px(zpx(INSET))
+        .gap_2()
+        .rounded(crate::style::r_sm())
+        .cursor_pointer()
+        .hover_fade(c(t.hover), Some(c(t.selected)))
+        .on_click(move |_, _, cx| {
+            open(
+                RowAction::OpenSubagent {
+                    subagent_id: id.clone(),
+                },
+                cx,
+            )
+        })
+        .child(child_mark(
+            state,
+            t,
+            rc.now.saturating_duration_since(rc.clock_epoch),
+            rc.reduced || stopping,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .t_small()
+                .text_color(c(if state.live() { t.text } else { t.text_muted }))
+                .child(title),
+        )
+        .when(show_status, |d| {
+            d.child(
                 div()
-                    .absolute()
-                    .top_0()
-                    .right(zpx(INSET))
-                    .h(zpx(LINE_H))
-                    .flex()
-                    .items_center()
-                    .gap(zpx(4.))
-                    .text_color(c(t.text_faint))
-                    .children(stop)
-                    .child(Icon::External.el(zpx(12.))),
-            )),
+                    .flex_none()
+                    .t_caption()
+                    .whitespace_nowrap()
+                    .text_color(c(if state == ChildState::Failed {
+                        t.danger
+                    } else {
+                        t.text_muted
+                    }))
+                    .child(caption),
+            )
+        })
+        .when(!facts.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .t_caption()
+                    .whitespace_nowrap()
+                    .text_color(c(t.text_muted))
+                    .child(facts.join(" · ")),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_color(c(t.text_faint))
+                .group_hover(group, |s| s.text_color(c(t.text)))
+                .child(Icon::ArrowUpRight.el(zpx(11.))),
+        );
+    trace_track(t).child(
+        div()
+            .w_full()
+            .pl(zpx(20.))
+            .h(zpx(LINE_H))
+            .flex()
+            .items_center()
+            .child(row)
+            .children(stop),
     )
 }
 
-/// `spawn_subagents` names every fresh subagent this.
-const FRESH_SUBAGENT: &str = "subagent";
-
-/// A fresh subagent's trailing facts: what it's doing, how long, how many
-/// tool calls. Running time counts up from its start.
-fn fresh_stats(
-    status: StepStatus,
-    live: Option<&crate::transcript::SubagentInlineInfo>,
-    summary: &str,
-    now_ms: i64,
-) -> String {
-    let mut bits: Vec<String> = Vec::new();
-    let tools = live.map_or(0, |info| info.tools);
-    match status {
-        StepStatus::Running | StepStatus::Pending => {
-            let doing = live
-                .map(|info| info.active_tool.split_whitespace().collect::<Vec<_>>().join(" "))
-                .filter(|s| !s.is_empty());
-            bits.push(match doing {
-                Some(doing) if doing.chars().count() > 40 => {
-                    format!("{}…", doing.chars().take(39).collect::<String>())
-                }
-                Some(doing) => doing,
-                None if tools > 0 => "working".into(),
-                None => "starting".into(),
-            });
-            if let Some(start) = live.map(|info| info.created_at).filter(|ms| *ms > 0) {
-                bits.push(format_elapsed((now_ms - start).max(0) as u64));
-            }
-        }
-        StepStatus::Done | StepStatus::Cancelled | StepStatus::Error => {
-            if status == StepStatus::Error {
-                bits.push("failed".into());
-            } else if status == StepStatus::Cancelled {
-                bits.push("stopped".into());
-            }
-            if let Some(ms) = live.and_then(|info| info.duration_ms) {
-                bits.push(format_short_duration(ms));
-            } else if bits.is_empty() && !summary.trim().is_empty() {
-                bits.push("done".into());
-            }
-        }
-    }
-    if tools > 0 {
-        bits.push(if tools == 1 {
-            "1 tool".into()
-        } else {
-            format!("{tools} tools")
-        });
-    }
-    bits.join(" · ")
-}
-
-/// Whole seconds while it runs, so the count doesn't flicker tenths.
-fn format_elapsed(ms: u64) -> String {
-    let secs = ms / 1_000;
-    if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
-}
-
-/// The header over subagents started together. Running: "Running 3
-/// subagents"; done: a check and "3 subagents done" (failures named). A
-/// click opens or closes the member rows (`{id}=1` / `=0`).
+/// Anchor the chevron beside a stable title. The collapsed summary yields
+/// to the member rows on the same reversible clock, even on a second click.
 pub fn render_subagent_group(
     item: &TranscriptRowItem,
     counts: crate::subagent_state::ChildCounts,
@@ -2619,108 +2633,87 @@ pub fn render_subagent_group(
     rc: &RowContext,
 ) -> gpui::Div {
     let t = rc.tokens;
-    let row_id = item.row_id().to_string();
-    let fold = Fold::manual(&row_id, expanded, rc);
-    let running = counts.live();
-    let label = counts.label();
-    let on_action = rc.on_action.clone();
-    let choice = format!("{row_id}={}", if expanded { 0 } else { 1 });
-    let ax_action = on_action.clone();
-    let ax_choice = choice.clone();
-    let group: gpui::SharedString = format!("subs-{row_id}").into();
-    let mark = if running {
-        activity_dots(
-            c(t.text_muted),
-            rc.now.saturating_duration_since(rc.clock_epoch),
-            rc.reduced,
-        )
+    let row_id = item.row_id();
+    let fold = Fold::manual(row_id, expanded, rc);
+    let label = format!("{} subagents", counts.total());
+    let status = if counts.waiting > 0 {
+        "Waiting for input"
+    } else if counts.running > 0 {
+        "Running"
     } else {
-        let (icon, color) = if counts.failed > 0 {
-            (Icon::Alert, t.danger)
-        } else if counts.not_started > 0 {
-            (Icon::Alert, t.warning)
-        } else if counts.done != counts.total() {
-            (Icon::Stop, t.text_muted)
-        } else {
-            (Icon::Check, t.success)
-        };
-        div()
-            .flex_none()
-            .size(zpx(14.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(c(color))
-            .child(icon.el(zpx(10.5)))
-            .into_any_element()
+        ""
     };
-    let label_color = if expanded && !running { t.text } else { t.text_muted };
-    let label_elapsed = rc.now.saturating_duration_since(rc.run_at.unwrap_or(rc.clock_epoch));
-    div().w_full().h(zpx(LINE_H)).flex().items_center().child(
-        div()
-            .id(ElementId::Name(group.clone()))
-            .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
-            .focusable().tab_stop(true)
-            .focus_visible(move |s| s.bg(c(t.hover)))
-            .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
-                ax_action(RowAction::ToggleInstant { row_id: ax_choice.clone() }, cx)
-            })
-            .group(group.clone())
-            .h(zpx(LINE_H))
-            .max_w_full()
-            .px(zpx(4.))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(zpx(6.))
-            .rounded(crate::style::r_sm())
-            .cursor_pointer()
-            .hover_fade(c(t.hover), None)
-            .active(|s| s.opacity(crate::style::PRESS_OPACITY))
-            .on_click(move |_, _, cx| {
-                on_action(
-                    RowAction::Toggle {
-                        row_id: choice.clone(),
-                    },
-                    cx,
-                )
-            })
-            .child(div().flex_none().child(mark))
-            .child(
+    let accessible = if status.is_empty() {
+        label.clone()
+    } else {
+        format!("{label}, {status}")
+    };
+    let choice = format!("{row_id}={}", if expanded { 0 } else { 1 });
+    let group: gpui::SharedString = format!("subs-{row_id}").into();
+    let tint = if counts.waiting > 0 {
+        t.warning
+    } else {
+        t.text_muted
+    };
+    let button = div()
+        .id(ElementId::Name(group.clone()))
+        .group(group.clone())
+        .h(zpx(LINE_H))
+        .max_w_full()
+        .px(zpx(INSET))
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded(crate::style::r_sm())
+        .hover_fade(c(t.hover), None)
+        .active(|s| s.opacity(crate::style::PRESS_OPACITY))
+        .child(
+            div()
+                .flex_none()
+                .text_color(c(t.text_muted))
+                .child(Icon::Network.el(zpx(14.))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .t_small()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(c(t.text))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(c(t.text_faint))
+                .group_hover(group, |s| s.text_color(c(t.text_muted)))
+                .child(Icon::ChevronDown.el(zpx(9.5)).with_transformation(
+                    gpui::Transformation::rotate(gpui::radians(
+                        -std::f32::consts::FRAC_PI_2 * (1. - fold.chevron),
+                    )),
+                )),
+        )
+        .when(!status.is_empty() && fold.opacity < 1., |d| {
+            d.child(
                 div()
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font_family(crate::style::SANS)
-                    .type_step(ACTIVITY_TITLE)
-                    .text_color(c(label_color))
-                    .child(live_activity_word(
-                        &label, label_elapsed, c(label_color), c(t.text), rc.reduced || !running,
-                    )),
+                    .truncate()
+                    .t_caption()
+                    .text_color(c(tint))
+                    .opacity(1. - fold.opacity)
+                    .child(status),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(c(t.text_faint))
-                    .group_hover(group, |s| s.text_color(c(t.text_muted)))
-                    .child(Icon::ChevronDown.el(zpx(9.5)).with_transformation(
-                        gpui::Transformation::rotate(gpui::radians(
-                            -std::f32::consts::FRAC_PI_2 * (1. - fold.chevron),
-                        )),
-                    )),
-            ),
-    )
-}
-
-fn format_short_duration(ms: u64) -> String {
-    if ms < 1_000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{:.1}s", ms as f64 / 1_000.0)
+        });
+    let container = if expanded {
+        trace_track(t)
     } else {
-        let secs = ms / 1_000;
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
+        div().w_full()
+    };
+    container
+        .h(zpx(LINE_H))
+        .flex()
+        .items_center()
+        .child(disclosure_button(button, accessible, choice, expanded, rc))
 }
 
 /// The row has a running step or a transition still settling.
@@ -2893,7 +2886,7 @@ mod tests {
         assert_eq!(quiet_label_weight(0., advance, 0.), 0.);
         assert_eq!(quiet_label_weight(advance, advance, 1.), 0.);
         let center = -34. + (advance + 56.) * 0.5;
-        assert_eq!(quiet_label_weight(center, advance, 0.5), 0.47);
+        assert_eq!(quiet_label_weight(center, advance, 0.5), 1.);
         assert_eq!(quiet_label_weight(center - 22., advance, 0.5), 0.);
         assert_eq!(quiet_label_weight(center + 34., advance, 0.5), 0.);
     }
@@ -2910,7 +2903,7 @@ mod tests {
         assert!((playback(3000).unwrap() - initial).abs() < 1e-6);
         assert_eq!(quiet_label_playback_phase(Duration::from_millis(500), true), None);
         // This part of the first sweep still reaches a short "Thinking" label.
-        assert!(quiet_label_weight(12., 54., playback(417).unwrap()) > 0.35);
+        assert!(0.47 * quiet_label_weight(12., 54., playback(417).unwrap()) > 0.35);
     }
 
     #[test]

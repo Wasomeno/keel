@@ -23,8 +23,15 @@ use crate::view::right_panel::RightTabKind;
 const SETTLE: Duration = Duration::from_millis(350);
 /// An action's navigation: how long its reply waits for the load.
 const NAV_WAIT: Duration = Duration::from_secs(10);
+/// Short settle after `browser_navigate` finishes loading so title and initial
+/// layout/interactive elements land before the closing snapshot.
+const NAV_SETTLE: Duration = Duration::from_millis(250);
 /// A navigate's (or a reloaded tab's) load.
 const LOAD_WAIT: Duration = Duration::from_secs(12);
+/// Hard deadline for a single CDP/JS evaluation (`snapshot`, actions, closing snapshot).
+const EVAL_WAIT: Duration = Duration::from_secs(12);
+/// Hard deadline for a screenshot capture (or one full-page scroll/capture step).
+const SHOT_WAIT: Duration = Duration::from_secs(15);
 /// `browser_wait_for`: how often it looks, its default and longest wait.
 const POLL: Duration = Duration::from_millis(250);
 const WAIT_DEFAULT: Duration = Duration::from_secs(5);
@@ -140,12 +147,14 @@ struct Job {
 }
 
 enum Stage {
-    /// Waiting for an agent script.
-    Eval(u64, EvalKind),
+    /// Waiting for an agent script, with a hard deadline.
+    Eval(u64, EvalKind, Instant),
     /// The action ran; look for a navigation at this time.
     Settle(Instant),
     /// A load is under way; reply by this time regardless.
     Load(Instant),
+    /// A timely navigate finished loading; wait briefly before the closing snapshot.
+    PostLoad(Instant),
     /// An unloaded tab is coming back; then the request runs.
     Unpark(Instant),
     /// `wait_for`: until when, and the check in flight.
@@ -159,9 +168,9 @@ enum Stage {
         file_input: bool,
         target: String,
     },
-    /// The closing snapshot for the reply.
-    Final(u64),
-    Shot(ShotRequest),
+    /// The closing snapshot for the reply, with a hard deadline.
+    Final(u64, Instant),
+    Shot(ShotRequest, Instant),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,6 +196,46 @@ fn parse_eval(body: &str) -> Result<serde_json::Value, String> {
         })
         .filter(serde_json::Value::is_object)
         .ok_or_else(|| format!("the page script returned {body:?}"))
+}
+
+fn should_settle_after_load(op: &str, late: bool) -> bool {
+    op == "navigate" && !late
+}
+
+/// Ignore the initial `about:blank` load completion from a freshly created
+/// browser while `agent_navigate` is already waiting on a non-blank URL.
+fn is_stale_blank_load(loading: bool, page_url: Option<&str>, target_url: Option<&str>) -> bool {
+    if loading {
+        return false;
+    }
+    let is_blank = page_url.is_none_or(|u| u.is_empty() || u == "about:blank");
+    let wants_non_blank = target_url.is_some_and(|u| !u.is_empty() && u != "about:blank");
+    is_blank && wants_non_blank
+}
+
+/// Keep pumping CEF on the main thread while an agent CDP request is pending
+/// (non-navigation operations like `browser_snapshot` don't run `pump_load`).
+pub(super) fn pump_page_cdp(
+    native: &std::rc::Rc<crate::browser::NativePage>,
+    cx: &mut Context<KeelWindow>,
+) {
+    let weak = std::rc::Rc::downgrade(native);
+    cx.spawn(async move |_, cx| {
+        for _ in 0..2000 {
+            let Some(page) = weak.upgrade() else {
+                break;
+            };
+            page.spin_soon();
+            if !page.has_pending_cdp() {
+                break;
+            }
+            drop(page);
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+        }
+    })
+    .detach();
 }
 
 /// A `browser_wait_for` URL pattern: a substring, or a glob with `*`.
@@ -215,7 +264,7 @@ fn url_matches(url: &str, pattern: &str) -> bool {
 
 impl KeelWindow {
     /// The tab chat `chat` drives.
-    pub(super) fn agent_tab_ix(&self, chat: &str) -> Option<usize> {
+    pub(in crate::view) fn agent_tab_ix(&self, chat: &str) -> Option<usize> {
         self.browser
             .tabs
             .iter()
@@ -461,7 +510,16 @@ impl KeelWindow {
                 let bid = self.browser.tabs[ix].id;
                 let for_current_chat =
                     self.current_chat.as_deref() == Some(req.chat.as_str()) || req.chat.is_empty();
+                let in_other_teammate_room = self
+                    .teammate_artifacts_owner()
+                    .is_some_and(|owner| owner != req.chat.as_str());
+                let is_other_dm_room = self.bots.store.is_bot_chat(&req.chat)
+                    && self.teammate_artifacts_owner() != Some(req.chat.as_str());
+                let can_attach_here = !in_other_teammate_room && !is_other_dm_room;
+                // Don't steal focus inside a teammate DM's open workbench;
+                // `browser_open_pane` activates and opens it explicitly.
                 let should_focus_browser = for_current_chat
+                    && can_attach_here
                     && !self.teammate_artifact_drawer_active()
                     && (!self.right_panel.open
                         || matches!(
@@ -471,13 +529,15 @@ impl KeelWindow {
                 if should_focus_browser {
                     self.browser.active = ix;
                 }
-                self.right_ensure_kind(
-                    RightTabKind::Browser(bid),
-                    should_focus_browser,
-                    false,
-                    None,
-                    cx,
-                );
+                if can_attach_here {
+                    self.right_ensure_kind(
+                        RightTabKind::Browser(bid),
+                        should_focus_browser,
+                        false,
+                        None,
+                        cx,
+                    );
+                }
                 ix
             }
         };
@@ -627,14 +687,19 @@ impl KeelWindow {
                         } else {
                             EvalKind::Snapshot
                         },
+                        Instant::now() + EVAL_WAIT,
                     ),
                 );
                 native.eval_agent(seq, &format!("snapshot({})", js(&serde_json::json!({ "mode": mode }))));
+                self.agent_after(tab_id, EVAL_WAIT, cx);
+                pump_page_cdp(native, cx);
             }
             "click" | "type" | "select" | "press" | "scroll" => {
                 let op = req.op.clone();
-                self.set_job(ix, req, Stage::Eval(seq, EvalKind::Act));
+                self.set_job(ix, req, Stage::Eval(seq, EvalKind::Act, Instant::now() + EVAL_WAIT));
                 native.eval_agent(seq, &format!("act({}, {})", js(&op.into()), js(&p)));
+                self.agent_after(tab_id, EVAL_WAIT, cx);
+                pump_page_cdp(native, cx);
             }
             "wait_for" => {
                 let ms = p["timeout_ms"]
@@ -710,8 +775,14 @@ impl KeelWindow {
                     return self.finish_job(ix, Err("files is required".into()), window, cx);
                 }
                 native.set_upload(Some(files));
-                self.set_job(ix, req, Stage::Eval(seq, EvalKind::UploadTarget));
+                self.set_job(
+                    ix,
+                    req,
+                    Stage::Eval(seq, EvalKind::UploadTarget, Instant::now() + EVAL_WAIT),
+                );
                 native.eval_agent(seq, &format!("act('upload_target', {})", js(&p)));
+                self.agent_after(tab_id, EVAL_WAIT, cx);
+                pump_page_cdp(native, cx);
             }
             "screenshot" => {
                 let full_page = p["full_page"].as_bool().unwrap_or(false);
@@ -724,12 +795,14 @@ impl KeelWindow {
                     asked_y: 0.,
                     at_y: 0.,
                 };
-                self.set_job(ix, req, Stage::Shot(shot));
+                self.set_job(ix, req, Stage::Shot(shot, Instant::now() + SHOT_WAIT));
                 if full_page {
                     native.request_page_size();
                 } else {
                     native.request_screenshot(false);
                 }
+                self.agent_after(tab_id, SHOT_WAIT, cx);
+                pump_page_cdp(native, cx);
             }
             other => {
                 let err = format!("unknown browser op: {other}");
@@ -846,7 +919,7 @@ impl KeelWindow {
         let Some(job) = a.job.take() else {
             return;
         };
-        if let Stage::Shot(shot) = &job.stage
+        if let Stage::Shot(shot, _) = &job.stage
             && let Some(full) = shot.full
             && let Some(native) = &self.browser.tabs[ix].native
         {
@@ -854,7 +927,7 @@ impl KeelWindow {
         }
         if matches!(
             job.stage,
-            Stage::Upload { .. } | Stage::Eval(_, EvalKind::UploadTarget)
+            Stage::Upload { .. } | Stage::Eval(_, EvalKind::UploadTarget, _)
         ) && let Some(native) = &self.browser.tabs[ix].native
         {
             native.set_upload(None);
@@ -931,12 +1004,12 @@ impl KeelWindow {
             a.control_until = None;
             had_dialog = a.dialog.take().is_some();
             if let Some(job) = a.job.take() {
-                if let Stage::Shot(shot) = &job.stage {
+                if let Stage::Shot(shot, _) = &job.stage {
                     had_shot_full = shot.full;
                 }
                 if matches!(
                     job.stage,
-                    Stage::Upload { .. } | Stage::Eval(_, EvalKind::UploadTarget)
+                    Stage::Upload { .. } | Stage::Eval(_, EvalKind::UploadTarget, _)
                 ) {
                     had_upload = true;
                 }
@@ -1033,10 +1106,55 @@ impl KeelWindow {
         }
         let loading = self.browser.tabs[ix].page.loading;
         let page_url = self.browser.tabs[ix].page.url.clone();
+        let target_url = self.browser.tabs[ix].web_url.clone();
         let Some(job) = self.job_mut(ix) else {
             return;
         };
+        let requested_url = normalize_address(&job.req.url).or(target_url);
+        let op = job.req.op.clone();
         match job.stage {
+            Stage::Eval(_, _, until) if now >= until => {
+                tracing::warn!(target: "keel_ui::browser", op = %op, tab_id, "agent browser eval timed out");
+                self.finish_job(
+                    ix,
+                    Err(format!(
+                        "the browser page did not respond to {op} in time (try navigating again or closing the tab)"
+                    )),
+                    window,
+                    cx,
+                );
+            }
+            Stage::Final(_, until) if now >= until => {
+                tracing::warn!(target: "keel_ui::browser", op = %op, tab_id, "final browser snapshot timed out");
+                if op == "navigate"
+                    && is_stale_blank_load(false, page_url.as_deref(), requested_url.as_deref())
+                {
+                    let target = requested_url.as_deref().unwrap_or("the page");
+                    self.finish_job(
+                        ix,
+                        Err(format!(
+                            "the browser page did not respond while loading {target} (try again or close the tab)"
+                        )),
+                        window,
+                        cx,
+                    );
+                } else {
+                    if let Some(a) = self.browser.tabs[ix].agent.as_mut() {
+                        a.notes
+                            .push("The page snapshot did not finish in time.".into());
+                    }
+                    self.reply_with_snapshot(ix, None, window, cx);
+                }
+            }
+            Stage::Shot(_, until) if now >= until => {
+                tracing::warn!(target: "keel_ui::browser", tab_id, "browser screenshot timed out");
+                self.shot_failed(
+                    ix,
+                    "the browser page did not respond to screenshot in time".into(),
+                    window,
+                    cx,
+                );
+            }
             Stage::Settle(at) if now >= at => {
                 let _left_page = job.url_before != page_url;
                 if loading {
@@ -1050,12 +1168,27 @@ impl KeelWindow {
                 }
             }
             Stage::Load(until) => {
-                if !loading {
-                    self.final_snapshot(ix, window, cx);
+                let stale_blank = op == "navigate"
+                    && now < until
+                    && is_stale_blank_load(loading, page_url.as_deref(), requested_url.as_deref());
+                if stale_blank {
+                    // Wait for the real navigation rather than snapping `about:blank`.
+                } else if !loading {
+                    if should_settle_after_load(&op, job.late) {
+                        if let Some(job) = self.job_mut(ix) {
+                            job.stage = Stage::PostLoad(now + NAV_SETTLE);
+                        }
+                        self.agent_after(tab_id, NAV_SETTLE, cx);
+                    } else {
+                        self.final_snapshot(ix, window, cx);
+                    }
                 } else if now >= until {
                     job.late = true;
                     self.final_snapshot(ix, window, cx);
                 }
+            }
+            Stage::PostLoad(at) if now >= at => {
+                self.final_snapshot(ix, window, cx);
             }
             Stage::Unpark(until) => {
                 if !loading || now >= until {
@@ -1098,7 +1231,21 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let now = Instant::now();
         if check.is_some() {
+            if now >= until {
+                let page_url = self.browser.tabs[ix].page.url.clone();
+                let elapsed = self
+                    .job_mut(ix)
+                    .map_or(0., |j| j.started.elapsed().as_secs_f32());
+                tracing::warn!(target: "keel_ui::browser", tab_id = self.browser.tabs[ix].id, "browser wait_for check timed out");
+                let err = format!(
+                    "Timed out after {:.1}s waiting for the page check to respond (page {}).",
+                    elapsed,
+                    page_url.as_deref().unwrap_or("blank")
+                );
+                self.finish_job(ix, Err(err), window, cx);
+            }
             return;
         }
         let tab_id = self.browser.tabs[ix].id;
@@ -1119,7 +1266,6 @@ impl KeelWindow {
         }
         let dom = p["text"].is_string() || p["ref"].is_string() || p["selector"].is_string();
         let timer_only = p["seconds"].is_number() && !dom && pending.is_empty();
-        let now = Instant::now();
         if timer_only {
             if now >= until {
                 job.outcome = format!("waited {:.1}s", job.started.elapsed().as_secs_f32());
@@ -1152,6 +1298,10 @@ impl KeelWindow {
             }
             if let Some(native) = self.browser.tabs[ix].native.clone() {
                 native.eval_agent(seq, &format!("check({})", js(&p)));
+                self.agent_after(tab_id, until.saturating_duration_since(now), cx);
+                pump_page_cdp(&native, cx);
+            } else {
+                self.finish_job(ix, Err(Self::no_page_error()), window, cx);
             }
         }
     }
@@ -1164,10 +1314,13 @@ impl KeelWindow {
         }
         if let Some(native) = self.browser.tabs[ix].native.clone() {
             let seq = self.next_seq();
+            let tab_id = self.browser.tabs[ix].id;
             if let Some(job) = self.job_mut(ix) {
-                job.stage = Stage::Final(seq);
+                job.stage = Stage::Final(seq, Instant::now() + EVAL_WAIT);
             }
             native.eval_agent(seq, "snapshot({})");
+            self.agent_after(tab_id, EVAL_WAIT, cx);
+            pump_page_cdp(&native, cx);
             return;
         }
         self.reply_with_snapshot(ix, None, window, cx);
@@ -1275,8 +1428,9 @@ impl KeelWindow {
         }
         {
             let seq = self.next_seq();
+            let tab_id = self.browser.tabs[ix].id;
             if let Some(job) = self.job_mut(ix) {
-                job.stage = Stage::Eval(seq, EvalKind::UploadFallback);
+                job.stage = Stage::Eval(seq, EvalKind::UploadFallback, Instant::now() + EVAL_WAIT);
             }
             let mut args = serde_json::json!({ "files": list });
             for k in ["ref", "selector"] {
@@ -1286,12 +1440,16 @@ impl KeelWindow {
             }
             if let Some(native) = self.browser.tabs[ix].native.clone() {
                 native.eval_agent(seq, &format!("upload({})", js(&args)));
+                self.agent_after(tab_id, EVAL_WAIT, cx);
+                pump_page_cdp(&native, cx);
+            } else {
+                self.finish_job(ix, Err(Self::no_page_error()), window, cx);
             }
         }
     }
 
     /// `browser_open_pane`: shows the pane on the chat's tab, when the user
-    /// is in that chat.
+    /// is in that chat (including its teammate DM workbench).
     fn host_ensure_open(
         &mut self,
         ix: usize,
@@ -1300,10 +1458,17 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let here = chat.is_empty() || self.current_chat.as_deref() == Some(chat);
-        let allowed = self.right_panel_allowed() && here;
+        let dm_here = !chat.is_empty() && self.teammate_artifact_owner() == Some(chat);
+        let allowed = here && (self.right_panel_allowed() || dm_here);
         if allowed {
             let bid = self.browser.tabs[ix].id;
-            self.right_ensure_kind(RightTabKind::Browser(bid), true, true, Some(window), cx);
+            self.right_ensure_kind(
+                RightTabKind::Browser(bid),
+                true,
+                !dm_here,
+                Some(window),
+                cx,
+            );
             if !self.right_panel.open {
                 self.open_right_panel(window, cx);
             }
@@ -1355,7 +1520,7 @@ impl KeelWindow {
                 self.agent_after(tab_id, Duration::from_secs(DIALOG_TIMEOUT_SECS), cx);
                 // A job waiting on the paused page answers now.
                 let Some(job) = self.job_mut(ix) else { return };
-                if matches!(job.stage, Stage::Shot(_)) {
+                if matches!(job.stage, Stage::Shot(_, _)) {
                     return;
                 }
                 let did = if job.outcome.is_empty() {
@@ -1377,7 +1542,7 @@ impl KeelWindow {
                     }
                     return;
                 };
-                if let (Some(n), Stage::Upload { .. } | Stage::Eval(_, EvalKind::UploadTarget)) =
+                if let (Some(n), Stage::Upload { .. } | Stage::Eval(_, EvalKind::UploadTarget, _)) =
                     (got, &job.stage)
                 {
                     let target = match &job.stage {
@@ -1428,7 +1593,7 @@ impl KeelWindow {
         let page = self.browser.tabs[ix].page.clone();
         let Some(job) = self.job_mut(ix) else { return };
         let stage = match &job.stage {
-            Stage::Eval(s, kind) if *s == seq => Some(*kind),
+            Stage::Eval(s, kind, _) if *s == seq => Some(*kind),
             _ => None,
         };
         let job = self.job_mut(ix).expect("job");
@@ -1495,7 +1660,7 @@ impl KeelWindow {
             return;
         }
         match job.stage {
-            Stage::Final(s) if s == seq => {
+            Stage::Final(s, _) if s == seq => {
                 let snap = raw
                     .ok()
                     .and_then(|b| parse_eval(&b).ok())
@@ -1542,18 +1707,23 @@ impl KeelWindow {
     /// [`Self::put_shot`] while frames remain).
     pub(super) fn take_shot(&mut self, ix: usize) -> Option<ShotRequest> {
         let job = self.job_mut(ix)?;
-        if !matches!(job.stage, Stage::Shot(_)) {
+        if !matches!(job.stage, Stage::Shot(_, _)) {
             return None;
         }
         match std::mem::replace(&mut job.stage, Stage::Settle(Instant::now())) {
-            Stage::Shot(shot) => Some(shot),
+            Stage::Shot(shot, _) => Some(shot),
             _ => None,
         }
     }
 
-    pub(super) fn put_shot(&mut self, ix: usize, shot: ShotRequest) {
+    pub(super) fn put_shot(&mut self, ix: usize, shot: ShotRequest, cx: &mut Context<Self>) {
+        let tab_id = self.browser.tabs[ix].id;
         if let Some(job) = self.job_mut(ix) {
-            job.stage = Stage::Shot(shot);
+            job.stage = Stage::Shot(shot, Instant::now() + SHOT_WAIT);
+        }
+        self.agent_after(tab_id, SHOT_WAIT, cx);
+        if let Some(native) = self.browser.tabs[ix].native.clone() {
+            pump_page_cdp(&native, cx);
         }
     }
 
@@ -1719,5 +1889,42 @@ mod tests {
         assert_eq!(friendly_op_label("click"), "Clicking");
         assert_eq!(friendly_op_label("screenshot"), "Capturing");
         assert_eq!(friendly_op_label("unknown_op"), "Working");
+    }
+
+    #[test]
+    fn post_load_settle_only_applies_to_timely_navigate() {
+        assert!(should_settle_after_load("navigate", false));
+        assert!(!should_settle_after_load("navigate", true));
+        assert!(!should_settle_after_load("click", false));
+        assert!(!should_settle_after_load("wait_for", false));
+    }
+
+    #[test]
+    fn stale_blank_load_holds_navigate_for_real_url() {
+        assert!(is_stale_blank_load(
+            false,
+            Some("about:blank"),
+            Some("https://example.com/")
+        ));
+        assert!(is_stale_blank_load(
+            false,
+            None,
+            Some("https://example.com/")
+        ));
+        assert!(!is_stale_blank_load(
+            true,
+            Some("about:blank"),
+            Some("https://example.com/")
+        ));
+        assert!(!is_stale_blank_load(
+            false,
+            Some("about:blank"),
+            Some("about:blank")
+        ));
+        assert!(!is_stale_blank_load(
+            false,
+            Some("https://example.com/"),
+            Some("https://example.com/")
+        ));
     }
 }

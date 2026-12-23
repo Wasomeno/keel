@@ -11,16 +11,40 @@ pub fn c(rgba_value: u32) -> Hsla {
     rgba(rgba_value).into()
 }
 
-/// Paint a regular outgoing message over Light paper without changing its layout.
+/// Paint an outgoing chat bubble using pure tonal fill with no border stroke.
 pub fn user_message_bubble<S: Styled>(d: S, t: Tokens, dark_fill: u32) -> S {
-    let Some((fill, edge)) = t.light_user_bubble() else {
-        return d.bg(c(dark_fill));
+    let fill = if t == Tokens::dark() {
+        t.floating
+    } else if t == Tokens::light() {
+        t.surface
+    } else {
+        dark_fill
     };
-    d.bg(c(fill)).shadow(vec![
-        gpui::BoxShadow::new(px(0.), px(0.), c(edge))
-            .spread_radius(px(1.))
-            .inset(),
-    ])
+    d.bg(c(fill))
+}
+
+/// Solid body-prose ink that avoids alpha-blending shifts across surfaces and
+/// softens pure-white halation in dark mode (APCA Lc -90 on #111113).
+pub fn body_ink(t: Tokens) -> Hsla {
+    if t == Tokens::dark() {
+        c(0xE3E3E9FF)
+    } else if t == Tokens::light() {
+        c(0x262421FF)
+    } else {
+        c(t.text)
+    }
+}
+
+/// Solid inline-code ink with a distinct cool-slate tint so literal tokens
+/// stand apart from body prose even without a background slab (11.0:1 dark).
+pub fn inline_code_ink(t: Tokens) -> Hsla {
+    if t == Tokens::dark() {
+        c(0xBFC6D6FF)
+    } else if t == Tokens::light() {
+        c(0x3A4150FF)
+    } else {
+        c(t.text)
+    }
 }
 
 /// An accessible foreground for a customizable, opaque accent swatch.
@@ -102,7 +126,7 @@ pub const PRESS_OPACITY: f32 = 0.8;
 pub const INPUT_H: f32 = 28.;
 pub const NAV_ITEM_H: f32 = 30.;
 pub const ROW_MIN_H: f32 = 44.;
-pub const HEADER_H: f32 = 54.;
+pub const HEADER_H: f32 = 46.;
 
 /// Zoom-aware radii for application chrome.
 pub fn r_sm() -> Pixels {
@@ -124,6 +148,8 @@ pub const HEADER_HEIGHT: Pixels = px(HEADER_H);
 /// Space the macOS traffic lights take at the left of the title bar.
 pub const TRAFFIC_LIGHTS_WIDTH: Pixels = px(78.);
 pub const TRANSCRIPT_MAX_WIDTH: Pixels = px(760.);
+/// Comfortable reading measure for prose inside the wider code/diagram column.
+pub const PROSE_READ_MAX: f32 = 640.;
 /// Horizontal padding on each side of the reading column (`px_4`).
 pub const COLUMN_PAD: f32 = 16.;
 

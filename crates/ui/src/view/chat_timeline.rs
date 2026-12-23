@@ -187,7 +187,8 @@ impl Render for ChatTimelineView {
             return host;
         }
 
-        let want_rail = self.points.len() >= 2;
+        // Hide sparse 1-2 turn timelines so lonely hairlines don't clutter the margin.
+        let want_rail = self.points.len() >= 3;
         self.presence.set(want_rail, now, self.reduced);
         if self.presence.animating(now) {
             window.request_animation_frame();

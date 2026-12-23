@@ -16,6 +16,7 @@ keel-update.workspace = true
 # Local UTC offset for Dotify times (tm_gmtoff).
 libc.workspace = true
 pulldown-cmark.workspace = true
+unicode-segmentation = "1.13"
 # `mermaid` fences: Mermaid's own layout as SVG, no JS runtime (Zed uses it too).
 merman = { version = "0.9", default-features = false, features = ["all-diagrams", "svg"] }
 # Rasterizes those SVGs at their drawn size (the version gpui already builds).

@@ -487,6 +487,9 @@ pub struct KeelWindow {
     /// Turn heads that were last published with `streaming = true`, so a following
     /// handoff/turn settles any prior turn even if `Running` arrived first.
     streaming_turns: HashSet<String>,
+    /// Published output at Stop, keyed by the message preceding this run.
+    /// Late document frames and background parses may still settle its work.
+    stopped_replies: HashMap<String, std::rc::Rc<[TranscriptBlock]>>,
     /// Rows at the last render: the row that was last keeps its tail room
     /// cached until remeasured.
     tail_len: usize,
@@ -944,7 +947,7 @@ impl KeelWindow {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("Do anything…")
+                .placeholder("Reply, @file, or /command…")
         });
         let question_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1812,7 +1815,7 @@ impl KeelWindow {
             suggestion_revision: 0,
             suggestion_key: None,
             suggestion_task: None,
-            composer_placeholder: "Do anything…".to_string(),
+            composer_placeholder: "Reply, @file, or /command…".to_string(),
             todo_state: Default::default(),
             summary_hover: Default::default(),
             question_panels: HashMap::new(),
@@ -1947,6 +1950,7 @@ impl KeelWindow {
             queued_sends: Default::default(),
             queue_card: main_pane::QueueCard::new(),
             streaming_turns: HashSet::new(),
+            stopped_replies: HashMap::new(),
             tail_len: 0,
             sidebar_anim: None,
             frame_now: Default::default(),
@@ -2797,6 +2801,7 @@ impl KeelWindow {
         self.publish_queue.clear();
         self.publish_task = None;
         self.streaming_turns.clear();
+        self.stopped_replies.clear();
         self.step_break = false;
         self.transcript.clear();
         self.hovered_row.clear();
@@ -3137,9 +3142,18 @@ impl KeelWindow {
         .detach();
     }
 
-    /// The active chat's subagent list, oldest first.
+    /// Match transcript order within each section, with live work first.
     pub(super) fn subagent_list(&self) -> Vec<&serde_json::Value> {
-        self.subagents.values().collect()
+        let mut rows: Vec<_> = self.subagents.values().collect();
+        rows.sort_by_key(|sub| {
+            let live = crate::subagent_state::ChildState::parse(
+                sub["status"].as_str().unwrap_or_default(),
+            )
+            .live();
+            let start = sub["created_at"].as_i64().unwrap_or_default();
+            (!live, start)
+        });
+        rows
     }
 
     fn active_subagent_count(&self) -> usize {
@@ -3148,7 +3162,7 @@ impl KeelWindow {
             .filter(|sub| {
                 matches!(
                     sub.get("status").and_then(|v| v.as_str()),
-                    Some("running" | "blocked")
+                    Some("running" | "blocked" | "awaiting_input")
                 )
             })
             .count()
@@ -3288,6 +3302,9 @@ impl KeelWindow {
                                 if self.current_chat.as_deref() == Some(id)
                                     && let Some(last) = self.msg_order.last().cloned()
                                 {
+                                    if after == ChatStatus::Aborted {
+                                        self.freeze_regular_reply();
+                                    }
                                     self.publish_rows(&last);
                                 }
                             }
@@ -3686,6 +3703,9 @@ impl KeelWindow {
                 // A subagent's own question is shown in the subagent panel.
                 AgentEvent::Question { .. } => {}
                 AgentEvent::Done { status } => {
+                    if matches!(status, TurnStatus::Interrupted {} | TurnStatus::Aborted {}) {
+                        self.freeze_regular_reply();
+                    }
                     self.todo_state.turn_start = self.msg_order.len();
                     self.loader_verbs = &["Thinking"];
                     self.invalidate_suggestion();
@@ -3852,7 +3872,10 @@ impl KeelWindow {
         let last_turn = end + 1 == self.msg_order.len();
         let status = self.active_status();
         let streaming = last_turn && (status == Some(ChatStatus::Running) || self.dev_live);
-        let output_ready = file_changes_ready(last_turn, status, self.dev_live);
+        let stopped_reply = (!is_bot_turn && !self.stopped_replies.is_empty())
+            .then(|| start.checked_sub(1).map(|i| self.msg_order[i].as_str()).unwrap_or(""))
+            .and_then(|anchor| self.stopped_replies.get(anchor).cloned());
+        let output_ready = stopped_reply.is_none() && file_changes_ready(last_turn, status, self.dev_live);
         let show_file_changes = !is_bot_turn && output_ready;
         let show_direct_documents = is_bot_turn && output_ready;
         let mut turn_runs: Vec<&(String, crate::runnable::Run)> = Vec::new();
@@ -4009,6 +4032,9 @@ impl KeelWindow {
             rows.extend(document_rows(file_changes));
         }
         rows = present_turn_rows(&head, rows, summary, layout, open, streaming);
+        if let Some(published) = stopped_reply {
+            retain_published_reply(&mut rows, &published);
+        }
         if open {
             group_trace_notes(&mut rows, &head, &self.expanded_tools);
         }
@@ -4283,6 +4309,8 @@ impl KeelWindow {
             item.leaving.is_none()
                 && ((group_id.is_some_and(|group| item.row_id() == group)
                     && matches!(&item.block, TranscriptBlock::ToolGroup { tools, .. } if tools.iter().any(|tool| !tool.is_receipt())))
+                    || (explicit == Some(item.row_id())
+                        && matches!(item.block, TranscriptBlock::SubagentGroup { .. }))
                     || (explicit.is_none() && item.row_id() == row_id
                         && matches!(item.block, TranscriptBlock::TurnSummary { .. } | TranscriptBlock::TraceNotes { .. } | TranscriptBlock::Reasoning { .. })))
         });
@@ -4339,7 +4367,10 @@ impl KeelWindow {
             let message_id = message_id.to_string();
             // A single reversible clock drives all rows inside a disclosure.
             use crate::transcript::RowTransition;
-            let transition = if row.ends_with("#worked") || row.ends_with("#trace-notes") {
+            let agent_fold = trace_ix.is_some_and(|ix| {
+                matches!(self.transcript.items[ix].block, TranscriptBlock::SubagentGroup { .. })
+            });
+            let transition = if agent_fold || row.ends_with("#worked") || row.ends_with("#trace-notes") {
                 stamp.map_or(RowTransition::Instant, RowTransition::Disclosure)
             } else {
                 RowTransition::Automatic
@@ -6174,6 +6205,41 @@ impl KeelWindow {
         cx.notify();
     }
 
+    fn freeze_regular_reply(&mut self) -> Option<String> {
+        if self.active_bot().is_some() || self.active_run_bot().is_some() {
+            return None;
+        }
+        let last = self.msg_order.len().checked_sub(1)?;
+        let regular = |id: &String| self.messages.get(id)
+            .is_some_and(|m| m.role == "assistant" && m.bot_id.is_none());
+        let start = if regular(&self.msg_order[last]) {
+            turn_span(&self.msg_order, last, regular).0
+        } else if self.messages.get(&self.msg_order[last])
+            .is_some_and(|m| matches!(m.role.as_str(), "user" | "control")) {
+            last + 1
+        } else {
+            return None;
+        };
+        let anchor = start.checked_sub(1).map(|i| self.msg_order[i].clone()).unwrap_or_default();
+        if self.stopped_replies.contains_key(&anchor) {
+            return None;
+        }
+        let head = self.msg_order.get(start);
+        let mut published = Vec::new();
+        if let Some(head) = head {
+            for row in std::rc::Rc::make_mut(&mut self.transcript.items).iter_mut()
+                .filter(|row| row.message_id == *head && row.leaving.is_none() && is_reply_content(&row.block))
+            {
+                row.activity_paint = None;
+                row.enter = None;
+                published.push(row.block.clone());
+            }
+            self.transcript.bump_items();
+        }
+        self.stopped_replies.insert(anchor.clone(), published.into());
+        Some(anchor)
+    }
+
     pub fn handle_interrupt(&mut self, cx: &mut Context<Self>) {
         let (Some(chat_id), Some(client)) = (self.current_chat.clone(), self.client.clone()) else {
             return;
@@ -6181,11 +6247,29 @@ impl KeelWindow {
         if let Some(panel) = self.question_panels.remove(&chat_id) {
             self.begin_question_exit(chat_id.clone(), panel, None);
         }
+        let frozen = self.freeze_regular_reply();
         let cmd = keel_proto::UserCommand::Interrupt {
             command_id: new_command_id(),
         };
-        cx.spawn(async move |_, _| {
-            let _ = client.queue_command(&chat_id, cmd).await;
+        cx.spawn(async move |this, cx| {
+            let error = match client.queue_command(&chat_id, cmd).await {
+                Ok(status) if status == "rejected" => "The turn could not be stopped.".to_owned(),
+                Err(error) => format!("Couldn’t send Stop: {error}"),
+                _ => return,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.current_chat.as_ref() != Some(&chat_id) {
+                    return;
+                }
+                if let Some(anchor) = frozen {
+                    this.stopped_replies.remove(&anchor);
+                    if let Some(last) = this.msg_order.last().cloned() {
+                        this.publish_rows(&last);
+                    }
+                }
+                this.stage_notice(error);
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -8655,6 +8739,63 @@ mod turn_tests {
     }
 
     #[test]
+    fn subagent_failure_stays_out_of_the_turn_label() {
+        let mut rows = vec![super::TranscriptBlock::SubagentGroup {
+            id: "m#subs-a".into(),
+            counts: crate::subagent_state::ChildCounts {
+                done: 1,
+                failed: 1,
+                ..Default::default()
+            },
+            expanded: false,
+        }];
+        rows.push(super::TranscriptBlock::ToolGroup {
+            id: "m#tools".into(),
+            tools: (0..17)
+                .map(|i| crate::markdown::ToolEntry {
+                    tool_id: format!("tool-{i}"),
+                    name: "read".into(),
+                    state: if i == 0 { "error" } else { "done" }.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            expanded: false,
+            overrides: vec![],
+        });
+        for expanded in [false, true] {
+            let summary = super::worked_summary_at(&rows, "m#worked".into(), expanded, false, 0);
+            assert!(matches!(
+                summary,
+                Some(super::TranscriptBlock::TurnSummary { label, failed: false, .. })
+                    if label == "17 tool calls · 2 subagents"
+            ));
+        }
+        if let super::TranscriptBlock::SubagentGroup { counts, .. } = &mut rows[0] {
+            counts.done = 0;
+            counts.running = 1;
+        }
+        assert_eq!(super::current_step_at(&rows, 0).0, "Running subagent");
+    }
+
+    #[test]
+    fn subagent_summary_has_one_level_of_live_detail() {
+        let rows = [super::TranscriptBlock::SubagentGroup {
+            id: "m#subs-a".into(),
+            counts: crate::subagent_state::ChildCounts {
+                running: 2,
+                ..Default::default()
+            },
+            expanded: false,
+        }];
+        for (expanded, expected) in [(false, "Running 2 subagents"), (true, "Activity")] {
+            let summary = super::worked_summary_at(&rows, "m#worked".into(), expanded, true, 0);
+            assert!(
+                matches!(summary, Some(super::TranscriptBlock::TurnSummary { label, live: true, .. }) if label == expected)
+            );
+        }
+    }
+
+    #[test]
     fn live_status_names_fresh_subagents_by_count_not_as_a_bot() {
         use super::TranscriptBlock;
         let sub = |id: &str, name: &str, state: &str| TranscriptBlock::Subagent {
@@ -8673,7 +8814,7 @@ mod turn_tests {
         ];
         assert_eq!(
             super::current_step_at(&two, 1_000).0,
-            "Waiting on 2 subagents"
+            "Running 2 subagents"
         );
         for name in ["", "bot:scout"] {
             let unnamed = vec![sub("a", name, "running")];
@@ -8913,7 +9054,7 @@ mod turn_tests {
         let summary = super::worked_summary(&rows, "a#worked".into(), true, false).unwrap();
         assert!(
             matches!(&summary, TranscriptBlock::TurnSummary { label, failed: false, .. }
-            if label == "3 tool calls · 1 failed")
+            if label == "3 tool calls")
         );
         let mut full = super::fold_turn_rows(rows, summary, true, false);
         let mut short = full.clone();
@@ -9110,7 +9251,7 @@ mod turn_tests {
         let TranscriptBlock::TurnSummary { label, failed, .. } = failed_summary else {
             panic!()
         };
-        assert_eq!(label, "1 tool call · 1 failed");
+        assert_eq!(label, "1 tool call");
         assert!(!failed);
     }
 
@@ -9191,6 +9332,10 @@ mod turn_tests {
         let (label, failed) = super::current_step_at(&rows, 1_000);
         assert!(failed);
         assert_eq!(label, "Command failed");
+        assert!(matches!(
+            super::worked_summary_at(&rows, "m#worked".into(), false, true, 1_000),
+            Some(TranscriptBlock::TurnSummary { label, .. }) if label == "Working"
+        ));
 
         // 2. Unlabelled read/search/edit tools use plain-English fallbacks.
         for (name, detail, expected) in [
@@ -10170,7 +10315,39 @@ mod turn_tests {
     }
 
     #[test]
-    fn callouts_wait_for_the_full_reply_and_keep_their_order() {
+    fn regular_stream_shows_short_text_before_and_after_work_and_freezes_on_stop() {
+        use super::{TranscriptBlock, TurnLayout, present_turn_rows, retain_published_reply};
+        let para = |id: &str, text: &str| TranscriptBlock::Paragraph {
+            id: id.into(), content: text.into(), spans: vec![],
+        };
+        let intro = para("intro", "Hi");
+        let first = present_turn_rows("m", vec![intro.clone()], None, TurnLayout::Agent, false, true);
+        assert_eq!(first, [intro.clone()]);
+        let work = TranscriptBlock::Reasoning {
+            id: "work".into(), content: "private".into(), expanded: false,
+        };
+        let project = |open, live| {
+            let rows = vec![intro.clone(), work.clone(), para("reply", "First")];
+            let summary = super::worked_summary(&rows, "summary".into(), open, live);
+            present_turn_rows("m", rows, summary, TurnLayout::Agent, open, live)
+        };
+        for open in [true, false] {
+            let live = project(open, true);
+            let saved: Vec<_> = live.into_iter().filter(super::is_reply_content).collect();
+            assert_eq!(saved, [intro.clone(), para("reply", "First")]);
+            let mut late = project(open, false);
+            late.pop();
+            late.push(para("reply", "First plus late text"));
+            late.push(TranscriptBlock::Rich { id: "late".into(), spec: Default::default() });
+            retain_published_reply(&mut late, &saved);
+            assert_eq!(late, project(open, false));
+            retain_published_reply(&mut late, &[]);
+            assert!(!late.iter().any(super::is_reply_content));
+        }
+    }
+
+    #[test]
+    fn regular_callouts_stream_in_order_and_bot_callouts_wait() {
         use crate::callout::{Callout, Kind};
         use crate::markdown::TranscriptBlock;
 
@@ -10194,6 +10371,11 @@ mod turn_tests {
             let present = |streaming| {
                 super::present_turn_rows("first", rows.clone(), None, layout, false, streaming)
             };
+            if layout == super::TurnLayout::Agent {
+                assert_eq!(present(true), present(false));
+                assert_eq!(present(true)[0].id(), "first#warning");
+                continue;
+            }
             assert!(
                 !present(true)
                     .iter()
@@ -10207,7 +10389,7 @@ mod turn_tests {
     }
 
     #[test]
-    fn callouts_follow_the_reply_and_file_cards() {
+    fn regular_callouts_keep_their_stream_position_before_file_cards() {
         use crate::file_changes::FileChanges;
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let done_tool = ToolEntry {
@@ -10262,12 +10444,12 @@ mod turn_tests {
         rows = super::present_turn_rows("m", rows, summary, super::TurnLayout::Agent, false, false);
 
         assert_eq!(rows.len(), 4);
-        assert!(matches!(&rows[0], TranscriptBlock::TurnSummary { .. }));
+        assert_eq!(rows[0].id(), "m#warning");
+        assert!(matches!(&rows[1], TranscriptBlock::TurnSummary { .. }));
         assert!(
-            matches!(&rows[1], TranscriptBlock::Paragraph { content, .. } if content == "Done editing foo.rs.")
+            matches!(&rows[2], TranscriptBlock::Paragraph { content, .. } if content == "Done editing foo.rs.")
         );
-        assert!(matches!(&rows[2], TranscriptBlock::FileChanges { expanded, .. } if !expanded));
-        assert_eq!(rows[3].id(), "m#warning");
+        assert!(matches!(&rows[3], TranscriptBlock::FileChanges { expanded, .. } if !expanded));
     }
 
     #[test]
@@ -11193,7 +11375,21 @@ fn worked_summary_at(
         return None;
     }
     if streaming || turn_is_busy(rows) {
-        let (mut label, _) = current_step_at(rows, now_ms);
+        let (mut label, failed) = current_step_at(rows, now_ms);
+        if failed {
+            label = "Working".into();
+        }
+        // Once the trace is open its children already name the live work.
+        if expanded
+            && rows.iter().any(|r| {
+                matches!(
+                    r,
+                    TranscriptBlock::Subagent { .. } | TranscriptBlock::SubagentGroup { .. }
+                )
+            })
+        {
+            label = "Activity".into();
+        }
         if streaming && !turn_is_busy(rows) && answer_after_steps(rows) {
             label = "Writing".to_string();
         }
@@ -11221,7 +11417,6 @@ fn worked_summary_at(
         .collect();
     let mut seen = HashSet::new();
     let mut calls = 0;
-    let mut errors = 0;
     for tool in tools.iter().rev() {
         if tool.is_receipt() || (tool.name == "script" && wrappers.contains(tool.tool_id.as_str()))
         {
@@ -11231,29 +11426,25 @@ fn worked_summary_at(
             continue;
         }
         calls += 1;
-        errors += usize::from(tool.state == "error");
     }
-    let other_steps = rows
-        .iter()
-        .filter(|r| {
-            matches!(
-                r,
-                TranscriptBlock::Reasoning { .. }
-                    | TranscriptBlock::Plan { .. }
-                    | TranscriptBlock::Subagent { .. }
-            )
-        })
-        .count()
-        // A closed group hides its subagents: it stands for all of them.
-        + rows
-            .iter()
-            .map(|r| match r {
-                TranscriptBlock::SubagentGroup {
-                    counts, expanded: false, ..
-                } => counts.total(),
-                _ => 0,
-            })
-            .sum::<usize>();
+    // Open groups already have member rows. Count a closed group in their place.
+    let mut children = 0;
+    let mut other_steps = 0;
+    for row in rows {
+        match row {
+            TranscriptBlock::Reasoning { .. } | TranscriptBlock::Plan { .. } => other_steps += 1,
+            TranscriptBlock::Subagent { .. } => children += 1,
+            TranscriptBlock::SubagentGroup {
+                counts,
+                expanded: false,
+                ..
+            } => {
+                children += counts.total();
+            }
+            _ => {}
+        }
+    }
+    other_steps += children;
     let count = match tools.len() + other_steps {
         0 => approval_count.max(1),
         count => count,
@@ -11274,21 +11465,31 @@ fn worked_summary_at(
         _ => None,
     };
 
-    let label = if calls > 0 {
-        let mut text = format!("{calls} tool call{}", if calls == 1 { "" } else { "s" });
-        if errors > 0 {
-            text.push_str(&format!(" · {errors} failed"));
-        }
-        if let Some(time) = duration {
-            text.push_str(&format!(" · {time}"));
-        }
-        text
-    } else {
-        format!(
+    let mut facts = Vec::new();
+    if calls > 0 {
+        facts.push(format!(
+            "{calls} tool call{}",
+            if calls == 1 { "" } else { "s" }
+        ));
+    }
+    if children > 0 {
+        facts.push(format!(
+            "{children} subagent{}",
+            if children == 1 { "" } else { "s" }
+        ));
+    }
+    if facts.is_empty() {
+        facts.push(format!(
             "{count} step{} completed",
             if count == 1 { "" } else { "s" }
-        )
-    };
+        ));
+    } else if children == 0
+        && let Some(time) = duration
+    {
+        // The parent tool timestamps exclude time spent by delegated workers.
+        facts.push(time);
+    }
+    let label = facts.join(" · ");
 
     Some(TranscriptBlock::TurnSummary {
         id,
@@ -11433,7 +11634,7 @@ fn turn_is_busy(rows: &[TranscriptBlock]) -> bool {
             .iter()
             .any(|tool| tool.is_live() && !tool.is_receipt()),
         TranscriptBlock::Plan { live, .. } => *live,
-        TranscriptBlock::Subagent { state, .. } => state == "running",
+        TranscriptBlock::Subagent { state, .. } => crate::subagent_state::ChildState::parse(state).live(),
         TranscriptBlock::SubagentGroup { counts, .. } => counts.live(),
         _ => false,
     })
@@ -11527,6 +11728,19 @@ fn current_step_at(rows: &[TranscriptBlock], now_ms: i64) -> (String, bool) {
                     .unwrap_or_else(|| "Planning".to_string());
                 hold(&mut now, title, false, true);
             }
+            TranscriptBlock::SubagentGroup { counts, expanded: false, .. } if counts.live() => {
+                let title = if counts.waiting > 0 {
+                    "Subagent waiting for input".into()
+                } else if counts.running == 1 {
+                    "Running subagent".into()
+                } else {
+                    format!("Running {} subagents", counts.running)
+                };
+                hold(&mut now, title, false, true);
+            }
+            TranscriptBlock::Subagent { state, .. } if crate::subagent_state::ChildState::parse(state) == crate::subagent_state::ChildState::Waiting => {
+                hold(&mut now, "Subagent waiting for input".into(), false, true);
+            }
             TranscriptBlock::Subagent { name, state, .. } if state == "running" => {
                 // Fresh subagents started together read as a count.
                 let fresh_running = rows
@@ -11536,10 +11750,8 @@ fn current_step_at(rows: &[TranscriptBlock], now_ms: i64) -> (String, bool) {
                             if state == "running" && name.trim() == "subagent")
                     })
                     .count();
-                // The group row below says "Running N subagents"; this line
-                // is the turn's own status, so it words it differently.
                 let title = if name.trim() == "subagent" && fresh_running > 1 {
-                    format!("Waiting on {fresh_running} subagents")
+                    format!("Running {fresh_running} subagents")
                 } else {
                     subagent_running(name)
                 };
@@ -11706,10 +11918,9 @@ fn present_turn_rows(
     open: bool,
     streaming: bool,
 ) -> Vec<TranscriptBlock> {
-    // Callouts can arrive before the final prose, even in a different message.
-    // Hold them until the reply settles, after all document and file cards.
+    // Regular chat streams callouts in place. Bot replies collect them at the end.
     let callouts: Vec<_> = rows
-        .extract_if(.., |row| matches!(row, TranscriptBlock::Callout { .. }))
+        .extract_if(.., |row| layout != TurnLayout::Agent && matches!(row, TranscriptBlock::Callout { .. }))
         .collect();
     // Historical frame references can live across several assistant
     // messages in this turn. Never merge across turns; present them together
@@ -11749,11 +11960,15 @@ fn present_turn_rows(
                 if !id.ends_with("#verification")));
         }
     } else if let Some(summary) = summary {
-        rows = fold_turn_rows(rows, summary, open, streaming);
-    } else if streaming && opening_is_provisional(&rows) {
-        // Hold short narration until it can fold behind the first step or
-        // prove to be an answer. The turn is republished when it settles.
-        rows.retain(|row| !is_trace_text(row));
+        // Public text stays where it arrived, even if another tool follows.
+        // Only work belongs behind the disclosure in a regular session.
+        let work = |row: &TranscriptBlock| is_step_row(row) || is_approval_receipt_row(row);
+        if let Some(first) = rows.iter().position(work) {
+            if !open {
+                rows.retain(|row| !work(row));
+            }
+            rows.insert(first, summary);
+        }
     }
     if !streaming {
         if !frame_tags.is_empty() {
@@ -11770,7 +11985,28 @@ fn present_turn_rows(
     rows
 }
 
-/// Folds steps and narration behind `summary`. While the turn is streaming,
+/// Public output has its own motion and Stop boundary, independent of work.
+pub(crate) fn is_reply_content(row: &TranscriptBlock) -> bool {
+    !is_step_row(row) && !matches!(row,
+        TranscriptBlock::ToolGroup { .. } | TranscriptBlock::TurnSummary { .. }
+        | TranscriptBlock::TraceNotes { .. } | TranscriptBlock::ToolOutcomeSummary { .. }
+        | TranscriptBlock::Interim(_) | TranscriptBlock::UserMessage { .. })
+}
+
+fn retain_published_reply(rows: &mut Vec<TranscriptBlock>, published: &[TranscriptBlock]) {
+    // Keep trace expansion and tool settlement live. Replay the visible output
+    // in order even if a late markdown parse merged or split its original IDs.
+    let mut saved = published.iter();
+    rows.retain_mut(|row| {
+        if !is_reply_content(row) { return true; }
+        let Some(block) = saved.next() else { return false };
+        *row = block.clone();
+        true
+    });
+    rows.extend(saved.cloned());
+}
+
+/// Side chat folds steps and narration behind `summary`. While the turn is streaming,
 /// trailing prose is provisional: it may introduce the next tool, so it must
 /// never paint outside the trace. Once the turn settles, only prose after the
 /// last step is revealed as the answer.

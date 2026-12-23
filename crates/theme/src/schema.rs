@@ -55,35 +55,35 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// Built-in light scheme.
+    /// Built-in light scheme ("Warm Paper").
     pub const fn light() -> Self {
         Self {
-            // Off-whites with a quiet, slightly warm hierarchy, never pure white.
-            window: 0xF6F5F3FF,
+            // Warm off-whites; every surface satisfies max-min <= 4/255 and >= 0.90.
+            window: 0xF7F6F3FF,
             sidebar: 0xEDECE9FF,
-            surface: 0xF2F1EFFF,
-            floating: 0xFAF9F7FF,
-            input: 0xF5F4F2FF,
-            code: 0xF0EFECFF,
+            surface: 0xEEEDEBFF,
+            floating: 0xFCFBFAFF,
+            input: 0xFAF9F7FF,
+            code: 0xEFEEEBFF,
             hover: 0x1E1D1B0D,
             selected: 0x1E1D1B17,
-            border: 0x1E1D1B1A,
+            border: 0x1E1D1B1C,
             shadow: 0x1E1D1B24,
 
-            text: 0x1E1D1BFF,
-            text_muted: 0x56534FFF,
-            text_faint: 0x65625DFF,
-            text_on_accent: 0xF6F5F3FF,
+            text: 0x1D1C1AFF,
+            text_muted: 0x56534EFF,
+            text_faint: 0x65625CFF,
+            text_on_accent: 0xF7F6F3FF,
 
             // Neutral: warm near-black ink.
-            accent: 0x1E1D1BFF,
+            accent: 0x1D1C1AFF,
             accent_hover: 0x35322EFF,
-            focus: 0x1E1D1B4D,
-            selection: 0x1E1D1B26,
+            focus: 0x1D1C1A4D,
+            selection: 0x1D1C1A26,
 
-            danger: 0xBA3333FF,
-            warning: 0xA66408FF,
-            success: 0x1F7A3CFF,
+            danger: 0xB93838FF,
+            warning: 0x995B06FF,
+            success: 0x1F7A4CFF,
             info: 0x1D68BDFF,
         }
     }
@@ -95,36 +95,37 @@ impl Tokens {
         (self == Self::light()).then_some((self.floating, self.border))
     }
 
-    /// Built-in dark scheme.
+    /// Built-in dark scheme ("Obsidian Neutral").
     pub const fn dark() -> Self {
         Self {
-            window: 0x161618FF,
-            sidebar: 0x111113FF,
-            surface: 0x1F1F22FF,
-            floating: 0x242428FF,
-            input: 0x1C1C1FFF,
-            code: 0x1B1B1EFF,
-            hover: 0xFFFFFF0D,
-            selected: 0xFFFFFF17,
-            border: 0xFFFFFF14,
-            shadow: 0x00000073,
+            // Recessed chrome/code, quiet canvas, stepped cards, highest popovers.
+            window: 0x111113FF,
+            sidebar: 0x0C0C0EFF,
+            surface: 0x1C1C20FF,
+            floating: 0x232328FF,
+            input: 0x17171AFF,
+            code: 0x0B0B0DFF,
+            hover: 0xFFFFFF0E,
+            selected: 0xFFFFFF18,
+            border: 0xFFFFFF16,
+            shadow: 0x00000080,
 
-            text: 0xEDEDEFFF,
-            text_muted: 0xA1A1AAFF,
-            text_faint: 0x8B8B94FF,
+            text: 0xE7E7ECFF,
+            text_muted: 0xA2A2AEFF,
+            text_faint: 0x8A8A96FF,
             // Dark ink: the accent is a light neutral, white wouldn't read on it.
-            text_on_accent: 0x18181BFF,
+            text_on_accent: 0x111113FF,
 
-            // Neutral: light grey, no hue.
-            accent: 0xD4D4D8FF,
-            accent_hover: 0xE4E4E7FF,
-            focus: 0xD4D4D880,
+            // Neutral: cool silver-grey, zero hue bias.
+            accent: 0xD4D4DCFF,
+            accent_hover: 0xE7E7ECFF,
+            focus: 0xD4D4DC80,
             selection: 0xFFFFFF33,
 
-            danger: 0xF2555AFF,
-            warning: 0xF0A63AFF,
-            success: 0x3FB950FF,
-            info: 0x388BFDFF,
+            danger: 0xF05E65FF,
+            warning: 0xEAB352FF,
+            success: 0x4CC38AFF,
+            info: 0x529CF7FF,
         }
     }
 }

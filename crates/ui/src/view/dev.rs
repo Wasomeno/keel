@@ -635,6 +635,7 @@ impl KeelWindow {
                 match arg {
                     "" => self.toggle_right_panel(window, cx),
                     "launcher" => self.right_new_tab(window, cx),
+                    "subagents" => self.open_subagents_panel(window, cx),
                     "design_frames" => self.right_launch(
                         super::right_panel::LauncherAction::DesignFrames,
                         window,
@@ -1131,6 +1132,53 @@ impl KeelWindow {
                 self.dev_step = None;
                 if let Some(last) = self.msg_order.last().cloned() {
                     self.publish_rows(&last);
+                }
+                self.kick_motion(cx);
+                "ok"
+            }
+            "live_stream" | "live_stream_file" => {
+                // In-memory streaming fixture for inspecting response motion without model calls.
+                // `live_stream clear` removes the fixture row; `~` stands for a space.
+                // `live_stream_file <path>` reads raw markdown directly from a file.
+                let id = "stream-fixture";
+                if cmd == "live_stream" && arg == "clear" {
+                    self.transcript.publish_message(
+                        id,
+                        "assistant",
+                        vec![],
+                        &[],
+                        false,
+                        crate::transcript::RowTransition::Instant,
+                    );
+                } else {
+                    let text = if cmd == "live_stream_file" {
+                        match std::fs::read_to_string(arg) {
+                            Ok(s) => s,
+                            Err(e) => return format!("err: {e}"),
+                        }
+                    } else {
+                        arg.replace("\\n", "\n").replace('~', " ")
+                    };
+                    let mut state = crate::markdown::MessageBlockState::new(id.into());
+                    state.set_text(&text);
+                    state.reparse_tail();
+                    let prev_animate = self.transcript.animate_new;
+                    let prev_opened = self.transcript.opened_at;
+                    self.transcript.animate_new = true;
+                    self.transcript.opened_at =
+                        std::time::Instant::now() - std::time::Duration::from_secs(2);
+                    self.transcript.publish_message(
+                        id,
+                        "assistant",
+                        state.all_blocks(),
+                        &[],
+                        true,
+                        crate::transcript::RowTransition::Automatic,
+                    );
+                    self.transcript.animate_new = prev_animate;
+                    self.transcript.opened_at = prev_opened;
+                    self.transcript.set_stick(true);
+                    self.transcript.scroll_to_bottom();
                 }
                 self.kick_motion(cx);
                 "ok"

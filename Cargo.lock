@@ -4494,6 +4494,7 @@ dependencies = [
  "syntect",
  "tokio",
  "tracing",
+ "unicode-segmentation",
  "ureq 2.12.1",
  "url",
  "uuid",

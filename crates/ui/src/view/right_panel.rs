@@ -462,10 +462,14 @@ impl KeelWindow {
         self.teammate_artifacts.owner.is_some()
     }
 
+    pub(super) fn teammate_artifacts_owner(&self) -> Option<&str> {
+        self.teammate_artifacts.owner.as_deref()
+    }
+
     fn teammate_tab_allowed(&self, owner: &str, kind: &RightTabKind) -> bool {
         match kind {
             RightTabKind::Browser(id) => self.browser.tab_ix(*id)
-                .is_some_and(|ix| self.browser.tabs[ix].artifact_owner() == Some(owner)),
+                .is_some_and(|ix| self.browser.tabs[ix].owned_by_teammate_room(owner)),
             RightTabKind::Terminal(id) => self.terminal.tab_ix(id)
                 .is_some_and(|ix| self.terminal.tabs[ix].teammate_owner() == Some(owner)),
             _ => kind.available_for_teammate(),
@@ -476,7 +480,7 @@ impl KeelWindow {
         let bot = self.active_bot()?;
         // Selection can change a frame before the inbox changes its active transcript.
         let here = super::main_route::allows_teammate_panel(
-            self.main_route(), self.bots.selected_bot.as_deref() == Some(bot.id.as_str()), bot.is_creator()
+            self.main_route(), self.bots.selected_bot.as_deref() == Some(bot.id.as_str()),
         );
         if !here || self.settings_surface.is_open()
             || self.confirming_delete_chats.is_some()
@@ -573,6 +577,15 @@ impl KeelWindow {
             self.state.chats.get(id).is_some_and(|row| !row.tombstoned)
         });
         self.teammate_artifacts.owner = owner;
+        // Surface an agent browser tab that started while this DM was not open.
+        if let Some(owner) = self.teammate_artifacts.owner.clone()
+            && let Some(ix) = self.agent_tab_ix(&owner)
+        {
+            let bid = self.browser.tabs[ix].id;
+            if !self.has_right_browser_tab(bid) {
+                self.right_ensure_kind(RightTabKind::Browser(bid), false, false, None, cx);
+            }
+        }
         self.right_panel.skip_tab_transition();
         self.right_panel_anim = None;
         self.right_panel_from = f32::from(u8::from(self.right_panel.open));
@@ -1635,7 +1648,14 @@ impl KeelWindow {
     /// `(color, bright, tooltip_hint)`.
     pub(super) fn right_panel_activity(&self, t: Tokens) -> Option<(u32, bool, &'static str)> {
         if self.teammate_artifact_drawer_active() {
-            return None; // Main-session shell/browser activity isn't part of this room.
+            // Only this room's own agent browser tab lights up the dot.
+            return self
+                .teammate_artifact_owner()
+                .and_then(|owner| self.browser_in_background_for(Some(owner)))
+                .map(|recent| (t.info, recent, "Agent using browser"));
+        }
+        if self.active_subagent_count() > self.running_subagent_count() {
+            return Some((t.warning, true, "Subagent waiting for input"));
         }
         if self.running_subagent_count() > 0 {
             return Some((t.accent, true, "Subagents running"));
@@ -2161,20 +2181,12 @@ impl KeelWindow {
                             false,
                         ),
                         RightTabKind::Subagents => {
-                            let running = self.running_subagent_count();
                             let total = self.subagents.len();
-                            let badge = if running > 0 {
-                                Some(SharedString::from(format!("{running}")))
-                            } else if total > 0 {
-                                Some(SharedString::from(format!("{total}")))
-                            } else {
-                                None
-                            };
                             (
                                 Some(Icon::Network),
                                 "Subagents".into(),
-                                (running > 0).then_some(t.accent),
-                                badge,
+                                (!active && self.active_subagent_count() > 0).then_some(t.accent),
+                                (total > 0).then(|| SharedString::from(total.to_string())),
                                 false,
                             )
                         }
@@ -2644,17 +2656,7 @@ impl KeelWindow {
     fn render_subagents_list(&mut self, t: Tokens, cx: &mut Context<Self>) -> AnyElement {
         let now_ms = crate::trace_view::now_ms();
         let active_open = self.subagent_open.clone();
-        let mut subs: Vec<&serde_json::Value> = self.subagent_list();
-        // Keep running subagents pinned at the top while preserving chronological order within each group.
-        subs.sort_by_key(|sub| {
-            let status = sub.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            match status {
-                "running" => 0u8,
-                "blocked" => 1u8,
-                _ => 2u8,
-            }
-        });
-
+        let subs = self.subagent_list();
         if subs.is_empty() {
             return div()
                 .flex_1()
@@ -2680,175 +2682,159 @@ impl KeelWindow {
                 .into_any_element();
         }
 
-        let rows: Vec<AnyElement> = subs
-            .into_iter()
-            .map(|sub| {
-                let id = sub
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let status = sub
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let description = sub
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let active_tool = sub
-                    .get("active_tool")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let created_at = sub.get("created_at").and_then(|v| v.as_i64()).unwrap_or(0);
-                let duration_ms = sub.get("duration_ms").and_then(|v| v.as_u64());
-                let read_only = sub
-                    .get("read_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let worktree_branch = sub
-                    .get("worktree_branch")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-
-                let is_running = status == "running";
-                let is_selected = active_open.as_deref() == Some(id.as_str());
-                let (status_col, status_label) = super::main_pane::subagent_status(&status, t);
-
-                let title = if description.trim().is_empty() {
-                    "Subagent".to_string()
-                } else {
-                    description
-                };
-                let current_task = if is_running && !active_tool.trim().is_empty() {
-                    active_tool
-                } else {
-                    status_label
-                };
-
-                let mode_tag = if worktree_branch.is_some() {
-                    Some("worktree")
-                } else if read_only {
-                    Some("read-only")
-                } else {
-                    None
-                };
-
-                let right_meta = if is_running {
-                    let secs = if created_at > 0 {
-                        ((now_ms - created_at).max(0) / 1_000) as u64
-                    } else {
-                        0
-                    };
-                    if secs < 60 {
-                        format!("{secs}s")
-                    } else {
-                        format!("{}m {:02}s", secs / 60, secs % 60)
-                    }
-                } else if let Some(ms) = duration_ms.filter(|_| status != "not_started") {
-                    super::main_pane::format_subagent_duration(ms)
-                } else {
-                    String::new()
-                };
-
-                let open_id = id.clone();
-                div()
-                    .id(ElementId::Name(format!("right-subagent-row-{id}").into()))
-                    .w_full()
-                    .px_2p5()
-                    .py_2()
-                    .rounded(crate::style::r_md())
-                    .border_1()
-                    .border_color(if is_selected {
-                        c(t.border)
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(is_selected, |d| d.bg(c(t.selected)))
-                    .when(!is_selected, |d| {
-                        d.hover_fade(c(t.hover), Some(c(t.selected)))
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2p5()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.open_subagent_session(&open_id, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(zpx(6.))
-                            .rounded_full()
-                            .bg(c(status_col)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(zpx(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
+        use crate::subagent_state::{
+            ChildState, child_caption, child_duration, tool_count, tool_label,
+        };
+        let elapsed = self.clock_epoch.elapsed();
+        let reduced = self.reduced();
+        let mut rows = Vec::new();
+        let mut previous_live = None;
+        for sub in subs {
+            let id = sub["id"].as_str().unwrap_or_default();
+            let state = ChildState::parse(sub["status"].as_str().unwrap_or_default());
+            if previous_live != Some(state.live()) {
+                let section = if state.live() { "Active" } else { "History" };
+                rows.push(
+                    div()
+                        .flex_none()
+                        .px_2p5()
+                        .pt_2()
+                        .pb_1()
+                        .t_caption()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(t.text_muted))
+                        .child(section)
+                        .into_any_element(),
+                );
+                previous_live = Some(state.live());
+            }
+            let stopping = state.live() && self.subagent_stops.contains(id);
+            let caption = child_caption(
+                state,
+                stopping,
+                sub["last_summary"].as_str().unwrap_or_default(),
+            );
+            let title = sub["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Subagent")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let time = child_duration(
+                state,
+                sub["created_at"].as_i64().unwrap_or(0),
+                sub["duration_ms"].as_u64(),
+                now_ms,
+            );
+            let tools = tool_count(sub);
+            let mut detail = vec![caption.to_owned()];
+            if state == ChildState::Running
+                && !stopping
+                && let Some(tool) = sub["active_tool"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != title)
+            {
+                detail.push(tool.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+            if tools > 0 {
+                detail.push(tool_label(tools));
+            }
+            if sub["worktree_branch"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            {
+                detail.push("Worktree".into());
+            } else if sub["read_only"].as_bool() == Some(true) {
+                detail.push("Read-only".into());
+            }
+            let detail = detail.join(" · ");
+            let open_id = id.to_owned();
+            let ax_id = open_id.clone();
+            let weak = cx.entity().downgrade();
+            let is_selected = active_open.as_deref() == Some(id);
+            let row = div()
+                .id(ElementId::Name(format!("right-subagent-row-{id}").into()))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Open {title}, {detail}"))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.shadow(super::controls::settings_focus_outline(t)))
+                .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| this.open_subagent_session(&ax_id, cx));
+                })
+                .w_full()
+                .flex_none()
+                .px_2p5()
+                .py_2()
+                .rounded(crate::style::r_md())
+                .when(is_selected, |d| d.bg(c(t.selected)))
+                .hover_fade(c(t.hover), Some(c(t.selected)))
+                .cursor_pointer()
+                .flex()
+                .items_start()
+                .gap_2()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_subagent_session(&open_id, cx)
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .mt(zpx(2.))
+                        .child(crate::trace_view::child_mark(
+                            state,
+                            t,
+                            elapsed,
+                            reduced || stopping,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(zpx(2.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .t_small()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(title),
+                                )
+                                .when_some(time, |d, time| {
+                                    d.child(
                                         div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .t_small()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(c(t.text))
-                                            .child(title),
+                                            .flex_none()
+                                            .t_caption()
+                                            .text_color(c(t.text_muted))
+                                            .child(time),
                                     )
-                                    .when_some(mode_tag, |d, tag| {
-                                        d.child(
-                                            div()
-                                                .flex_none()
-                                                .t_caption()
-                                                .text_color(c(t.text_faint))
-                                                .child(tag),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .t_caption()
-                                    .line_clamp(2)
-                                    .text_color(c(if is_running {
-                                        t.text_muted
-                                    } else {
-                                        t.text_faint
-                                    }))
-                                    .child(current_task),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .mt(zpx(1.))
-                            .t_caption()
-                            .text_color(c(
-                                if is_running || status == "error" || status == "blocked" {
-                                    status_col
-                                } else {
-                                    t.text_faint
-                                },
-                            ))
-                            .child(right_meta),
-                    )
-                    .into_any_element()
-            })
-            .collect();
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .t_caption()
+                                .text_color(c(t.text_muted))
+                                .child(detail),
+                        ),
+                );
+            rows.push(row.into_any_element());
+        }
 
         div()
             .id("right-subagents-list")
@@ -2938,7 +2924,6 @@ impl KeelWindow {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let (color, label) = super::main_pane::subagent_status(&status, t);
         let is_running = status == "running";
 
         let msg_id = format!("subagent-{subagent_id}");
@@ -3132,15 +3117,9 @@ impl KeelWindow {
                 super::main_pane::format_compact_tokens(output_tokens)
             ));
         }
-        if is_running && created_at > 0 {
-            let secs = ((now_ms - created_at).max(0) / 1_000) as u64;
-            meta_items.push(if secs < 60 {
-                format!("{secs}s")
-            } else {
-                format!("{}m {:02}s", secs / 60, secs % 60)
-            });
-        } else if let Some(ms) = duration_ms.filter(|_| status != "not_started") {
-            meta_items.push(super::main_pane::format_subagent_duration(ms));
+        let state = crate::subagent_state::ChildState::parse(&status);
+        if let Some(time) = crate::subagent_state::child_duration(state, created_at, duration_ms, now_ms) {
+            meta_items.push(time);
         }
 
         let assignment_id = format!("{msg_id}-assignment");
@@ -3180,11 +3159,12 @@ impl KeelWindow {
                 .into_any_element()
         });
 
-        let state = crate::subagent_state::ChildState::parse(&status);
         let reason = matches!(state, crate::subagent_state::ChildState::NotStarted | crate::subagent_state::ChildState::Failed | crate::subagent_state::ChildState::Interrupted | crate::subagent_state::ChildState::Unknown)
             .then(|| record["last_summary"].as_str().unwrap_or_default().trim())
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(|s| if crate::subagent_state::round_limit(s) {
+                "This run hit its model-round limit before it could finish. Each round can include several tool calls.".to_owned()
+            } else { s.to_owned() });
         let stopping = self.can_stop_subagent(&record) && self.subagent_stops.contains(subagent_id);
         let stop = (self.can_stop_subagent(&record) && !stopping).then(|| {
             let id = subagent_id.to_owned();
@@ -3263,9 +3243,9 @@ impl KeelWindow {
                             .items_center()
                             .gap_1p5()
                             .t_caption()
-                            .text_color(c(color))
-                            .child(div().size(zpx(5.)).rounded_full().bg(c(color)))
-                            .child(if stopping { "stopping".to_owned() } else { label })
+                            .text_color(c(t.text_muted))
+                            .child(crate::trace_view::child_mark(state, t, self.clock_epoch.elapsed(), reduced || stopping))
+                            .child(crate::subagent_state::child_caption(state, stopping, ""))
                             .children(stop),
                     ),
             )

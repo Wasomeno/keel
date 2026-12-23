@@ -90,6 +90,8 @@ impl HeightMemo {
     }
 }
 
+mod stream;
+
 /// A paint-only transition on the owning turn; never serialized.
 #[derive(Debug, Clone)]
 pub(crate) enum ActivityPaint {
@@ -100,18 +102,40 @@ pub(crate) enum ActivityPaint {
         at: std::time::Instant,
     },
     Reply(std::time::Instant),
+    Ink(stream::Ink),
+    Card(std::time::Instant),
+    Code(stream::CodePaint),
+    Table(stream::TablePaint),
 }
 
 impl ActivityPaint {
     fn at(&self) -> std::time::Instant {
         match self {
             Self::Disclosure(stamp) => stamp.at,
+            Self::Ink(ink) => ink.at,
+            Self::Card(at) => *at,
+            Self::Code(code) => code.card_at,
+            Self::Table(table) => table.card_at,
             Self::Entered(at) | Self::Reply(at) | Self::Settling { at, .. } => *at,
         }
     }
 
     pub(crate) fn fraction(&self, rc_now: std::time::Instant, reduced: bool) -> Option<f32> {
-        crate::motion::activity_progress(rc_now.saturating_duration_since(self.at()), reduced)
+        let elapsed = rc_now.saturating_duration_since(self.at());
+        match self {
+            Self::Ink(ink) => (!reduced && ink.active(rc_now)).then_some(0.),
+            Self::Card(_) => (!reduced && elapsed < stream::CARD_ENTER).then(|| {
+                let t = (elapsed.as_secs_f32() / stream::CARD_ENTER.as_secs_f32()).clamp(0., 1.);
+                crate::motion::ease_out_strong(t)
+            }),
+            Self::Code(code) => (!reduced && code.active(rc_now))
+                .then(|| code.card_progress(rc_now).unwrap_or(1.)),
+            Self::Table(table) => (!reduced && table.active(rc_now))
+                .then(|| table.card_progress(rc_now).unwrap_or(1.)),
+            Self::Settling { .. } => (!reduced && elapsed < crate::trace_view::STEP_TOTAL)
+                .then(|| elapsed.as_secs_f32() / crate::trace_view::STEP_TOTAL.as_secs_f32()),
+            _ => crate::motion::activity_progress(elapsed, reduced),
+        }
     }
 }
 
@@ -197,7 +221,7 @@ fn is_folded_prose(block: &TranscriptBlock) -> bool {
 /// stagger, which starts with an invisible zero-height row.
 fn uses_row_entrance(block: &TranscriptBlock, immediate_reply: bool) -> bool {
     !matches!(block, TranscriptBlock::TurnSummary { live: true, .. })
-        && !(immediate_reply && crate::view::is_trace_text(block))
+        && !(immediate_reply && crate::view::is_reply_content(block))
 }
 
 impl TranscriptRowItem {
@@ -211,10 +235,53 @@ impl TranscriptRowItem {
 
     fn reply_opacity(&self, now: std::time::Instant, reduced: bool) -> f32 {
         match &self.activity_paint {
+            Some(ActivityPaint::Card(_) | ActivityPaint::Code(_) | ActivityPaint::Table(_)) => {
+                // Rules draw left-to-right inside the row body rather than fading uniformly.
+                if matches!(self.block, TranscriptBlock::Rule { .. }) {
+                    1.
+                } else {
+                    self.card_progress(now, reduced).unwrap_or(1.)
+                }
+            }
             Some(motion @ ActivityPaint::Reply(_)) => motion
                 .fraction(now, reduced)
                 .map_or(1., |p| 0.90 + 0.10 * p),
             _ => 1.,
+        }
+    }
+
+    fn reply_dy(&self, now: std::time::Instant, reduced: bool) -> f32 {
+        if reduced {
+            return 0.;
+        }
+        match &self.activity_paint {
+            Some(ActivityPaint::Card(_) | ActivityPaint::Code(_) | ActivityPaint::Table(_)) => {
+                // Rich dashboards stagger their own sections internally; rules draw horizontally.
+                if matches!(
+                    self.block,
+                    TranscriptBlock::Rule { .. } | TranscriptBlock::Rich { .. }
+                ) {
+                    0.
+                } else {
+                    self.card_progress(now, reduced)
+                        .map_or(0., |p| 5. * (1. - p))
+                }
+            }
+            Some(ActivityPaint::Ink(ink)) => {
+                let settle = ink.row_settle(now);
+                if settle >= 1. {
+                    return 0.;
+                }
+                match self.block {
+                    TranscriptBlock::Heading { .. } => 4. * (1. - settle),
+                    TranscriptBlock::Paragraph { .. } | TranscriptBlock::Quote { .. } => {
+                        2.5 * (1. - settle)
+                    }
+                    // Lists glide per item so earlier bullets never bounce.
+                    _ => 0.,
+                }
+            }
+            _ => 0.,
         }
     }
 }
@@ -781,26 +848,14 @@ impl TranscriptState {
         let live = disclosure.is_some()
             || (matches!(transition, RowTransition::Automatic) && self.live_motion(now));
         let start = self.items.iter().position(|r| r.message_id == message_id);
-        let prior = start.map_or(&[][..], |start| &self.items[start..]);
-        let mut prior = prior.iter().take_while(|row| row.message_id == message_id);
-        let existing_reply = prior.clone().any(|row| {
-            row.leaving.is_none() && crate::view::is_trace_text(&row.block)
-        });
-        let transferring = prior.any(|row| {
-            row.leaving.is_none()
-                && matches!(row.block, TranscriptBlock::TurnSummary { live: true, .. })
-                && blocks.iter().any(|b| {
-                    b.id() == row.row_id() && matches!(b, TranscriptBlock::TurnSummary { live: false, .. })
-                })
-        });
-        let fade_new_reply = immediate_reply && !existing_reply && (live || transferring);
+        let stream_reply = immediate_reply && live && disclosure.is_none();
         let paint_on_insert = |block: &TranscriptBlock| {
             if let Some(stamp) = disclosure {
                 Some(ActivityPaint::Disclosure(stamp))
             } else if matches!(block, TranscriptBlock::TurnSummary { live: true, .. }) {
                 Some(ActivityPaint::Entered(now))
-            } else if fade_new_reply && crate::view::is_trace_text(block) {
-                Some(ActivityPaint::Reply(now))
+            } else if stream_reply && crate::view::is_reply_content(block) {
+                stream::paint(block, None, now)
             } else {
                 None
             }
@@ -890,6 +945,12 @@ impl TranscriptState {
                             && matches!(block, TranscriptBlock::TurnSummary { live: true, .. })
                         {
                             row.activity_paint = Some(ActivityPaint::Entered(now));
+                        }
+                        if stream_reply && crate::view::is_reply_content(&block) {
+                            row.activity_paint = stream::paint(&block, Some(old), now);
+                        } else if matches!(row.activity_paint, Some(ActivityPaint::Ink(_))) {
+                            // A non-streaming replacement can change UTF-8 boundaries.
+                            row.activity_paint = None;
                         }
                         row.block = block;
                         row.role = role.to_string();
@@ -1560,15 +1621,11 @@ pub struct SubagentInlineInfo {
     pub can_stop: bool,
     pub stop_requested: bool,
     pub description: String,
-    pub active_tool: String,
-    pub turns: u32,
     /// Tool calls it has made so far.
     pub tools: u32,
     /// Start (wall-clock ms), for the live elapsed time.
     pub created_at: i64,
     pub duration_ms: Option<u64>,
-    pub read_only: bool,
-    pub worktree_branch: Option<String>,
 }
 
 /// Which row box a debug probe reads.
@@ -1620,6 +1677,7 @@ fn render_mermaid(
     let title = crate::mermaid::diagram_title(&source);
     let menu_open = rc.diagram_menu.as_deref() == Some(item.row_id());
     let group: gpui::SharedString = format!("diagram-{}", item.row_id()).into();
+    let card_bg = if t == Tokens::dark() { t.input } else { t.floating };
     let (expand_id, expand_src, expand_action) =
         (row_id.clone(), source.clone(), rc.on_action.clone());
 
@@ -1633,7 +1691,7 @@ fn render_mermaid(
         .rounded(crate::style::r_lg())
         .border_1()
         .border_color(c(t.border))
-        .bg(c(t.floating))
+        .bg(c(card_bg))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -1684,29 +1742,30 @@ fn render_mermaid(
                             .h(zpx(64.))
                             .bg(gpui::linear_gradient(
                                 180.,
-                                gpui::linear_color_stop(c(t.floating).opacity(0.), 0.),
-                                gpui::linear_color_stop(c(t.floating), 0.88),
+                                gpui::linear_color_stop(c(card_bg).opacity(0.), 0.),
+                                gpui::linear_color_stop(c(card_bg), 0.90),
                             ))
                             .flex()
                             .items_end()
-                            .justify_center()
+                            .justify_end()
+                            .pr(zpx(10.))
                             .pb(zpx(10.))
                             .child(
                                 div()
                                     .id(ElementId::Name(
-                                        format!("diagram-expand-pill-{expand_id}").into(),
+                                        format!("diagram-expand-corner-{expand_id}").into(),
                                     ))
                                     .role(gpui::Role::Button)
                                     .focusable()
                                     .tab_stop(true)
-                                    .aria_label("Expand full diagram")
-                                    .h(zpx(26.))
-                                    .px(zpx(10.))
+                                    .aria_label("Expand diagram")
+                                    .h(zpx(24.))
+                                    .px(zpx(9.))
                                     .flex()
                                     .items_center()
                                     .gap(zpx(5.))
-                                    .rounded_full()
-                                    .bg(c(t.surface))
+                                    .rounded(crate::style::r_md())
+                                    .bg(c(t.floating))
                                     .border_1()
                                     .border_color(c(t.border))
                                     .t_caption()
@@ -1725,7 +1784,7 @@ fn render_mermaid(
                                         );
                                     })
                                     .child(Icon::Expand.el(zpx(11.)))
-                                    .child("Expand full diagram"),
+                                    .child("Expand"),
                             ),
                     )
                 }),
@@ -3794,13 +3853,21 @@ fn render_callout(
                     gpui::StyledText::new(callout.text.clone()),
                 )),
         );
-    div().w_full().when(rc.dm_gutter.is_none(), |d| d.py_1()).child(crate::motion::appear(
-        card,
-        format!("callout-{}", item.row_id()),
-        crate::motion::BASE,
-        4.,
-        rc.reduced,
-    ))
+    let has_card_motion = matches!(item.activity_paint, Some(ActivityPaint::Card(_)));
+    div()
+        .w_full()
+        .when(rc.dm_gutter.is_none(), |d| d.py_1())
+        .child(if has_card_motion {
+            card.into_any_element()
+        } else {
+            crate::motion::appear(
+                card,
+                format!("callout-{}", item.row_id()),
+                crate::motion::BASE,
+                4.,
+                rc.reduced,
+            )
+        })
 }
 
 /// Claims side by side in one unified split card: a quiet header bar,
@@ -4310,6 +4377,23 @@ fn render_file_changes(
     }
     let row_id = item.row_id().to_string();
     let on_action = rc.on_action.clone();
+    let total_diffstat = (added > 0 || removed > 0).then(|| {
+        let (green, red) = crate::file_changes::blocks(added, removed);
+        div()
+            .flex_none()
+            .flex()
+            .gap(px(2.))
+            .children((0..5).map(|block| {
+                let color = if block < green {
+                    c(t.success)
+                } else if block < green + red {
+                    c(t.danger)
+                } else {
+                    c(t.border)
+                };
+                div().size(px(6.)).rounded(px(1.5)).bg(color)
+            }))
+    });
     let head = div()
         .id(ElementId::Name(
             format!("files-head-{}", item.row_id()).into(),
@@ -4337,12 +4421,28 @@ fn render_file_changes(
         .child(
             div()
                 .flex_1()
-                .text_size(zpx(13.))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(c(t.text))
-                .child(card.headline()),
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(zpx(12.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child(card.headline()),
+                )
+                .child(counts(Some(added), Some(removed)))
+                .children(total_diffstat),
         )
-        .child(counts(Some(added), Some(removed)))
+        .child(
+            div()
+                .flex_none()
+                .t_caption()
+                .text_color(c(t.text_muted))
+                .child(if expanded { "Hide" } else { "Review" }),
+        )
         .child(chevron(expanded, item.row_id(), rc));
     let rows = card.files.iter().enumerate().map(|(ix, file)| {
         let (badge, tone) = match file.status {
@@ -7350,27 +7450,27 @@ pub fn row_gap(prev: Option<&TranscriptRowItem>, cur: &TranscriptRowItem) -> f32
         && flow(&prev.block) != Flow::Trace
         && flow(&cur.block) != Flow::Trace;
     match (flow(&prev.block), flow(&cur.block)) {
-        // 18/11 of the previous steps (26, 22, 18, 14 and 10, 8, 6), so the
-        // heading rhythm stays in proportion to the wider paragraph gap.
+        // Chat-native heading & paragraph rhythm: tighter than long-form prose
+        // while keeping clear visual grouping around headings and blocks.
         (_, Flow::Heading(level)) => match level {
-            1 => 43.,
-            2 => 36.,
-            3 => 29.,
-            _ => 23.,
+            1 => 28.,
+            2 => 22.,
+            3 => 18.,
+            _ => 15.,
         },
         (Flow::Heading(level), _) => match level {
-            1 => 16.,
-            2 => 13.,
-            _ => 10.,
+            1 => 10.,
+            2 => 8.,
+            _ => 7.,
         },
         (Flow::Trace, Flow::Trace) => 2.,
         // Narration sits in the step list: a little air around it, tighter
         // than between paragraphs of the answer.
         (Flow::Trace | Flow::Note, Flow::Note) | (Flow::Note, Flow::Trace) => 6.,
-        (Flow::Text, Flow::Text) if !first => 18.,
-        (Flow::Text, Flow::Block) | (Flow::Block, Flow::Text) => 20.,
+        (Flow::Text, Flow::Text) if !first => 13.,
+        (Flow::Text, Flow::Block) | (Flow::Block, Flow::Text) => 16.,
         // A new message's prose reads as its own block, a step past paragraphs.
-        (Flow::Text, Flow::Text) => 22.,
+        (Flow::Text, Flow::Text) => 18.,
         _ => 14.,
     }
 }
@@ -7518,9 +7618,11 @@ pub fn render_row(
         &item.message_id,
         &item.role,
     );
+    let reply_dy = item.reply_dy(rc.now, reduced);
     let row = render_row_body_with_head(item, rc, bot_head)
         .pt(zpx(gap))
         .opacity(item.reply_opacity(rc.now, reduced))
+        .when(reply_dy > 0.01, |d| d.relative().top(zpx(reply_dy)))
         .when(
             is_main_agent_reply(item, rc)
                 && (block_has_markdown(&item.block) || bubble_image(&item.block).is_some()),
@@ -7565,6 +7667,11 @@ pub fn render_row(
         .get(&id)
         .copied()
         .or_else(|| match &item.block {
+            // These rows have a fixed line height. Include their gap and
+            // zoom immediately, before the first animated measurement.
+            TranscriptBlock::Subagent { .. } | TranscriptBlock::SubagentGroup { .. } => {
+                Some(f32::from(zpx(crate::trace_view::LINE_H + gap)))
+            }
             TranscriptBlock::ToolGroup {
                 tools, expanded, ..
             } if tools.len() == 1 && tools[0].is_receipt() => Some(
@@ -7622,6 +7729,11 @@ pub fn render_row(
                 2 => 44.0,
                 _ => 38.0,
             }),
+            TranscriptBlock::UserMessage { text, blocks, .. } => {
+                let lines = text.lines().count().max(1);
+                let extra = blocks.len().saturating_sub(1) as f32 * 8.0;
+                Some((lines as f32) * PROSE_LINE + 16.0 + 12.0 + extra)
+            }
             _ => None,
         });
     let measure = gpui::canvas(
@@ -7645,11 +7757,19 @@ pub fn render_row(
         .top(zpx(look.dy))
         .child(row)
         .child(measure);
-    let height = match natural {
-        Some(h) => Some(h * look.height),
-        // Entering, not measured yet: start closed. Leaving: one natural frame.
-        None if item.leaving.is_none() => Some(0.),
-        None => None,
+    let height = if matches!(item.block, TranscriptBlock::UserMessage { .. })
+        && item.leaving.is_none()
+    {
+        // Keep the user prompt's full slot while it fades/rises in so Thinking
+        // and live tool lines never start at the header and jump down a frame later.
+        None
+    } else {
+        match natural {
+            Some(h) => Some(h * look.height),
+            // Entering, not measured yet: start closed. Leaving: one natural frame.
+            None if item.leaving.is_none() => Some(0.),
+            None => None,
+        }
     };
     div()
         .w_full()
@@ -7959,16 +8079,17 @@ fn render_row_body_inner(
     if role_is_error && let TranscriptBlock::Paragraph { content, .. } = &item.block {
         return render_inline_turn_error(item, content, rc);
     }
-    // Body text a touch dimmer than headings and bold, so they lead.
+    // Solid body ink avoids alpha shifting over non-window surfaces and softens
+    // dark-mode halation while keeping headings/bold crisp at full `t.text`.
     let prose = |d: gpui::Div| {
         d.w_full()
-            .max_w(zpx(rc.prose_max_w))
+            .max_w(zpx(rc.prose_max_w.min(crate::style::PROSE_READ_MAX)))
             .text_size(zpx(READING.size))
             .line_height(TranscriptState::prose_line_height())
             .text_color(if rc.muted {
                 c(t.text_muted)
             } else {
-                c(t.text).opacity(0.88)
+                crate::style::body_ink(t)
             })
     };
     let content_elem = match &item.block {
@@ -8052,6 +8173,9 @@ fn render_row_body_inner(
             }
             let mut props = fence_props(item, language, content, spans, *closed, run.as_ref(), rc);
             let streaming_mermaid = is_mermaid_lang && !*closed;
+            if !streaming_mermaid {
+                props.streaming_lines = item.code_line_alphas(rc.now, rc.reduced);
+            }
             if is_mermaid_lang && *closed && !crate::mermaid::renders(content, &rc.tokens) {
                 props.variant = crate::code_block::CodeVariant::Destructive;
                 props.title = Some(crate::mermaid::diagram_title(content));
@@ -8150,7 +8274,7 @@ fn render_row_body_inner(
             };
             div()
                 .w_full()
-                .max_w(zpx(rc.prose_max_w))
+                .max_w(zpx(rc.prose_max_w.min(crate::style::PROSE_READ_MAX)))
                 .text_size(zpx(size))
                 .line_height(zpx(line))
                 .font_weight(weight)
@@ -8163,6 +8287,8 @@ fn render_row_body_inner(
                     format!("h-{}", item.row_id()),
                     content,
                     spans,
+                    0,
+                    item.ink(rc, 0),
                     0,
                     rc,
                 ))
@@ -8218,12 +8344,14 @@ fn render_row_body_inner(
                                 })
                                 .collect::<Vec<_>>();
                             offset = end + 1;
-                            inline_text(format!("{id}-{ix}"), line, &spans, ix as u64, rc)
+                            inline_text(format!("{id}-{ix}"), line, &spans, ix as u64,
+                                item.ink(rc, 0), warning_prefix + end - line.len(), rc)
                         }));
             } else {
-                paragraph = paragraph.child(inline_text(id, content, spans, 0, rc));
+                paragraph = paragraph.child(inline_text(id, content, spans, 0, item.ink(rc, 0), warning_prefix, rc));
             }
             if warning_prefix > 0 {
+                let warn_alpha = item.ink(rc, 0).and_then(|s| s.lead_alpha(rc.now));
                 div()
                     .flex()
                     .flex_row()
@@ -8233,7 +8361,7 @@ fn render_row_body_inner(
                         div()
                             .flex_none()
                             .pt(zpx(2.))
-                            .text_color(c(t.warning))
+                            .text_color(warn_alpha.map_or(c(t.warning), |a| c(t.warning).opacity(a)))
                             .child(Icon::Alert.el(zpx(16.))),
                     )
                     .child(paragraph.flex_1().min_w_0())
@@ -8241,22 +8369,37 @@ fn render_row_body_inner(
                 paragraph
             }
         }
-        TranscriptBlock::Quote { content, spans, .. } => prose(div())
-            .pl_3()
-            .border_l_2()
-            .border_color(c(t.border))
-            .text_color(c(t.text_muted))
-            .child(inline_text(
-                format!("q-{}", item.row_id()),
-                content,
-                spans,
-                0,
-                rc,
-            )),
-        TranscriptBlock::Rule { .. } => div()
-            .w_full()
-            .py_2()
-            .child(div().w_full().h(px(1.)).bg(c(t.border))),
+        TranscriptBlock::Quote { content, spans, .. } => {
+            let quote_ink = item.ink(rc, 0);
+            let border_color = quote_ink
+                .and_then(|s| s.lead_alpha(rc.now))
+                .map_or(c(t.border), |a| c(t.border).opacity(a));
+            prose(div())
+                .pl_3()
+                .border_l_2()
+                .border_color(border_color)
+                .text_color(c(t.text_muted))
+                .child(inline_text(
+                    format!("q-{}", item.row_id()),
+                    content,
+                    spans,
+                    0,
+                    quote_ink,
+                    0,
+                    rc,
+                ))
+        }
+        TranscriptBlock::Rule { .. } => {
+            let p = item.card_progress(rc.now, rc.reduced);
+            let line = div()
+                .h(px(1.))
+                .when_some(p, |d, p| {
+                    d.w(gpui::relative(p))
+                        .bg(c(t.border).opacity(0.35 + 0.65 * p))
+                })
+                .when(p.is_none(), |d| d.w_full().bg(c(t.border)));
+            div().w_full().py_2().child(line)
+        }
         TranscriptBlock::Table {
             align,
             header,
@@ -8268,6 +8411,9 @@ fn render_row_body_inner(
             .flex_col()
             .gap(zpx(6.))
             .children(items.iter().enumerate().map(|(ix, it)| {
+                let line_ink = item.ink(rc, ix);
+                let mark_alpha = line_ink.and_then(|s| s.lead_alpha(rc.now));
+                let line_dy = line_ink.map_or(0., |s| 2.5 * (1. - s.settle(rc.now)));
                 let marker = match it.task {
                     Some(checked) => div()
                         .flex_none()
@@ -8279,6 +8425,7 @@ fn render_row_body_inner(
                         .rounded(crate::style::r_sm())
                         .border_1()
                         .border_color(c(if checked { t.accent } else { t.text_faint }))
+                        .when_some(mark_alpha, |d, a| d.opacity(a.powf(1.45)))
                         .when(checked, |d| {
                             d.bg(c(t.accent))
                                 .text_color(c(t.text_on_accent))
@@ -8289,6 +8436,7 @@ fn render_row_body_inner(
                         .flex_none()
                         .min_w(zpx(16.))
                         .text_color(c(t.text_muted))
+                        .when_some(mark_alpha, |d, a| d.opacity(a.powf(1.15)))
                         .child(list_marker(&it.marker, it.depth))
                         .into_any_element(),
                 };
@@ -8297,6 +8445,7 @@ fn render_row_body_inner(
                     .flex_row()
                     .gap(zpx(6.))
                     .pl(zpx(4. + 20.0 * it.depth as f32))
+                    .when(line_dy > 0.01, |d| d.relative().top(zpx(line_dy)))
                     .child(marker)
                     .child(
                         div()
@@ -8308,6 +8457,8 @@ fn render_row_body_inner(
                                 &it.text,
                                 &it.spans,
                                 ix as u64,
+                                line_ink,
+                                0,
                                 rc,
                             )),
                     )
@@ -8558,12 +8709,8 @@ fn render_row_body_inner(
                                     .rounded_bl(zpx(4.))
                                     .bg(c(t.surface))
                                     .border_1()
-                                    .border_color(if dm {
-                                        // Keep box geometry without a visible stroke.
-                                        gpui::transparent_black()
-                                    } else {
-                                        accent.opacity(0.22)
-                                    })
+                                    // Keep box geometry without a visible border stroke.
+                                    .border_color(gpui::transparent_black())
                             })
                             .child(with_bot_head(content_elem.into_any_element())),
                         item,
@@ -9835,10 +9982,14 @@ fn attach_punctuation(
     pull: f32,
     t: Tokens,
     runs: &FlowRuns,
+    alpha: Option<f32>,
 ) {
     let Some(prev) = elements.pop() else {
         return;
     };
+    let ink = alpha.map_or(crate::style::body_ink(t), |a| {
+        crate::style::body_ink(t).opacity(a)
+    });
     elements.push(
         div()
             .flex_none()
@@ -9850,7 +10001,7 @@ fn attach_punctuation(
                 div()
                     .flex_none()
                     .when(pull != 0., |d| d.ml(zpx(-pull)))
-                    .text_color(c(t.text).opacity(0.88))
+                    .text_color(ink)
                     .child(flow_text(punct.to_string(), false, runs)),
             )
             .into_any_element(),
@@ -10091,17 +10242,22 @@ fn file_inline_chip(
     on_action: OnRowAction,
     runs: &FlowRuns,
 ) -> gpui::Stateful<gpui::Div> {
-    let display_path = path.to_string();
     let (path, line) = file_line_anchor(path).map_or((path, None), |(p, n)| (p, Some(n)));
+    let basename = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path);
+    let display_path = match line {
+        Some(n) => format!("{basename}:{n}"),
+        None => basename.to_string(),
+    };
     let file_kind = crate::files::FileKind::of(std::path::Path::new(path));
     let is_image = matches!(file_kind, FileKind::Image | FileKind::Svg);
     let icon = file_kind.icon();
     let click_path = path.to_string();
     let tip_title = if is_image {
-        std::path::Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path)
+        basename
     } else {
         path
     }
@@ -10117,28 +10273,23 @@ fn file_inline_chip(
         .flex_none()
         .max_w(max_w)
         .min_w_0()
-        .h(zpx(20.))
-        .px(zpx(6.))
+        .h(zpx(19.))
+        .px(zpx(5.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(zpx(4.))
+        .gap(zpx(3.5))
         .rounded(crate::style::r_sm())
-        .bg(c(t.surface))
-        .border_1()
-        .border_color(c(t.border))
+        .bg(c(t.text).opacity(0.048))
         .overflow_hidden()
         .cursor_pointer()
-        .hover(|s| {
-            s.border_color(c(t.accent).opacity(0.6))
-                .text_color(c(t.text))
-        })
+        .hover(|s| s.text_color(c(t.text)))
         .hover_fade(c(t.hover), Some(c(t.selected)))
         .child(
             div()
                 .flex_none()
-                .text_color(c(t.accent).opacity(0.85))
-                .child(icon.el(zpx(11.))),
+                .text_color(c(t.text_muted))
+                .child(icon.el(zpx(10.5))),
         )
         .child(
             div()
@@ -10147,8 +10298,8 @@ fn file_inline_chip(
                 .whitespace_nowrap()
                 .text_ellipsis_middle()
                 .font_family(crate::style::SANS)
-                .text_size(zpx(11.5))
-                .line_height(zpx(16.))
+                .text_size(zpx(12.))
+                .line_height(zpx(15.))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(c(t.text))
                 .child(flow_text(display_path, true, runs)),
@@ -10355,12 +10506,14 @@ fn inline_chip_max_w(rc: &RowContext) -> gpui::Pixels {
         .min(HARD_CAP * crate::style::zoom()))
 }
 
-/// Inline code matches the sentence: mono, normal weight, no brighter than
-/// the body, and no background. A fill paints a full line-height slab.
-const INLINE_CODE_PX: f32 = 13.;
+/// Inline code matches the sentence: slightly smaller mono, normal weight,
+/// crisp readability (APCA Lc -84 in dark mode). StyledText skips backgrounds
+/// because HighlightStyle paints full line-height slabs; SelectableFlow renders
+/// a compact rounded tint pill instead.
+const INLINE_CODE_PX: f32 = 12.5;
 
 fn inline_code_color(t: Tokens) -> Hsla {
-    c(t.text_muted)
+    crate::style::inline_code_ink(t)
 }
 
 fn inline_highlight(style: &crate::markdown::InlineStyle, t: Tokens) -> gpui::HighlightStyle {
@@ -10387,29 +10540,40 @@ fn inline_highlight(style: &crate::markdown::InlineStyle, t: Tokens) -> gpui::Hi
     }
 }
 
-/// Styled text for `text`, which is `full[origin..origin+text.len()]`.
+/// Spans are local to this slice. Animated ranges use the block's byte offsets.
 /// Code ranges switch to `MONO`. HighlightStyle cannot change family, so the
 /// family override is a second pass on the same ranges. gpui only applies an
 /// override when the whole run sits inside it, and highlights are what split
 /// the runs, so every code span is also a highlight.
-fn styled_prose(text: &str, spans: &[InlineSpan], origin: usize, t: Tokens) -> gpui::StyledText {
-    let end = origin + text.len();
+fn styled_prose(
+    text: &str,
+    spans: &[InlineSpan],
+    paint_origin: usize,
+    t: Tokens,
+    ink: Option<stream::InkSlice<'_>>,
+    now: std::time::Instant,
+) -> gpui::StyledText {
+    let end = text.len();
     let mut highlights = Vec::new();
     let mut families = Vec::new();
     for span in spans {
-        let start = span.range.start.max(origin);
+        let start = span.range.start;
         let stop = span.range.end.min(end);
         if start >= stop || span.link.is_some() {
             continue;
         }
-        let local = (start - origin)..(stop - origin);
+        let local = start..stop;
         highlights.push((local.clone(), inline_highlight(&span.style, t)));
         if span.style.code {
             families.push((local, gpui::SharedString::from(MONO)));
         }
     }
     let mut styled = gpui::StyledText::new(text.to_string());
-    if !highlights.is_empty() {
+    if let Some(ink) = ink {
+        styled = styled.with_highlights(gpui::combine_highlights(
+            highlights, ink.highlights(now, paint_origin, text.len()),
+        ));
+    } else if !highlights.is_empty() {
         styled = styled.with_highlights(highlights);
     }
     if !families.is_empty() {
@@ -10536,6 +10700,8 @@ fn inline_text(
     text: &str,
     spans: &[InlineSpan],
     order: u64,
+    ink: Option<stream::InkSlice<'_>>,
+    origin: usize,
     rc: &RowContext,
 ) -> AnyElement {
     let t = rc.tokens;
@@ -10545,7 +10711,7 @@ fn inline_text(
 
     if !needs_inline_chips_with(text, spans, &mentions) {
         let key = format!("sel-{id}");
-        if spans.is_empty() {
+        if spans.is_empty() && ink.is_none() {
             return selectable(
                 key,
                 text,
@@ -10555,7 +10721,7 @@ fn inline_text(
                 gpui::StyledText::new(text.to_string()),
             );
         }
-        let styled = styled_prose(text, spans, 0, t);
+        let styled = styled_prose(text, spans, origin, t, ink, rc.now);
         return selectable(key, text, order, rc, |s| s.into_any_element(), styled);
     }
 
@@ -10637,17 +10803,24 @@ fn inline_text(
     let mut frame_end = None;
     for (mut range, style, link, bot, frame) in pieces {
         let follows_frame = frame_end.take() == Some(range.start);
+        let range_alpha = |r: &Range<usize>| -> Option<f32> {
+            ink.and_then(|s| s.alpha_for(rc.now, origin + r.start, r.len()))
+        };
         if let Some(frame) = frame {
             let label = &text[range.clone()];
             let space_before = text[..range.start].ends_with(char::is_whitespace);
             let max_w = zpx((rc.column_w.min(rc.prose_max_w) - 24.).clamp(1., 260.));
+            let chip_alpha = range_alpha(&range);
             let chip = design_frame_chip(
                 format!("frame-flow-{id}-{item_ix}"),
                 frame,
                 flow_text(label.to_owned(), space_before, &runs),
                 max_w,
                 rc,
-            );
+            )
+            .when_some(chip_alpha, |d, a| {
+                d.opacity(a).relative().top(zpx(1.5 * (1. - a)))
+            });
             if !space_before && let Some(before) = elements.pop() {
                 // Keep an immediately preceding opening quote/bracket with
                 // its referenced name instead of leaving it on the last line.
@@ -10672,7 +10845,9 @@ fn inline_text(
         if follows_frame && link.is_none() && bot.is_none() && !style.code {
             let punct = frame_attached_suffix(&text[range.clone()]);
             if !punct.is_empty() {
-                attach_punctuation(&mut elements, punct, 0., t, &runs);
+                let p_alpha =
+                    ink.and_then(|s| s.alpha_for(rc.now, origin + range.start, punct.len()));
+                attach_punctuation(&mut elements, punct, 0., t, &runs, p_alpha);
                 range.start += punct.len();
                 if range.is_empty() {
                     continue;
@@ -10680,16 +10855,26 @@ fn inline_text(
             }
         }
         if let Some(bot) = bot {
-            elements.push(
-                bot_mention_chip(&format!("{id}-{item_ix}"), bot, t, chip_max, rc, &runs)
-                    .into_any_element(),
-            );
+            let chip_alpha = range_alpha(&range);
+            let el = bot_mention_chip(&format!("{id}-{item_ix}"), bot, t, chip_max, rc, &runs);
+            elements.push(if let Some(a) = chip_alpha {
+                div()
+                    .flex_none()
+                    .opacity(a)
+                    .relative()
+                    .top(zpx(1.5 * (1. - a)))
+                    .child(el)
+                    .into_any_element()
+            } else {
+                el
+            });
             item_ix += 1;
             hug_next = true;
             prev_is_marker = false;
             continue;
         }
         if let Some(url) = link {
+            let chip_alpha = range_alpha(&range);
             let label = &text[range];
             if url.starts_with("file://") || looks_like_file_path(&url, true).is_some() {
                 let file_path = url.strip_prefix("file://").unwrap_or(&url);
@@ -10702,7 +10887,10 @@ fn inline_text(
                         rc.on_action.clone(),
                         &runs,
                     )
-                    .when(hug_next, |d| d.ml(zpx(-4.)))
+                    .when(hug_next, |d| d.ml(zpx(-3.2)))
+                    .when_some(chip_alpha, |d, a| {
+                        d.opacity(a).relative().top(zpx(1.5 * (1. - a)))
+                    })
                     .into_any_element(),
                 );
                 item_ix += 1;
@@ -10723,16 +10911,23 @@ fn inline_text(
                     t,
                     rc.on_action.clone(),
                 )
-                .when(hug_next && !is_marker, |d| d.ml(zpx(-4.)))
+                .when(hug_next && !is_marker, |d| d.ml(zpx(-3.2)))
+                .when_some(chip_alpha, |d, a| {
+                    d.opacity(a).relative().top(zpx(1.5 * (1. - a)))
+                })
                 .into_any_element(),
             );
             item_ix += 1;
             hug_next = true;
             prev_is_marker = is_marker;
         } else {
+            let slice_start = range.start;
+            let slice_end = range.end;
             let slice_str = &text[range];
             if style.code {
                 if let Some(file_path) = looks_like_file_path(slice_str.trim(), true) {
+                    let chip_alpha =
+                        ink.and_then(|s| s.alpha_for(rc.now, origin + slice_start, slice_end - slice_start));
                     elements.push(
                         file_inline_chip(
                             &format!("{id}-{item_ix}"),
@@ -10742,7 +10937,10 @@ fn inline_text(
                             rc.on_action.clone(),
                             &runs,
                         )
-                        .when(hug_next, |d| d.ml(zpx(-4.)))
+                        .when(hug_next, |d| d.ml(zpx(-3.2)))
+                        .when_some(chip_alpha, |d, a| {
+                            d.opacity(a).relative().top(zpx(1.5 * (1. - a)))
+                        })
                         .into_any_element(),
                     );
                     item_ix += 1;
@@ -10750,22 +10948,47 @@ fn inline_text(
                     prev_is_marker = false;
                     continue;
                 }
-                // Same mono as the StyledText path, at a size that matches the
-                // 14px body. No fill: a background paints a line-tall slab.
+                // Compact rounded tonal pill inside SelectableFlow (no full line-height slab).
                 let mut first_in_code = true;
+                let mut code_cursor = slice_start;
                 for code_word in slice_str.split_whitespace() {
                     let pull =
                         first_in_code && hug_next && !slice_str.starts_with(char::is_whitespace);
                     first_in_code = false;
+                    let rel = text[code_cursor..slice_end].find(code_word).unwrap_or(0);
+                    let word_start = code_cursor + rel;
+                    code_cursor = word_start + code_word.len();
+                    let pill_alpha = ink
+                        .and_then(|ink| ink.fade_for(rc.now, origin + word_start, code_word.len()))
+                        .map_or(1., |fade| (1. - fade).clamp(0., 1.));
+                    let code_el = if let Some(ink) = ink {
+                        let styled = gpui::StyledText::new(code_word.to_string())
+                            .with_highlights(ink.highlights(
+                                rc.now,
+                                origin + word_start,
+                                code_word.len(),
+                            ));
+                        flow_styled_text(styled, code_word, !pull, &runs)
+                    } else {
+                        flow_text(code_word.to_string(), !pull, &runs)
+                    };
                     elements.push(
                         div()
                             .flex_none()
-                            .when(pull, |d| d.ml(zpx(-4.)))
+                            .when(pull, |d| d.ml(zpx(-3.2)))
+                            .when(pill_alpha < 0.999, |d| {
+                                d.relative().top(zpx(1.2 * (1. - pill_alpha)))
+                            })
+                            .px(zpx(4.))
+                            .py(zpx(1.))
+                            .rounded(crate::style::r_sm())
+                            .bg(c(t.text).opacity(0.065 * pill_alpha))
                             .text_color(inline_code_color(t))
                             .font_family(MONO)
                             .text_size(zpx(INLINE_CODE_PX))
+                            .line_height(zpx(15.))
                             .font_weight(gpui::FontWeight::NORMAL)
-                            .child(flow_text(code_word.to_string(), !pull, &runs))
+                            .child(code_el)
                             .into_any_element(),
                     );
                     item_ix += 1;
@@ -10780,6 +11003,8 @@ fn inline_text(
                                    item_ix: &mut usize,
                                    hug_next: &mut bool,
                                    prev_is_marker: &mut bool| {
+                let word_byte_start =
+                    origin + (word_str.as_ptr() as usize - text.as_ptr() as usize);
                 let mut word: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(word_str);
                 if *hug_next {
                     if let Some((punct, rest)) = leading_punctuation(&word) {
@@ -10788,7 +11013,9 @@ fn inline_text(
                         } else {
                             0.
                         };
-                        attach_punctuation(elements, punct, pull, t, &runs);
+                        let p_alpha =
+                            ink.and_then(|s| s.alpha_for(rc.now, word_byte_start, punct.len()));
+                        attach_punctuation(elements, punct, pull, t, &runs, p_alpha);
                         *prev_is_marker = false;
                         if rest.is_empty() {
                             *hug_next = false;
@@ -10797,6 +11024,7 @@ fn inline_text(
                         word = std::borrow::Cow::Owned(rest.to_string());
                     }
                 }
+                let word_start = word_byte_start + word_str.len() - word.len();
                 let is_bullet = word == "·" || word == "•" || word == "◦" || word == "▪";
                 let is_punct = word == ","
                     || word == "."
@@ -10807,6 +11035,8 @@ fn inline_text(
                     || word == ")";
                 let (trimmed_word, trailing_punct) = split_trailing_punct(&word);
                 if let Some(file_path) = looks_like_file_path(trimmed_word, false) {
+                    let chip_alpha =
+                        ink.and_then(|s| s.alpha_for(rc.now, word_start, trimmed_word.len()));
                     elements.push(
                         file_inline_chip(
                             &format!("{id}-{item_ix}"),
@@ -10816,18 +11046,26 @@ fn inline_text(
                             rc.on_action.clone(),
                             &runs,
                         )
+                        .when_some(chip_alpha, |d, a| {
+                            d.opacity(a).relative().top(zpx(1.5 * (1. - a)))
+                        })
                         .into_any_element(),
                     );
                     *item_ix += 1;
                     if !trailing_punct.is_empty() {
-                        attach_punctuation(elements, trailing_punct, 0., t, &runs);
+                        let p_alpha = ink.and_then(|s| {
+                            s.alpha_for(rc.now, word_start + trimmed_word.len(), trailing_punct.len())
+                        });
+                        attach_punctuation(elements, trailing_punct, 0., t, &runs, p_alpha);
                     }
                 } else if is_bullet {
+                    let b_alpha = ink.and_then(|s| s.alpha_for(rc.now, word_start, word.len()));
                     elements.push(
                         div()
                             .flex_none()
                             .px(zpx(1.))
                             .text_color(c(t.text_faint))
+                            .when_some(b_alpha, |d, a| d.opacity(a))
                             .child(flow_text(word.into_owned(), true, &runs))
                             .into_any_element(),
                     );
@@ -10835,15 +11073,21 @@ fn inline_text(
                 } else {
                     let el = div()
                         .flex_none()
-                        .when(is_punct, |d| d.ml(zpx(-4.)))
+                        .when(is_punct, |d| d.ml(zpx(-3.2)))
                         .when(style.bold, |d| {
                             d.font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(c(t.text))
                         })
-                        .when(!style.bold, |d| d.text_color(c(t.text).opacity(0.88)))
+                        .when(!style.bold, |d| d.text_color(crate::style::body_ink(t)))
                         .when(style.italic, |d| d.italic())
                         .when(style.strike, |d| d.line_through())
-                        .child(flow_text(word.into_owned(), !is_punct, &runs));
+                        .child(if let Some(ink) = ink {
+                            let styled = gpui::StyledText::new(word.to_string())
+                                .with_highlights(ink.highlights(rc.now, word_start, word.len()));
+                            flow_styled_text(styled, &word, !is_punct, &runs)
+                        } else {
+                            flow_text(word.into_owned(), !is_punct, &runs)
+                        });
                     elements.push(el.into_any_element());
                     *item_ix += 1;
                 }
@@ -10875,7 +11119,7 @@ fn inline_text(
         // flex chips) and drops chips ~6px below the line. items_center()
         // centers chips cleanly within the line-height box.
         .items_center()
-        .gap_x(zpx(4.))
+        .gap_x(zpx(3.2))
         .gap_y(zpx(0.))
         .children(elements);
 
@@ -11350,6 +11594,8 @@ fn render_table(
                                 &cell.text,
                                 &cell.spans,
                                 order + col as u64,
+                                None,
+                                0,
                                 rc,
                             )),
                     )
@@ -11367,6 +11613,7 @@ fn render_table(
         grid = grid.child(row_el("h", 0, header, true, false, rows.is_empty()));
     }
     grid = grid.children(rows.iter().enumerate().map(|(ix, r)| {
+        let p = item.table_row_progress(rc.now, rc.reduced, ix);
         row_el(
             &ix.to_string(),
             ((ix + 1) * cols) as u64,
@@ -11375,6 +11622,11 @@ fn render_table(
             ix % 2 == 1,
             ix + 1 == rows.len(),
         )
+        .when_some(p, |d, p| {
+            d.opacity(0.12 + 0.88 * p)
+                .relative()
+                .top(zpx(3. * (1. - p)))
+        })
     }));
     let mut scroller = div()
         .id(ElementId::Name(format!("table-{}", item.row_id()).into()))
@@ -13009,10 +13261,10 @@ mod tests {
         let h2 = row("a", "assistant", h(2));
         let tg = row("a", "assistant", tools());
         let tg2 = row("a", "assistant", tools());
-        // Paragraphs about 0.8 line apart; a heading has more room above than below.
-        assert_eq!(row_gap(Some(&p1), &p2), 18.);
-        assert_eq!(row_gap(Some(&p1), &h2), 36.);
-        assert_eq!(row_gap(Some(&h2), &p2), 13.);
+        // Chat-native spacing: paragraphs 13 px apart; headings keep more room above than below.
+        assert_eq!(row_gap(Some(&p1), &p2), 13.);
+        assert_eq!(row_gap(Some(&p1), &h2), 22.);
+        assert_eq!(row_gap(Some(&h2), &p2), 8.);
         assert!(row_gap(Some(&p1), &h2) > row_gap(Some(&h2), &p2) * 2.);
         let frames = row(
             "a",
@@ -13038,8 +13290,8 @@ mod tests {
                 }],
             },
         );
-        assert_eq!(row_gap(Some(&p1), &list), 18.);
-        assert_eq!(row_gap(Some(&list), &p2), 18.);
+        assert_eq!(row_gap(Some(&p1), &list), 13.);
+        assert_eq!(row_gap(Some(&list), &p2), 13.);
         // Code and tables sit further from prose than one paragraph from the next.
         let code = row(
             "a",
@@ -13054,8 +13306,8 @@ mod tests {
                 run: None,
             },
         );
-        assert_eq!(row_gap(Some(&p1), &code), 20.);
-        assert_eq!(row_gap(Some(&code), &p2), 20.);
+        assert_eq!(row_gap(Some(&p1), &code), 16.);
+        assert_eq!(row_gap(Some(&code), &p2), 16.);
         // Text never butts against trace lines; trace lines stay tight together.
         assert!(row_gap(Some(&p1), &tg) >= 14.);
         assert!(row_gap(Some(&tg), &p2) >= 14.);
@@ -13073,7 +13325,7 @@ mod tests {
         // A new message's text after another's reads as a new block.
         let next = row("b", "assistant", para("b#0", "three"));
         assert!(row_gap(Some(&p2), &next) > row_gap(Some(&p1), &p2));
-        assert_eq!(row_gap(Some(&p2), &next), 22.);
+        assert_eq!(row_gap(Some(&p2), &next), 18.);
         assert_eq!(list_marker("•", 1), "◦");
         assert_eq!(list_marker("3.", 1), "3.");
     }
@@ -13387,7 +13639,7 @@ mod tests {
         };
         let hl = inline_highlight(&code, t);
         assert_eq!(hl.font_weight, None, "code stays at the body's weight");
-        assert_eq!(hl.color, Some(c(t.text_muted)));
+        assert_eq!(hl.color, Some(inline_code_color(t)));
         assert!(hl.background_color.is_none());
         let bold = inline_highlight(
             &crate::markdown::InlineStyle {
@@ -13474,6 +13726,50 @@ mod tests {
         // Hiding middle series out of 3 preserves a single centered 2-bar pair with a 2px gap
         let mid_hidden = bar_group_spans(slot, &[1.0, 0.0, 1.0]);
         assert!((mid_hidden[2].0 - (mid_hidden[0].0 + mid_hidden[0].1) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn subagent_disclosure_reverses_in_place_in_an_idle_chat() {
+        use crate::trace_view::ToggleStamp;
+        use std::time::{Duration, Instant};
+
+        let steps = ["a", "b"].map(|id| crate::turn::Step::Subagent {
+            subagent_id: id.into(),
+            name: "subagent".into(),
+            state: "done".into(),
+            summary: id.into(),
+        });
+        let rows = |open| {
+            let mut rows = Vec::new();
+            crate::turn::push_rows("m", &steps, &|id| open && id == "m#subs-a=1", &mut rows);
+            rows.push(para("m#answer", "Done"));
+            rows
+        };
+        let mut t = TranscriptState::new(false);
+        t.upsert_message("m", "assistant", rows(false));
+        let reply = t.items[1].born;
+        let start = Instant::now();
+        let open = ToggleStamp::new(1, start, true, None);
+        let close = ToggleStamp::new(2, start + Duration::from_millis(45), false, Some(&open));
+        let reopen = ToggleStamp::new(3, start + Duration::from_millis(75), true, Some(&close));
+        for stamp in [open, close, reopen] {
+            let before = t.items[1].look(stamp.at, false);
+            t.publish_message(
+                "m", "assistant", rows(stamp.open), &[], false, RowTransition::Disclosure(stamp),
+            );
+            assert_eq!(t.items.len(), 4);
+            assert_eq!(t.items[3].born, reply);
+            let first = t.items[1].look(stamp.at, false).unwrap();
+            assert_eq!(Some(first), t.items[2].look(stamp.at, false));
+            if let Some(before) = before {
+                assert_eq!(first, before);
+            }
+            assert_eq!(first.height, stamp.sample(stamp.at).height);
+        }
+        t.reap(start + Duration::from_secs(1));
+        assert!(!t.has_motion());
+        t.publish_message("m", "assistant", rows(false), &[], false, RowTransition::Instant);
+        assert_eq!(t.items.len(), 2);
     }
 
     #[test]
@@ -13576,14 +13872,15 @@ mod tests {
         assert!(t.items[1].enter.is_none());
         assert!(t.items[1].look(std::time::Instant::now(), false).is_none());
         assert!(matches!(t.items[0].activity_paint, Some(ActivityPaint::Settling { .. })));
-        assert!(matches!(t.items[1].activity_paint, Some(ActivityPaint::Reply(_))));
+        assert!(matches!(t.items[1].activity_paint, Some(ActivityPaint::Ink(_))));
         let paint_at = t.items[1].activity_paint.as_ref().unwrap().at();
         assert!(t.items[1].reply_opacity(paint_at, false) >= 0.90);
         assert_eq!(t.items[1].reply_opacity(paint_at, true), 1.);
         t.upsert_message_before_with_reply_motion(
             "a1", "assistant", vec![summary(false), para("a1#answer", "Done. Another token.")], &[], true,
         );
-        assert_eq!(t.items[1].activity_paint.as_ref().unwrap().at(), paint_at);
+        let Some(ActivityPaint::Ink(ink)) = &t.items[1].activity_paint else { panic!() };
+        assert!(ink.at >= paint_at);
         let code = TranscriptBlock::Rule { id: "standalone".into() };
         assert!(uses_row_entrance(&code, false));
         assert!(!uses_row_entrance(&code, true));

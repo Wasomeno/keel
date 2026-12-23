@@ -75,9 +75,9 @@ impl MainRoute {
 }
 
 /// Direct messages use the same conversation's panel in-place in both layouts.
-/// The Team inbox must point at that exact teammate, not a pending/creator slot.
-pub(super) fn allows_teammate_panel(route: MainRoute, selected_owner: bool, is_creator: bool) -> bool {
-    route == MainRoute::BotChat || (route == MainRoute::Bots && selected_owner && !is_creator)
+/// The Team inbox must point at that exact teammate (never a pending/unselected slot).
+pub(super) fn allows_teammate_panel(route: MainRoute, selected_owner: bool) -> bool {
+    route == MainRoute::BotChat || (route == MainRoute::Bots && selected_owner)
 }
 
 impl KeelWindow {
@@ -155,13 +155,11 @@ mod tests {
     fn teammate_panel_requires_an_owned_conversation_not_just_the_team_page() {
         for route in [MainRoute::Chat, MainRoute::NewChat, MainRoute::Skills, MainRoute::Mcp,
             MainRoute::ProjectHome, MainRoute::Automations] {
-            assert!(!allows_teammate_panel(route, true, false));
+            assert!(!allows_teammate_panel(route, true));
         }
-        assert!(!allows_teammate_panel(MainRoute::Bots, false, false));
-        assert!(!allows_teammate_panel(MainRoute::Bots, true, true));
-        assert!(allows_teammate_panel(MainRoute::Bots, true, false));
-        assert!(allows_teammate_panel(MainRoute::BotChat, false, false));
-        assert!(allows_teammate_panel(MainRoute::BotChat, false, true));
+        assert!(!allows_teammate_panel(MainRoute::Bots, false));
+        assert!(allows_teammate_panel(MainRoute::Bots, true));
+        assert!(allows_teammate_panel(MainRoute::BotChat, false));
     }
 
     #[test]

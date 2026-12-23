@@ -87,7 +87,9 @@ const BOT_DM_ARTIFACT_PROMPT: &str = concat!(
     "fails. Keep simple answers in prose."
 );
 
-const DEFAULT_MAX_TURNS: usize = 48;
+// The harness uses an inclusive usize range. Run until completion, cancellation,
+// a deadline or a stall unless the user sets KEEL_MAX_TURNS.
+const DEFAULT_MAX_TURNS: usize = usize::MAX;
 const MEMORY_IPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
@@ -3532,6 +3534,7 @@ fn main_subagent_config(team_bots: &[crate::TeamBotSpec]) -> SubagentConfig {
     let catalog = build_bot_team_catalog(team_bots).unwrap_or_else(SubagentCatalog::empty);
     SubagentConfig::new(catalog)
         .with_fresh(true)
+        .without_round_limit()
         .with_max_depth(1)
         .with_max_concurrent(SUBAGENT_MAX_CONCURRENT)
         .with_timeout(SUBAGENT_TIMEOUT)
@@ -3573,7 +3576,7 @@ fn build_bot_team_catalog(team_bots: &[crate::TeamBotSpec]) -> Option<SubagentCa
                 .reasoning
                 .as_ref()
                 .and_then(|level| parse_reasoning(&level.0)),
-            max_turns: Some(24),
+            max_turns: None,
             read_only: false,
             allow_bash_in_read_only: false,
             isolation: WorkspaceIsolation::Shared,
@@ -9855,9 +9858,11 @@ mod tests {
     }
 
     #[test]
-    fn main_agent_always_gets_fresh_subagents_with_limits() {
+    fn main_agent_and_subagents_have_no_default_round_limit() {
         let cfg = main_subagent_config(&[]);
         assert!(cfg.fresh);
+        assert!(cfg.unbounded_rounds);
+        assert_eq!(DEFAULT_MAX_TURNS, usize::MAX);
         assert!(
             cfg.catalog.is_empty(),
             "no bots unless the turn carries a team"

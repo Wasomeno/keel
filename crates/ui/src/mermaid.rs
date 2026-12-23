@@ -684,9 +684,14 @@ fn prepare_source(source: &str) -> String {
 
     let stripped = strip_init_directives(s);
     let converted = convert_decision_nodes(&stripped);
-    format!(
-        "%%{{init: {{\"flowchart\": {{\"curve\": \"basis\", \"wrappingWidth\": 220, \"padding\": 8}}, \"themeVariables\": {{\"fontSize\": \"13px\"}}}}}}%%\n{converted}"
-    )
+    // Reserve space before routing. In sequence diagrams a note spanning
+    // participants has a fixed width, so its height must include wrapped lines.
+    let init = concat!(
+        r#"%%{init: {"flowchart": {"curve": "basis", "wrappingWidth": 220, "padding": 8, "subGraphTitleMargin": {"top": 6, "bottom": 10}},"#,
+        r#""sequence": {"wrap": true, "wrapPadding": 16},"#,
+        r#""themeVariables": {"fontSize": "13px"}}}%%"#,
+    );
+    format!("{init}\n{converted}")
 }
 
 /// Transforms decision nodes from large stock diamonds `id{Valid}` to sleek stadium pills with `?` glyph `id([Valid ?])`.
@@ -770,8 +775,10 @@ fn strip_init_directives(s: &str) -> String {
 }
 
 /// Maps Keel's design tokens into Merman's native HostTheme presentation roles.
+/// Dark mode steps card (`t.input`) < note/cluster < actors (`t.floating`) so
+/// boxes lift cleanly above their canvas instead of inverting darker than it.
 fn host_theme(t: &Tokens) -> HostTheme {
-    let dark = luminance(t.text) > luminance(t.floating);
+    let dark = luminance(t.text) > luminance(t.window);
     let app = if dark {
         HostThemeAppearance::Dark
     } else {
@@ -780,29 +787,44 @@ fn host_theme(t: &Tokens) -> HostTheme {
     let theme = HostTheme::new().with_appearance(app);
 
     let theme = theme
-        .try_with_font_family("'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif")
+        .try_with_font_family(
+            "'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+        )
         .unwrap_or_else(|_| HostTheme::new().with_appearance(app));
     let mut theme = theme
         .try_with_font_size("13px")
         .unwrap_or_else(|_| HostTheme::new().with_appearance(app));
 
-    let hex = |v: u32| blend(v, t.floating);
+    let card_role = if dark { t.input } else { t.floating };
+    let actor_role = if dark { t.floating } else { t.surface };
+    let note_role = if dark { t.surface } else { t.surface };
+    let hex = |v: u32| blend(v, card_role);
+    let cluster_bg = if dark {
+        blend(0xFFFFFF08, card_role)
+    } else {
+        blend(t.surface, card_role)
+    };
+    let line_col = if dark {
+        blend(mix(t.text, card_role, 0.42), card_role)
+    } else {
+        blend(t.text_muted, card_role)
+    };
     let roles = [
-        (ThemeRole::Canvas, hex(t.floating)),
-        (ThemeRole::Surface, hex(t.surface)),
-        (ThemeRole::SurfaceAlt, hex(t.surface)),
-        (ThemeRole::SurfaceMuted, hex(t.floating)),
+        (ThemeRole::Canvas, hex(card_role)),
+        (ThemeRole::Surface, hex(actor_role)),
+        (ThemeRole::SurfaceAlt, hex(actor_role)),
+        (ThemeRole::SurfaceMuted, hex(card_role)),
         (ThemeRole::Text, hex(t.text)),
         (ThemeRole::SubtleText, hex(t.text_muted)),
         (ThemeRole::Border, hex(t.border)),
-        (ThemeRole::Line, hex(t.text_muted)),
-        (ThemeRole::EdgeLabelBackground, hex(t.floating)),
-        (ThemeRole::ClusterBackground, hex(t.surface)),
+        (ThemeRole::Line, line_col),
+        (ThemeRole::EdgeLabelBackground, hex(card_role)),
+        (ThemeRole::ClusterBackground, cluster_bg),
         (ThemeRole::ClusterBorder, hex(t.border)),
-        (ThemeRole::NoteBackground, hex(t.surface)),
+        (ThemeRole::NoteBackground, hex(note_role)),
         (ThemeRole::NoteBorder, hex(t.border)),
         (ThemeRole::NoteText, hex(t.text)),
-        (ThemeRole::ActorBackground, hex(t.surface)),
+        (ThemeRole::ActorBackground, hex(actor_role)),
         (ThemeRole::ActorBorder, hex(t.border)),
         (ThemeRole::ActorText, hex(t.text)),
     ];
@@ -899,23 +921,24 @@ fn post_process_svg(svg: String, t: Option<&Tokens>, source: &str) -> String {
         .replace("data-look=\"neo\"", "data-look=\"classic\"");
 
     if let Some(tokens) = t {
-        let dark = luminance(tokens.text) > luminance(tokens.floating);
+        let dark = luminance(tokens.text) > luminance(tokens.window);
+        let card_role = if dark { tokens.input } else { tokens.floating };
         let group_bg = if dark {
-            blend(0xFFFFFF0F, tokens.floating)
+            blend(0xFFFFFF0A, card_role)
         } else {
-            blend(0x1E1D1B0A, tokens.floating)
+            blend(0x1E1D1B0A, card_role)
         };
         let node_bg = if dark {
-            blend(0xFFFFFF20, tokens.floating)
+            blend(tokens.floating, card_role)
         } else {
-            blend(tokens.surface, tokens.floating)
+            blend(tokens.surface, card_role)
         };
-        let accent_bg = blend(tokens.accent, tokens.floating);
+        let accent_bg = blend(tokens.accent, card_role);
         let accent_text = blend(tokens.text_on_accent, tokens.accent);
-        let edge_ink = blend(mix(tokens.text, tokens.floating, 0.35), tokens.floating);
-        let card_bg = blend(tokens.floating, tokens.floating);
-        let text = blend(tokens.text, tokens.floating);
-        let text_muted = blend(tokens.text_muted, tokens.floating);
+        let edge_ink = blend(mix(tokens.text, card_role, 0.35), card_role);
+        let card_bg = blend(card_role, card_role);
+        let text = blend(tokens.text, card_role);
+        let text_muted = blend(tokens.text_muted, card_role);
 
         // Mark terminal node with node-accent class if found
         if let Some(terminal) = find_terminal_node(source) {
@@ -928,9 +951,10 @@ fn post_process_svg(svg: String, t: Option<&Tokens>, source: &str) -> String {
             }
         }
 
-        // Align cluster labels to top-left and sentence case
-        align_cluster_labels(&mut svg);
-
+        // Preserve the renderer's paired label position and anchor. Moving just
+        // the group to the left edge puts half a centered title outside it.
+        // The resvg fallback puts text in <defs> and references it via <use>.
+        // Match the original classes there too, or captions inherit node sizing.
         let precision_css = format!(
             "#merman .node rect,#merman .node path,#merman .node circle,#merman .node ellipse{{stroke:none!important;stroke-width:0!important;fill:{node_bg}!important;}}\
              #merman .node polygon{{fill:{node_bg}!important;stroke:{node_bg}!important;stroke-width:6px!important;stroke-linejoin:round!important;stroke-linecap:round!important;}}\
@@ -939,12 +963,12 @@ fn post_process_svg(svg: String, t: Option<&Tokens>, source: &str) -> String {
              #merman .node.node-accent polygon{{fill:{accent_bg}!important;stroke:{accent_bg}!important;stroke-width:6px!important;stroke-linejoin:round!important;stroke-linecap:round!important;}}\
              #merman .node.node-accent text,#merman .node.node-accent span{{fill:{accent_text}!important;color:{accent_text}!important;}}\
              #merman .cluster rect{{fill:{group_bg}!important;stroke:none!important;stroke-width:0!important;rx:10px;ry:10px;}}\
-             #merman .cluster-label text,#merman .cluster text{{fill:{text_muted}!important;font-size:12px!important;font-weight:500!important;text-anchor:start!important;}}\
-             #merman .cluster-label span,#merman .cluster span{{color:{text_muted}!important;font-size:12px!important;font-weight:500!important;text-align:left!important;}}\
+             #merman .cluster-label text,#merman .cluster text,#merman text[data-merman-source-classes~='cluster-label']{{fill:{text_muted}!important;font-size:12px!important;font-weight:500!important;}}\
+             #merman .cluster-label span,#merman .cluster span{{color:{text_muted}!important;font-size:12px!important;font-weight:500!important;}}\
              #merman .edgePaths .path,#merman .flowchart-link{{stroke-width:1.25px!important;stroke-linecap:round;stroke-linejoin:round;stroke:{edge_ink}!important;fill:none!important;}}\
              #merman .marker,#merman .arrowheadPath,#merman marker path{{fill:{edge_ink}!important;stroke:none!important;}}\
              #merman .edgeLabel rect{{rx:5px;ry:5px;fill:{card_bg}!important;stroke:none!important;opacity:1;}}\
-             #merman .edgeLabel text,#merman .edgeLabel span{{fill:{text_muted}!important;color:{text_muted}!important;font-size:11px!important;font-weight:500!important;}}"
+             #merman .edgeLabel text,#merman .edgeLabel span,#merman text[data-merman-source-classes~='edgeLabel']{{fill:{text_muted}!important;color:{text_muted}!important;font-size:11px!important;font-weight:500!important;}}"
         );
         svg = svg.replace("</style>", &format!("{precision_css}</style>"));
         svg = svg.replace("fill=\"#1f1f22\"", &format!("fill=\"{card_bg}\""));
@@ -960,78 +984,6 @@ fn post_process_svg(svg: String, t: Option<&Tokens>, source: &str) -> String {
     }
 
     round_rects(&svg)
-}
-
-fn align_cluster_labels(svg: &mut String) {
-    let mut search_from = 0;
-    while let Some(start) = svg[search_from..].find("<g id=\"merman-foreignobject-label-") {
-        let abs_start = search_from + start;
-        let Some(end) = svg[abs_start..].find("</g>") else {
-            break;
-        };
-        let abs_end = abs_start + end + 4;
-        let block = &svg[abs_start..abs_end];
-        if block.contains("cluster-label") {
-            let mut modified = block.to_string();
-            modified = modified.replace("text-anchor=\"middle\"", "text-anchor=\"start\"");
-            modified = modified.replace("font-size:13px", "font-size:12px");
-            if let Some(x_pos) = modified.find("<text x=\"") {
-                if let Some(quote_end) = modified[x_pos + 9..].find('"') {
-                    modified.replace_range(x_pos + 9..x_pos + 9 + quote_end, "0");
-                }
-            }
-            if let Some(text_open) = modified.find("<text ") {
-                if let Some(tag_close) = modified[text_open..].find('>') {
-                    let text_start = text_open + tag_close + 1;
-                    if let Some(text_end) = modified[text_start..].find("</text>") {
-                        let text_val = &modified[text_start..text_start + text_end];
-                        let sc = to_sentence_case(text_val);
-                        modified.replace_range(text_start..text_start + text_end, &sc);
-                    }
-                }
-            }
-            svg.replace_range(abs_start..abs_end, &modified);
-            search_from = abs_start + modified.len();
-        } else {
-            search_from = abs_end;
-        }
-    }
-
-    let mut search_cluster = 0;
-    while let Some(c_pos) = svg[search_cluster..].find("<g class=\"cluster\"") {
-        let abs_c_pos = search_cluster + c_pos;
-        let Some(c_end) = svg[abs_c_pos..].find("</g>") else {
-            break;
-        };
-        let abs_c_end = abs_c_pos + c_end + 4;
-        let cluster_block = &svg[abs_c_pos..abs_c_end];
-
-        let rect_x = cluster_block.find(" x=\"").and_then(|p| {
-            let rest = &cluster_block[p + 4..];
-            let q = rest.find('"')?;
-            rest[..q].parse::<f32>().ok()
-        });
-        let rect_y = cluster_block.find(" y=\"").and_then(|p| {
-            let rest = &cluster_block[p + 4..];
-            let q = rest.find('"')?;
-            rest[..q].parse::<f32>().ok()
-        });
-
-        if let (Some(rx), Some(ry)) = (rect_x, rect_y) {
-            if let Some(label_pos) =
-                cluster_block.find("<g class=\"cluster-label\" transform=\"translate(")
-            {
-                let trans_start = abs_c_pos
-                    + label_pos
-                    + "<g class=\"cluster-label\" transform=\"translate(".len();
-                if let Some(trans_end) = svg[trans_start..].find(')') {
-                    let new_trans = format!("{:.1},{:.1}", rx + 12.0, ry + 10.0);
-                    svg.replace_range(trans_start..trans_start + trans_end, &new_trans);
-                }
-            }
-        }
-        search_cluster = abs_c_pos + 18;
-    }
 }
 
 fn strip_rx_ry(tag: &str) -> String {
@@ -1205,6 +1157,60 @@ mod tests {
     }
 
     #[test]
+    fn flowchart_titles_and_parallel_captions_fit() {
+        const SOURCE: &str = r#"flowchart TD
+    subgraph Cloud["Cloud Vision-Language Model"]
+        V[Vision Encoder] --> R[Reasoning]
+    end
+    R --> C[Client]
+    C -->|downscaled PNG + zoom crops| V
+    C -.->|optional structured nodes| V
+"#;
+        fn collect(
+            group: &resvg::usvg::Group,
+            labels: &mut HashMap<String, (resvg::tiny_skia::Rect, f32)>,
+        ) {
+            for node in group.children() {
+                match node {
+                    resvg::usvg::Node::Group(child) => collect(child, labels),
+                    resvg::usvg::Node::Text(text) => {
+                        for chunk in text.chunks() {
+                            labels.insert(
+                                chunk.text().to_owned(),
+                                (text.abs_bounding_box(), chunk.spans()[0].font_size().get()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let diagram = doc(SOURCE, &Tokens::dark()).expect("flowchart");
+        let mut labels = HashMap::new();
+        collect(diagram.tree.root(), &mut labels);
+        let (title, size) = labels["Cloud Vision-Language Model"];
+        assert_eq!(size, 12.);
+        let cloud = diagram.tree.node_by_id("merman-Cloud").expect("cluster");
+        let resvg::usvg::Node::Group(group) = cloud else {
+            panic!("expected a cluster group");
+        };
+        let frame = group.children()[0].abs_bounding_box();
+        assert!(
+            frame.left() <= title.left()
+                && title.right() <= frame.right()
+                && frame.top() <= title.top()
+                && title.bottom() <= frame.bottom(),
+            "{title:?} outside {frame:?}"
+        );
+        assert!(title.bottom() < labels["Vision Encoder"].0.top());
+        let (a, a_size) = labels["downscaled PNG + zoom crops"];
+        let (b, b_size) = labels["optional structured nodes"];
+        assert_eq!((a_size, b_size), (11., 11.));
+        assert!(a.intersect(&b).is_none(), "{a:?} overlaps {b:?}");
+    }
+
+    #[test]
     fn modern_styling_and_rounded_corners_applied() {
         let t = Tokens::dark();
         let svg = render_svg(CHART, Some(&t)).expect("renders");
@@ -1234,14 +1240,54 @@ mod tests {
     }
 
     #[test]
-    fn test_actual_failed_diagram() {
-        let Ok(source) = std::fs::read_to_string("/tmp/actual_failed_diagram.mmd") else {
-            return;
-        };
-        let t = Tokens::dark();
-        assert!(renders(&source, &t), "actual sequence diagram must render");
-        let job = png_job(&source, &t).expect("generates png job");
-        let _png_bytes = job().expect("renders png");
+    fn sequence_notes_wrap_inside_their_frames() {
+        use resvg::usvg::{Node, Options, Tree};
+
+        const NOTE: &str = "Check browser settings, allowed sites and user takeover";
+        for placement in [
+            "over Engine,Tab",
+            "over Engine",
+            "right of Tab",
+            "left of Engine",
+        ] {
+            let source = format!(
+                "sequenceDiagram\nparticipant Engine\nparticipant Tab\nNote {placement}: {NOTE}\nEngine->>Tab: Request allowed"
+            );
+            for theme in [Tokens::dark(), Tokens::light()] {
+                // Give the note a test-only ID so usvg keeps its group. Check
+                // the shaped glyphs, not the estimated character count.
+                let svg = render_svg(&source, Some(&theme)).unwrap().replace(
+                    r#"<g data-et="note""#,
+                    r#"<g id="test-note" data-et="note""#,
+                );
+                let options = Options {
+                    fontdb: FONTS.clone(),
+                    ..Default::default()
+                };
+                let tree = Tree::from_str(&svg, &options).unwrap();
+                let Some(Node::Group(note)) = tree.node_by_id("test-note") else {
+                    panic!("missing note for {placement}");
+                };
+                let frame = note.children()[0].abs_bounding_box();
+                let mut lines = Vec::new();
+                let mut bottom = frame.top();
+                for node in note.children() {
+                    let Node::Text(line) = node else { continue };
+                    let ink = line.abs_stroke_bounding_box();
+                    assert!(
+                        ink.left() >= frame.left() + 4.
+                            && ink.right() <= frame.right() - 4.
+                            && ink.top() >= bottom
+                            && ink.bottom() <= frame.bottom(),
+                        "{placement}: {ink:?} outside {frame:?} or overlaps previous line at {bottom}"
+                    );
+                    bottom = ink.bottom();
+                    lines.push(line.chunks()[0].text());
+                }
+                assert!(lines.len() > 1, "{placement}: {lines:?}");
+                assert_eq!(lines.join(" "), NOTE);
+            }
+        }
     }
 
     #[test]

@@ -20,7 +20,13 @@ fn progress(start: Option<Instant>, now: Instant, delay_ms: u64, duration: CardD
 }
 
 fn live_start(item: &TranscriptRowItem, rc: &RowContext) -> Option<Instant> {
-    item.enter.filter(|_| !rc.reduced && item.leaving.is_none())
+    if rc.reduced || item.leaving.is_some() {
+        return None;
+    }
+    item.enter.or_else(|| match &item.activity_paint {
+        Some(ActivityPaint::Card(at)) => Some(*at),
+        _ => None,
+    })
 }
 
 #[cfg(target_os = "macos")]

@@ -493,6 +493,13 @@ wrap_render_handler! {
     }
 }
 
+/// Ignore the initial `about:blank` completion from a freshly created browser
+/// once `load` has already asked for a real URL.
+fn is_stale_blank_frame_end(frame_url: &str, expected_url: Option<&str>) -> bool {
+    let blank = frame_url.is_empty() || frame_url == "about:blank";
+    blank && expected_url.is_some_and(|u| !u.is_empty() && u != "about:blank")
+}
+
 wrap_load_handler! {
     struct KeelLoadHandler {
         shared: Arc<Mutex<SharedState>>,
@@ -501,16 +508,26 @@ wrap_load_handler! {
     impl LoadHandler {
         fn on_loading_state_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             is_loading: ::std::os::raw::c_int,
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
         ) {
+            let main_url = browser
+                .and_then(|b| b.main_frame())
+                .map(|f| CefString::from(&f.url()).to_string());
             {
-                let mut state = self.shared.lock().unwrap();
-                state.loading = is_loading != 0;
+                let mut state = self.shared.lock().unwrap_or_else(|p| p.into_inner());
                 state.can_back = can_go_back != 0;
                 state.can_forward = can_go_forward != 0;
+                if is_loading == 0
+                    && main_url.as_deref().is_some_and(|u| {
+                        is_stale_blank_frame_end(u, state.url.as_deref())
+                    })
+                {
+                    return;
+                }
+                state.loading = is_loading != 0;
                 if is_loading == 0 {
                     state.progress = 1.0;
                 } else if state.progress >= 1.0 {
@@ -526,8 +543,12 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: ::std::os::raw::c_int,
         ) {
-            if frame.map_or(false, |f| f.is_main() != 0) {
-                let mut state = self.shared.lock().unwrap();
+            if let Some(frame) = frame.filter(|f| f.is_main() != 0) {
+                let frame_url = CefString::from(&frame.url()).to_string();
+                let mut state = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+                if is_stale_blank_frame_end(&frame_url, state.url.as_deref()) {
+                    return;
+                }
                 state.loading = false;
                 state.progress = 1.0;
                 let _ = self.tx.send(NativeEvent::Changed);
@@ -730,6 +751,7 @@ wrap_request_handler! {
     struct KeelRequestHandler {
         shared: Arc<Mutex<SharedState>>,
         tx: Sender,
+        cdp_callbacks: Arc<Mutex<HashMap<u64, CdpCallback>>>,
     }
     impl RequestHandler {
         fn on_before_browse(
@@ -774,6 +796,36 @@ wrap_request_handler! {
                 }
             }
             0
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            let detail = error_string
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{status:?} (code {error_code})"));
+            tracing::warn!(
+                target: "keel_ui::browser::cef",
+                ?status,
+                error_code,
+                detail = %detail,
+                "browser renderer process terminated"
+            );
+            {
+                let mut state = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+                state.loading = false;
+                state.progress = 1.0;
+            }
+            let _ = self.tx.send(NativeEvent::Changed);
+            fail_pending_cdp(
+                &self.cdp_callbacks,
+                &format!("the browser page process stopped ({detail})"),
+            );
         }
     }
 }
@@ -828,6 +880,20 @@ wrap_keyboard_handler! {
 
 type CdpCallback = Box<dyn FnOnce(Result<serde_json::Value, String>) + Send + 'static>;
 
+fn fail_pending_cdp(callbacks: &Mutex<HashMap<u64, CdpCallback>>, reason: &str) -> usize {
+    let pending: Vec<CdpCallback> = callbacks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .drain()
+        .map(|(_, cb)| cb)
+        .collect();
+    let count = pending.len();
+    for cb in pending {
+        cb(Err(reason.to_string()));
+    }
+    count
+}
+
 wrap_dev_tools_message_observer! {
     struct KeelDevToolsObserver {
         callbacks: Arc<Mutex<HashMap<u64, CdpCallback>>>,
@@ -843,7 +909,7 @@ wrap_dev_tools_message_observer! {
             };
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(slice) {
                 if let Some(id) = val.get("id").and_then(|i| i.as_u64()) {
-                    let cb = self.callbacks.lock().unwrap().remove(&id);
+                    let cb = self.callbacks.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
                     if let Some(cb) = cb {
                         if let Some(err) = val.get("error") {
                             cb(Err(err["message"].as_str().unwrap_or("CDP error").to_string()));
@@ -865,7 +931,7 @@ wrap_dev_tools_message_observer! {
             result: Option<&[u8]>,
         ) {
             let id = message_id as u64;
-            let cb = self.callbacks.lock().unwrap().remove(&id);
+            let cb = self.callbacks.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             if let Some(cb) = cb {
                 if success != 0 {
                     let val = result.and_then(|r| serde_json::from_slice::<serde_json::Value>(r).ok()).unwrap_or(serde_json::Value::Null);
@@ -876,6 +942,20 @@ wrap_dev_tools_message_observer! {
                         .unwrap_or_else(|| "CDP error".to_string());
                     cb(Err(err));
                 }
+            }
+        }
+
+        fn on_dev_tools_agent_detached(&self, _browser: Option<&mut Browser>) {
+            let count = fail_pending_cdp(
+                &self.callbacks,
+                "the browser DevTools session detached before answering",
+            );
+            if count > 0 {
+                tracing::warn!(
+                    target: "keel_ui::browser::cef",
+                    count,
+                    "DevTools agent detached with pending CDP callbacks"
+                );
             }
         }
     }
@@ -1024,7 +1104,7 @@ impl NativePage {
             KeelDisplayHandler::new(shared_state.clone(), tx.clone(), std::time::Instant::now());
         let life_span = KeelLifeSpanHandler::new(tx.clone(), shared_state.clone());
         let jsdialog = KeelJsdialogHandler::new(held_dialog.clone(), tx.clone());
-        let request = KeelRequestHandler::new(shared_state.clone(), tx.clone());
+        let request = KeelRequestHandler::new(shared_state.clone(), tx.clone(), cdp_callbacks.clone());
         let context_menu = KeelContextMenuHandler::new();
 
         let mut client = KeelClient::new(
@@ -1873,20 +1953,45 @@ impl NativePage {
         }
     }
 
+    pub(crate) fn has_pending_cdp(&self) -> bool {
+        !self
+            .cdp_callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    }
+
     pub(crate) fn send_cdp<F>(&self, method: &str, params: serde_json::Value, cb: F)
     where
         F: FnOnce(Result<serde_json::Value, String>) + Send + 'static,
     {
+        let Some(host) = self.browser.host() else {
+            tracing::warn!(target: "keel_ui::browser::cef", method, "browser host unavailable for CDP command");
+            cb(Err("the browser host is unavailable".to_string()));
+            return;
+        };
         let id = self.next_cdp_id.fetch_add(1, Ordering::SeqCst);
-        self.cdp_callbacks.lock().unwrap().insert(id, Box::new(cb));
+        self.cdp_callbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, Box::new(cb));
         let msg = serde_json::json!({
             "id": id,
             "method": method,
             "params": params,
         });
         let s = msg.to_string();
-        if let Some(host) = self.browser.host() {
-            host.send_dev_tools_message(Some(s.as_bytes()));
+        if host.send_dev_tools_message(Some(s.as_bytes())) == 0 {
+            let cb = self
+                .cdp_callbacks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            tracing::warn!(target: "keel_ui::browser::cef", method, id, "send_dev_tools_message returned 0");
+            if let Some(cb) = cb {
+                cb(Err(format!("browser could not send CDP command {method}")));
+            }
+            return;
         }
         self.spin_soon();
     }
@@ -2231,6 +2336,7 @@ impl NativePage {
 
 impl Drop for NativePage {
     fn drop(&mut self) {
+        fail_pending_cdp(&self.cdp_callbacks, "the browser tab was closed");
         if let Some(host) = self.browser.host() {
             host.close_browser(1);
         }
@@ -3019,6 +3125,45 @@ mod settle_tests {
         assert_eq!(settle_paint(due, (400, 600)), due);
         assert_eq!(settle_paint(due, (800, 600)), None);
         assert_eq!(settle_paint(None, (800, 600)), None);
+    }
+
+    #[test]
+    fn stale_about_blank_completion_is_ignored_for_real_navigations() {
+        assert!(is_stale_blank_frame_end(
+            "about:blank",
+            Some("https://example.com/")
+        ));
+        assert!(is_stale_blank_frame_end("", Some("https://example.com/")));
+        assert!(!is_stale_blank_frame_end("about:blank", Some("about:blank")));
+        assert!(!is_stale_blank_frame_end("about:blank", None));
+        assert!(!is_stale_blank_frame_end(
+            "https://example.com/",
+            Some("https://example.com/")
+        ));
+    }
+
+    #[test]
+    fn fail_pending_cdp_drains_and_reports_reason() {
+        let callbacks: Mutex<HashMap<u64, CdpCallback>> = Mutex::new(HashMap::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for id in [1u64, 2u64] {
+            let seen = seen.clone();
+            callbacks.lock().unwrap().insert(
+                id,
+                Box::new(move |res| {
+                    seen.lock().unwrap().push((id, res.unwrap_err()));
+                }),
+            );
+        }
+        assert_eq!(fail_pending_cdp(&callbacks, "detached"), 2);
+        assert!(callbacks.lock().unwrap().is_empty());
+        assert_eq!(fail_pending_cdp(&callbacks, "detached"), 0);
+        let mut out = seen.lock().unwrap().clone();
+        out.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            out,
+            vec![(1, "detached".to_string()), (2, "detached".to_string())]
+        );
     }
 
     #[test]

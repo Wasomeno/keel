@@ -147,6 +147,8 @@ pub struct CodeBlockProps {
     pub run_armed: bool,
     /// Header slot: Open in viewer. Ignored on compact.
     pub open_viewer: bool,
+    /// Active streaming line opacities `(line_index, alpha)` while an open fence appends lines.
+    pub streaming_lines: Option<std::sync::Arc<[(usize, f32)]>>,
 }
 
 impl CodeBlockProps {
@@ -179,6 +181,7 @@ impl CodeBlockProps {
             run_risky: false,
             run_armed: false,
             open_viewer: false,
+            streaming_lines: None,
         }
     }
 }
@@ -1359,6 +1362,10 @@ fn line_row(
         line_highlights(text.len(), base, spans, syntax, dollar, c(t.text_faint))
     };
     let color = if hunk { c(t.text_faint) } else { plain };
+    let line_alpha = props
+        .streaming_lines
+        .as_deref()
+        .and_then(|lines| lines.iter().find(|(ix, _)| *ix == index).map(|(_, a)| *a));
     div()
         .min_w_full()
         .when(props.wraps(), |d| d.w_full().min_w_0())
@@ -1366,6 +1373,7 @@ fn line_row(
         .flex()
         .flex_row()
         .items_start()
+        .when_some(line_alpha, |d, a| d.opacity(a))
         .when_some(wash, |d, wash| d.bg(wash))
         .when(numbers, |d| {
             d.child(

@@ -1312,6 +1312,13 @@ impl BrowserTab {
         self.teammate_user_chat.is_some()
     }
 
+    /// True when this tab belongs in teammate DM `owner`'s right panel
+    /// (artifact preview, modeling canvas, manual web tab, or the DM's agent tab).
+    pub(super) fn owned_by_teammate_room(&self, owner: &str) -> bool {
+        self.artifact_owner() == Some(owner)
+            || self.agent.as_ref().is_some_and(|a| a.chat == owner)
+    }
+
     pub(super) fn is_agent(&self) -> bool {
         self.agent.is_some()
     }
@@ -1521,9 +1528,20 @@ impl KeelWindow {
         })
     }
 
+    fn teammate_agent_tab_showing(&self, ix: usize) -> bool {
+        self.browser.tabs.get(ix).is_some_and(|tab| {
+            tab.agent
+                .as_ref()
+                .is_some_and(|a| Some(a.chat.as_str()) == self.teammate_artifact_owner())
+                && self.is_browser_tab_showing(ix)
+                && !self.has_blocking_overlay()
+        })
+    }
+
     fn browser_user_control_allowed(&self) -> bool {
         (self.right_panel_allowed() && !self.browser.tab().is_teammate_user_browser())
             || self.teammate_web_tab_showing(self.browser.active)
+            || self.teammate_agent_tab_showing(self.browser.active)
     }
 
     /// True when the live web viewport (not the address bar or chat composer) has focus.
@@ -1543,9 +1561,24 @@ impl KeelWindow {
     /// An agent's page is alive with the right side panel closed: the
     /// header's panel button carries a dot (bright while a request is recent).
     pub(super) fn browser_in_background(&self) -> Option<bool> {
+        self.browser_in_background_for(None)
+    }
+
+    pub(super) fn browser_in_background_for(&self, owner: Option<&str>) -> Option<bool> {
         let b = &self.browser;
         let alive = b.tabs.iter().any(|tab| {
-            tab.agent.as_ref().is_some_and(|a| !a.user_takeover)
+            let matches_scope = match owner {
+                Some(owner) => tab
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.chat == owner && !a.user_takeover),
+                None => tab.agent.as_ref().is_some_and(|a| {
+                    !a.user_takeover
+                        && (a.chat.is_empty()
+                            || Some(a.chat.as_str()) == self.current_chat.as_deref())
+                }),
+            };
+            matches_scope
                 && tab.native.as_ref().is_some_and(|n| n.background())
                 && tab.page.url.is_some()
         });
@@ -2313,7 +2346,7 @@ impl KeelWindow {
                         shot.full = Some(full);
                         shot.asked_y = 0.;
                         native.request_frame_scroll(0.);
-                        self.put_shot(ix, shot);
+                        self.put_shot(ix, shot, cx);
                     }
                     Err(err) => self.shot_failed(ix, err, window, cx),
                 }
@@ -2331,24 +2364,40 @@ impl KeelWindow {
                     Ok(y) => {
                         shot.at_y = y;
                         let hide = !shot.frames.is_empty();
-                        self.put_shot(ix, shot);
+                        self.put_shot(ix, shot, cx);
                         let page = std::rc::Rc::downgrade(&native);
                         cx.spawn(async move |_, cx| {
                             cx.background_executor().timer(FRAME_SETTLE).await;
-                            cx.update(|_| {
+                            let started = cx.update(|_| {
                                 if let Some(page) = page.upgrade() {
                                     if hide {
                                         page.hide_fixed();
                                     }
                                     page.request_screenshot(true);
+                                    true
+                                } else {
+                                    false
                                 }
                             });
+                            if started {
+                                for _ in 0..1000 {
+                                    let Some(page) = page.upgrade() else { break };
+                                    page.spin_soon();
+                                    if !page.has_pending_cdp() {
+                                        break;
+                                    }
+                                    drop(page);
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
+                                }
+                            }
                         })
                         .detach();
                     }
                     Err(err) => {
                         // The job restores the page as it fails.
-                        self.put_shot(ix, shot);
+                        self.put_shot(ix, shot, cx);
                         self.shot_failed(ix, err, window, cx);
                     }
                 }
@@ -2359,7 +2408,7 @@ impl KeelWindow {
                 };
                 if shot.full_page && shot.full.is_none() {
                     // A stray viewport frame before the full page's prep.
-                    self.put_shot(ix, shot);
+                    self.put_shot(ix, shot, cx);
                     return;
                 }
                 let mut shot = shot;
@@ -2368,7 +2417,7 @@ impl KeelWindow {
                     match raw.take().expect("raw") {
                         Ok((png, _)) => shot.frames.push((png, shot.at_y)),
                         Err(err) => {
-                            self.put_shot(ix, shot);
+                            self.put_shot(ix, shot, cx);
                             return self.shot_failed(ix, err, window, cx);
                         }
                     }
@@ -2379,7 +2428,7 @@ impl KeelWindow {
                     if next < full.h && !bottom && shot.frames.len() < 64 {
                         shot.asked_y = next;
                         native.request_frame_scroll(next);
-                        self.put_shot(ix, shot);
+                        self.put_shot(ix, shot, cx);
                         return;
                     }
                     native.finish_full_page(full.sx, full.sy);
@@ -2438,7 +2487,9 @@ impl KeelWindow {
     /// processes, history, anything playing) and reset to one fresh Browser tab.
     pub(super) fn end_browser_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.right_panel_allowed() {
-            if self.teammate_web_tab_showing(self.browser.active) {
+            if self.teammate_web_tab_showing(self.browser.active)
+                || self.teammate_agent_tab_showing(self.browser.active)
+            {
                 self.right_close_active_tab(window, cx);
             }
             return;
@@ -3462,9 +3513,22 @@ mod host_tests {
         assert!(tab.is_empty_scratch());
         tab.teammate_user_chat = Some("room-a".into());
         assert_eq!(tab.artifact_owner(), Some("room-a"));
+        assert!(tab.owned_by_teammate_room("room-a"));
+        assert!(!tab.owned_by_teammate_room("room-b"));
         assert!(!tab.is_empty_scratch());
         assert!(tab.is_teammate_user_browser());
         assert!(!tab.is_agent());
+    }
+
+    #[test]
+    fn a_teammate_agent_tab_belongs_to_its_room_without_becoming_an_artifact() {
+        let mut tab = BrowserTab::new(2);
+        tab.agent = Some(AgentTab::new("room-a".into()));
+        assert!(tab.is_agent());
+        assert_eq!(tab.artifact_owner(), None);
+        assert!(!tab.is_teammate_user_browser());
+        assert!(tab.owned_by_teammate_room("room-a"));
+        assert!(!tab.owned_by_teammate_room("room-b"));
     }
 
     #[test]

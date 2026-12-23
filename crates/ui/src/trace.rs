@@ -977,14 +977,9 @@ pub fn format_duration(ms: u64) -> String {
     }
 }
 
-/// "Worked for 1m 12s · 1 failed". No failure suffix when nothing failed.
-pub fn worked_label(ms: u64, failed: u64) -> String {
-    let duration = format_duration(ms);
-    if failed == 0 {
-        format!("Worked for {duration}")
-    } else {
-        format!("Worked for {duration} · {failed} failed")
-    }
+/// Keep individual tool outcomes in the expanded trace.
+pub fn worked_label(ms: u64) -> String {
+    format!("Worked for {}", format_duration(ms))
 }
 
 /// None while any step (or a nested child) is still pending or running.
@@ -992,20 +987,13 @@ pub fn turn_summary(steps: &[TraceStep], worked_ms: u64) -> Option<String> {
     if any_live(steps) {
         return None;
     }
-    Some(worked_label(worked_ms, count_failed(steps)))
+    Some(worked_label(worked_ms))
 }
 
 fn any_live(steps: &[TraceStep]) -> bool {
     steps.iter().any(|step| {
         matches!(step.status, StepStatus::Pending | StepStatus::Running) || any_live(&step.children)
     })
-}
-
-fn count_failed(steps: &[TraceStep]) -> u64 {
-    steps
-        .iter()
-        .map(|step| u64::from(step.status == StepStatus::Error) + count_failed(&step.children))
-        .sum()
 }
 
 /// A folded run of reads, searches and fetches, or one top-level step.
@@ -1643,8 +1631,7 @@ mod tests {
 
     #[test]
     fn worked_label_and_durations() {
-        assert_eq!(worked_label(72_000, 1), "Worked for 1m 12s · 1 failed");
-        assert_eq!(worked_label(72_000, 0), "Worked for 1m 12s");
+        assert_eq!(worked_label(72_000), "Worked for 1m 12s");
         assert_eq!(format_duration(0), "0ms");
         assert_eq!(format_duration(500), "500ms");
         assert_eq!(format_duration(1_000), "1s");
@@ -1657,7 +1644,7 @@ mod tests {
         let done = vec![read("a", StepStatus::Done), read("b", StepStatus::Error)];
         assert_eq!(
             turn_summary(&done, 72_000).as_deref(),
-            Some("Worked for 1m 12s · 1 failed")
+            Some("Worked for 1m 12s")
         );
         let mut running = done.clone();
         running.push(read("c", StepStatus::Running));
@@ -1670,7 +1657,7 @@ mod tests {
         parent.children = vec![read("nested", StepStatus::Error)];
         assert_eq!(
             turn_summary(&[parent], 2_000).as_deref(),
-            Some("Worked for 2s · 1 failed")
+            Some("Worked for 2s")
         );
         let mut live_child = step(StepKind::Subagent, StepStatus::Done, "explorer agent");
         live_child.children = vec![read("nested", StepStatus::Running)];

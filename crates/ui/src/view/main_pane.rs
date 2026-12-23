@@ -975,9 +975,9 @@ fn hero_title_row(
         .child(focal)
 }
 
-/// Space under the newest message, on top of the input slot's own 16 px.
-/// Generous tail room so the Latest pill and composer dock never occlude diagram cards or actions.
-pub(super) const TAIL_ROOM: f32 = 120.;
+/// Space under the newest message, on top of the composer dock's own padding.
+/// Tight enough that the newest turn stays anchored to the composer.
+pub(super) const TAIL_ROOM: f32 = 28.;
 
 /// The Team inbox and a separately opened teammate conversation use the same
 /// reading measure, including when Shared is docked beside the conversation.
@@ -1133,9 +1133,18 @@ impl KeelWindow {
     pub(super) fn hero_visible(&self) -> bool {
         match &self.current_chat {
             // A never-used chat needs no history load, so it skips the skeleton.
+            // Once a first prompt is queued, in flight, or running, never bounce
+            // back to the hero while waiting for the first row echo.
             Some(id) => {
                 self.transcript.items.is_empty()
                     && self.queued_sends.count == 0
+                    && self.submitted_sends.is_empty()
+                    && self
+                        .pending_first_message
+                        .as_ref()
+                        .is_none_or(|(chat, ..)| chat != id)
+                    && !self.awaiting_first_output
+                    && self.active_status() != Some(ChatStatus::Running)
                     && (self.chat_stream.is_some()
                         || self
                             .state
@@ -1860,17 +1869,19 @@ impl KeelWindow {
                 .child(drag_region("header-drag"))
                 .into_any_element();
         }
-        // Align the left-most header item (workspace context, or title when scratch)
-        // with the centered reading column.
+        // Align the breadcrumb's left edge flush with the centered chat column
+        // (matching the diagram card, prose, and composer rail), keeping the
+        // opaque minimal header and soft scroll fade below.
         let pane_w = self.pane_width(window).unwrap_or(1100.);
         let col_w = f32::from(self.column_max()).min(pane_w);
-        let col_left = (pane_w - col_w) * 0.5 + f32::from(zpx(16.));
+        let col_left = (pane_w - col_w) * 0.5 + f32::from(zpx(crate::style::COLUMN_PAD));
+        let gap = f32::from(zpx(4.));
         let timer_reserve = if timer.is_some() {
-            f32::from(zpx(116.))
+            f32::from(zpx(116.)) + gap
         } else {
             0.
         };
-        let bar_spacer = (col_left - (left_pad + timer_reserve + f32::from(zpx(4.)))).max(0.);
+        let bar_spacer = (col_left - (left_pad + timer_reserve + gap)).max(0.);
         div()
             .id("header-top-bar")
             .absolute()
@@ -1885,9 +1896,9 @@ impl KeelWindow {
             .pr(px(right_pad))
             .gap_1()
             .pl(px(left_pad))
-            .bg(c(t.floating))
+            .bg(c(t.window))
             .border_b_1()
-            .border_color(c(t.border).opacity(0.65))
+            .border_color(c(t.border).opacity(0.55))
             .children(timer)
             .when(chat_title.is_some() && bar_spacer > 1., |d| {
                 d.child(
@@ -1912,6 +1923,19 @@ impl KeelWindow {
                     .children(chat_title),
             )
             .child(drag_region("header-drag-right"))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(HEADER_HEIGHT)
+                    .h(zpx(18.))
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(c(t.window), 0.),
+                        gpui::linear_color_stop(c(t.window).opacity(0.), 1.),
+                    )),
+            )
             .into_any_element()
     }
 
@@ -1931,7 +1955,7 @@ impl KeelWindow {
                     .bg(c(t.surface))
                     .border_1()
                     .border_color(c(t.focus))
-                    .text_size(zpx(13.5))
+                    .text_size(zpx(13.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(self.chat_title_input.clone())
                     .into_any_element(),
@@ -1987,7 +2011,7 @@ impl KeelWindow {
         let more_trigger = crate::motion::reveal_on_hover(
             "header-chat-title-more",
             group,
-            if menu_open { 1. } else { 0. },
+            if menu_open { 1. } else { 0.36 },
             1.,
             more_btn,
         );
@@ -1995,7 +2019,7 @@ impl KeelWindow {
             .id("header-chat-title-label")
             .min_w_0()
             .truncate()
-            .text_size(zpx(13.5))
+            .text_size(zpx(13.))
             .font_weight(if is_placeholder {
                 gpui::FontWeight::MEDIUM
             } else {
@@ -2098,7 +2122,7 @@ impl KeelWindow {
                     .h(zpx(26.))
                     .flex()
                     .items_center()
-                    .text_size(zpx(13.5))
+                    .text_size(zpx(12.))
                     .text_color(c(t.text_muted))
                     .keel_tooltip(move |_, cx| {
                         cx.new(|_| super::tooltip::Tip::new(tip.clone(), t)).into()
@@ -2235,6 +2259,7 @@ impl KeelWindow {
                     .shape_line(text.to_string().into(), size, &[run], None)
                     .width,
             )
+            .ceil()
         };
         for (line, weight) in self
             .step_line
@@ -2339,20 +2364,6 @@ impl KeelWindow {
             .map(|bot| self.bot_chat_theme(&bot));
         let is_bot_turn = running_bot.is_some();
         let trace_status = !is_bot_dm && !is_bot_turn && self.transcript.has_live_turn_summary();
-        let visible_reply = !is_bot_dm
-            && !is_bot_turn
-            && !self.awaiting_first_output
-            && self
-                .transcript
-                .items
-                .iter()
-                .rev()
-                .take_while(|item| item.role != "user")
-                .any(|item| {
-                    item.role == "assistant"
-                        && item.leaving.is_none()
-                        && super::is_trace_text(&item.block)
-                });
         let dm_activity = (is_bot_dm && running)
             .then(|| live_dm_activity(&self.transcript.items))
             .flatten();
@@ -2383,12 +2394,12 @@ impl KeelWindow {
             && if is_bot_turn {
                 bot_waiting_for_reply
             } else {
-                !trace_status && !visible_reply
+                !trace_status
             })
         .then(|| self.transcript.items.len().checked_sub(1))
         .flatten();
-        // Ordinary activity has a fixed footprint and yields to real reply
-        // text immediately. Typing indicator handoff keeps its own transition.
+        // Keep the live indicator while prose streams. A live work summary
+        // owns the status when present, so we never stack two indicators.
         let loader_now = std::time::Instant::now();
         let dm_only_loader = is_bot_dm && running && bot_waiting_for_reply;
         if dm_only_loader {
@@ -2481,13 +2492,7 @@ impl KeelWindow {
             (None, Some(_)) if dm_look => Some(bot_loader_look(0.)),
             _ if dm_look => None,
             (Some(_), _) if self.loader_bot.is_none() => self.loader_at.and_then(|at| {
-                let elapsed = loader_now.saturating_duration_since(at);
-                let fade = std::time::Duration::from_millis(120);
-                (!reduced && elapsed < fade).then(|| crate::motion::RowLook {
-                    opacity: 0.85 + 0.15 * crate::motion::ease_out(elapsed.as_secs_f32() / 0.12),
-                    dy: 0.,
-                    height: 1.,
-                })
+                inline_loader_enter_look(loader_now.saturating_duration_since(at), reduced)
             }),
             (Some(_), _) => self
                 .loader_at
@@ -2546,7 +2551,7 @@ impl KeelWindow {
             self.empty_activity_tail = Default::default();
         }
         let ordinary_exit = self.activity_tail.update(
-            waiting_label, loader_now, reduced, trace_status || visible_reply, activity_anchor,
+            waiting_label, loader_now, reduced, trace_status, activity_anchor,
         );
         if ordinary_exit.is_some() {
             window.request_animation_frame();
@@ -2581,7 +2586,12 @@ impl KeelWindow {
             .min_h_0()
             .overflow_hidden()
             .when(
-                self.current_chat.is_some() && !is_bot_dm && self.transcript.items.is_empty(),
+                self.current_chat.is_some()
+                    && !is_bot_dm
+                    && self.transcript.items.is_empty()
+                    && self.submitted_sends.is_empty()
+                    && !self.awaiting_first_output
+                    && self.active_status() != Some(ChatStatus::Running),
                 |d| d.child(self.render_empty_chat(t)),
             )
             .when(self.current_chat.is_some(), |d| {
@@ -3065,29 +3075,7 @@ impl KeelWindow {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or_default()
                                                 .to_string(),
-                                            active_tool: sub
-                                                .get("active_tool")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or_default()
-                                                .to_string(),
-                                            turns: sub
-                                                .get("turns")
-                                                .and_then(|v| v.as_u64())
-                                                .unwrap_or(0)
-                                                as u32,
-                                            tools: sub
-                                                .get("parts")
-                                                .and_then(|v| v.as_array())
-                                                .map_or(0, |parts| {
-                                                    parts
-                                                        .iter()
-                                                        .filter(|p| {
-                                                            p.get("kind").and_then(|k| k.as_str())
-                                                                == Some("tool")
-                                                        })
-                                                        .count()
-                                                        as u32
-                                                }),
+                                            tools: crate::subagent_state::tool_count(sub),
                                             created_at: sub
                                                 .get("created_at")
                                                 .and_then(|v| v.as_i64())
@@ -3095,15 +3083,6 @@ impl KeelWindow {
                                             duration_ms: sub
                                                 .get("duration_ms")
                                                 .and_then(|v| v.as_u64()),
-                                            read_only: sub
-                                                .get("read_only")
-                                                .and_then(|v| v.as_bool())
-                                                .unwrap_or(false),
-                                            worktree_branch: sub
-                                                .get("worktree_branch")
-                                                .and_then(|v| v.as_str())
-                                                .filter(|s| !s.is_empty())
-                                                .map(str::to_string),
                                         },
                                     )
                                 })
@@ -4849,9 +4828,19 @@ impl KeelWindow {
             let paint = exit.paint(t, now, self.clock_epoch, reduced)?;
             return Some(
                 div()
-                    .flex_none().pb(px(self.dock_h.get())).flex().justify_center()
+                    .absolute()
+                    .inset_0()
+                    .pt(HEADER_HEIGHT + zpx(24.))
+                    .flex()
+                    .justify_center()
                     .child(div().w_full().max_w(self.column_max()).px_4().mt(zpx(14.)).child(paint)),
             );
+        }
+        // On a fresh regular chat, wait for the engine's echo of the user's
+        // first bubble so `Thinking` mounts once at its final spot beneath it
+        // instead of flashing at the bottom or above the prompt.
+        if !dm && self.transcript.items.is_empty() && !self.submitted_sends.is_empty() {
+            return None;
         }
         let bot = if dm {
             self.loader_bot.clone()
@@ -4871,13 +4860,23 @@ impl KeelWindow {
         } else {
             Vec::new()
         };
+        let look = if dm {
+            Some(bot_loader_look(self.bot_loader_presence.look_at(now).opacity))
+        } else if !is_bot {
+            inline_loader_enter_look(since.elapsed(), reduced)
+        } else {
+            None
+        };
+        if !dm && look.is_some() {
+            window.request_animation_frame();
+        }
         let loader = InlineLoader {
             tokens: t,
             verbs: self.model_retries.verbs(self.loader_verbs),
             since,
             seed,
             reduced,
-            look: dm.then(|| bot_loader_look(self.bot_loader_presence.look_at(now).opacity)),
+            look,
             bot,
             extra_bots,
         };
@@ -4898,7 +4897,19 @@ impl KeelWindow {
             body
         };
         // Same column as the transcript list; the loader brings the rows' `px_4`.
-        // Clear of the floating composer.
+        // For regular chats with no rows yet, anchor at the transcript's top
+        // origin (`HEADER_HEIGHT + 24px`) instead of pinning above the composer.
+        if !dm {
+            return Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .pt(HEADER_HEIGHT + zpx(24.))
+                    .flex()
+                    .justify_center()
+                    .child(div().w_full().max_w(self.column_max()).child(body)),
+            );
+        }
         Some(
             div()
                 .flex_none()
@@ -5301,6 +5312,26 @@ fn bot_loader_look(progress: f32) -> crate::motion::RowLook {
     }
 }
 
+/// Regular `Thinking` entry: reserve the row height first so the 3×3 dots are
+/// never sliced, then fade and rise smoothly into place (no 85% opacity pop).
+fn inline_loader_enter_look(
+    elapsed: std::time::Duration,
+    reduced: bool,
+) -> Option<crate::motion::RowLook> {
+    const SPACE: f32 = 0.24;
+    if reduced || elapsed >= crate::motion::ROW_ENTER {
+        return None;
+    }
+    let raw = (elapsed.as_secs_f32() / crate::motion::ROW_ENTER.as_secs_f32()).clamp(0., 1.);
+    let height = crate::motion::glide_curve((raw / SPACE).clamp(0., 1.));
+    let opacity = crate::motion::ease_out_strong(((raw - SPACE) / (1. - SPACE)).clamp(0., 1.));
+    Some(crate::motion::RowLook {
+        opacity,
+        dy: 4. * (1. - opacity),
+        height,
+    })
+}
+
 impl InlineLoader {
     pub(super) fn current_verb<'a>(&self, label: Option<&'a str>) -> &'a str {
         label.unwrap_or_else(|| {
@@ -5363,8 +5394,7 @@ impl InlineLoader {
         // `px_4`: the transcript rows' inset (`render_row`), so the grid's
         // left edge is the assistant text's left edge.
         let look = self.look.unwrap_or(crate::motion::RowLook {
-            opacity: crate::motion::activity_progress(self.since.elapsed(), self.reduced)
-                .map_or(1., |p| 0.85 + 0.15 * p),
+            opacity: 1.,
             dy: 0.,
             height: 1.,
         });
@@ -5392,30 +5422,6 @@ impl InlineLoader {
     }
 }
 
-/// A subagent status's color and label, shared by the indicator row, the
-/// side panel, and the session header.
-pub(super) fn subagent_status(status: &str, t: Tokens) -> (u32, String) {
-    use crate::subagent_state::ChildState;
-    let state = ChildState::parse(status);
-    let color = match state {
-        ChildState::Running => t.accent, ChildState::Done => t.success,
-        ChildState::Waiting | ChildState::NotStarted => t.warning, ChildState::Failed => t.danger,
-        ChildState::Interrupted | ChildState::Stopped | ChildState::Unknown => t.text_muted,
-    };
-    (color, state.label().to_string())
-}
-
-pub(super) fn format_subagent_duration(ms: u64) -> String {
-    if ms < 1_000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{:.1}s", ms as f64 / 1_000.0)
-    } else {
-        let secs = ms / 1_000;
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
-}
-
 pub(super) fn format_compact_tokens(n: u64) -> String {
     if n < 1_000 {
         format!("{n}")
@@ -5426,22 +5432,17 @@ pub(super) fn format_compact_tokens(n: u64) -> String {
     }
 }
 
-/// Subtle right-pointing chevron separating segments in the top header breadcrumb.
+/// Subtle slash separating workspace context from the chat title.
 fn render_breadcrumb_chevron(t: Tokens) -> impl IntoElement {
     div()
         .flex_none()
-        .px(zpx(5.))
+        .px(zpx(6.))
         .flex()
         .items_center()
         .justify_center()
-        .text_color(c(t.text_faint))
-        .child(
-            Icon::ChevronDown
-                .el(zpx(12.))
-                .with_transformation(gpui::Transformation::rotate(gpui::radians(
-                    -std::f32::consts::FRAC_PI_2,
-                ))),
-        )
+        .text_size(zpx(12.))
+        .text_color(c(t.text_faint).opacity(0.6))
+        .child("/")
 }
 
 #[cfg(test)]
@@ -5669,6 +5670,24 @@ mod tests {
         }
         assert_eq!(bot_loader_look(1.).opacity, 1.);
         assert_eq!(bot_loader_look(1.).dy, 0.);
+    }
+
+    #[test]
+    fn inline_loader_enter_reserves_space_before_fading_in() {
+        use std::time::Duration;
+        let first = super::inline_loader_enter_look(Duration::ZERO, false).unwrap();
+        assert_eq!((first.height, first.opacity, first.dy), (0., 0., 4.));
+        for ms in 0..220 {
+            let look = super::inline_loader_enter_look(Duration::from_millis(ms), false).unwrap();
+            if look.opacity > 0. {
+                assert!((look.height - 1.).abs() < 1e-4, "dots must not clip at {ms}ms");
+            }
+        }
+        let mid = super::inline_loader_enter_look(Duration::from_millis(100), false).unwrap();
+        assert!(mid.opacity > 0.5 && mid.opacity < 0.9);
+        assert!(mid.dy > 0. && mid.dy < 4.);
+        assert!(super::inline_loader_enter_look(Duration::from_millis(220), false).is_none());
+        assert!(super::inline_loader_enter_look(Duration::ZERO, true).is_none());
     }
 
     #[test]

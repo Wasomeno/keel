@@ -26,14 +26,14 @@ impl ChildState {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Running => "running",
-            Self::Waiting => "waiting for input",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::NotStarted => "not started",
-            Self::Stopped => "stopped",
-            Self::Interrupted => "interrupted",
-            Self::Unknown => "outcome unknown",
+            Self::Running => "Running",
+            Self::Waiting => "Waiting for input",
+            Self::Done => "Completed",
+            Self::Failed => "Failed",
+            Self::NotStarted => "Not started",
+            Self::Stopped => "Stopped",
+            Self::Interrupted => "Interrupted",
+            Self::Unknown => "Outcome unknown",
         }
     }
     pub fn live(self) -> bool {
@@ -107,9 +107,86 @@ impl ChildCounts {
     }
 }
 
+pub fn round_limit(summary: &str) -> bool {
+    summary.trim() == "The turn reached its model-round limit."
+}
+
+pub fn child_caption(state: ChildState, stopping: bool, summary: &str) -> &'static str {
+    if state.live() && stopping {
+        "Stopping"
+    } else if state == ChildState::Failed && round_limit(summary) {
+        "Round limit reached"
+    } else {
+        state.label()
+    }
+}
+
+pub fn child_duration(
+    state: ChildState,
+    start: i64,
+    duration: Option<u64>,
+    now: i64,
+) -> Option<String> {
+    let ms = if state.live() {
+        if start <= 0 {
+            return None;
+        }
+        now.saturating_sub(start).max(0) as u64
+    } else {
+        duration.filter(|_| state != ChildState::NotStarted)?
+    };
+    let secs = ms / 1000;
+    Some(if secs == 0 && !state.live() {
+        "<1s".into()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    })
+}
+
+pub fn tool_count(record: &serde_json::Value) -> u32 {
+    record["parts"].as_array().map_or(0, |parts| {
+        parts.iter().filter(|part| part["kind"] == "tool").count() as u32
+    })
+}
+
+pub fn tool_label(n: u32) -> String {
+    if n == 1 {
+        "1 tool call".into()
+    } else {
+        format!("{n} tool calls")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subagent_metadata_tracks_outcomes() {
+        assert_eq!(child_duration(ChildState::Running, 0, None, 5000), None);
+        assert_eq!(
+            child_duration(ChildState::Waiting, 1000, None, 62000).as_deref(),
+            Some("1m 01s")
+        );
+        assert_eq!(
+            child_duration(ChildState::Done, 1000, Some(2200), 62000).as_deref(),
+            Some("2s")
+        );
+        assert_eq!(
+            child_caption(
+                ChildState::Failed,
+                true,
+                "The turn reached its model-round limit."
+            ),
+            "Round limit reached"
+        );
+        assert_eq!(child_caption(ChildState::Done, true, ""), "Completed");
+        assert_eq!(
+            tool_count(&serde_json::json!({"parts":[{"kind":"tool"},{"kind":"text"}]})),
+            1
+        );
+    }
     #[test]
     fn only_explicit_success_is_done() {
         for s in [
@@ -129,7 +206,7 @@ mod tests {
     fn refused_assignments_are_never_live_or_successful() {
         let refused = ChildState::parse("not_started");
         assert_eq!(refused, ChildState::NotStarted);
-        assert_eq!(refused.label(), "not started");
+        assert_eq!(refused.label(), "Not started");
         assert!(!refused.live());
         let mut counts = ChildCounts::default();
         for raw in ["running", "done", "not_started", "not_started"] {
