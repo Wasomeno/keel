@@ -309,28 +309,68 @@ pub fn ui_tools() -> Value {
         },
         {
             "name": show_plan,
-            "description": "Show the proposed steps for a requested plan or for changes that need approval. Call only in plan mode, after read-only research. Do not use this card for a factual answer or recommendation that needs no execution. In the steps, name every requested verification target, including protected controls that must stay unchanged; propose checks without claiming they passed. Call once and stop; do not repeat the card's steps in your reply.",
+            "description": "Show a concise approval card for a requested plan or for changes that need approval, paired with a full Markdown plan spec (`detail_md`) in the right-panel Plan drawer. Call only in plan mode, after read-only research and after resolving any high-leverage ambiguity with `ask_user_questions`. Do not use this card for a factual answer or recommendation that needs no execution. Keep card fields (`title`, `summary`, `steps`) tight and scannable; put full architecture, findings, tradeoffs, edge cases, acceptance criteria, and verification details inside `detail_md` (never dump them in chat prose). Name every requested verification target, including protected controls that must stay unchanged, in `verification`; propose checks without claiming they passed. Use `out_of_scope` for excluded items (never misuse `footer` for exclusions). Call once and stop; write at most 1–2 sentences pointing to the card.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "plan_id": {"type": "string", "description": "Optional stable id reused when revising an earlier plan"},
+                    "version": {"type": "integer", "description": "Plan revision number (1 for initial, increment on revision)"},
+                    "parent_row_id": {"type": "string", "description": "Optional previous plan card row id when revising"},
                     "title": {"type": "string", "description": "Short plan title, sentence case"},
-                    "summary": {"type": "string", "description": "One or two sentences on what the plan does"},
+                    "summary": {"type": "string", "description": "One or two crisp sentences on what the plan achieves"},
+                    "risk": {"type": "string", "enum": ["low", "medium", "high"], "description": "Overall risk level of executing this plan"},
+                    "decisions": {
+                        "type": "array",
+                        "description": "Key goal/scope/design decisions confirmed with the user or locked assumptions",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string"},
+                                "answer": {"type": "string"}
+                            },
+                            "required": ["question", "answer"]
+                        }
+                    },
                     "steps": {
                         "type": "array",
                         "minItems": 1,
                         "items": {
                             "type": "object",
                             "properties": {
-                                "title": {"type": "string"},
-                                "kind": {"type": "string", "enum": ["read", "edit", "run", "other"]},
-                                "targets": {"type": "array", "items": {"type": "string"}, "description": "Paths or commands this step touches"}
+                                "id": {"type": "string", "description": "Optional stable step id (e.g. s1, s2)"},
+                                "title": {"type": "string", "description": "Short imperative step title"},
+                                "kind": {"type": "string", "enum": ["read", "edit", "run", "verify", "other"]},
+                                "targets": {"type": "array", "items": {"type": "string"}, "description": "Paths or commands this step touches"},
+                                "detail": {"type": "string", "description": "Optional concise rationale or acceptance criteria shown in the full plan drawer"}
                             },
                             "required": ["title", "kind"]
                         }
                     },
-                    "footer": {"type": "string", "description": "Touched files or external effects, one line"}
+                    "verification": {
+                        "type": "array",
+                        "description": "Explicit verification checks and protected controls that must stay unchanged",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {"type": "string"},
+                                "check": {"type": "string"},
+                                "protected": {"type": "boolean"}
+                            },
+                            "required": ["target", "check"]
+                        }
+                    },
+                    "out_of_scope": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Explicitly excluded items not part of this plan"
+                    },
+                    "detail_md": {
+                        "type": "string",
+                        "description": "Full Markdown plan specification shown in the Plan drawer: goals/alignment, codebase findings, architecture & design choices, edge cases & risks, rollback notes, and Mermaid diagrams when helpful."
+                    },
+                    "footer": {"type": "string", "description": "Optional single-line notes or impact summary (legacy fallback)"}
                 },
-                "required": ["title", "summary", "steps", "footer"]
+                "required": ["title", "summary", "steps"]
             }
         }
     ]);
@@ -381,7 +421,16 @@ fn plan_kind(raw: &str) -> &'static str {
         "read" => "read",
         "edit" => "edit",
         "run" => "run",
+        "verify" => "verify",
         _ => "other",
+    }
+}
+
+fn plan_risk(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => "high",
+        "medium" | "med" => "medium",
+        _ => "low",
     }
 }
 
@@ -393,16 +442,38 @@ fn plan_spec(args: &Value) -> Result<Value, String> {
         .ok_or("a plan needs a title")?;
     let summary = args["summary"].as_str().unwrap_or("").trim();
     let footer = args["footer"].as_str().unwrap_or("").trim();
+    let detail_md = args["detail_md"].as_str().unwrap_or("").trim();
+    let risk = plan_risk(args["risk"].as_str().unwrap_or("low"));
+    let plan_id = args["plan_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let version = args["version"]
+        .as_u64()
+        .filter(|&v| v >= 1)
+        .unwrap_or(1);
+    let parent_row_id = args["parent_row_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let steps: Vec<Value> = args["steps"]
         .as_array()
         .ok_or("a plan needs at least one step")?
         .iter()
-        .filter_map(|step| {
+        .enumerate()
+        .filter_map(|(ix, step)| {
             let title = step["title"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?;
+            let id = step["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("s{}", ix + 1));
             let kind = plan_kind(step["kind"].as_str().unwrap_or("other"));
+            let detail = step["detail"].as_str().unwrap_or("").trim();
             let targets: Vec<String> = step["targets"]
                 .as_array()
                 .map(|items| {
@@ -413,20 +484,95 @@ fn plan_spec(args: &Value) -> Result<Value, String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Some(json!({"title": title, "kind": kind, "targets": targets}))
+            Some(json!({
+                "id": id,
+                "title": title,
+                "kind": kind,
+                "targets": targets,
+                "detail": detail,
+            }))
         })
         .take(MAX_PLAN_STEPS)
         .collect();
     if steps.is_empty() {
         return Err("a plan needs at least one step".into());
     }
-    Ok(json!({
+    let out_of_scope: Vec<String> = args["out_of_scope"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let verification: Vec<Value> = args["verification"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let target = item["target"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let check = item["check"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let protected = item["protected"].as_bool().unwrap_or(false);
+                    Some(json!({
+                        "target": target,
+                        "check": check,
+                        "protected": protected,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let decisions: Vec<Value> = args["decisions"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let question = item["question"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    let answer = item["answer"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some(json!({
+                        "question": question,
+                        "answer": answer,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut spec = json!({
         "component": "plan",
+        "version": version,
         "title": title,
         "summary": summary,
+        "risk": risk,
         "steps": steps,
+        "out_of_scope": out_of_scope,
+        "verification": verification,
+        "decisions": decisions,
+        "detail_md": detail_md,
         "footer": footer,
-    }))
+    });
+    if let Some(pid) = plan_id {
+        spec["plan_id"] = json!(pid);
+    }
+    if let Some(parent) = parent_row_id {
+        spec["parent_row_id"] = json!(parent);
+    }
+    Ok(spec)
 }
 
 fn chart_spec(args: &Value) -> Result<Value, String> {

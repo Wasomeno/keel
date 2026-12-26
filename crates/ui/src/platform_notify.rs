@@ -2,7 +2,7 @@
 //! and the banner. Everything here runs on the main thread (gpui's), and is
 //! a no-op elsewhere.
 
-use std::path::Path;
+use crate::background::AlertSound;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -131,14 +131,14 @@ pub fn bounce_dock() {
     mac::bounce();
 }
 
-/// Plays `path` at `volume` (0–1). A new sound replaces one still playing.
-pub fn play_sound(path: &Path, volume: f32) -> bool {
+/// Replaces any sound still playing and returns the new clip’s duration.
+pub fn play_sound(source: AlertSound, volume: f32) -> Option<std::time::Duration> {
     #[cfg(target_os = "macos")]
-    return mac::play(path, volume);
+    return mac::play(source, volume);
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (path, volume);
-        false
+        let _ = (source, volume);
+        None
     }
 }
 
@@ -320,8 +320,8 @@ mod native {
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use crate::background::AlertSound;
     use std::cell::RefCell;
-    use std::path::Path;
 
     use objc2::rc::Retained;
     use objc2::{AnyThread as _, MainThreadMarker};
@@ -354,17 +354,42 @@ mod mac {
         MainThreadMarker::new().is_none_or(|mtm| NSApplication::sharedApplication(mtm).isActive())
     }
 
-    pub fn play(path: &Path, volume: f32) -> bool {
-        let Some(path) = path.to_str() else {
-            return false;
-        };
-        let Some(sound) = NSSound::initWithContentsOfFile_byReference(
-            NSSound::alloc(),
-            &NSString::from_str(path),
-            true,
-        ) else {
-            return false;
-        };
+    fn load(source: AlertSound) -> Option<Retained<NSSound>> {
+        match source {
+            AlertSound::BuiltIn(bytes) => NSSound::initWithData(
+                NSSound::alloc(),
+                &objc2_foundation::NSData::with_bytes(bytes),
+            ),
+            AlertSound::File(path) => NSSound::initWithContentsOfFile_byReference(
+                NSSound::alloc(),
+                &NSString::from_str(path.to_str()?),
+                true,
+            ),
+        }
+    }
+
+    #[test]
+    fn appkit_decodes_default_sounds() {
+        use crate::notify::NotifyEvent;
+        for event in [
+            NotifyEvent::Finished,
+            NotifyEvent::NeedsInput,
+            NotifyEvent::Error,
+        ] {
+            let source = crate::background::alert_sound(
+                std::path::Path::new(""),
+                &keel_proto::SoundChoice::Default,
+                event,
+            )
+            .unwrap();
+            let sound = load(source).unwrap();
+            assert!((0.4..0.6).contains(&sound.duration()));
+        }
+    }
+
+    pub fn play(source: AlertSound, volume: f32) -> Option<std::time::Duration> {
+        let sound = load(source)?;
+        let duration = std::time::Duration::try_from_secs_f64(sound.duration()).ok()?;
         sound.setVolume(volume.clamp(0., 1.));
         PLAYING.with(|playing| {
             if let Some(old) = playing.borrow_mut().take() {
@@ -372,7 +397,7 @@ mod mac {
             }
             let started = sound.play();
             *playing.borrow_mut() = Some(sound);
-            started
+            started.then_some(duration)
         })
     }
 }

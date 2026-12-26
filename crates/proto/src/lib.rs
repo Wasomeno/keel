@@ -37,8 +37,8 @@ pub use rpc::{
     SubscribeEvent,
 };
 pub use settings::{
-    BadgeStyle, DEFAULT_SOUND, HarnessPrefs, MAX_BACKGROUND_DIM, NotifySettings, SoundChoice,
-    ThemeChoice, UiSettings,
+    BadgeStyle, HarnessPrefs, MAX_BACKGROUND_DIM, NotifySettings, SoundChoice, ThemeChoice,
+    UiSettings,
 };
 pub use subagent::{SubagentCaps, SubagentRef, SubagentVisibility};
 pub use view::{

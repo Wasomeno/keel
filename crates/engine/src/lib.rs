@@ -2699,6 +2699,7 @@ impl Engine {
                 answers: String::new(),
                 attachments: uploads.clone(),
                 target_bot: Some(next.to_owned()),
+                design_refs: Vec::new(),
                 outcome: None,
                 shown: false,
             };
@@ -3837,6 +3838,16 @@ impl Engine {
                 doc.append_message(&command.message_id, role, now)?;
                 doc.append_text(&command.message_id, "body", &command.text)?;
                 doc.set_attachments(&command.message_id, &command.attachments)?;
+                if command.shown {
+                    for mut frame in command.design_refs.clone() {
+                        if frame.valid() && frame.belongs_to_chat(chat_id) {
+                            frame.board_chat_id = Some(chat_id.to_owned());
+                            let part_id = format!("design-frame-{}", frame.target_node_id());
+                            let spec = serde_json::json!({"component": "design_frame", "frame": frame}).to_string();
+                            let _ = doc.put_ui(&command.message_id, &part_id, &spec);
+                        }
+                    }
+                }
             }
             (meta, harness_id, harness.permission_modes(), appended)
         };
@@ -7757,6 +7768,7 @@ impl Engine {
             attachments: Vec::new(),
             shown: true,
             target_bot: config.teammate_id.clone(),
+            design_refs: Vec::new(),
         };
         let queued = self.queue_command(&chat_id, cmd)?;
         if config.teammate_id.is_some() {
@@ -9082,6 +9094,10 @@ impl EngineHost for Engine {
                 }
                 success(&request.id, serde_json::json!({}))
             }
+            "plan_draft_save" => self.rpc_plan_draft_save(&request.id, &request.params),
+            "plan_draft_list" => self.rpc_plan_draft_list(&request.id, &request.params),
+            "plan_draft_delete" => self.rpc_plan_draft_delete(&request.id, &request.params),
+            "plan_save_workspace" => self.rpc_plan_save_workspace(&request.id, &request.params),
             _ => return None,
         };
         Some(body)
@@ -9090,6 +9106,115 @@ impl EngineHost for Engine {
     fn supervise(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let engine = self.clone();
         Box::pin(async move { engine.run_supervisor().await })
+    }
+}
+
+impl Engine {
+    fn rpc_plan_draft_save(&self, id: &str, params: &Value) -> String {
+        let Some(chat_id) = params.get("chat_id").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "chat_id required");
+        };
+        let Some(row_id) = params.get("row_id").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "row_id required");
+        };
+        let Some(draft) = params.get("draft").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "draft JSON string required");
+        };
+        let Some(doc) = self.ensure_session(chat_id) else {
+            return failure(id, RpcErrorCode::UnknownChat, "unknown chat");
+        };
+        if let Err(err) = doc.put_plan_draft(row_id, draft) {
+            return failure(id, RpcErrorCode::Internal, &err.to_string());
+        }
+        let now = self.now();
+        let mut state = self.lock();
+        state.dirty = true;
+        if let Err(err) = save(&mut state, now, false, self.inner.compaction_bytes) {
+            return failure(id, RpcErrorCode::Internal, &err.to_string());
+        }
+        success(id, serde_json::json!({ "saved": true }))
+    }
+
+    fn rpc_plan_draft_list(&self, id: &str, params: &Value) -> String {
+        let Some(chat_id) = params.get("chat_id").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "chat_id required");
+        };
+        let Some(doc) = self.ensure_session(chat_id) else {
+            return failure(id, RpcErrorCode::UnknownChat, "unknown chat");
+        };
+        let drafts = doc.plan_drafts();
+        success(id, serde_json::json!({ "drafts": drafts }))
+    }
+
+    fn rpc_plan_draft_delete(&self, id: &str, params: &Value) -> String {
+        let Some(chat_id) = params.get("chat_id").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "chat_id required");
+        };
+        let Some(row_id) = params.get("row_id").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "row_id required");
+        };
+        let Some(doc) = self.ensure_session(chat_id) else {
+            return failure(id, RpcErrorCode::UnknownChat, "unknown chat");
+        };
+        let _ = doc.delete_plan_draft(row_id);
+        let now = self.now();
+        let mut state = self.lock();
+        state.dirty = true;
+        let _ = save(&mut state, now, false, self.inner.compaction_bytes);
+        success(id, serde_json::json!({ "deleted": true }))
+    }
+
+    fn rpc_plan_save_workspace(&self, id: &str, params: &Value) -> String {
+        let Some(chat_id) = params.get("chat_id").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "chat_id required");
+        };
+        let Some(markdown) = params.get("markdown").and_then(Value::as_str) else {
+            return failure(id, RpcErrorCode::BadParams, "markdown required");
+        };
+        let raw_slug = params
+            .get("slug")
+            .and_then(Value::as_str)
+            .unwrap_or("plan");
+        let slug: String = raw_slug
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let slug = if slug.is_empty() {
+            "plan".to_string()
+        } else {
+            slug.chars().take(64).collect()
+        };
+        let Some(doc) = self.ensure_session(chat_id) else {
+            return failure(id, RpcErrorCode::UnknownChat, "unknown chat");
+        };
+        let cwd = doc.view().meta.cwd;
+        let root = std::path::Path::new(&cwd);
+        if cwd.is_empty() || !root.is_dir() {
+            return failure(id, RpcErrorCode::BadParams, "chat has no valid workspace directory");
+        }
+        let dir = root.join(".keel").join("plans");
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            return failure(id, RpcErrorCode::Internal, &err.to_string());
+        }
+        let path = dir.join(format!("{slug}.md"));
+        if let Err(err) = std::fs::write(&path, markdown) {
+            return failure(id, RpcErrorCode::Internal, &err.to_string());
+        }
+        let rel = format!(".keel/plans/{slug}.md");
+        success(
+            id,
+            serde_json::json!({ "path": rel, "abs_path": path.to_string_lossy() }),
+        )
     }
 }
 

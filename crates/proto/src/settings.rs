@@ -168,13 +168,10 @@ pub enum SoundChoice {
     System(String),
     /// A file imported into the data dir, by file name under `sounds/`.
     Custom(String),
-    /// [`DEFAULT_SOUND`].
+    /// Keel’s built-in sound for the triggering event.
     #[default]
     Default,
 }
-
-/// The sound `SoundChoice::Default` plays.
-pub const DEFAULT_SOUND: &str = "Glass";
 
 /// Settings → Notifications. Every field has a default, so a file that has
 /// only some of them (or none) still loads.

@@ -218,6 +218,16 @@ struct Scene {
     layers: Rc<layers::LayerCatalog>,
 }
 
+pub(crate) enum DesignEditorEvent {
+    ReferenceNodes {
+        nodes: Vec<DesignFrameTag>,
+        focus_composer: bool,
+    },
+    SelectionChanged,
+}
+
+impl gpui::EventEmitter<DesignEditorEvent> for DesignEditor {}
+
 pub(crate) struct DesignEditor {
     board_store: Option<BoardStore>,
     last_persisted: Option<Document>,
@@ -242,6 +252,9 @@ pub(crate) struct DesignEditor {
     fit_next: Rc<Cell<Option<Fit>>>,
     selected: Option<Id>,
     selected_extra: BTreeSet<Id>,
+    chat_highlight: Option<Id>,
+    context_menu: Option<(gpui::Point<Pixels>, Id)>,
+    context_menu_gen: u64,
     inline_text: Option<inline_text::InlineText>,
     layers_search: Entity<InputState>,
     layers_scroll: gpui::UniformListScrollHandle,
@@ -367,6 +380,9 @@ impl DesignEditor {
             fit_next: Rc::new(Cell::new(Some(Fit::Auto))),
             selected: None,
             selected_extra: BTreeSet::new(),
+            chat_highlight: None,
+            context_menu: None,
+            context_menu_gen: 0,
             inline_text: None,
             layers_search,
             layers_scroll: gpui::UniformListScrollHandle::default(),
@@ -391,6 +407,208 @@ impl DesignEditor {
         };
         editor.load_images(cx);
         editor
+    }
+
+    pub(crate) fn set_chat_highlight(&mut self, id: Option<Id>, cx: &mut Context<Self>) {
+        if self.chat_highlight != id {
+            self.chat_highlight = id;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reference_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(owner) = self
+            .board_store
+            .as_ref()
+            .map(|store| store.chat_id.clone())
+        else {
+            return;
+        };
+        let nodes = self.selected_composer_nodes(&owner);
+        if !nodes.is_empty() {
+            cx.emit(DesignEditorEvent::ReferenceNodes {
+                nodes,
+                focus_composer: true,
+            });
+        }
+    }
+
+    pub(super) fn reference_single_node(&mut self, id: Id, cx: &mut Context<Self>) {
+        let Some(owner) = self
+            .board_store
+            .as_ref()
+            .map(|store| store.chat_id.clone())
+        else {
+            return;
+        };
+        if let Some(node) = self.composer_node(&owner, id) {
+            cx.emit(DesignEditorEvent::ReferenceNodes {
+                nodes: vec![node],
+                focus_composer: true,
+            });
+        }
+    }
+
+    pub(super) fn open_context_menu(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        node_id: Id,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        self.export_ui.close();
+        self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
+        self.context_menu = Some((position, node_id));
+        cx.notify();
+    }
+
+    fn open_canvas_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.screen_at(event.position) else {
+            return;
+        };
+        let camera = self.camera.get();
+        // Allow right-clicking locked visible layers so users can reference them read-only.
+        let resolved: Vec<_> = self
+            .document
+            .resolve()
+            .into_iter()
+            .filter(|n| !n.hidden)
+            .collect();
+        let hit = viewport::hit_test(
+            &self.render_nodes(&resolved, &self.node_index()),
+            camera,
+            at,
+        );
+        if let Some(id) = hit {
+            if !self.selection_ids().contains(&id) {
+                self.select(Some(id), window, cx);
+            }
+            self.open_context_menu(event.position, id, cx);
+            self.focus(window, cx);
+            cx.stop_propagation();
+        } else if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn render_context_menu(&self, t: Tokens, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (position, node_id) = self.context_menu?;
+        let node = self.document.node(node_id)?;
+        let inherited_lock = node.parent.is_some_and(|p| self.document.layer_locked(p));
+        let multi = self.selected_extra.len() > 0 && self.selection_ids().contains(&node_id);
+        let ref_label = if multi {
+            format!("Reference {} layers in chat", self.selected_extra.len() + 1)
+        } else {
+            "Reference in chat".into()
+        };
+        let ref_shortcut = if cfg!(target_os = "macos") {
+            "⌘L"
+        } else {
+            "Ctrl+L"
+        };
+        let hidden = node.hidden;
+        let locked = node.locked;
+        let sheet = div()
+            .id("design-context-menu")
+            .w(zpx(228.))
+            .occlude()
+            .p_1()
+            .floating_surface(t)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.context_menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .child(
+                menu_option(
+                    "ctx-reference-in-chat",
+                    ref_label,
+                    ref_shortcut,
+                    Icon::ArrowUpRight,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    if multi {
+                        this.reference_selection(cx);
+                    } else {
+                        this.reference_single_node(node_id, cx);
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(div().my_1().h(px(1.)).bg(c(t.border)))
+            .child(
+                menu_option("ctx-fit-in-view", "Fit in view", "⇧2", Icon::Expand, t)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.fit(Fit::Layer(node_id), cx);
+                    })),
+            )
+            .when(!locked && !inherited_lock, |d| {
+                d.child(
+                    menu_option("ctx-duplicate", "Duplicate", "⌘D", Icon::Copy, t).on_click(
+                        cx.listener(move |this, _, w, cx| {
+                            this.context_menu = None;
+                            this.duplicate(w, cx);
+                        }),
+                    ),
+                )
+            })
+            .when(!inherited_lock, |d| {
+                d.child(
+                    menu_option(
+                        "ctx-toggle-lock",
+                        if locked { "Unlock layer" } else { "Lock layer" },
+                        "",
+                        if locked {
+                            Icon::LayerUnlock
+                        } else {
+                            Icon::LayerLock
+                        },
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.context_menu = None;
+                        this.toggle_layer_flag(node_id, true, w, cx);
+                    })),
+                )
+            })
+            .child(
+                menu_option(
+                    "ctx-toggle-visibility",
+                    if hidden { "Show layer" } else { "Hide layer" },
+                    "",
+                    if hidden { Icon::Eye } else { Icon::EyeOff },
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.context_menu = None;
+                    this.toggle_layer_flag(node_id, false, w, cx);
+                })),
+            );
+        let sheet = crate::motion::popover(
+            sheet,
+            &format!("design-context-menu-{}", self.context_menu_gen),
+            false,
+            None,
+            self.reduced_motion,
+        );
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(zpx(8.))
+                    .child(sheet),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
     }
 
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -669,6 +887,7 @@ impl DesignEditor {
             self.scene = None;
             self.history.record(before);
             self.persist();
+            cx.emit(DesignEditorEvent::SelectionChanged);
         }
         self.refresh_inspector(window, cx);
         cx.notify();
@@ -676,12 +895,14 @@ impl DesignEditor {
 
     fn select(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
         self.export_ui.close();
+        self.context_menu = None;
         self.selected = id;
         self.selected_extra.clear();
         if let Some(frame) = id.and_then(|id| self.top_frame_for(id)) {
             self.focused_frame = Some(frame);
         }
         self.refresh_inspector(window, cx);
+        cx.emit(DesignEditorEvent::SelectionChanged);
         cx.notify();
     }
 
@@ -1101,7 +1322,11 @@ impl DesignEditor {
                 self.end_interaction(Some(window), cx);
                 true
             }
-            "escape" if self.menu.take().is_some() || self.drawer.take().is_some() => {
+            "escape"
+                if self.context_menu.take().is_some()
+                    || self.menu.take().is_some()
+                    || self.drawer.take().is_some() =>
+            {
                 cx.notify();
                 true
             }
@@ -1247,7 +1472,7 @@ impl DesignEditor {
         if self.drag.is_some() {
             return;
         }
-        if self.menu.take().is_some() {
+        if self.menu.take().is_some() || self.context_menu.take().is_some() {
             self.focus(window, cx);
             cx.notify();
             return;
@@ -1951,6 +2176,7 @@ impl DesignEditor {
         let frame = self.board_frame();
         let compact = !self.wide;
         let tokens = self.tokens;
+        let highlighted = self.chat_highlight;
         let guides = self.snap_guides;
         let overlay = self.inline_overlay(cx);
         let outside_inline = overlay.as_ref().map(|_| {
@@ -2042,6 +2268,7 @@ impl DesignEditor {
                     &nodes,
                     selected,
                     &extra_selected,
+                    highlighted,
                     group,
                     tokens,
                     window,
@@ -2145,6 +2372,7 @@ impl DesignEditor {
             ))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::start_drag))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::start_drag))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_canvas_context_menu))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 if this.drag.is_some()
                     || this
@@ -2572,7 +2800,11 @@ impl Render for DesignEditor {
             );
         div()
             .id("docked-design-frames")
+            .key_context(crate::keys::DESIGN_FRAMES)
             .on_action(cx.listener(Self::dismiss_export_sheet))
+            .on_action(cx.listener(|this, _: &crate::keys::ReferenceDesignSelection, _, cx| {
+                this.reference_selection(cx);
+            }))
             .relative()
             .size_full()
             .min_h_0()
@@ -2624,6 +2856,7 @@ impl Render for DesignEditor {
             } else {
                 None
             })
+            .children(self.render_context_menu(t, cx))
     }
 }
 

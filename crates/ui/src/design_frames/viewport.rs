@@ -893,6 +893,7 @@ pub fn paint(
     nodes: &[RenderNode],
     selected: Option<u64>,
     extras: &BTreeSet<u64>,
+    highlighted: Option<u64>,
     group: Option<Rect>,
     t: Tokens,
     window: &mut Window,
@@ -945,7 +946,40 @@ pub fn paint(
             ));
             paint_selection_handles(group, bounds.origin, t, window);
         }
+        if let Some(highlight_id) = highlighted
+            && let Some(node) = nodes.iter().find(|n| n.id == highlight_id)
+        {
+            let r = camera.screen_rect(node.rect);
+            if r.outset(10.).intersect(viewport).is_some() {
+                paint_spotlight(at(r), t, window);
+            }
+        }
     });
+}
+
+fn paint_spotlight(rect: Bounds<Pixels>, t: Tokens, window: &mut Window) {
+    let accent = c(t.info);
+    let halo = px(4.);
+    let outer = Bounds::new(
+        rect.origin - point(halo, halo),
+        size(rect.size.width + halo * 2., rect.size.height + halo * 2.),
+    );
+    window.paint_quad(quad(
+        outer,
+        px(4.),
+        transparent_black(),
+        px(2.),
+        accent.opacity(0.28),
+        Default::default(),
+    ));
+    window.paint_quad(quad(
+        rect,
+        px(1.),
+        accent.opacity(0.08),
+        px(1.5),
+        accent,
+        Default::default(),
+    ));
 }
 
 fn paint_selection_outline(rect: Bounds<Pixels>, t: Tokens, window: &mut Window) {

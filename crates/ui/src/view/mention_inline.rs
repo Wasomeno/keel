@@ -95,21 +95,43 @@ impl KeelWindow {
             260.
         });
         let mut shown: HashMap<String, (Bot, Option<PathBuf>)> = HashMap::new();
+        let mut live_frames: HashMap<u64, keel_proto::design_frames::FrameRef> = HashMap::new();
+        let live_board = owner
+            .as_deref()
+            .and_then(|chat| self.existing_design_editor(chat));
+        let has_live_board = live_board.is_some();
         for span in field.read(cx).tokens() {
             if let Some(id) = span.token().id().strip_prefix(TOKEN_PREFIX)
                 && !shown.contains_key(id)
                 && let Some(bot) = self.bots.store.by_id(id)
             {
                 shown.insert(id.to_string(), (bot.clone(), self.bot_avatar_path(bot)));
+            } else if let Some(chat) = owner.as_deref()
+                && let Some((_, node_id)) = super::frame_mentions::scoped_ids(span.token().id().as_str(), chat)
+                && let Some(board) = &live_board
+                && !live_frames.contains_key(&node_id)
+                && let Some(live) = board.read(cx).composer_node(chat, node_id)
+            {
+                live_frames.insert(node_id, live);
             }
         }
         let shown = Rc::new(shown);
+        let live_frames = Rc::new(live_frames);
         let (clock_epoch, reduced) = (self.clock_epoch, self.reduced());
         Textarea::new(field).token(move |ctx, _, _| {
             let token = ctx.token();
-            if let Some(element) = owner.as_deref().and_then(|owner| {
-                super::frame_mentions::render_token(token, owner, max_width, ctx.is_selected(), t)
-            }) {
+            if let Some(chat) = owner.as_deref()
+                && let Some((_, node_id)) = super::frame_mentions::scoped_ids(token.id().as_str(), chat)
+                && let Some(element) = super::frame_mentions::render_token(
+                    token,
+                    chat,
+                    live_frames.get(&node_id),
+                    has_live_board,
+                    max_width,
+                    ctx.is_selected(),
+                    t,
+                )
+            {
                 return element;
             }
             let found = token

@@ -2220,14 +2220,11 @@ impl KeelWindow {
         let items: Vec<crate::transcript::TranscriptRowItem> =
             crate::markdown::parse_markdown_blocks(&message_id, text)
                 .into_iter()
-                .map(|block| crate::transcript::TranscriptRowItem {
-                    message_id: message_id.clone(),
-                    role: "assistant".into(),
-                    block,
-                    born,
-                    enter: None,
-                    leaving: None,
-                    activity_paint: None,
+                .map(|block| {
+                    let mut row =
+                        crate::transcript::TranscriptRowItem::new(&message_id, "assistant", block);
+                    row.born = born;
+                    row
                 })
                 .collect();
         let dark = matches!(

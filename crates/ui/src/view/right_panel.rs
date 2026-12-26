@@ -71,6 +71,7 @@ pub(super) enum RightTabKind {
     File,
     Subagents,
     DesignFrames,
+    Plan(String),
     Sidechat(String),
     Browser(u64),
     Terminal(String),
@@ -197,6 +198,7 @@ pub(super) struct RightPanel {
     pub(super) tips: super::tooltip::HoverTips,
     pub(super) focus: FocusHandle,
     design_editor: Option<(String, DesignEditorHandle)>,
+    design_editor_sub: Option<gpui::Subscription>,
     unsaved_design_editors: HashMap<String, DesignEditorHandle>,
     pub(super) design_chat: super::design_chat::DesignChat,
     pub(super) tabs: Vec<RightTab>,
@@ -230,6 +232,7 @@ impl RightPanel {
             tips: Default::default(),
             focus,
             design_editor: None,
+            design_editor_sub: None,
             unsaved_design_editors: HashMap::new(),
             design_chat: Default::default(),
             tabs: vec![RightTab {
@@ -328,6 +331,9 @@ impl KeelWindow {
             RightTabKind::Sidechat(id) => self
                 .sidechat_parent(id)
                 .is_some_and(|parent| chat == Some(parent)),
+            RightTabKind::Plan(row_id) => {
+                chat.is_some() && self.plan_of(row_id).is_some()
+            }
             RightTabKind::Browser(id) => self
                 .browser
                 .tab_ix(*id)
@@ -366,6 +372,7 @@ impl KeelWindow {
             RightTabKind::Launcher => true,
             RightTabKind::DesignFrames => !std::mem::replace(&mut seen_design_frames, true),
             RightTabKind::Sidechat(id) => chats.get(id).is_some_and(|chat| !chat.tombstoned),
+            RightTabKind::Plan(_) => true,
             RightTabKind::Changes => {
                 if seen_changes {
                     false
@@ -1016,6 +1023,31 @@ impl KeelWindow {
                 "Your edits are still on the previous chat's board in this window.",
             );
         }
+        if self.right_panel.design_editor.is_none() {
+            self.right_panel.design_editor_sub = None;
+        }
+    }
+
+    pub(super) fn design_frames_panel_visible(&self) -> bool {
+        self.right_panel_open()
+            && self.right_panel_active_kind() == Some(&RightTabKind::DesignFrames)
+    }
+
+    pub(super) fn set_design_hover_highlight(
+        &mut self,
+        frame: Option<&keel_proto::design_frames::FrameRef>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.current_chat.clone() else {
+            return;
+        };
+        let Some(editor) = self.existing_design_editor(&owner) else {
+            return;
+        };
+        let target = frame
+            .filter(|f| f.belongs_to_chat(&owner))
+            .map(|f| f.target_node_id());
+        editor.update(cx, |editor, cx| editor.set_chat_highlight(target, cx));
     }
 
     pub(super) fn close_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1124,6 +1156,12 @@ impl KeelWindow {
             Some(RightTabKind::Sidechat(id)) => {
                 if let Some(window) = window {
                     self.focus_sidechat(&id, window, cx);
+                }
+            }
+            Some(RightTabKind::Plan(row_id)) => {
+                self.plan_panel.row_id = Some(row_id);
+                if let Some(window) = window {
+                    window.focus(&self.right_panel.focus, cx);
                 }
             }
             Some(RightTabKind::Browser(id)) => {
@@ -1292,7 +1330,7 @@ impl KeelWindow {
         });
     }
 
-    fn open_design_frame_result(
+    pub(super) fn open_design_frame_result(
         &mut self,
         frame: &keel_proto::design_frames::FrameRef,
         window: &mut Window,
@@ -1599,6 +1637,7 @@ impl KeelWindow {
             | RightTabKind::Changes
             | RightTabKind::DesignFrames
             | RightTabKind::Subagents
+            | RightTabKind::Plan(_)
             | RightTabKind::Sidechat(_) => {}
         }
 
@@ -1931,6 +1970,24 @@ impl KeelWindow {
                 })
             });
         self.right_panel.design_editor = Some((chat.to_owned(), editor.clone()));
+        let sub_chat = chat.to_owned();
+        let sub = cx.subscribe(&editor, move |this, _, event: &crate::design_frames::DesignEditorEvent, cx| {
+            if this.current_chat.as_deref() != Some(sub_chat.as_str()) {
+                return;
+            }
+            match event {
+                crate::design_frames::DesignEditorEvent::ReferenceNodes {
+                    nodes,
+                    focus_composer,
+                } => {
+                    this.push_design_refs(nodes.clone(), *focus_composer, cx);
+                }
+                crate::design_frames::DesignEditorEvent::SelectionChanged => {
+                    cx.notify();
+                }
+            }
+        });
+        self.right_panel.design_editor_sub = Some(sub);
         Some(editor)
     }
 
@@ -2024,6 +2081,9 @@ impl KeelWindow {
                 self.render_subagents_panel_content(content_w, t, window, cx)
             }
             RightTabKind::Sidechat(id) => self.render_sidechat(&id, content_w, t, window, cx),
+            RightTabKind::Plan(row_id) => {
+                self.render_plan_panel(&row_id, content_w, t, window, cx)
+            }
             RightTabKind::Browser(id) => {
                 if let Some(b_ix) = self.browser.tab_ix(id)
                     && self.browser.active != b_ix
@@ -2212,6 +2272,34 @@ impl KeelWindow {
                         }
                         RightTabKind::Sidechat(_) => {
                             (Some(Icon::Comment), "Sidechat".into(), None, None, false)
+                        }
+                        RightTabKind::Plan(row_id) => {
+                            let card = self.plan_cards.get(row_id);
+                            let label = self
+                                .plan_of(row_id)
+                                .map(|p| {
+                                    let ver = if p.version > 1 {
+                                        format!(" v{}", p.version)
+                                    } else {
+                                        String::new()
+                                    };
+                                    let title = card
+                                        .map(|c| c.title.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(&p.title);
+                                    let short: String = title.chars().take(18).collect();
+                                    format!("Plan{ver} · {short}")
+                                })
+                                .unwrap_or_else(|| "Plan".into());
+                            let dirty = card.is_some_and(|c| c.dirty);
+                            let ann = card.map_or(0, |c| c.annotations.len());
+                            (
+                                Some(Icon::ListChecks),
+                                label.into(),
+                                dirty.then_some(t.warning),
+                                (ann > 0).then(|| SharedString::from(format!("{ann}"))),
+                                false,
+                            )
                         }
                         RightTabKind::Terminal(tid) => {
                             if let Some(tix) = self.terminal.tab_ix(tid) {
@@ -2981,6 +3069,12 @@ impl KeelWindow {
                     Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
                     return;
                 }
+                if let RowAction::HoverDesignFrame { frame } = action {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.set_design_hover_highlight(frame.as_ref(), cx);
+                    });
+                    return;
+                }
                 if let RowAction::MissingVideo { title } = action {
                     let weak = weak.clone();
                     cx.defer(move |cx| {
@@ -3572,6 +3666,7 @@ mod tests {
                 RightTabKind::Browser(id) => visible_browsers.contains(id),
                 RightTabKind::Terminal(id) => visible_terminals.iter().any(|s| *s == id),
                 RightTabKind::Sidechat(_) => false,
+                RightTabKind::Plan(_) => false,
             })
             .map(|t| t.id)
             .collect()

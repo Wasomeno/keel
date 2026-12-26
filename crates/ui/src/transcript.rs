@@ -141,10 +141,19 @@ impl ActivityPaint {
 
 /// One row item in the virtualized transcript list.
 #[derive(Debug, Clone)]
-pub struct TranscriptRowItem {
+pub struct TranscriptRowItem(std::rc::Rc<TranscriptRowData>);
+
+// The list holds the previous snapshot during publication. Copying its vector
+// must only copy handles, even for large code fences and tool outputs.
+#[derive(Debug, Clone)]
+pub struct TranscriptRowData {
     pub message_id: String,
     pub role: String,
     pub block: TranscriptBlock,
+    table_part: Option<TablePart>,
+    pub(crate) tools: std::cell::OnceCell<std::rc::Rc<[crate::trace_view::PreparedTool]>>,
+    sections: std::cell::OnceCell<std::rc::Rc<[std::sync::Arc<serde_json::Value>]>>,
+    code: std::cell::OnceCell<std::rc::Rc<crate::code_block::PreparedCode>>,
     /// When the row first appeared.
     pub born: std::time::Instant,
     /// When its entrance plays (stagger included). Only rows that arrive
@@ -158,17 +167,54 @@ pub struct TranscriptRowItem {
     pub(crate) activity_paint: Option<ActivityPaint>,
 }
 
+impl std::ops::Deref for TranscriptRowItem {
+    type Target = TranscriptRowData;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TranscriptRowItem {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let data = std::rc::Rc::make_mut(&mut self.0);
+        data.code.take();
+        data.tools.take();
+        data.sections.take();
+        data
+    }
+}
+
 impl TranscriptRowItem {
-    fn new(message_id: &str, role: &str, block: TranscriptBlock) -> Self {
-        Self {
+    fn with_block(&self, block: TranscriptBlock) -> Self {
+        Self(std::rc::Rc::new(TranscriptRowData {
+            message_id: self.message_id.clone(),
+            role: self.role.clone(),
+            block,
+            table_part: None,
+            code: Default::default(),
+            tools: Default::default(),
+            sections: Default::default(),
+            born: self.born,
+            enter: self.enter,
+            leaving: self.leaving,
+            activity_paint: self.activity_paint.clone(),
+        }))
+    }
+
+    pub(crate) fn new(message_id: &str, role: &str, block: TranscriptBlock) -> Self {
+        Self(std::rc::Rc::new(TranscriptRowData {
             message_id: message_id.to_string(),
             role: role.to_string(),
             block,
+            table_part: None,
+            code: Default::default(),
+            tools: Default::default(),
+            sections: Default::default(),
             born: std::time::Instant::now(),
             enter: None,
             leaving: None,
             activity_paint: None,
-        }
+        }))
     }
 
     /// Its entrance or exit at `now`: `None` at rest. Tool groups with live
@@ -322,6 +368,32 @@ impl RowMotion {
         })
     }
 
+    // A scroll will render the list again. Do not keep an offscreen trace
+    // ticking the list owner in the meantime (it disables GPUI row reuse).
+    pub(crate) fn visible(
+        &self,
+        list: &ListState,
+        items: &[TranscriptRowItem],
+        now_ms: i64,
+    ) -> bool {
+        let top = list.logical_scroll_top().item_ix;
+        let viewport = list.viewport_bounds();
+        if viewport.size.height <= px(0.) || top >= items.len() {
+            return true;
+        }
+        for (ix, item) in items.iter().enumerate().skip(top) {
+            // A pending remeasure has no bounds yet. Keep it alive until
+            // layout can establish whether it is visible.
+            if list.item_is_below_viewport(ix) == Some(true) {
+                break;
+            }
+            if crate::trace_view::row_animating_at(item, now_ms) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn active(
         &self,
         items: &[TranscriptRowItem],
@@ -371,6 +443,9 @@ pub struct TranscriptState {
     pub row_heights: std::rc::Rc<std::cell::RefCell<HashMap<String, f32>>>,
     /// Monotonic counter bumped whenever `items` changes, used to invalidate derived caches.
     items_gen: u64,
+    // True only for an in-place change to an unmeasured, offscreen tail.
+    // Its next layout will already measure the new contents.
+    pub(crate) quiet_tail_delta: bool,
     pub(crate) row_motion: std::rc::Rc<RowMotion>,
     /// Cached `user_points()` result keyed by `items_gen`.
     user_points_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<(usize, String)>>)>>,
@@ -468,6 +543,7 @@ impl TranscriptState {
             burst: None,
             row_heights: std::rc::Rc::default(),
             items_gen: 0,
+            quiet_tail_delta: false,
             row_motion: Default::default(),
             user_points_cache: std::cell::RefCell::new(None),
             live_turn_summary_cache: std::cell::Cell::new(None),
@@ -482,6 +558,7 @@ impl TranscriptState {
     }
 
     pub fn bump_items(&mut self) {
+        self.quiet_tail_delta = false;
         self.items_gen = self.items_gen.wrapping_add(1);
         // A retained list may still be drawing the previous snapshot.
         if std::rc::Rc::get_mut(&mut self.row_motion).is_none() {
@@ -847,7 +924,25 @@ impl TranscriptState {
         };
         let live = disclosure.is_some()
             || (matches!(transition, RowTransition::Automatic) && self.live_motion(now));
-        let start = self.items.iter().position(|r| r.message_id == message_id);
+        let start = if self
+            .items
+            .last()
+            .is_some_and(|row| row.message_id == message_id)
+        {
+            Some(
+                self.items
+                    .iter()
+                    .rposition(|row| row.message_id != message_id)
+                    .map_or(0, |i| i + 1),
+            )
+        } else {
+            self.items.iter().position(|r| r.message_id == message_id)
+        };
+        let blocks = partition_tables(
+            blocks,
+            &self.items[start.unwrap_or(self.items.len())..],
+            message_id,
+        );
         let stream_reply = immediate_reply && live && disclosure.is_none();
         let paint_on_insert = |block: &TranscriptBlock| {
             if let Some(stamp) = disclosure {
@@ -872,9 +967,10 @@ impl TranscriptState {
             let count = blocks.len();
             let rows: Vec<_> = blocks
                 .into_iter()
-                .map(|block| {
+                .map(|(block, part)| {
                     let animate = live && uses_row_entrance(&block, immediate_reply);
                     let mut row = TranscriptRowItem::new(message_id, role, block);
+                    row.table_part = part;
                     row.activity_paint = paint_on_insert(&row.block);
                     row.enter = self.stamp_enter(animate, now, disclosure);
                     row
@@ -896,17 +992,17 @@ impl TranscriptState {
                 .take_while(|r| r.message_id == message_id)
                 .count();
         let wanted: std::collections::HashSet<String> =
-            blocks.iter().map(|b| b.id().to_string()).collect();
+            blocks.iter().map(|(b, _)| b.id().to_string()).collect();
         // Narration that just folded behind the turn's step line leaves at
         // once: no fade or collapse outside the fold.
         let folding = blocks
             .iter()
-            .any(|b| matches!(b, TranscriptBlock::TurnSummary { .. }));
+            .any(|(b, _)| matches!(b, TranscriptBlock::TurnSummary { .. }));
         let snaps = |row: &TranscriptRowItem| {
             disclosure.is_none() && folding && is_folded_prose(&row.block)
         };
         let mut ix = start;
-        for block in blocks {
+        for (block, part) in blocks {
             loop {
                 // Reclaim a closing row before inserting a new copy of its ID.
                 if ix < end
@@ -934,34 +1030,67 @@ impl TranscriptState {
                     let old = &self.items[ix];
                     let clear_entrance =
                         old.enter.is_some() && !uses_row_entrance(&block, immediate_reply);
-                    if old.block != block || old.role != role || clear_entrance {
-                        let mut row = old.clone();
+                    if old.table_part != part
+                        || old.block != block
+                        || old.role != role
+                        || clear_entrance
+                    {
+                        let mut activity = old.activity_paint.clone();
                         if let (
-                            TranscriptBlock::TurnSummary { live: true, label, .. },
+                            TranscriptBlock::TurnSummary {
+                                live: true, label, ..
+                            },
                             TranscriptBlock::TurnSummary { live: false, .. },
-                        ) = (&old.block, &block) {
-                            row.activity_paint = Some(ActivityPaint::Settling { label: label.clone(), at: now });
-                        } else if matches!(old.block, TranscriptBlock::TurnSummary { live: false, .. })
-                            && matches!(block, TranscriptBlock::TurnSummary { live: true, .. })
+                        ) = (&old.block, &block)
                         {
-                            row.activity_paint = Some(ActivityPaint::Entered(now));
+                            activity = Some(ActivityPaint::Settling {
+                                label: label.clone(),
+                                at: now,
+                            });
+                        } else if matches!(
+                            old.block,
+                            TranscriptBlock::TurnSummary { live: false, .. }
+                        ) && matches!(
+                            block,
+                            TranscriptBlock::TurnSummary { live: true, .. }
+                        ) {
+                            activity = Some(ActivityPaint::Entered(now));
                         }
                         if stream_reply && crate::view::is_reply_content(&block) {
-                            row.activity_paint = stream::paint(&block, Some(old), now);
-                        } else if matches!(row.activity_paint, Some(ActivityPaint::Ink(_))) {
+                            activity = stream::paint(&block, Some(old), now);
+                        } else if matches!(activity, Some(ActivityPaint::Ink(_))) {
                             // A non-streaming replacement can change UTF-8 boundaries.
-                            row.activity_paint = None;
+                            activity = None;
                         }
-                        row.block = block;
+                        let mut row = old.with_block(block);
+                        row.activity_paint = activity;
+                        row.table_part = part;
                         row.role = role.to_string();
                         if clear_entrance {
                             row.enter = None;
                         }
+                        // An in-place assistant delta cannot move a user turn.
+                        let preserve_points = old.role != "user" && role != "user";
                         std::rc::Rc::make_mut(&mut self.items)[ix] = row;
+                        let generation = self.items_gen;
                         self.bump_items();
+                        if preserve_points
+                            && let Some((cached, _)) = self.user_points_cache.get_mut()
+                            && *cached == generation
+                        {
+                            *cached = self.items_gen;
+                        }
                         self.last_measured_row = Some(self.items[ix].row_id().to_string());
                         self.measure_count += 1;
-                        self.list_state.remeasure_items(ix..ix + 1);
+                        self.quiet_tail_delta = stream_reply
+                            && ix + 1 == self.items.len()
+                            && !self.stick_to_bottom
+                            && self.glide.is_none()
+                            && self.list_state.logical_scroll_top().item_ix < ix
+                            && self.list_state.bounds_for_item(ix).is_none();
+                        if !self.quiet_tail_delta {
+                            self.list_state.remeasure_items(ix..ix + 1);
+                        }
                     }
                     ix += 1;
                     break;
@@ -977,6 +1106,7 @@ impl TranscriptState {
                 }
                 let animate = live && uses_row_entrance(&block, immediate_reply);
                 let mut row = TranscriptRowItem::new(message_id, role, block);
+                row.table_part = part;
                 row.activity_paint = paint_on_insert(&row.block);
                 row.enter = self.stamp_enter(animate, now, disclosure);
                 std::rc::Rc::make_mut(&mut self.items).insert(ix, row);
@@ -1348,6 +1478,10 @@ pub enum RowAction {
     OpenDesignFrame {
         frame: keel_proto::design_frames::FrameRef,
     },
+    /// Hovering a frame tag spotlights the matching node on the canvas.
+    HoverDesignFrame {
+        frame: Option<keel_proto::design_frames::FrameRef>,
+    },
     /// A changed file in FileChanges: open its diff in the right-side diffs panel.
     OpenFileDiff {
         path: String,
@@ -1494,6 +1628,54 @@ pub enum RowAction {
     PlanSetMode {
         row_id: String,
         mode: crate::plan::ApprovalMode,
+    },
+    /// Open the full Plan Spec drawer in the right panel.
+    PlanOpenDrawer {
+        row_id: String,
+        mode: crate::plan::DrawerMode,
+    },
+    /// Fold or expand extra steps on a concise inline card.
+    PlanToggleSteps {
+        row_id: String,
+    },
+    /// Toggle the card's overflow actions menu.
+    PlanToggleOverflowMenu {
+        row_id: String,
+    },
+    /// Toggle running the approved plan in a fresh native session context.
+    PlanToggleFreshContext {
+        row_id: String,
+    },
+    /// Move a step from `from` to `to` (keyboard or button reorder).
+    PlanMove {
+        row_id: String,
+        from: usize,
+        to: usize,
+    },
+    /// Cancel quick inline editing and revert to the pre-edit snapshot.
+    PlanCancelEdit {
+        row_id: String,
+    },
+    /// Cycle a step's kind (`read` -> `edit` -> `run` -> `verify` -> `other`).
+    PlanCycleKind {
+        row_id: String,
+        index: usize,
+    },
+    /// Explicitly save the virtual plan spec into `.keel/plans/<slug>.md`.
+    PlanSaveWorkspace {
+        row_id: String,
+    },
+    /// Copy the full plan Markdown to the clipboard.
+    PlanCopyMarkdown {
+        row_id: String,
+    },
+    /// Explicitly discard an open plan.
+    PlanDiscard {
+        row_id: String,
+    },
+    /// Dismiss any open plan card dropdown/overflow menu.
+    PlanCloseMenus {
+        row_id: String,
     },
     /// Retry prompt send after resume failure.
     ResumeRetry,
@@ -6326,25 +6508,38 @@ fn block_has_markdown(block: &TranscriptBlock) -> bool {
 /// The text of the message `items[ix]` ends, as Markdown; `None` when the
 /// next row is still the same message or it has no text (tools, images).
 pub fn message_text(items: &[TranscriptRowItem], ix: usize) -> Option<String> {
-    let parts: Vec<String> = message_rows(items, ix)?
+    let mut parts: Vec<String> = Vec::new();
+    for item in message_rows(items, ix)?
         .iter()
         .filter(|r| r.leaving.is_none())
-        .filter_map(|r| block_markdown(&r.block))
-        .collect();
+    {
+        if item.table_part.as_ref().is_some_and(|part| !part.first)
+            && let TranscriptBlock::Table { rows, .. } = &item.block
+            && let Some(table) = parts.last_mut()
+        {
+            for cells in rows {
+                table.push('\n');
+                table.push_str(&markdown_table_row(cells));
+            }
+        } else if let Some(text) = block_markdown(&item.block) {
+            parts.push(text);
+        }
+    }
     (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
+fn markdown_table_row(cells: &[Inline]) -> String {
+    format!(
+        "| {} |",
+        cells
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    )
+}
+
 pub(crate) fn block_markdown(block: &TranscriptBlock) -> Option<String> {
-    let row = |cells: &[Inline]| {
-        format!(
-            "| {} |",
-            cells
-                .iter()
-                .map(|c| c.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ")
-        )
-    };
     Some(match block {
         TranscriptBlock::UserMessage { text, blocks, .. } => {
             if !text.trim().is_empty() {
@@ -6381,12 +6576,12 @@ pub(crate) fn block_markdown(block: &TranscriptBlock) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        TranscriptBlock::Table { header, rows, .. } => std::iter::once(row(header))
+        TranscriptBlock::Table { header, rows, .. } => std::iter::once(markdown_table_row(header))
             .chain(std::iter::once(format!(
                 "|{}",
                 " --- |".repeat(header.len().max(1))
             )))
-            .chain(rows.iter().map(|r| row(r)))
+            .chain(rows.iter().map(|r| markdown_table_row(r)))
             .collect::<Vec<_>>()
             .join("\n"),
         TranscriptBlock::Rule { .. } => "---".into(),
@@ -7497,6 +7692,9 @@ fn chat_row_gap(
     cur: &TranscriptRowItem,
     mode: ChatRowMode,
 ) -> f32 {
+    if cur.table_part.as_ref().is_some_and(|part| !part.first) {
+        return 0.;
+    }
     if mode == ChatRowMode::TeamInbox && matches!(cur.role.as_str(), "user" | "assistant") {
         return match prev {
             None => 4.,
@@ -7621,6 +7819,8 @@ pub fn render_row(
     let reply_dy = item.reply_dy(rc.now, reduced);
     let row = render_row_body_with_head(item, rc, bot_head)
         .pt(zpx(gap))
+        // The normal row's bottom inset belongs only at the end of a table.
+        .when(item.table_part.as_ref().is_some_and(|part| !part.last), |row| row.pb(px(0.)))
         .opacity(item.reply_opacity(rc.now, reduced))
         .when(reply_dy > 0.01, |d| d.relative().top(zpx(reply_dy)))
         .when(
@@ -7968,10 +8168,7 @@ fn render_row_body_inner(
     if let TranscriptBlock::Interim(inner) = &item.block {
         // The same prose, muted: same type and wrap, so moving into the fold
         // only changes its color.
-        let inner = TranscriptRowItem {
-            block: inner.as_ref().clone(),
-            ..item.clone()
-        };
+        let inner = item.with_block(inner.as_ref().clone());
         let rc = RowContext {
             muted: true,
             ..rc.clone()
@@ -10599,10 +10796,21 @@ fn frame_text_ranges(spans: &[InlineSpan]) -> Vec<(Range<usize>, FrameTag)> {
     ranges
 }
 
+fn design_frame_icon(frame: &keel_proto::design_frames::FrameRef) -> Icon {
+    use keel_proto::design_frames::FrameNodeKind;
+    match frame.layer_kind {
+        Some(FrameNodeKind::Frame) if frame.is_nested() => Icon::ProjectLayers,
+        Some(FrameNodeKind::Rect) => Icon::Rectangle,
+        Some(FrameNodeKind::Text) => Icon::FileText,
+        Some(FrameNodeKind::Image) => Icon::Image,
+        _ => Icon::LayoutTemplate,
+    }
+}
+
 fn design_frame_tip(tag: &FrameTag, t: Tokens, cx: &mut gpui::App) -> gpui::AnyView {
     cx.new(|_| FileTip {
         entrance: crate::view::tooltip::Entrance::new(),
-        icon: Icon::LayoutTemplate,
+        icon: design_frame_icon(tag.reference()),
         title: tag.title(),
         hint: format!("Open in Design Frames · {}", tag.coordinates()),
         tokens: t,
@@ -10635,9 +10843,12 @@ fn design_frame_chip(
     let t = rc.tokens;
     let blue = c(t.info);
     let frame = tag.reference().clone();
+    let hover_frame = frame.clone();
+    let icon = design_frame_icon(&frame);
     let tip = tag.clone();
     let title = tag.title();
     let on_action = rc.on_action.clone();
+    let on_hover_action = rc.on_action.clone();
     div()
         .id(ElementId::Name(id.into()))
         .role(gpui::Role::Link)
@@ -10663,12 +10874,20 @@ fn design_frame_chip(
         .focus_visible(|s| s.border_color(c(t.focus)))
         .hover(|s| s.bg(blue.opacity(0.16)).border_color(blue.opacity(0.38)))
         .keel_tooltip(move |_, cx| design_frame_tip(&tip, t, cx))
+        .on_hover(move |hovered, _, cx| {
+            on_hover_action(
+                RowAction::HoverDesignFrame {
+                    frame: (*hovered).then(|| hover_frame.clone()),
+                },
+                cx,
+            );
+        })
         .on_click(move |event, window, cx| {
             if is_frame_activation(event, window, cx) {
                 on_action(RowAction::OpenDesignFrame { frame: frame.clone() }, cx);
             }
         })
-        .child(div().flex_none().child(Icon::LayoutTemplate.el(zpx(12.))))
+        .child(div().flex_none().child(icon.el(zpx(12.))))
         .child(
             div()
                 .min_w_0()
@@ -11291,7 +11510,8 @@ struct FlowRunSlot {
     text: SharedString,
     layout: gpui::TextLayout,
     bounds: std::cell::Cell<gpui::Bounds<Pixels>>,
-    space_before: bool,
+    sep_before: &'static str,
+    fill_gap: bool,
 }
 
 type FlowRuns = std::rc::Rc<std::cell::RefCell<Vec<std::rc::Rc<FlowRunSlot>>>>;
@@ -11307,12 +11527,23 @@ fn flow_styled_text(
     space_before: bool,
     runs: &FlowRuns,
 ) -> AnyElement {
+    flow_styled_run(styled, text, if space_before { " " } else { "" }, true, runs)
+}
+
+fn flow_styled_run(
+    styled: gpui::StyledText,
+    text: &str,
+    sep_before: &'static str,
+    fill_gap: bool,
+    runs: &FlowRuns,
+) -> AnyElement {
     let layout = styled.layout().clone();
     let slot = std::rc::Rc::new(FlowRunSlot {
         text: text.to_owned().into(),
         layout,
         bounds: std::cell::Cell::new(gpui::Bounds::default()),
-        space_before,
+        sep_before,
+        fill_gap,
     });
     runs.borrow_mut().push(slot.clone());
     FlowWord {
@@ -11492,13 +11723,14 @@ impl gpui::Element for SelectableFlow {
                 prev_tail = None;
                 continue;
             };
-            if !copied.is_empty() && slot.space_before {
-                copied.push(' ');
+            if !copied.is_empty() && !slot.sep_before.is_empty() {
+                copied.push_str(slot.sep_before);
             }
             copied.push_str(&slot.text[range.clone()]);
             let b = slot.bounds.get();
             let lh = slot.layout.line_height();
-            if let Some((prev_right, prev_top, prev_bottom)) = prev_tail
+            if slot.fill_gap
+                && let Some((prev_right, prev_top, prev_bottom)) = prev_tail
                 && range.start == 0
                 && (b.top() - prev_top).abs() < lh * 0.5
                 && b.left() > prev_right
@@ -11526,19 +11758,23 @@ impl gpui::Element for SelectableFlow {
     }
 }
 
-/// A GFM table: hairline grid on a rounded frame, bold header row (hidden
-/// when every header cell is empty), faint zebra rows, column alignment.
-/// Columns share the width by content length and cells wrap; a table with
-/// many columns keeps a minimum column width and scrolls sideways.
-fn render_table(
-    item: &TranscriptRowItem,
-    align: &[ColumnAlign],
-    header: &[Inline],
-    rows: &[Vec<Inline>],
-    rc: &RowContext,
-    inside_bubble: bool,
-) -> gpui::Div {
-    let t = rc.tokens;
+/// A table remains one Markdown block for parsing and export. Give GPUI
+/// bounded pieces to measure, with one width calculation and scroll offset.
+#[derive(Clone, Debug)]
+struct TablePart {
+    first: bool,
+    last: bool,
+    weights: std::rc::Rc<[f32]>,
+    scroll: gpui::ScrollHandle,
+}
+
+impl PartialEq for TablePart {
+    fn eq(&self, other: &Self) -> bool {
+        self.first == other.first && self.last == other.last && self.weights == other.weights
+    }
+}
+
+fn table_weights(header: &[Inline], rows: &[Vec<Inline>]) -> std::rc::Rc<[f32]> {
     let cols = header
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0))
@@ -11555,10 +11791,148 @@ fn render_table(
             longest.clamp(4, 48) as f32
         })
         .collect();
+    weights.into()
+}
+
+fn partition_tables(
+    blocks: Vec<TranscriptBlock>,
+    previous: &[TranscriptRowItem],
+    message: &str,
+) -> Vec<(TranscriptBlock, Option<TablePart>)> {
+    // Keep the row count even so zebra striping continues across seams.
+    const CHUNK: usize = 8;
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if !matches!(&block, TranscriptBlock::Table { rows, .. } if rows.len() > CHUNK) {
+            out.push((block, None));
+            continue;
+        }
+        let TranscriptBlock::Table {
+            id,
+            header,
+            align,
+            rows,
+        } = block
+        else {
+            unreachable!()
+        };
+        let weights = table_weights(&header, &rows);
+        let scroll = previous
+            .iter()
+            .take_while(|row| row.message_id == message)
+            .find(|row| row.row_id() == id)
+            .and_then(|row| row.table_part.as_ref())
+            .map(|part| part.scroll.clone())
+            .unwrap_or_else(gpui::ScrollHandle::new);
+        let mut remaining = rows.into_iter();
+        let mut offset = 0;
+        while remaining.len() > 0 {
+            let first = offset == 0;
+            let rows = remaining.by_ref().take(CHUNK).collect();
+            let part = TablePart {
+                first,
+                last: remaining.len() == 0,
+                weights: weights.clone(),
+                scroll: scroll.clone(),
+            };
+            out.push((
+                TranscriptBlock::Table {
+                    id: if first {
+                        id.clone()
+                    } else {
+                        format!("{id}~table-{offset}")
+                    },
+                    align: align.clone(),
+                    header: header.clone(),
+                    rows,
+                },
+                Some(part),
+            ));
+            offset += CHUNK;
+        }
+    }
+    out
+}
+
+/// Exact X offsets of internal column dividers matching Taffy's flex-grow
+/// distribution with `flex_basis = 0`, `min_width = min_col`.
+fn table_col_dividers(total_w: f32, weights: &[f32], min_col: f32) -> Vec<f32> {
+    let cols = weights.len();
+    if cols <= 1 || total_w <= 0. {
+        return Vec::new();
+    }
+    let mut fixed = vec![false; cols];
+    let mut remaining_w = total_w;
+    loop {
+        let weight_sum: f32 = weights
+            .iter()
+            .zip(&fixed)
+            .filter_map(|(w, is_fixed)| (!is_fixed).then_some(*w))
+            .sum();
+        if weight_sum <= 0. {
+            break;
+        }
+        let mut clamped_any = false;
+        for (i, w) in weights.iter().enumerate() {
+            if !fixed[i] && remaining_w * (*w / weight_sum) < min_col {
+                fixed[i] = true;
+                remaining_w -= min_col;
+                clamped_any = true;
+            }
+        }
+        if !clamped_any {
+            break;
+        }
+    }
+    let weight_sum: f32 = weights
+        .iter()
+        .zip(&fixed)
+        .filter_map(|(w, is_fixed)| (!is_fixed).then_some(*w))
+        .sum();
+    let mut x = 0.;
+    let mut dividers = Vec::with_capacity(cols - 1);
+    for i in 0..cols - 1 {
+        let w = if fixed[i] || weight_sum <= 0. {
+            min_col
+        } else {
+            remaining_w.max(0.) * (weights[i] / weight_sum)
+        };
+        x += w;
+        dividers.push(x);
+    }
+    dividers
+}
+
+fn render_table(
+    item: &TranscriptRowItem,
+    align: &[ColumnAlign],
+    header: &[Inline],
+    rows: &[Vec<Inline>],
+    rc: &RowContext,
+    inside_bubble: bool,
+) -> gpui::Div {
+    let t = rc.tokens;
+    let part = item.table_part.as_ref();
+    let first = part.is_none_or(|p| p.first);
+    let last = part.is_none_or(|p| p.last);
+    let weights = part
+        .map(|p| p.weights.clone())
+        .unwrap_or_else(|| table_weights(header, rows));
+    let cols = weights.len();
     const MIN_COL: f32 = 72.;
+    let min_col_px = f32::from(zpx(MIN_COL));
+    let min_total_w = min_col_px * cols as f32;
+    let avail_w = if inside_bubble {
+        rc.bubble_max_w.unwrap_or(rc.column_w)
+    } else {
+        rc.column_w
+    };
+    let needs_scroll = min_total_w + 4. > avail_w;
     let show_header = header.iter().any(|cell| !cell.text.is_empty());
     let empty = Inline::default();
-    let row_el = |key: &str, order: u64, cells: &[Inline], head: bool, zebra: bool, last: bool| {
+    let runs: FlowRuns = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut has_flow_cells = false;
+    let mut row_el = |key: &str, order: u64, cells: &[Inline], head: bool, zebra: bool, last: bool| {
         div()
             .w_full()
             .flex()
@@ -11572,44 +11946,58 @@ fn render_table(
             .when(zebra, |d| d.bg(c(t.hover)))
             .children((0..cols).map(|col| {
                 let cell = cells.get(col).unwrap_or(&empty);
+                let mentions = if cell.spans.is_empty() {
+                    Vec::new()
+                } else {
+                    bot_mention_ranges(&cell.text, &cell.spans, &rc.mention_bots)
+                };
+                let cell_child = if !needs_inline_chips_with(&cell.text, &cell.spans, &mentions) {
+                    has_flow_cells = true;
+                    let sep = if col == 0 { "\n" } else { "\t" };
+                    let styled = if cell.spans.is_empty() {
+                        gpui::StyledText::new(cell.text.clone())
+                    } else {
+                        styled_prose(&cell.text, &cell.spans, 0, t, None, rc.now)
+                    };
+                    flow_styled_run(styled, &cell.text, sep, false, &runs)
+                } else {
+                    inline_text(
+                        format!("td-{}-{key}-{col}", item.row_id()),
+                        &cell.text,
+                        &cell.spans,
+                        order + col as u64,
+                        None,
+                        0,
+                        rc,
+                    )
+                };
                 // Columns share the row's width by their longest cell (no
                 // fixed fractions plus padding that add up past the edge);
                 // long text wraps inside its column.
                 let mut column = div().flex_basis(zpx(0.)).min_w(zpx(MIN_COL));
                 column.style().flex_grow = Some(weights[col]);
                 column
-                    .when(col + 1 < cols, |d| d.border_r_1().border_color(c(t.border)))
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py(zpx(5.))
-                            .when(align.get(col) == Some(&ColumnAlign::Center), |d| {
-                                d.text_center()
-                            })
-                            .when(align.get(col) == Some(&ColumnAlign::Right), |d| {
-                                d.text_right()
-                            })
-                            .child(inline_text(
-                                format!("td-{}-{key}-{col}", item.row_id()),
-                                &cell.text,
-                                &cell.spans,
-                                order + col as u64,
-                                None,
-                                0,
-                                rc,
-                            )),
-                    )
+                    .px_2p5()
+                    .py(zpx(5.))
+                    .when(align.get(col) == Some(&ColumnAlign::Center), |d| {
+                        d.text_center()
+                    })
+                    .when(align.get(col) == Some(&ColumnAlign::Right), |d| {
+                        d.text_right()
+                    })
+                    .child(cell_child)
             }))
     };
     let mut grid = div()
+        .relative()
         .w_full()
-        .min_w(zpx(MIN_COL * cols as f32))
+        .when(needs_scroll, |d| d.min_w(px(min_total_w)))
         .flex()
         .flex_col()
         .text_size(zpx(13.))
         .line_height(zpx(19.))
         .text_color(c(t.text));
-    if show_header {
+    if first && show_header {
         grid = grid.child(row_el("h", 0, header, true, false, rows.is_empty()));
     }
     grid = grid.children(rows.iter().enumerate().map(|(ix, r)| {
@@ -11620,7 +12008,7 @@ fn render_table(
             r,
             false,
             ix % 2 == 1,
-            ix + 1 == rows.len(),
+            last && ix + 1 == rows.len(),
         )
         .when_some(p, |d, p| {
             d.opacity(0.12 + 0.88 * p)
@@ -11628,22 +12016,72 @@ fn render_table(
                 .top(zpx(3. * (1. - p)))
         })
     }));
-    let mut scroller = div()
-        .id(ElementId::Name(format!("table-{}", item.row_id()).into()))
-        .w_full()
-        .overflow_x_scroll()
-        .child(grid);
-    // A vertical wheel over the table scrolls the transcript, not the table.
-    scroller.style().restrict_scroll_to_axis = Some(true);
+    if cols > 1 {
+        let div_weights = weights.clone();
+        let line_color = c(t.border);
+        let line_w = px(1.);
+        grid = grid.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let total_w = f32::from(bounds.size.width);
+                    for dx in table_col_dividers(total_w, &div_weights, min_col_px) {
+                        window.paint_quad(gpui::fill(
+                            gpui::Bounds::new(
+                                gpui::point(bounds.origin.x + px(dx - 1.), bounds.origin.y),
+                                gpui::size(line_w, bounds.size.height),
+                            ),
+                            line_color,
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+    }
+    let body: AnyElement = if has_flow_cells {
+        SelectableFlow {
+            key: format!("sel-table-{}", item.row_id()).into(),
+            runs,
+            child: grid.into_any_element(),
+            order: rc.order,
+            color: c(t.selection),
+        }
+        .into_any_element()
+    } else {
+        grid.into_any_element()
+    };
+    let content: AnyElement = if needs_scroll {
+        let mut scroller = div()
+            .id(ElementId::Name(format!("table-{}", item.row_id()).into()))
+            .w_full()
+            .overflow_x_scroll()
+            .when_some(part, |d, part| d.track_scroll(&part.scroll))
+            .child(body);
+        // A vertical wheel over the table scrolls the transcript, not the table.
+        scroller.style().restrict_scroll_to_axis = Some(true);
+        scroller.into_any_element()
+    } else {
+        body
+    };
     div()
         .w_full()
         .when(inside_bubble, |d| d.min_w_0())
-        .when(rc.dm_gutter.is_none() || inside_bubble, |d| d.my_1())
-        .rounded(crate::style::r_md())
-        .border_1()
+        .when(first, |d| {
+            d.rounded_t(crate::style::r_md())
+                .border_t_1()
+                .when(rc.dm_gutter.is_none() || inside_bubble, |d| d.mt_1())
+        })
+        .when(last, |d| {
+            d.rounded_b(crate::style::r_md())
+                .border_b_1()
+                .when(rc.dm_gutter.is_none() || inside_bubble, |d| d.mb_1())
+        })
+        .border_x_1()
         .border_color(c(t.border))
         .overflow_hidden()
-        .child(scroller)
+        .child(content)
 }
 
 /// Transcript thumbnail size (Zeron's 112×80).
@@ -13871,19 +14309,133 @@ mod tests {
         assert_eq!(t.items[0].born, born);
         assert!(t.items[1].enter.is_none());
         assert!(t.items[1].look(std::time::Instant::now(), false).is_none());
-        assert!(matches!(t.items[0].activity_paint, Some(ActivityPaint::Settling { .. })));
-        assert!(matches!(t.items[1].activity_paint, Some(ActivityPaint::Ink(_))));
+        assert!(matches!(
+            t.items[0].activity_paint,
+            Some(ActivityPaint::Settling { .. })
+        ));
+        assert!(matches!(
+            t.items[1].activity_paint,
+            Some(ActivityPaint::Ink(_))
+        ));
         let paint_at = t.items[1].activity_paint.as_ref().unwrap().at();
         assert!(t.items[1].reply_opacity(paint_at, false) >= 0.90);
         assert_eq!(t.items[1].reply_opacity(paint_at, true), 1.);
         t.upsert_message_before_with_reply_motion(
-            "a1", "assistant", vec![summary(false), para("a1#answer", "Done. Another token.")], &[], true,
+            "a1",
+            "assistant",
+            vec![summary(false), para("a1#answer", "Done. Another token.")],
+            &[],
+            true,
         );
-        let Some(ActivityPaint::Ink(ink)) = &t.items[1].activity_paint else { panic!() };
+        let Some(ActivityPaint::Ink(ink)) = &t.items[1].activity_paint else {
+            panic!()
+        };
         assert!(ink.at >= paint_at);
-        let code = TranscriptBlock::Rule { id: "standalone".into() };
+        let code = TranscriptBlock::Rule {
+            id: "standalone".into(),
+        };
         assert!(uses_row_entrance(&code, false));
         assert!(!uses_row_entrance(&code, true));
+    }
+
+    #[test]
+    fn transcript_only_defers_unmeasured_tail_when_reading_history() {
+        let mut t = live_transcript();
+        t.animate_new = true;
+        t.upsert_message("u", "user", vec![para("u#0", "question")]);
+        t.upsert_message("m", "assistant", vec![para("m#0", "partial")]);
+        t.set_stick(false);
+        t.list_state.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        t.upsert_message_before_with_reply_motion(
+            "m",
+            "assistant",
+            vec![para("m#0", "new")],
+            &[],
+            true,
+        );
+        assert!(t.quiet_tail_delta);
+        t.on_own_send();
+        t.upsert_message_before_with_reply_motion(
+            "m",
+            "assistant",
+            vec![para("m#0", "done")],
+            &[],
+            true,
+        );
+        assert!(!t.quiet_tail_delta);
+        assert_eq!(message_text(&t.items, 1).as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn transcript_snapshots_share_unchanged_payloads_and_user_points() {
+        let mut t = TranscriptState::new(false);
+        t.upsert_message("u", "user", vec![para("u#0", "question")]);
+        t.upsert_message("m", "assistant", vec![para("m#0", "partial")]);
+        let previous = t.items.clone();
+        let points = t.user_points_rc();
+        t.upsert_message("m", "assistant", vec![para("m#0", "finished")]);
+        assert!(std::rc::Rc::ptr_eq(&previous[0].0, &t.items[0].0));
+        assert!(std::rc::Rc::ptr_eq(&points, &t.user_points_rc()));
+        assert_eq!(message_text(&previous, 1).unwrap(), "partial");
+        assert_eq!(message_text(&t.items, 1).unwrap(), "finished");
+        t.upsert_message("u", "user", vec![para("u#0", "edited")]);
+        assert_eq!(t.user_points_rc()[0].1, "edited");
+    }
+
+    #[test]
+    fn table_col_dividers_match_clamped_flex_distribution() {
+        assert!(table_col_dividers(400., &[10.], 72.).is_empty());
+        assert_eq!(
+            table_col_dividers(400., &[1., 1., 1., 1.], 72.),
+            vec![100., 200., 300.]
+        );
+        // Column 0's unconstrained share (400 * 4 / 100 = 16) clamps to 72;
+        // the remaining 328 splits 48 : 48 across columns 1 and 2.
+        let divs = table_col_dividers(400., &[4., 48., 48.], 72.);
+        assert!((divs[0] - 72.).abs() < 0.01);
+        assert!((divs[1] - 236.).abs() < 0.01);
+    }
+
+    #[test]
+    fn transcript_table_chunks_share_widths_and_copy_as_one_block() {
+        let mut t = TranscriptState::new(false);
+        let table = |count| TranscriptBlock::Table {
+            id: "m#table".into(),
+            header: vec![Inline {
+                text: "col".into(),
+                ..Default::default()
+            }],
+            align: vec![],
+            rows: (0..count)
+                .map(|i| {
+                    vec![Inline {
+                        text: if i == 13 {
+                            "longest cell".into()
+                        } else {
+                            i.to_string()
+                        },
+                        ..Default::default()
+                    }]
+                })
+                .collect(),
+        };
+        for count in [8, 9, 21, 20, 2] {
+            let block = table(count);
+            let expected = block_markdown(&block).unwrap();
+            t.upsert_message("m", "assistant", vec![block]);
+            assert_eq!(t.items.len(), (count + 7) / 8);
+            assert_eq!(t.list_state.item_count(), t.items.len());
+            assert_eq!(message_text(&t.items, t.items.len() - 1).unwrap(), expected);
+            assert_eq!(t.items[0].row_id(), "m#table");
+            if count > 13 {
+                for part in t.items.iter() {
+                    assert_eq!(&*part.table_part.as_ref().unwrap().weights, &[12.]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -13967,7 +14519,16 @@ fn fence_props(
     let mut props =
         crate::code_block::CodeBlockProps::new(row, content, crate::code_block::CodeSize::Full);
     props.language = language.clone();
-    props.spans = Some(spans.clone());
+    props.prepared = Some(
+        item.code
+            .get_or_init(|| {
+                std::rc::Rc::new(crate::code_block::PreparedCode::new(
+                    content,
+                    crate::code_block::visible_spans(content, spans, closed),
+                ))
+            })
+            .clone(),
+    );
     props.closed = closed;
     props.expanded = more;
     props.copied = rc.copied.as_deref() == Some(row);

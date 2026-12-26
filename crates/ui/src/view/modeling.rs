@@ -633,6 +633,7 @@ mod tests {
             blocks: crate::markdown::MessageBlockState::new("test".into()),
             steps,
             images: Vec::new(),
+            design_refs: Vec::new(),
         };
         let tool = crate::markdown::ToolEntry {
             name: "keel-modeling__model_eval".into(),

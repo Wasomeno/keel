@@ -108,6 +108,14 @@ impl KeelWindow {
                 cx.listener(|this, _: &ToggleFiles, window, cx| this.toggle_files(window, cx)),
             )
             .on_action(cx.listener(|this, _: &FilesSave, _, cx| this.files_save(false, cx)))
+            .on_action(cx.listener(|this, _: &ReferenceDesignSelection, _, cx| {
+                if this.design_frames_panel_visible()
+                    && let Some(owner) = this.current_chat.clone()
+                    && let Some(editor) = this.existing_design_editor(&owner)
+                {
+                    editor.update(cx, |editor, cx| editor.reference_selection(cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &BrowserCloseTab, window, cx| {
                 this.right_panel.skip_tab_transition();
                 this.browser_close_active_tab(window, cx)
@@ -135,6 +143,14 @@ impl KeelWindow {
             .on_action(cx.listener(|this, _: &ApprovePlan, window, cx| {
                 if !this.design_chat_full_view() {
                     this.approve_pending_plan(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TogglePlanMode, window, cx| {
+                if !this.has_blocking_overlay()
+                    && !this.browser_viewport_focused(window)
+                    && this.selected_harness_supports_plan()
+                {
+                    this.toggle_plan_mode(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &StopRun, _, cx| {
@@ -367,6 +383,13 @@ impl KeelWindow {
         }
         let timer_menu = self.timer_close_menu();
         let diagram_menu = self.diagram_menu.take().is_some();
+        let mut plan_menus = self.plan_panel.show_mode_menu;
+        self.plan_panel.show_mode_menu = false;
+        for card in self.plan_cards.values_mut() {
+            if card.close_menus() {
+                plan_menus = true;
+            }
+        }
         let scope_menu = self.projects.close_scope();
         let project_sheet = self.projects.close_sheet();
         // Close transient Find bar on menu dismissal, leaving the docked
@@ -376,6 +399,7 @@ impl KeelWindow {
         let open = dm_find
             || timer_menu
             || diagram_menu
+            || plan_menus
             || scope_menu
             || project_sheet
             || self.state.space_menu.is_some()

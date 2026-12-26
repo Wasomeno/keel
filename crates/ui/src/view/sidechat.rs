@@ -954,6 +954,7 @@ impl KeelWindow {
                 attachments: Vec::new(),
                 shown: true,
                 target_bot: None,
+                design_refs: Vec::new(),
             },
             Some(text),
             window,
@@ -1435,6 +1436,11 @@ impl KeelWindow {
                 match action {
                     RowAction::OpenDesignFrame { frame } => {
                         Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
+                    }
+                    RowAction::HoverDesignFrame { frame } => {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.set_design_hover_highlight(frame.as_ref(), cx);
+                        });
                     }
                     RowAction::OpenUrl { url } => cx.open_url(&url),
                     RowAction::Copy { content, .. } => {

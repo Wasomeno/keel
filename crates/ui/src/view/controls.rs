@@ -635,7 +635,11 @@ pub(in crate::view) fn labeled_toggle(
 
 /// Preview control. A bool spring crossfades idle and playing; reduced motion
 /// snaps because gpui springs do.
-pub(crate) fn render_sound_preview_btn(is_playing: bool, t: Tokens) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn render_sound_preview_btn(
+    id: &'static str,
+    is_playing: bool,
+    t: Tokens,
+) -> gpui::Stateful<gpui::Div> {
     let idle_bg = c(t.input);
     let play_bg = c(t.window);
     let idle_edge = c(t.border);
@@ -651,7 +655,7 @@ pub(crate) fn render_sound_preview_btn(is_playing: bool, t: Tokens) -> gpui::Sta
         .overflow_hidden()
         .border_1()
         .with_spring(
-            "settings-sound-preview",
+            id,
             SpringAnimation::new(KNOB_SPRING).to(is_playing),
             move |el, phase| {
                 let play = phase.clamp(0.0..=1.0);
@@ -688,7 +692,9 @@ pub(crate) fn render_sound_preview_btn(is_playing: bool, t: Tokens) -> gpui::Sta
         );
 
     div()
-        .id("sound-preview-btn")
+        .id(id)
+        .tab_stop(true)
+        .focus_visible(move |style| style.shadow(focus_ring(t)))
         .flex_none()
         .cursor_pointer()
         .active(|s| s.opacity(crate::style::PRESS_OPACITY))

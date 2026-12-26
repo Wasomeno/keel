@@ -97,6 +97,16 @@ impl Unread {
         self.chats.len()
     }
 
+    pub fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.chats.len().hash(hasher);
+        for (id, (count, event)) in &self.chats {
+            id.hash(hasher);
+            count.hash(hasher);
+            std::mem::discriminant(event).hash(hasher);
+        }
+    }
+
     pub fn latest(&self, chat_id: &str) -> Option<NotifyEvent> {
         self.chats.get(chat_id).map(|(_, event)| *event)
     }

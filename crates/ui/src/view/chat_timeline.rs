@@ -45,7 +45,6 @@ struct TimelinePoint {
 pub(super) struct TimelineSyncKey {
     active_chat: bool,
     points_ptr: usize,
-    items_gen: u64,
     transcript_empty: bool,
     running_since: Option<Instant>,
     t: Tokens,
@@ -180,8 +179,6 @@ impl Render for ChatTimelineView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let host = div().absolute().top_0().right_0().bottom_0().w(px(0.));
         let now = Instant::now();
-        let at_bottom = self.is_at_bottom();
-        let at_top = self.is_at_top();
         if !self.active_chat || self.points.is_empty() {
             self.presence.cut();
             return host;
@@ -199,6 +196,8 @@ impl Render for ChatTimelineView {
         let look = self.presence.look_at(now);
         let leaving = self.presence.leaving(now);
 
+        let at_bottom = self.is_at_bottom();
+        let at_top = self.is_at_top();
         let top_ix = self.list_state.logical_scroll_top().item_ix;
         let max_scroll = f32::from(self.list_state.max_offset_for_scrollbar().y);
         let viewport_h = f32::from(self.list_state.viewport_bounds().size.height);
@@ -313,7 +312,6 @@ impl KeelWindow {
         let key = TimelineSyncKey {
             active_chat,
             points_ptr: Rc::as_ptr(&points) as usize,
-            items_gen: self.transcript.items_gen(),
             transcript_empty,
             running_since,
             t,
@@ -519,6 +517,8 @@ fn running_dash(
 struct TimelineState {
     rail_fade: Fade,
     scroll_fade: Fade,
+    active_ix: Option<usize>,
+    changing: Vec<usize>,
     tick_fades: Vec<Fade>,
     active_fades: Vec<Fade>,
     scratch_tick_ts: Vec<f32>,
@@ -548,6 +548,8 @@ impl Default for TimelineState {
                 Duration::from_millis(420),
                 false,
             ),
+            active_ix: None,
+            changing: Vec::new(),
             tick_fades: Vec::new(),
             active_fades: Vec::new(),
             scratch_tick_ts: Vec::new(),
@@ -556,12 +558,7 @@ impl Default for TimelineState {
             shown_ix: None,
             pressed_ix: None,
             exit_snapshot: None,
-            run_fade: Fade::new_with(
-                false,
-                Duration::from_millis(1),
-                crate::motion::FAST,
-                true,
-            ),
+            run_fade: Fade::new_with(false, Duration::from_millis(1), crate::motion::FAST, true),
         }
     }
 }
@@ -571,15 +568,16 @@ impl TimelineState {
         if self.tick_fades.len() != count {
             self.tick_fades.resize(
                 count,
-                Fade::new_with(
-                    false,
-                    crate::motion::FAST,
-                    Duration::from_millis(100),
-                    true,
-                ),
+                Fade::new_with(false, crate::motion::FAST, Duration::from_millis(100), true),
             );
         }
         if self.active_fades.len() != count {
+            self.active_ix = active.filter(|&ix| ix < count);
+            self.changing.retain(|ix| *ix < count);
+            self.scratch_tick_ts.resize(count, 0.);
+            self.scratch_active_ts = (0..count)
+                .map(|ix| if Some(ix) == active { 1. } else { 0. })
+                .collect();
             self.active_fades = (0..count)
                 .map(|ix| {
                     Fade::new_with(
@@ -704,33 +702,31 @@ impl Element for TimelineRail {
             };
             let (wake, wm) = st.scroll_fade.value(now);
             wake_moving |= wm;
-            let mut active_moving = false;
-            if !leaving {
-                for (ix, fade) in st.active_fades.iter_mut().enumerate() {
-                    active_moving |= fade.set(eff_active == Some(ix), now, self.reduced);
+            let eff_active = eff_active.filter(|&ix| ix < total_items);
+            if !leaving && eff_active != st.active_ix {
+                for ix in [st.active_ix, eff_active].into_iter().flatten() {
+                    st.active_fades[ix].set(Some(ix) == eff_active, now, self.reduced);
+                    if !st.changing.contains(&ix) {
+                        st.changing.push(ix);
+                    }
                 }
+                st.active_ix = eff_active;
             }
             let (rail_t, rail_moving) = st.rail_fade.value(now);
-            let mut tick_moving = false;
-            let mut tick_ts = std::mem::take(&mut st.scratch_tick_ts);
-            tick_ts.clear();
-            tick_ts.extend(st.tick_fades.iter().map(|f| {
-                let (v, m) = f.value(now);
-                tick_moving |= m;
-                v
-            }));
-            let mut active_ts = std::mem::take(&mut st.scratch_active_ts);
-            active_ts.clear();
-            active_ts.extend(st.active_fades.iter().map(|f| {
-                let (v, m) = f.value(now);
-                active_moving |= m;
-                v
-            }));
-            let run_moving = st.run_fade.set(
-                self.running && !leaving,
-                now,
-                self.reduced,
-            );
+            // Fully settled markers need no per-frame interpolation.
+            let mut changing = std::mem::take(&mut st.changing);
+            changing.retain(|&ix| {
+                let (tick, tm) = st.tick_fades[ix].value(now);
+                let (active, am) = st.active_fades[ix].value(now);
+                st.scratch_tick_ts[ix] = tick;
+                st.scratch_active_ts[ix] = active;
+                tm || am
+            });
+            let tick_moving = !changing.is_empty();
+            st.changing = changing;
+            let tick_ts = std::mem::take(&mut st.scratch_tick_ts);
+            let active_ts = std::mem::take(&mut st.scratch_active_ts);
+            let run_moving = st.run_fade.set(self.running && !leaving, now, self.reduced);
             let (run_t, rm) = st.run_fade.value(now);
             (
                 wake,
@@ -740,13 +736,7 @@ impl Element for TimelineRail {
                 st.pressed_ix,
                 tick_ts,
                 active_ts,
-                scroll_active
-                    || wake_moving
-                    || rail_moving
-                    || tick_moving
-                    || active_moving
-                    || run_moving
-                    || rm,
+                scroll_active || wake_moving || rail_moving || tick_moving || run_moving || rm,
             )
         };
         if moving {
@@ -771,7 +761,9 @@ impl Element for TimelineRail {
                 move |bounds, _, _| measured_top.set(bounds.top()),
                 move |bounds, _, window, _| {
                     let st = fades.borrow();
-                    for ix in 0..batched {
+                    let visible =
+                        (f32::from(window.viewport_size().height - bounds.top()) / pitch).ceil();
+                    for ix in 0..batched.min(visible as usize) {
                         let (w, h, color) = dash_style(
                             t,
                             st.scratch_active_ts[ix],
@@ -948,10 +940,16 @@ impl Element for TimelineRail {
             st.ensure_ticks(total_items, self.active);
             let is_hovered = new_hovered.is_some();
             let mut changed = st.rail_fade.set(is_hovered, now, self.reduced);
-            for (ix, fade) in st.tick_fades.iter_mut().enumerate() {
-                changed |= fade.set(new_hovered == Some(ix), now, self.reduced);
-            }
             if new_hovered != st.hovered_ix {
+                for ix in [st.hovered_ix, new_hovered].into_iter().flatten() {
+                    if ix < total_items {
+                        changed |=
+                            st.tick_fades[ix].set(new_hovered == Some(ix), now, self.reduced);
+                        if !st.changing.contains(&ix) {
+                            st.changing.push(ix);
+                        }
+                    }
+                }
                 // Moving between dashes swaps the card at once; only
                 // entering and leaving the rail fades it.
                 if let Some(new_i) = new_hovered {

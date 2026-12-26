@@ -41,12 +41,14 @@ actions!(
         BrowserNewTab,
         ToggleFiles,
         FilesSave,
+        ReferenceDesignSelection,
         BrowserCloseTab,
         BrowserPasteAndMatchStyle,
         TimerStartPause,
         TimerReset,
         ToggleTimer,
         ApprovePlan,
+        TogglePlanMode,
         Dismiss,
         JumpTab1,
         JumpTab2,
@@ -70,6 +72,8 @@ pub const BROWSER: &str = "Browser";
 pub const BROWSER_VIEWPORT: &str = "BrowserViewport";
 /// The files pane's, inside `RIGHT_PANEL`.
 pub const FILES: &str = "Files";
+/// The native Design Frames board, inside `RIGHT_PANEL`.
+pub const DESIGN_FRAMES: &str = "DesignFrames";
 
 #[cfg(target_os = "macos")]
 macro_rules! secondary {
@@ -136,6 +140,7 @@ pub enum ShortcutScope {
     Browser,
     BrowserViewport,
     Files,
+    DesignFrames,
 }
 
 impl ShortcutScope {
@@ -147,6 +152,7 @@ impl ShortcutScope {
             Self::Browser => Some(BROWSER),
             Self::BrowserViewport => Some(BROWSER_VIEWPORT),
             Self::Files => Some(FILES),
+            Self::DesignFrames => Some(DESIGN_FRAMES),
         }
     }
 
@@ -158,6 +164,7 @@ impl ShortcutScope {
             Self::RightPanel => Some("Side panel"),
             Self::Browser | Self::BrowserViewport => Some("Browser"),
             Self::Files => Some("Files"),
+            Self::DesignFrames => Some("Design Frames"),
         }
     }
 
@@ -169,11 +176,19 @@ impl ShortcutScope {
             (Self::Window, Self::Window) => true,
             (
                 Self::RightPanel,
-                Self::RightPanel | Self::Browser | Self::BrowserViewport | Self::Files,
+                Self::RightPanel
+                | Self::Browser
+                | Self::BrowserViewport
+                | Self::Files
+                | Self::DesignFrames,
             )
-            | (Self::Browser | Self::BrowserViewport | Self::Files, Self::RightPanel) => true,
+            | (
+                Self::Browser | Self::BrowserViewport | Self::Files | Self::DesignFrames,
+                Self::RightPanel,
+            ) => true,
             (Self::Browser | Self::BrowserViewport, Self::Browser | Self::BrowserViewport) => true,
             (Self::Files, Self::Files) => true,
+            (Self::DesignFrames, Self::DesignFrames) => true,
             _ => false,
         }
     }
@@ -341,6 +356,16 @@ const SHORTCUTS: &[ShortcutSpec] = &[
         "cmd-enter",
         "ctrl-enter",
         ApprovePlan
+    ),
+    spec!(
+        "toggle_plan_mode",
+        "Toggle plan mode",
+        "Cycle read-only plan mode on or off in the composer",
+        Chat,
+        Window,
+        "shift-tab",
+        "shift-tab",
+        TogglePlanMode
     ),
     spec!(
         "expand_steps",
@@ -593,6 +618,16 @@ const SHORTCUTS: &[ShortcutSpec] = &[
         "cmd-l",
         "ctrl-l",
         BrowserAddress
+    ),
+    spec!(
+        "reference_design_selection",
+        "Reference in chat",
+        "Add the selected design frame or layer to the composer",
+        BrowserAndFiles,
+        DesignFrames,
+        "cmd-l",
+        "ctrl-l",
+        ReferenceDesignSelection
     ),
     spec!(
         "browser_reload",
@@ -1450,7 +1485,7 @@ mod tests {
 
     #[test]
     fn every_binding_parses() {
-        assert_eq!(bindings().len(), 55);
+        assert_eq!(bindings().len(), 56);
     }
 
     #[test]

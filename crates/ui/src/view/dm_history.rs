@@ -3380,15 +3380,7 @@ impl KeelWindow {
 mod tests {
     use super::*;
     fn row(message: &str, role: &str, block: Block) -> TranscriptRowItem {
-        TranscriptRowItem {
-            message_id: message.into(),
-            role: role.into(),
-            block,
-            born: std::time::Instant::now(),
-            enter: None,
-            leaving: None,
-            activity_paint: None,
-        }
+        TranscriptRowItem::new(message, role, block)
     }
     #[test]
     fn late_unicode_match_keeps_original_glyphs() {

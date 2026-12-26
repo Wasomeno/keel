@@ -90,6 +90,9 @@ pub struct QuestionOption {
     /// A second line under the label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Marks the agent's recommended default option.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recommended: bool,
 }
 
 impl QuestionOption {
@@ -99,6 +102,7 @@ impl QuestionOption {
             label: label.into(),
             role: OptionRole::Choice,
             detail: None,
+            recommended: false,
         }
     }
 
@@ -109,6 +113,11 @@ impl QuestionOption {
 
     pub fn with_detail(mut self, detail: Option<String>) -> Self {
         self.detail = detail.filter(|d| !d.trim().is_empty());
+        self
+    }
+
+    pub fn with_recommended(mut self, recommended: bool) -> Self {
+        self.recommended = recommended;
         self
     }
 }
@@ -208,6 +217,12 @@ pub struct UserInputQuestion {
     pub options: Vec<QuestionOption>,
     /// Escape does not dismiss the panel when this is true. Stop still interrupts.
     pub required: bool,
+    /// Short topic tag (e.g. "Storage", "Scope") for multi-question tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Concise rationale explaining why this choice affects the plan or task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     /// A permission request: the tool call it would let through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolAsk>,
@@ -233,6 +248,8 @@ impl UserInputQuestion {
             prompt: prompt.into(),
             options,
             required,
+            header: None,
+            context: None,
             tool: None,
             multi: false,
             other: false,

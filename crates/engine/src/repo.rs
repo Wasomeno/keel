@@ -89,7 +89,7 @@ pub async fn run_git_cmd(
         .map_err(|e| format!("failed to spawn git: {e}"))?;
     let output = match tokio::time::timeout(
         timeout_duration,
-        keel_tools::process::wait_with_output(child),
+        keel_tools::process::wait_with_output(child, 8 * 1024 * 1024),
     )
     .await
     {

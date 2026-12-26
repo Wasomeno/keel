@@ -409,6 +409,67 @@ pub(super) fn header_button(id: String, icon: Icon, t: Tokens) -> gpui::Stateful
         .child(icon.el(zpx(13.)))
 }
 
+/// Retained wrapper keeping the sidebar out of streaming/scroll redraws on
+/// `KeelWindow`. `KeelWindow::render_sidebar_animated` builds and pushes
+/// `pending` (without calling `cx.notify()`, relying on `gpui-fast`'s
+/// write-during-render tracking to rebuild on the same frame without dirtying
+/// the next frame) only when `sidebar_sync_key` changes or a sidebar animation
+/// runs, so `SidebarView` records no dependency on `KeelWindow` and `gpui-fast`
+/// splices the cached sidebar without rebuilding, laying out, or painting it
+/// during streaming deltas.
+///
+/// If an internal event (such as a hover fade) wakes `SidebarView` directly
+/// while `pending` is empty, it falls back once and flags `latched` so
+/// `KeelWindow::render_sidebar_animated` pushes a clean `pending` tree on the
+/// next render, immediately breaking any dependency latch on `KeelWindow`.
+pub(super) struct SidebarView {
+    host: gpui::WeakEntity<KeelWindow>,
+    tokens: Tokens,
+    pending: Option<AnyElement>,
+    latched: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl SidebarView {
+    pub(super) fn new(
+        host: gpui::WeakEntity<KeelWindow>,
+        tokens: Tokens,
+        latched: std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Self {
+        Self {
+            host,
+            tokens,
+            pending: None,
+            latched,
+        }
+    }
+
+    pub(super) fn set_rendered(&mut self, tokens: Tokens, element: AnyElement) {
+        self.tokens = tokens;
+        self.pending = Some(element);
+        self.latched.set(false);
+    }
+}
+
+impl gpui::Render for SidebarView {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if let Some(element) = self.pending.take() {
+            return element;
+        }
+        #[cfg(debug_assertions)]
+        super::dev::SIDEBAR_FALLBACKS.set(super::dev::SIDEBAR_FALLBACKS.get() + 1);
+        self.latched.set(true);
+        let tokens = self.tokens;
+        let Some(host) = self.host.upgrade() else {
+            return div().into_any_element();
+        };
+        host.update(cx, |win, cx| win.render_sidebar(tokens, cx).into_any_element())
+    }
+}
+
 impl KeelWindow {
     fn chat_row_pitch(&self) -> f32 {
         if self.sidebar_compact {
@@ -418,7 +479,136 @@ impl KeelWindow {
         }
     }
 
+    /// Cheap fingerprint of everything rendered inside `render_sidebar`, plus
+    /// whether a sidebar animation is currently advancing. When unchanged and
+    /// idle, `gpui-fast` splices `SidebarView` without rebuilding, laying out,
+    /// or painting the sidebar on streaming deltas.
+    pub(super) fn sidebar_sync_key(&self, cx: &Context<Self>) -> (u64, bool) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let now = Instant::now();
+        let reduced = self.reduced();
+        let animating = !reduced
+            && (self.sidebar_history.slide.is_some_and(|slide| {
+                    now.saturating_duration_since(slide.started) < crate::motion::TAB_SWITCH
+                })
+                || self.sidebar_history.search_motion.animating(now)
+                || !self.sidebar_folds.is_empty()
+                || !self.row_glide.is_empty()
+                || !self.row_enter.is_empty()
+                || !self.rows_exiting.is_empty()
+                || self.select_leaving.is_some()
+                || self.project_select_leaving.is_some());
+
+        let mut h = DefaultHasher::new();
+        crate::style::zoom().to_bits().hash(&mut h);
+        self.state.sidebar_width().to_bits().hash(&mut h);
+        self.state.ui_settings.sidebar_collapsed.hash(&mut h);
+        self.sidebar_compact.hash(&mut h);
+        self.resizing_sidebar.hash(&mut h);
+        self.fullscreen.hash(&mut h);
+        reduced.hash(&mut h);
+        self.sidebar_toggling().hash(&mut h);
+        std::mem::discriminant(&self.main_route()).hash(&mut h);
+        self.settings_surface.is_open().hash(&mut h);
+        self.current_chat.hash(&mut h);
+        self.state.space_filter.hash(&mut h);
+        self.state.space_menu.hash(&mut h);
+        self.state.space_show_all.hash(&mut h);
+        self.state.show_overflow_menu.hash(&mut h);
+        self.state.renaming_space.hash(&mut h);
+        self.state.confirming_delete_space.hash(&mut h);
+        self.state.ui_settings.collapsed_spaces.hash(&mut h);
+        self.state.ui_settings.expanded_sections.hash(&mut h);
+        self.state.automation_unread_count().hash(&mut h);
+        self.active_bot().map(|b| b.id.as_str()).hash(&mut h);
+        self.sidebar_history.last_chat.hash(&mut h);
+        self.sidebar_history.last_bot.hash(&mut h);
+        self.sidebar_search_open.hash(&mut h);
+        self.chats_filter.read(cx).value().hash(&mut h);
+        self.bots_filter.read(cx).value().hash(&mut h);
+        self.renaming_chat.hash(&mut h);
+        if self.renaming_chat.is_some() {
+            self.rename_input.read(cx).value().hash(&mut h);
+        }
+        self.sidebar_chat_menu.hash(&mut h);
+        self.sidebar_chat_menu_last.hash(&mut h);
+        self.sidebar_plus_menu.hash(&mut h);
+        self.select_mode.hash(&mut h);
+        self.select_mode_gen.hash(&mut h);
+        self.selected_chats.hash(&mut h);
+        self.project_select_mode.hash(&mut h);
+        self.project_select_mode_gen.hash(&mut h);
+        self.selected_projects.hash(&mut h);
+        self.unread.hash_into(&mut h);
+        std::mem::discriminant(&self.updates.status).hash(&mut h);
+        self.updates.ready.is_some().hash(&mut h);
+        (AppState::now_ms() / 60_000).hash(&mut h);
+
+        self.projects.store.projects.len().hash(&mut h);
+        for p in &self.projects.store.projects {
+            p.id.hash(&mut h);
+            p.name.hash(&mut h);
+            p.folders.len().hash(&mut h);
+        }
+        let mut unfolded_xor = 0u64;
+        self.projects.unfolded.len().hash(&mut h);
+        for id in &self.projects.unfolded {
+            let mut ph = DefaultHasher::new();
+            id.hash(&mut ph);
+            unfolded_xor ^= ph.finish();
+        }
+        unfolded_xor.hash(&mut h);
+
+        self.bots.store.bots.len().hash(&mut h);
+        for b in &self.bots.store.bots {
+            b.id.hash(&mut h);
+            b.name.hash(&mut h);
+            b.tagline.hash(&mut h);
+        }
+        self.bots_fleet_counts().hash(&mut h);
+
+        self.state.spaces.len().hash(&mut h);
+        for sp in self.state.spaces.values() {
+            sp.id.hash(&mut h);
+            sp.name.hash(&mut h);
+            sp.path.hash(&mut h);
+            sp.tombstoned.hash(&mut h);
+            sp.git_detected.hash(&mut h);
+            sp.checkout_id.hash(&mut h);
+        }
+        self.state.chats.len().hash(&mut h);
+        for ch in self.state.chats.values() {
+            ch.id.hash(&mut h);
+            ch.space_id.hash(&mut h);
+            ch.title.hash(&mut h);
+            std::mem::discriminant(&ch.status).hash(&mut h);
+            ch.last_message_at.hash(&mut h);
+            ch.last_seen_at.hash(&mut h);
+            ch.archived.hash(&mut h);
+            ch.tombstoned.hash(&mut h);
+            ch.branch.hash(&mut h);
+            ch.checkout_id.hash(&mut h);
+            ch.model.hash(&mut h);
+            ch.plan_mode.hash(&mut h);
+            ch.sidechat_source.is_some().hash(&mut h);
+            ch.automation_source.is_some().hash(&mut h);
+        }
+        self.state.diffs.len().hash(&mut h);
+        for d in self.state.diffs.values() {
+            d.checkout_id.hash(&mut h);
+            d.additions.hash(&mut h);
+            d.deletions.hash(&mut h);
+            d.files.hash(&mut h);
+        }
+
+        (h.finish(), animating)
+    }
+
     pub(super) fn render_sidebar(&mut self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(debug_assertions)]
+        super::dev::SIDEBAR_RENDERS.set(super::dev::SIDEBAR_RENDERS.get() + 1);
         div()
             .relative()
             .w(px(self.state.sidebar_width()))
@@ -710,7 +900,7 @@ impl KeelWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .when(slide.is_some() || search.animating, |d| {
+            .when(peek && (slide.is_some() || search.animating), |d| {
                 d.child(
                     gpui::canvas(
                         |_, _, _| (),
@@ -2219,7 +2409,7 @@ impl KeelWindow {
                             .gap_px()
                             .children(children),
                     )
-                    .when(gliding, |d| {
+                    .when(gliding && self.state.ui_settings.sidebar_collapsed, |d| {
                         d.child(
                             gpui::canvas(
                                 |_, _, _| (),

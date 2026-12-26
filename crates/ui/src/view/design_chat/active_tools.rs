@@ -162,6 +162,7 @@ mod tests {
             blocks: MessageBlockState::new(id.into()),
             steps: vec![Step::Tools(tools)],
             images: Vec::new(),
+            design_refs: Vec::new(),
         }
     }
 

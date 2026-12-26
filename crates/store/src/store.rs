@@ -736,6 +736,7 @@ mod tests {
                 attachments: Vec::new(),
                 shown: true,
                 target_bot: None,
+                design_refs: Vec::new(),
             };
             store
                 .session(chat_id)

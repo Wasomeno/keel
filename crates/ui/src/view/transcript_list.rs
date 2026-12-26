@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, Context, ElementId, Entity, EntityId, InteractiveElement, IntoElement, ListState,
-    ParentElement, Pixels, Render, ScrollEvent, StatefulInteractiveElement, Styled, WeakEntity,
-    Window, div, list, prelude::*, px,
+    ParentElement, Pixels, Render, ScrollEvent, StatefulInteractiveElement, Styled, Task,
+    WeakEntity, Window, div, list, prelude::*, px,
 };
 use keel_theme::Tokens;
 
@@ -34,6 +34,7 @@ struct MessageActionsView {
     on_action: OnRowAction,
     reduced: bool,
     fade: crate::hover_fade::Fade,
+    fade_task: Option<Task<()>>,
 }
 
 impl MessageActionsView {
@@ -43,10 +44,28 @@ impl MessageActionsView {
             cx.notify();
         }
     }
+
+    /// Drive the hover fade with a short timer instead of
+    /// `window.request_animation_frame()`, which trips `gpui-fast`'s
+    /// `any_held_view` eligibility check inside `list`.
+    fn schedule_fade(&mut self, cx: &mut Context<Self>) {
+        if self.fade_task.is_some() {
+            return;
+        }
+        self.fade_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.fade_task = None;
+                cx.notify();
+            });
+        }));
+    }
 }
 
 impl Render for MessageActionsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
         let reduced = self.reduced || cx.reduce_motion();
         self.fade.set(self.shown, now, reduced);
@@ -55,7 +74,7 @@ impl Render for MessageActionsView {
         } else {
             let (opacity, moving) = self.fade.value(now);
             if moving {
-                window.request_animation_frame();
+                self.schedule_fade(cx);
             }
             opacity
         };
@@ -179,6 +198,9 @@ pub(super) struct TranscriptListView {
     stick_flag: Rc<Cell<bool>>,
     glide_active: Rc<Cell<bool>>,
     on_wheel_sync: Rc<dyn Fn(Pixels, &mut gpui::App)>,
+    anim_task: Option<Task<()>>,
+    anim_gen: u64,
+    animating: bool,
 }
 
 /// Hidden traces return before using their predecessor. Only cache gaps,
@@ -231,6 +253,129 @@ impl TranscriptListView {
         !rc.reduced && props.motion.active(&props.items, now, now_ms)
     }
 
+    /// Whether `item` needs redraw ticks right now, and whether it is a fast
+    /// finite transition (16 ms) rather than an ambient live indicator (33 ms).
+    fn row_moving(item: &TranscriptRowItem, rc: &RowContext, now: Instant, now_ms: i64) -> (bool, bool) {
+        if !rc.reduced {
+            if item.look(now, false).is_some()
+                || item.activity_paint.as_ref().is_some_and(|p| p.fraction(now, false).is_some())
+            {
+                return (true, true);
+            }
+        }
+        if rc.copied.as_deref() == Some(item.row_id())
+            && rc.copied_at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(1600))
+        {
+            return (true, true);
+        }
+        if !rc.toggles.is_empty() {
+            let fold_window = if rc.reduced {
+                Duration::from_millis(160)
+            } else {
+                Duration::from_millis(360)
+            };
+            if rc.toggles.iter().any(|(id, stamp)| {
+                id.starts_with(item.row_id())
+                    && now.saturating_duration_since(stamp.at) < fold_window
+            }) {
+                return (true, true);
+            }
+        }
+        if (matches!(item.block, crate::markdown::TranscriptBlock::TurnSummary { .. })
+            && rc.step_from.as_ref().is_some_and(|s| s.running(now)))
+            || matches!(&item.block, crate::markdown::TranscriptBlock::ToolGroup { tools, .. }
+                if !rc.tool_from.is_empty()
+                    && tools.iter().any(|t| rc.tool_from.get(&t.tool_id).is_some_and(|s| s.running(now))))
+        {
+            return (true, true);
+        }
+        if !rc.reduced && crate::trace_view::row_animating_at(item, now_ms) {
+            return (true, false);
+        }
+        (false, false)
+    }
+
+    /// Inspect only visible rows outside `render()` so we never call
+    /// `note_offset_read` during view rendering or keep an offscreen trace
+    /// waking the list.
+    fn visible_motion_interval(props: &TranscriptListProps, now: Instant, now_ms: i64) -> Option<Duration> {
+        let items = &props.items;
+        let list = &props.list_state;
+        let top = list.logical_scroll_top().item_ix;
+        if top >= items.len() {
+            return None;
+        }
+        let mut moving = false;
+        let mut fast = false;
+        for (ix, item) in items.iter().enumerate().skip(top) {
+            if list.item_is_below_viewport(ix) == Some(true) {
+                break;
+            }
+            let (m, f) = Self::row_moving(item, &props.rc, now, now_ms);
+            if m {
+                moving = true;
+                if f {
+                    fast = true;
+                    break;
+                }
+            }
+        }
+        moving.then(|| {
+            if fast {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(33)
+            }
+        })
+    }
+
+    /// Schedule visibility-gated ticks via a timer instead of calling
+    /// `window.request_animation_frame()` inside `list` or `render()`: both
+    /// invalidate `gpui-fast`'s scroll layer and trigger exponential retry
+    /// backoff, while a timer notification takes the `owner_rerendered_only`
+    /// composite path.
+    fn ensure_anim_task(&mut self, cx: &mut Context<Self>) {
+        if self.anim_task.is_some() || !self.animating {
+            return;
+        }
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        let epoch = self.anim_gen;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let interval = this.update(cx, |view, cx| {
+                    if view.anim_gen != epoch {
+                        return None;
+                    }
+                    let Some(props) = view.props.as_ref() else {
+                        view.animating = false;
+                        return None;
+                    };
+                    let now = Instant::now();
+                    let now_ms = crate::trace_view::now_ms();
+                    if !Self::is_animating(props, now, now_ms) {
+                        view.animating = false;
+                        return None;
+                    }
+                    let next = Self::visible_motion_interval(props, now, now_ms);
+                    if next.is_some() {
+                        cx.notify();
+                    }
+                    next
+                });
+                let Ok(Some(wait)) = interval else {
+                    break;
+                };
+                cx.background_executor().timer(wait).await;
+            }
+            let _ = this.update(cx, |view, _| {
+                if view.anim_gen == epoch {
+                    view.anim_task = None;
+                }
+            });
+        });
+        self.anim_task = Some(task);
+    }
+
     /// Build the frame's `RowContext` using current timestamps even after
     /// animations finish so folds and row entrances stay settled instead of
     /// rewinding to `props.rc.now`.
@@ -259,6 +404,9 @@ impl TranscriptListView {
             stick_flag,
             glide_active,
             on_wheel_sync,
+            anim_task: None,
+            anim_gen: 0,
+            animating: false,
         }
     }
 }
@@ -293,18 +441,25 @@ fn bot_handoff_slot_moves_from_loader_to_natural_reply_height() {
 }
 
 impl Render for TranscriptListView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(props) = self.props.as_ref() else {
             return div().id("transcript-list-host").size_full();
         };
 
+        #[cfg(debug_assertions)]
+        super::dev::LIST_RENDERS.set(super::dev::LIST_RENDERS.get() + 1);
         let items = props.items.clone();
         let previous = props.previous.clone();
         let now = Instant::now();
         let now_ms = crate::trace_view::now_ms();
-        if Self::is_animating(props, now, now_ms) {
-            window.request_animation_frame();
+        let animating = Self::is_animating(props, now, now_ms);
+        #[cfg(debug_assertions)]
+        super::dev::LIST_ANIMATING.set(animating);
+        self.animating = animating;
+        if animating && self.anim_task.is_none() {
+            self.ensure_anim_task(cx);
         }
+        let props = self.props.as_ref().unwrap();
         let rc = Self::frame_rc(props, now, now_ms);
         let column = props.column;
         let dock_h = props.dock_h;
@@ -361,9 +516,14 @@ impl Render for TranscriptListView {
                 if next_sticky != was_sticky || (dy != px(0.) && this.glide_active.get()) {
                     (this.on_wheel_sync)(dy, cx);
                 }
+                if this.animating && this.anim_task.is_none() {
+                    this.ensure_anim_task(cx);
+                }
             }))
             .child(
                 list(props.list_state.clone(), move |ix, _window, cx| {
+                    #[cfg(debug_assertions)]
+                    super::dev::ROW_BUILDS.set(super::dev::ROW_BUILDS.get() + 1);
                     let (row, row_id_key, row_msg_id) = match items.get(ix) {
                         Some(item) => {
                             let loader =
@@ -404,6 +564,7 @@ impl Render for TranscriptListView {
                                             crate::transcript::MESSAGE_ACTIONS_OUT,
                                             true,
                                         ),
+                                        fade_task: None,
                                     });
                                     hover_cell.register_actions(&item.message_id, &entity);
                                     action_views

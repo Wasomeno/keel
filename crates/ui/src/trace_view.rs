@@ -1469,6 +1469,50 @@ fn tool_nodes(tools: &[ToolEntry]) -> Vec<TraceNode> {
     crate::trace::group_steps(steps)
 }
 
+// The row snapshot owns the grouped steps. Scrolling and ticking a
+// running group need only resample its animation and disclosure state.
+#[derive(Debug)]
+pub(crate) struct PreparedTool {
+    step: TraceStep,
+    title: Option<String>,
+    explored: bool,
+}
+
+fn prepare_tools(tools: &[ToolEntry]) -> Vec<PreparedTool> {
+    tool_nodes(tools)
+        .into_iter()
+        .map(|node| {
+            let (group, prefix, kind, explored) = match node {
+                TraceNode::Step(step) => {
+                    return PreparedTool {
+                        step,
+                        title: None,
+                        explored: false,
+                    };
+                }
+                TraceNode::Browsed(group) => (group, "browsed", StepKind::Browser, false),
+                TraceNode::Explored(group) => (group, "explored", StepKind::Search, true),
+            };
+            let first = group.steps.first().map_or("", |s| s.id.as_str());
+            let mut step = TraceStep::plan(format!("{prefix}-{first}"), Vec::new(), group.status);
+            step.kind = kind;
+            if !explored {
+                step.browser = Some(crate::browser_trace::BrowserOp::Navigate);
+            }
+            step.subject.clear();
+            step.body = StepBody::None;
+            step.started_ms = group.steps.iter().filter_map(|s| s.started_ms).min();
+            step.ended_ms = group.steps.iter().filter_map(|s| s.ended_ms).max();
+            step.children = group.steps;
+            PreparedTool {
+                step,
+                title: Some(group.title),
+                explored,
+            }
+        })
+        .collect()
+}
+
 /// A run of tool calls with nested script output and repeated browser actions.
 pub fn render_tool_group(
     item: &TranscriptRowItem,
@@ -1491,7 +1535,7 @@ pub fn render_tool_group(
             .map(|t| (t.tool_id.as_str(), t))
             .collect::<std::collections::HashMap<_, _>>()
     });
-    let nodes = tool_nodes(tools);
+    let nodes = item.tools.get_or_init(|| prepare_tools(tools).into());
     // Lines that started together cascade in.
     let mut last_start: Option<i64> = None;
     let mut burst = 0usize;
@@ -1504,79 +1548,35 @@ pub fn render_tool_group(
         burst
     };
     let mut lines: Vec<AnyElement> = Vec::new();
-    for node in nodes {
-        match node {
-            TraceNode::Step(step) => {
-                let tool = match &names {
-                    Some(index) => index.get(step.id.as_str()).copied(),
-                    None => tools.iter().rev().find(|tool| tool.tool_id == step.id),
-                };
-                let line_id = crate::turn::line_id(&group_id, &step.id);
-                let b = next_burst(step.started_ms);
-                let command = (step.kind == StepKind::Execute
-                    && tool.is_some_and(|t| t.name != "script"))
-                .then(|| tool.map(|t| t.detail.clone()).unwrap_or_default());
-                let mut lc = LineCtx::new(line_id.clone(), tool.map_or("", |t| t.name.as_str()));
-                lc.over = over(&line_id);
-                lc.burst = b;
-                lc.command = command;
-                lines.push(render_line(&step, lc, 0, rc));
-            }
-            TraceNode::Browsed(group) => {
-                let first = group
-                    .steps
-                    .first()
-                    .map(|s| s.id.clone())
-                    .unwrap_or_default();
-                let line_id = crate::turn::line_id(&group_id, &format!("browsed-{first}"));
-                let mut parent =
-                    TraceStep::plan(format!("browsed-{first}"), Vec::new(), group.status);
-                parent.kind = StepKind::Browser;
-                parent.browser = Some(crate::browser_trace::BrowserOp::Navigate);
-                parent.subject = String::new();
-                parent.body = StepBody::None;
-                parent.started_ms = group.steps.iter().filter_map(|s| s.started_ms).min();
-                parent.ended_ms = group.steps.iter().filter_map(|s| s.ended_ms).max();
-                parent.children = group.steps;
-                let b = next_burst(parent.started_ms);
-                let mut lc = LineCtx::new(line_id.clone(), "");
-                lc.over = over(&line_id);
-                lc.burst = b;
-                lc.title = Some(group.title.clone());
-                lines.push(render_line(&parent, lc, 0, rc));
-            }
-            TraceNode::Explored(group) => {
-                let first = group
-                    .steps
-                    .first()
-                    .map(|s| s.id.clone())
-                    .unwrap_or_default();
-                let line_id = crate::turn::line_id(&group_id, &format!("explored-{first}"));
-                let mut parent =
-                    TraceStep::plan(format!("explored-{first}"), Vec::new(), group.status);
-                parent.kind = StepKind::Search;
-                parent.subject = String::new();
-                parent.body = StepBody::None;
-                parent.started_ms = group.steps.iter().filter_map(|s| s.started_ms).min();
-                parent.ended_ms = group.steps.iter().filter_map(|s| s.ended_ms).max();
-                parent.children = group.steps;
-                let b = next_burst(parent.started_ms);
-                let mut lc = LineCtx::new(line_id.clone(), "");
-                lc.lookup_group = Some(&group_id);
-                lc.over = over(&line_id).or_else(|| {
-                    parent
-                        .children
-                        .iter()
-                        .any(|child| {
-                            over(&crate::turn::line_id(&group_id, &child.id)) == Some(true)
-                        })
-                        .then_some(true)
-                });
-                lc.burst = b;
-                lc.title = Some(group.title);
-                lines.push(render_line(&parent, lc, 0, rc));
-            }
+    for node in nodes.iter() {
+        let step = &node.step;
+        let line_id = crate::turn::line_id(&group_id, &step.id);
+        let tool = if node.title.is_some() {
+            None
+        } else if let Some(index) = &names {
+            index.get(step.id.as_str()).copied()
+        } else {
+            tools.iter().rev().find(|tool| tool.tool_id == step.id)
+        };
+        let mut lc = LineCtx::new(line_id.clone(), tool.map_or("", |t| t.name.as_str()));
+        lc.burst = next_burst(step.started_ms);
+        lc.over = over(&line_id);
+        lc.title = node.title.clone();
+        if node.explored {
+            lc.lookup_group = Some(&group_id);
+            lc.over = lc.over.or_else(|| {
+                step.children
+                    .iter()
+                    .any(|child| over(&crate::turn::line_id(&group_id, &child.id)) == Some(true))
+                    .then_some(true)
+            });
         }
+        if step.kind == StepKind::Execute
+            && let Some(tool) = tool.filter(|t| t.name != "script")
+        {
+            lc.command = Some(tool.detail.clone());
+        }
+        lines.push(render_line(step, lc, 0, rc));
     }
     trace_track(rc.tokens)
         .py(zpx(2.))

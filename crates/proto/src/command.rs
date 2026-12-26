@@ -43,7 +43,7 @@ impl Attachment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UserCommand {
     Send {
@@ -63,6 +63,9 @@ pub enum UserCommand {
         /// main agent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_bot: Option<String>,
+        /// Validated Design Frames references attached by the local desktop composer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        design_refs: Vec<crate::design_frames::FrameRef>,
     },
     Steer {
         command_id: Uuid,

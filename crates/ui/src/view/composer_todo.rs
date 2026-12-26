@@ -114,6 +114,9 @@ pub(super) struct TodoTrayState {
     pub turn_start: usize,
     pub last_active: Option<(String, String)>,
     pub swap: Option<(String, Instant)>,
+    /// Approved-plan steps seeded immediately on `Approve & run` until the
+    /// agent emits its own live task list (`todowrite` / `show_steps`).
+    pub seeded: Option<ComposerTodo>,
 }
 
 impl TodoTrayState {
@@ -124,6 +127,28 @@ impl TodoTrayState {
         self.turn_start = 0;
         self.last_active = None;
         self.swap = None;
+        self.seeded = None;
+    }
+
+    pub fn seed_from_plan(&mut self, source_id: String, titles: Vec<String>) {
+        if titles.is_empty() {
+            return;
+        }
+        let items = titles
+            .into_iter()
+            .enumerate()
+            .map(|(ix, label)| TodoItem {
+                label,
+                status: if ix == 0 {
+                    TodoStatus::Running
+                } else {
+                    TodoStatus::Pending
+                },
+            })
+            .collect();
+        self.seeded = Some(ComposerTodo { source_id, items });
+        self.expanded = false;
+        self.appear_gen = self.appear_gen.wrapping_add(1);
     }
 
     pub fn toggle(&mut self, now: Instant) {
@@ -268,7 +293,16 @@ impl TodoTrayState {
         if !turn_active {
             return None;
         }
-        let todo = extract_latest(msg_order.get(self.turn_start..)?, messages)?;
+        let live = msg_order
+            .get(self.turn_start..)
+            .and_then(|slice| extract_latest(slice, messages));
+        let todo = match live {
+            Some(t) => {
+                self.seeded = None;
+                t
+            }
+            None => self.seeded.clone()?,
+        };
         if self.last_source.as_deref() != Some(todo.source_id.as_str()) {
             self.last_source = Some(todo.source_id.clone());
             self.appear_gen = self.appear_gen.wrapping_add(1);
@@ -309,6 +343,31 @@ impl KeelWindow {
             &self.messages,
             now,
         )?;
+        // Reflect live progress on the most recent approved plan receipt pill.
+        let progress = (todo.done_count(), todo.items.len());
+        let approved_id = todo
+            .source_id
+            .strip_prefix("plan-approved-")
+            .map(str::to_string)
+            .or_else(|| {
+                self.transcript.items.iter().rev().find_map(|item| match &item.block {
+                    crate::markdown::TranscriptBlock::PlanCard { id, .. }
+                        if self
+                            .plan_cards
+                            .get(id)
+                            .is_some_and(|c| c.phase == crate::plan::Phase::Approved) =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+            });
+        if let Some(id) = approved_id
+            && let Some(card) = self.plan_cards.get_mut(&id)
+            && card.phase == crate::plan::Phase::Approved
+        {
+            card.progress = Some(progress);
+        }
         let has_running = turn_running && todo.has_running();
 
         let toggled_ms = self
@@ -601,6 +660,7 @@ mod tests {
             bot_id: None,
             blocks: MessageBlockState::new("m".into()),
             images: Vec::new(),
+            design_refs: Vec::new(),
             steps,
         }
     }

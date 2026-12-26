@@ -769,19 +769,88 @@ impl KeelWindow {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let epoch = panel.epoch;
-        let (title, context) = match q.prompt.trim().split_once('\n') {
+        let (title, split_context) = match q.prompt.trim().split_once('\n') {
             Some((first, rest)) => (
                 first.trim().to_string(),
                 Some(rest.trim().to_string()).filter(|r| !r.is_empty()),
             ),
             None => (q.prompt.trim().to_string(), None),
         };
+        let context = q
+            .context
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .or(split_context);
         let total = panel.questions.len();
         let page = (total > 1).then(|| format!("{} of {total}", panel.current_page + 1));
-        let mut rows = vec![
+        let mut rows = Vec::new();
+        if total > 1 {
+            let tabs = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(zpx(6.))
+                .pb(zpx(2.))
+                .children(panel.questions.iter().enumerate().map(|(ix, item)| {
+                    let active = ix == panel.current_page;
+                    let done = panel.is_answered(ix);
+                    let label = item
+                        .header
+                        .clone()
+                        .filter(|h| !h.trim().is_empty())
+                        .unwrap_or_else(|| format!("Q{}", ix + 1));
+                    div()
+                        .id(ElementId::Name(format!("question-tab-{epoch}-{ix}").into()))
+                        .h(zpx(24.))
+                        .px_2()
+                        .rounded(zpx(6.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(5.))
+                        .text_size(zpx(11.5))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .bg(if active {
+                            c(t.accent).opacity(0.14)
+                        } else if done {
+                            c(t.success).opacity(0.1)
+                        } else {
+                            ink(t, 0.04)
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            c(t.accent).opacity(0.45)
+                        } else {
+                            ink(t, 0.07)
+                        })
+                        .text_color(if active {
+                            c(t.accent)
+                        } else if done {
+                            c(t.success)
+                        } else {
+                            ink(t, 0.6)
+                        })
+                        .when(live, |d| {
+                            d.cursor_pointer()
+                                .hover_fade(ink(t, 0.06), None)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.jump_question_page(ix, cx);
+                                }))
+                        })
+                        .when(done, |d| d.child(Icon::Check.el(zpx(10.))))
+                        .child(format!("{}. {label}", ix + 1))
+                }));
+            rows.push(tabs.into_any_element());
+        }
+        rows.push(
             self.card_header(t, None, title, 4, true, page)
                 .into_any_element(),
-        ];
+        );
         if let Some(context) = context {
             rows.push(
                 div()
@@ -797,7 +866,8 @@ impl KeelWindow {
             matches!(q.kind, QuestionKind::Input | QuestionKind::Editor) && q.options.is_empty();
         let mut list = div().flex().flex_col().gap(zpx(6.));
         for (ix, option) in q.options.iter().enumerate() {
-            let recommended = option.label.to_lowercase().contains("(recommended)");
+            let recommended =
+                option.recommended || option.label.to_lowercase().contains("(recommended)");
             let label = option
                 .label
                 .replace(" (Recommended)", "")
@@ -1016,6 +1086,33 @@ impl KeelWindow {
                         }))
                 })
         });
+        let skip_all = panel.can_skip_all().then(|| {
+            let label = if total > 1 {
+                "Skip & use defaults"
+            } else {
+                "Skip"
+            };
+            div()
+                .id(ElementId::Name(format!("question-skip-all-{epoch}").into()))
+                .flex_none()
+                .h(zpx(28.))
+                .px(zpx(10.))
+                .rounded(zpx(8.))
+                .flex()
+                .items_center()
+                .text_size(zpx(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink(t, 0.62))
+                .when(live, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(ink(t, 0.92)))
+                        .hover_fade(ink(t, 0.06), None)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.skip_all_questions(cx);
+                        }))
+                })
+                .child(label)
+        });
         let footer = div()
             .flex()
             .flex_row()
@@ -1028,6 +1125,7 @@ impl KeelWindow {
                     .text_color(ink(t, 0.4))
                     .child(hint),
             )
+            .children(skip_all)
             .children(submit)
             .child(self.stop_button(t, epoch, live, cx));
         rows.push(footer.into_any_element());

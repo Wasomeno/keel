@@ -25,6 +25,9 @@ impl FrameTag {
         let frame: FrameRef = serde_json::from_value(spec.get("frame")?.clone()).ok()?;
         if frame.id >= i64::MAX as u64
             || (frame.id == 0 && frame.board_chat_id.is_some())
+            || !frame.layer_id.is_none_or(|layer| layer > 0 && layer < i64::MAX as u64)
+            || !frame.width.is_none_or(|w| w.is_finite() && w > 0.)
+            || !frame.height.is_none_or(|h| h.is_finite() && h > 0.)
             || frame.name.trim().is_empty()
             || frame.name.len() > 512
             || ![frame.x, frame.y]
@@ -38,6 +41,21 @@ impl FrameTag {
 
     pub(crate) fn reference(&self) -> &FrameRef {
         &self.0
+    }
+
+    pub(crate) fn subtitle(&self) -> Option<String> {
+        self.0
+            .is_nested()
+            .then(|| self.0.frame_name.as_deref())
+            .flatten()
+            .map(|name| {
+                name.chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .filter(|name| !name.is_empty())
     }
 
     pub(crate) fn title(&self) -> String {
@@ -56,7 +74,11 @@ impl FrameTag {
             let s = format!("{:.1}", if rounded == 0. { 0. } else { rounded });
             s.strip_suffix(".0").unwrap_or(&s).to_string()
         };
-        format!("X {} · Y {}", short(self.0.x), short(self.0.y))
+        let coords = format!("X {} · Y {}", short(self.0.x), short(self.0.y));
+        match self.subtitle() {
+            Some(parent) => format!("in {parent} · {coords}"),
+            None => coords,
+        }
     }
 
     pub(crate) fn chip_width_limit(column_w: f32) -> f32 {
@@ -67,9 +89,11 @@ impl FrameTag {
     /// Legacy coordinate-only references don't share a trustworthy ID.
     pub(crate) fn push_into(self, tags: &mut Vec<Self>) {
         if self.0.id != 0
-            && let Some(existing) = tags
-                .iter_mut()
-                .find(|tag| tag.0.id == self.0.id && tag.0.board_chat_id == self.0.board_chat_id)
+            && let Some(existing) = tags.iter_mut().find(|tag| {
+                tag.0.id == self.0.id
+                    && tag.0.layer_id == self.0.layer_id
+                    && tag.0.board_chat_id == self.0.board_chat_id
+            })
         {
             *existing = self;
         } else {
@@ -91,7 +115,9 @@ pub(crate) fn find_plain_frame_tags(
     let mut labels = HashMap::new();
     for (index, tag) in tags.iter().enumerate().rev() {
         let frame = tag.reference();
-        if frame.id != 0 && !stable_ids.insert((frame.board_chat_id.as_deref(), frame.id)) {
+        if frame.id != 0
+            && !stable_ids.insert((frame.board_chat_id.as_deref(), frame.id, frame.layer_id))
+        {
             continue;
         }
         // Different targets with the same spelling are not disambiguated

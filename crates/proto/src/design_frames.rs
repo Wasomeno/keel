@@ -80,6 +80,26 @@ pub fn grant_path(socket: &std::path::Path, handle: &str) -> Option<std::path::P
         .then(|| socket.with_file_name("design-frame-grants").join(handle))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameNodeKind {
+    Frame,
+    Rect,
+    Text,
+    Image,
+}
+
+impl FrameNodeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Frame => "frame",
+            Self::Rect => "rect",
+            Self::Text => "text",
+            Self::Image => "image",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameRef {
@@ -87,6 +107,19 @@ pub struct FrameRef {
     pub name: String,
     pub x: f32,
     pub y: f32,
+    /// Optional descendant layer ID within root frame `id`. When `None`, the
+    /// reference targets the root artboard itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_kind: Option<FrameNodeKind>,
+    /// Owning top-level frame name when referencing a nested layer, for breadcrumbs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
     /// Originating chat's independent native board. Only the engine stamps
     /// this on a persisted UI reference; editor/tool results stay unscoped.
     /// Older references omit it and must not target a new board by layer ID.
@@ -95,6 +128,14 @@ pub struct FrameRef {
 }
 
 impl FrameRef {
+    pub fn target_node_id(&self) -> u64 {
+        self.layer_id.unwrap_or(self.id)
+    }
+
+    pub fn is_nested(&self) -> bool {
+        self.layer_id.is_some_and(|layer_id| layer_id != self.id)
+    }
+
     pub fn belongs_to_chat(&self, chat_id: &str) -> bool {
         !chat_id.is_empty() && self.board_chat_id.as_deref() == Some(chat_id)
     }
@@ -106,6 +147,12 @@ impl FrameRef {
             && !self.name.chars().any(char::is_control)
             && self.x.is_finite()
             && self.y.is_finite()
+            && self.layer_id.is_none_or(|layer| layer > 0)
+            && self.frame_name.as_deref().is_none_or(|name| {
+                !name.trim().is_empty() && name.len() <= 512 && !name.chars().any(char::is_control)
+            })
+            && self.width.is_none_or(|w| w.is_finite() && w > 0.)
+            && self.height.is_none_or(|h| h.is_finite() && h > 0.)
     }
 }
 
@@ -176,6 +223,40 @@ mod frame_ref_tests {
         assert!(frame.belongs_to_chat("origin-chat"));
         assert!(!frame.belongs_to_chat("other-chat"));
         assert!(!frame.belongs_to_chat("origin-chat "));
+        assert_eq!(frame.target_node_id(), 12);
+        assert!(!frame.is_nested());
         assert_eq!(serde_json::to_value(frame).unwrap(), scoped);
+    }
+
+    #[test]
+    fn nested_layer_reference_round_trips_and_validates_fields() {
+        let nested_json = json!({
+            "id": 12,
+            "name": "Pricing Card",
+            "x": 840.0,
+            "y": 96.0,
+            "layer_id": 47,
+            "layer_kind": "frame",
+            "frame_name": "Landing Page",
+            "width": 420.0,
+            "height": 360.0,
+            "board_chat_id": "origin-chat"
+        });
+        let nested: FrameRef = serde_json::from_value(nested_json.clone()).unwrap();
+        assert!(nested.valid());
+        assert!(nested.is_nested());
+        assert_eq!(nested.target_node_id(), 47);
+        assert_eq!(nested.layer_kind, Some(FrameNodeKind::Frame));
+        assert_eq!(serde_json::to_value(&nested).unwrap(), nested_json);
+
+        let mut bad = nested.clone();
+        bad.layer_id = Some(0);
+        assert!(!bad.valid());
+        bad = nested.clone();
+        bad.width = Some(0.);
+        assert!(!bad.valid());
+        bad = nested.clone();
+        bad.frame_name = Some("Bad\nName".into());
+        assert!(!bad.valid());
     }
 }

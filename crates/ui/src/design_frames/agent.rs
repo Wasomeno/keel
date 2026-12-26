@@ -33,6 +33,8 @@ pub(crate) enum DesignAgentRequest {
     InspectFrame {
         frame_id: Id,
         #[serde(default)]
+        layer_id: Option<Id>,
+        #[serde(default)]
         offset: usize,
     },
     CreateFrame(LayerSpec),
@@ -152,8 +154,12 @@ impl DesignEditor {
         let current = self.before_drag.as_ref().unwrap_or(&self.document);
         let mutation = match request {
             DesignAgentRequest::ListFrames { offset } => return Ok(list_frames(current, offset)),
-            DesignAgentRequest::InspectFrame { frame_id, offset } => {
-                return inspect_frame(current, frame_id, offset);
+            DesignAgentRequest::InspectFrame {
+                frame_id,
+                layer_id,
+                offset,
+            } => {
+                return inspect_frame(current, frame_id, layer_id, offset);
             }
             mutation => mutation,
         };
@@ -189,21 +195,101 @@ impl DesignEditor {
         Ok(staged.response)
     }
 
-    /// The compact composer only offers top-level artboards that the native
-    /// Frame MCP can address, from the editor whose board owns this chat.
-    pub(crate) fn composer_frames(&self, owner: &str) -> impl Iterator<Item = DesignFrameTag> + '_ {
-        let scope = self.composer_scope(owner);
-        self.document
-            .nodes
-            .iter()
-            .filter_map(move |node| scoped_composer_frame(node, scope?))
+    /// The compact composer lists visible artboards, nested frames/components,
+    /// and leaf layers that the native Frame MCP can address.
+    pub(crate) fn composer_node(&self, owner: &str, target_node_id: u64) -> Option<DesignFrameTag> {
+        let scope = self.composer_scope(owner)?;
+        self.composer_nodes(scope)
+            .into_iter()
+            .find(|node| node.target_node_id() == target_node_id)
     }
 
-    pub(crate) fn composer_frame(&self, owner: &str, id: u64) -> Option<DesignFrameTag> {
-        scoped_composer_frame(
-            root_frame(&self.document, id).ok()?,
-            self.composer_scope(owner)?,
-        )
+    pub(crate) fn composer_nodes(&self, owner: &str) -> Vec<DesignFrameTag> {
+        let Some(scope) = self.composer_scope(owner) else {
+            return Vec::new();
+        };
+        let nodes: HashMap<_, _> = self
+            .document
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect();
+        let mut current_root: Option<(Id, String, Rect)> = None;
+        let mut out = Vec::new();
+        for item in self.document.resolve() {
+            if item.depth == 0 {
+                let Some(node) = nodes.get(&item.id).copied() else {
+                    current_root = None;
+                    continue;
+                };
+                if !visible_root(node) {
+                    current_root = None;
+                    continue;
+                }
+                let root_name = frame_name(node).trim().to_owned();
+                let tag = DesignFrameTag {
+                    id: node.id,
+                    name: root_name.clone(),
+                    x: item.rect.x,
+                    y: item.rect.y,
+                    layer_id: None,
+                    layer_kind: Some(node_kind_to_proto(node.kind)),
+                    frame_name: None,
+                    width: Some(item.rect.w),
+                    height: Some(item.rect.h),
+                    board_chat_id: Some(scope.to_owned()),
+                };
+                if tag.valid() {
+                    out.push(tag);
+                }
+                current_root = Some((node.id, root_name, item.rect));
+            } else if let Some((root_id, root_name, root_rect)) = &current_root
+                && !item.hidden
+                && let Some(node) = nodes.get(&item.id).copied()
+            {
+                let tag = DesignFrameTag {
+                    id: *root_id,
+                    name: frame_name(node).trim().to_owned(),
+                    x: (item.rect.x - root_rect.x).max(0.),
+                    y: (item.rect.y - root_rect.y).max(0.),
+                    layer_id: Some(node.id),
+                    layer_kind: Some(node_kind_to_proto(node.kind)),
+                    frame_name: Some(root_name.clone()),
+                    width: Some(item.rect.w),
+                    height: Some(item.rect.h),
+                    board_chat_id: Some(scope.to_owned()),
+                };
+                if tag.valid() {
+                    out.push(tag);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn selected_composer_nodes(&self, owner: &str) -> Vec<DesignFrameTag> {
+        let Some(scope) = self.composer_scope(owner) else {
+            return Vec::new();
+        };
+        let ids = self.selection_ids();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let all = self.composer_nodes(scope);
+        ids.into_iter()
+            .filter_map(|id| all.iter().find(|n| n.target_node_id() == id).cloned())
+            .collect()
+    }
+
+    pub(crate) fn composer_node_has_children(&self, target_node_id: u64) -> bool {
+        self.document
+            .node(target_node_id)
+            .is_some_and(|n| n.kind == Kind::Frame)
+            && self
+                .document
+                .nodes
+                .iter()
+                .any(|child| child.parent == Some(target_node_id) && !child.hidden)
     }
 
     fn composer_scope(&self, owner: &str) -> Option<&str> {
@@ -235,6 +321,12 @@ impl DesignEditor {
         }
         let id = match_chat_frame_reference(&self.document, &store.chat_id, tag)
             .ok_or("This frame is no longer available in this chat.")?;
+        // Auto-expand collapsed ancestors so nested referenced layers are visible in Layers.
+        let mut cursor = self.document.node(id).and_then(|node| node.parent);
+        while let Some(parent_id) = cursor {
+            self.collapsed_layers.remove(&parent_id);
+            cursor = self.document.node(parent_id).and_then(|node| node.parent);
+        }
         self.drawer = None;
         self.select(Some(id), window, cx);
         self.fit(Fit::Layer(id), cx);
@@ -255,6 +347,22 @@ fn match_chat_frame_reference(
 }
 
 fn match_frame_reference(document: &Document, tag: &DesignFrameTag) -> Option<Id> {
+    if tag.is_nested() {
+        let target = tag.target_node_id();
+        let root = document.node(tag.id).filter(|node| visible_root(node))?;
+        let _ = document
+            .node(target)
+            .filter(|_| !document.layer_hidden(target))?;
+        // Confirm target actually descends from the claimed root frame.
+        let mut cursor = Some(target);
+        while let Some(id) = cursor {
+            if id == root.id {
+                return Some(target);
+            }
+            cursor = document.node(id).and_then(|node| node.parent);
+        }
+        return None;
+    }
     if tag.id != 0 {
         return document
             .node(tag.id)
@@ -316,6 +424,16 @@ fn frame_name(node: &Node) -> String {
     }
 }
 
+fn node_kind_to_proto(kind: Kind) -> keel_proto::design_frames::FrameNodeKind {
+    match kind {
+        Kind::Frame => keel_proto::design_frames::FrameNodeKind::Frame,
+        Kind::Rect => keel_proto::design_frames::FrameNodeKind::Rect,
+        Kind::Text => keel_proto::design_frames::FrameNodeKind::Text,
+        Kind::Image => keel_proto::design_frames::FrameNodeKind::Image,
+    }
+}
+
+#[cfg(test)]
 fn scoped_composer_frame(node: &Node, scope: &str) -> Option<DesignFrameTag> {
     if !visible_root(node) {
         return None;
@@ -326,6 +444,11 @@ fn scoped_composer_frame(node: &Node, scope: &str) -> Option<DesignFrameTag> {
         // A top-level frame's authored origin is its canvas origin.
         x: node.rect.x,
         y: node.rect.y,
+        layer_id: None,
+        layer_kind: Some(node_kind_to_proto(node.kind)),
+        frame_name: None,
+        width: Some(node.rect.w),
+        height: Some(node.rect.h),
         board_chat_id: Some(scope.to_owned()),
     };
     tag.valid().then_some(tag)
@@ -337,6 +460,11 @@ pub(super) fn summary(node: &Node, item: Resolved, layer_count: usize) -> Value 
         name: frame_name(node),
         x: item.rect.x,
         y: item.rect.y,
+        layer_id: None,
+        layer_kind: None,
+        frame_name: None,
+        width: None,
+        height: None,
         // The engine stamps the originating chat on the trusted UI part.
         board_chat_id: None,
     };
@@ -383,7 +511,12 @@ fn frame_items(document: &Document, id: Id) -> Result<(Resolved, Vec<Resolved>),
     Ok((root, children))
 }
 
-fn inspect_frame(document: &Document, id: Id, offset: usize) -> Result<Value, String> {
+fn inspect_frame(
+    document: &Document,
+    id: Id,
+    layer_id: Option<Id>,
+    offset: usize,
+) -> Result<Value, String> {
     let (root, mut items) = frame_items(document, id)?;
     items.retain(|item| !item.hidden);
     let nodes: HashMap<_, _> = document.nodes.iter().map(|node| (node.id, node)).collect();
@@ -391,6 +524,53 @@ fn inspect_frame(document: &Document, id: Id, offset: usize) -> Result<Value, St
         .chain(items.iter().copied())
         .map(|item| (item.id, item.rect))
         .collect();
+    if let Some(target_id) = layer_id.filter(|&target| target != id) {
+        let Some(pos) = items.iter().position(|item| item.id == target_id) else {
+            return Err(format!(
+                "Visible layer {target_id} was not found within frame {id}."
+            ));
+        };
+        let target = items[pos];
+        let target_node = nodes[&target.id];
+        let target_parent = target_node
+            .parent
+            .and_then(|pid| geometry.get(&pid))
+            .copied()
+            .unwrap_or_default();
+        let descendants: Vec<_> = items[pos + 1..]
+            .iter()
+            .copied()
+            .take_while(|item| item.depth > target.depth)
+            .collect();
+        let end = offset.saturating_add(PAGE_SIZE).min(descendants.len());
+        let mut result = summary(nodes[&id], root, descendants.len());
+        result["target"] = layer_info(target_node, target, target_parent);
+        result["target_crop"] = json!({
+            "x": (target.rect.x - root.rect.x).max(0.),
+            "y": (target.rect.y - root.rect.y).max(0.),
+            "width": target.rect.w,
+            "height": target.rect.h,
+        });
+        result["layers"] = json!(
+            descendants
+                .get(offset..end)
+                .unwrap_or_default()
+                .iter()
+                .map(|&item| {
+                    let node = nodes[&item.id];
+                    let parent = node
+                        .parent
+                        .and_then(|pid| geometry.get(&pid))
+                        .copied()
+                        .unwrap_or_default();
+                    layer_info(node, item, parent)
+                })
+                .collect::<Vec<_>>()
+        );
+        result["omitted"] = json!(descendants.len() - end);
+        result["next_offset"] = json!((end < descendants.len()).then_some(end));
+        return Ok(result);
+    }
     let end = offset.saturating_add(PAGE_SIZE).min(items.len());
     let mut result = summary(nodes[&id], root, items.len());
     result["properties"] = layer_info(nodes[&id], root, root.rect);
@@ -846,7 +1026,7 @@ mod tests {
         assert_eq!(response["frame"]["x"], 2050.);
         assert_eq!(document.nodes[..original_nodes.len()], original_nodes);
         let tag: DesignFrameTag = serde_json::from_value(response["frame"].clone()).unwrap();
-        let page = inspect_frame(&document, tag.id, 0).unwrap();
+        let page = inspect_frame(&document, tag.id, None, 0).unwrap();
         assert_eq!(page["layers"][0]["name"], "Hero");
         assert_eq!(page["layers"][1]["text"], "A quieter kind of travel");
         assert_eq!(page["layers"][1]["text_weight"], "bold");
@@ -941,6 +1121,11 @@ mod tests {
             name: "Homepage".into(),
             x: 20.,
             y: 30.,
+            layer_id: None,
+            layer_kind: None,
+            frame_name: None,
+            width: None,
+            height: None,
             board_chat_id: Some("first".into()),
         };
         assert_eq!(match_frame_reference(&doc, &tag), Some(id));
@@ -998,7 +1183,7 @@ mod tests {
             let id = document.add(Kind::Text, Some(root), Rect::new(0., 0., 70., 20.));
             document.node_mut(id).unwrap().text = "🙂".repeat(MAX_INSPECT_TEXT_BYTES);
         }
-        let first = inspect_frame(&document, root, 0).unwrap();
+        let first = inspect_frame(&document, root, None, 0).unwrap();
         assert_eq!(first["layer_count"], PAGE_SIZE + 3);
         assert_eq!(first["layers"].as_array().unwrap().len(), PAGE_SIZE);
         assert_eq!(first["next_offset"], PAGE_SIZE);
@@ -1012,7 +1197,7 @@ mod tests {
                 .len(),
             1
         );
-        let last = inspect_frame(&document, root, PAGE_SIZE).unwrap();
+        let last = inspect_frame(&document, root, None, PAGE_SIZE).unwrap();
         assert_eq!(last["layers"].as_array().unwrap().len(), 3);
         assert!(last["next_offset"].is_null());
     }
@@ -1071,7 +1256,7 @@ mod tests {
         for board in [&first, &second] {
             board.save(&original.document, None).unwrap();
             assert_eq!(
-                inspect_frame(&board.load().unwrap().unwrap(), frame_id, 0).unwrap()["frame"],
+                inspect_frame(&board.load().unwrap().unwrap(), frame_id, None, 0).unwrap()["frame"],
                 original.response["frame"]
             );
         }
@@ -1180,11 +1365,50 @@ mod tests {
         let mut doc = Document::default();
         let id = doc.add(Kind::Frame, None, Rect::new(20., 30., 800., 600.));
         doc.node_mut(id).unwrap().name = "\n\t ".into();
-        let result = inspect_frame(&doc, id, 0).unwrap();
+        let result = inspect_frame(&doc, id, None, 0).unwrap();
         let tag: DesignFrameTag = serde_json::from_value(result["frame"].clone()).unwrap();
         assert!(tag.valid());
         assert_eq!(tag.name, format!("Frame {id}"));
         assert_eq!(match_frame_reference(&doc, &tag), Some(id));
+    }
+
+    #[test]
+    fn inspect_frame_with_layer_id_targets_component_subtree_and_crop() {
+        let doc = create_page(&Document::sample()).document;
+        let root = doc
+            .nodes
+            .iter()
+            .find(|n| n.name == "Northwind landing page")
+            .unwrap()
+            .id;
+        let hero = doc.nodes.iter().find(|n| n.name == "Hero").unwrap().id;
+        let cta = doc.nodes.iter().find(|n| n.name == "CTA").unwrap().id;
+        let result = inspect_frame(&doc, root, Some(hero), 0).unwrap();
+        assert_eq!(result["target"]["id"], hero);
+        assert!(result["target_crop"]["width"].as_f64().unwrap() > 0.);
+        let ids: Vec<u64> = result["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_u64().unwrap())
+            .collect();
+        assert!(ids.contains(&cta));
+        assert!(!ids.contains(&hero));
+        assert!(inspect_frame(&doc, root, Some(999_999), 0).is_err());
+
+        let nested_tag = DesignFrameTag {
+            id: root,
+            name: "Hero".into(),
+            x: 0.,
+            y: 0.,
+            layer_id: Some(hero),
+            layer_kind: Some(keel_proto::design_frames::FrameNodeKind::Frame),
+            frame_name: Some("Northwind landing page".into()),
+            width: Some(100.),
+            height: Some(100.),
+            board_chat_id: Some("chat-a".into()),
+        };
+        assert_eq!(match_frame_reference(&doc, &nested_tag), Some(hero));
     }
 
     #[test]

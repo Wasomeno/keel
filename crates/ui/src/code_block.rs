@@ -114,6 +114,7 @@ pub type OnCodeAction = Rc<dyn Fn(CodeAction, &mut App) + 'static>;
 #[derive(Debug, Clone)]
 pub struct CodeBlockProps {
     pub id: String,
+    pub(crate) prepared: Option<Rc<PreparedCode>>,
     pub title: Option<String>,
     pub language: Option<String>,
     pub content: String,
@@ -162,6 +163,7 @@ impl CodeBlockProps {
     pub fn new(id: impl Into<String>, content: impl Into<String>, size: CodeSize) -> Self {
         Self {
             id: id.into(),
+            prepared: None,
             title: None,
             language: None,
             content: content.into(),
@@ -591,8 +593,9 @@ pub fn outer_height(props: &CodeBlockProps, viewport_h: f32, now: Instant) -> f3
         viewport_h
     };
     let window = display_window(props.size, &props.content);
-    let lines = split_line_ranges(&props.content[window.start..window.end])
-        .len()
+    let lines = props.content[window.start..window.end]
+        .split_inclusive('\n')
+        .count()
         .max(1);
     let m = block_layout(
         props.size,
@@ -634,7 +637,13 @@ pub fn render(
         (display_window(props.size, &props.content), None)
     };
     let shown = &props.content[window.start..window.end];
-    let rows = split_line_ranges(shown);
+    let prepared = props.prepared.clone().unwrap_or_else(|| {
+        Rc::new(PreparedCode::new(
+            shown,
+            spans_for(&props.content, window, props.spans.as_ref(), props.closed),
+        ))
+    });
+    let rows = &prepared.lines;
     let metrics = block_layout(
         props.size,
         props.expanded,
@@ -649,7 +658,6 @@ pub fn render(
         .filter(|b| *b == b'\n')
         .count();
     let variants = aligned_variants(props.line_variants.as_deref(), skipped, rows.len());
-    let spans = spans_for(&props.content, window, props.spans.as_ref(), props.closed);
     let numbers = line_numbers_on(props.size, props.line_numbers, rows.len(), props.start_line);
     let first = props.start_line.filter(|n| *n > 0).unwrap_or(1);
     let bg = surface(tokens, props.variant);
@@ -690,9 +698,8 @@ pub fn render(
             tokens,
             syntax,
             &group,
-            &rows,
+            &prepared,
             &variants,
-            &spans,
             numbers,
             first,
             plain,
@@ -899,14 +906,21 @@ fn header(
         .into_any_element()
 }
 
+// A collapsed preview with a Show more button must let a vertical
+// gesture travel through the chat. Keep internal scrolling when expanded
+// or when the viewport is too short to offer expansion.
+fn preview_scroll(mut body: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    body.style().restrict_scroll_to_axis = Some(true);
+    body.overflow_hidden().overflow_x_scroll()
+}
+
 fn body(
     props: &CodeBlockProps,
     t: Tokens,
     syntax: &SyntaxPaintMap,
     group: &SharedString,
-    rows: &[(Range<usize>, String)],
+    prepared: &Rc<PreparedCode>,
     variants: &[LineVariant],
-    spans: &Spans,
     numbers: bool,
     first: u32,
     plain: Hsla,
@@ -916,6 +930,8 @@ fn body(
     copy_body: String,
     on_action: OnCodeAction,
 ) -> AnyElement {
+    let rows = &prepared.lines;
+    let spans = &prepared.spans;
     let (line_h, _) = line_box(props.size);
     let pad_x = if props.size == CodeSize::Compact {
         COMPACT_PAD_X
@@ -1025,9 +1041,8 @@ fn body(
             props: props.clone(),
             t,
             syntax: syntax.clone(),
-            rows: rows.to_vec(),
+            prepared: prepared.clone(),
             variants: variants.to_vec(),
-            spans: spans.clone(),
             numbers,
             first,
             num_w,
@@ -1044,7 +1059,8 @@ fn body(
         }
         .into_any_element();
     }
-    let lines = rows.iter().enumerate().map(|(ix, (range, text))| {
+    let lines = rows.iter().enumerate().map(|(ix, range)| {
+        let text = &copy_body[range.clone()];
         let variant = variants.get(ix).copied().unwrap_or(LineVariant::Default);
         line_row(
             props,
@@ -1077,9 +1093,14 @@ fn body(
                 .max_h(zpx(metrics.cap))
                 .px(zpx(pad_x))
                 .py(zpx(line_box(props.size).1))
-                .when(props.size == CodeSize::Full, |d| d.overflow_y_scroll())
+                .when(props.size == CodeSize::Full, |d| {
+                    if metrics.show_more && !props.expanded {
+                        preview_scroll(d)
+                    } else {
+                        d.overflow_y_scroll().overflow_x_scroll()
+                    }
+                })
                 .when(props.size == CodeSize::Compact, |d| d.overflow_hidden())
-                .when(!props.wraps(), |d| d.overflow_x_scroll())
                 .type_step(step)
                 .font_family(MONO)
                 .text_color(plain)
@@ -1123,9 +1144,8 @@ struct VirtualFullBody {
     props: CodeBlockProps,
     t: Tokens,
     syntax: SyntaxPaintMap,
-    rows: Vec<(Range<usize>, String)>,
+    prepared: Rc<PreparedCode>,
     variants: Vec<LineVariant>,
-    spans: Spans,
     numbers: bool,
     first: u32,
     num_w: f32,
@@ -1175,24 +1195,20 @@ impl Element for VirtualFullBody {
             )
             .read(cx)
             .clone();
-        let scroll_y = (-f32::from(scroll_handle.offset().y)).max(0.);
+        let preview = self.metrics.show_more && !self.props.expanded;
+        let scroll_y = if preview { 0. } else { (-f32::from(scroll_handle.offset().y)).max(0.) };
         let line_h_px = f32::from(zpx(self.line_h)).max(1.0);
         let cap_px = f32::from(zpx(self.metrics.cap));
-        let total = self.rows.len();
+        let total = self.prepared.lines.len();
         let vis_start = ((scroll_y / line_h_px).floor() as usize)
-            .saturating_sub(16)
+            .saturating_sub(3)
             .min(total);
-        let vis_end = (((scroll_y + cap_px) / line_h_px).ceil() as usize + 16).min(total);
+        let vis_end = (((scroll_y + cap_px) / line_h_px).ceil() as usize + 3).min(total);
 
-        let widest_ix = self
-            .rows
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, s))| s.len())
-            .map(|(ix, _)| ix);
-
+        let widest_ix = self.prepared.widest;
         let build_row = |ix: usize| {
-            let (range, text) = &self.rows[ix];
+            let range = &self.prepared.lines[ix];
+            let text = &self.props.content[range.clone()];
             let variant = self
                 .variants
                 .get(ix)
@@ -1202,7 +1218,7 @@ impl Element for VirtualFullBody {
                 &self.props,
                 self.t,
                 &self.syntax,
-                &self.spans,
+                &self.prepared.spans,
                 variant,
                 text,
                 range.start,
@@ -1218,12 +1234,18 @@ impl Element for VirtualFullBody {
             )
         };
 
+        // Group settled lines into stable multi-line text runs. Keep the
+        // per-line path for diff backgrounds and individual streaming fades.
+        let batch = !self.markers && self.props.streaming_lines.is_none();
+        let stride = if batch { 12 } else { 1 };
+        let vis_start = vis_start / stride * stride;
+        let vis_end = (vis_end.div_ceil(stride) * stride).min(total);
         let top_h = vis_start as f32 * self.line_h;
         let bottom_h = (total.saturating_sub(vis_end)) as f32 * self.line_h;
         let width_keeper = widest_ix
             .filter(|&ix| ix < vis_start || ix >= vis_end)
             .map(|ix| {
-                let (_, text) = &self.rows[ix];
+                let text = &self.props.content[self.prepared.lines[ix].clone()];
                 div()
                     .h(px(0.))
                     .overflow_hidden()
@@ -1236,10 +1258,58 @@ impl Element for VirtualFullBody {
                     .when(self.markers, |d| {
                         d.child(div().flex_none().w(zpx(MARKER_W)))
                     })
-                    .child(div().flex_none().whitespace_nowrap().child(text.clone()))
+                    .child(div().flex_none().whitespace_nowrap().child(text.to_owned()))
             });
 
-        let lines = (vis_start..vis_end).map(build_row);
+        let lines = (vis_start..vis_end).step_by(stride).map(|ix| {
+            if !batch {
+                return build_row(ix);
+            }
+            let end = (ix + stride).min(total);
+            let base = self.prepared.lines[ix].start;
+            let text = &self.props.content[base..self.prepared.lines[end - 1].end];
+            let highlights = line_highlights(
+                text.len(),
+                base,
+                &self.prepared.spans,
+                &self.syntax,
+                false,
+                c(self.t.text_faint),
+            );
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .min_w_full()
+                .h(zpx(self.line_h * (end - ix) as f32))
+                .when(self.numbers, |d| {
+                    let labels = (ix..end)
+                        .map(|i| self.first.saturating_add(i as u32).to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(zpx(self.num_w))
+                            .pr(zpx(NUMBER_GAP))
+                            .text_right()
+                            .whitespace_nowrap()
+                            .text_color(c(self.t.text_faint))
+                            .opacity(0.7)
+                            .child(labels),
+                    )
+                })
+                .child(line_text(
+                    &self.props,
+                    text,
+                    ix,
+                    self.order + ix as u64,
+                    self.plain,
+                    self.selection,
+                    highlights,
+                ))
+                .into_any_element()
+        });
         let mut el = div()
             .relative()
             .min_w_0()
@@ -1254,9 +1324,13 @@ impl Element for VirtualFullBody {
                     .max_h(zpx(self.metrics.cap))
                     .px(zpx(self.pad_x))
                     .py(zpx(line_box(self.props.size).1))
-                    .overflow_y_scroll()
-                    .when(!self.props.wraps(), |d| d.overflow_x_scroll())
-                    .track_scroll(&scroll_handle)
+                    .map(|d| {
+                        if preview {
+                            preview_scroll(d)
+                        } else {
+                            d.overflow_y_scroll().overflow_x_scroll().track_scroll(&scroll_handle)
+                        }
+                    })
                     .type_step(self.step)
                     .font_family(MONO)
                     .text_color(self.plain)
@@ -1473,8 +1547,13 @@ pub(crate) fn line_highlights(
             },
         ));
     }
-    for (range, kind) in spans {
-        if range.end <= base || range.start >= base + len {
+    // Syntax runs are emitted in source order and do not overlap.
+    let first = spans.partition_point(|(range, _)| range.end <= base);
+    for (range, kind) in &spans[first..] {
+        if range.start >= base + len {
+            break;
+        }
+        if range.end <= base {
             continue;
         }
         let mut start = range.start.max(base) - base;
@@ -2048,19 +2127,37 @@ fn split_lines(text: &str) -> Vec<&str> {
     }
 }
 
-fn split_line_ranges(text: &str) -> Vec<(Range<usize>, String)> {
-    if text.is_empty() {
-        return Vec::new();
+/// Immutable indices shared by every render of the same fence.
+#[derive(Debug)]
+pub(crate) struct PreparedCode {
+    lines: Vec<Range<usize>>,
+    widest: Option<usize>,
+    spans: Spans,
+}
+
+impl PreparedCode {
+    pub(crate) fn new(text: &str, spans: Spans) -> Self {
+        let mut start = 0;
+        let lines: Vec<_> = text
+            .split_inclusive('\n')
+            .map(|line| {
+                let end = start + line.trim_end_matches('\n').len();
+                let range = start..end;
+                start += line.len();
+                range
+            })
+            .collect();
+        let widest = lines
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, range)| range.len())
+            .map(|(ix, _)| ix);
+        Self {
+            lines,
+            widest,
+            spans,
+        }
     }
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for line in text.split_inclusive('\n') {
-        let end = start + line.len();
-        let bare = line.strip_suffix('\n').unwrap_or(line);
-        out.push((start..start + bare.len(), bare.to_string()));
-        start = end;
-    }
-    out
 }
 
 fn aligned_variants(all: Option<&[LineVariant]>, skipped: usize, shown: usize) -> Vec<LineVariant> {
@@ -2189,6 +2286,19 @@ fn order_base(id: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_code_preserves_utf8_offsets_and_empty_lines() {
+        let text = "hé\n\nlongest\nz";
+        let p = PreparedCode::new(text, vec![]);
+        assert_eq!(p.widest, Some(2));
+        assert_eq!(
+            p.lines.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["hé", "", "longest", "z"]
+        );
+        assert!(PreparedCode::new("", vec![]).lines.is_empty());
+        assert_eq!(PreparedCode::new("a\n", vec![]).lines, vec![0..1]);
+    }
 
     fn near(got: f32, want: f32) {
         assert!((got - want).abs() < 0.05, "{got} != {want}");

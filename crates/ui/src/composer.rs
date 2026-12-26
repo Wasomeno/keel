@@ -174,26 +174,91 @@ impl QuestionPanelState {
         self.record_answer(String::new(), kind)
     }
 
-    /// Record an answer for the current question and advance or complete.
+    /// Record an answer for the current question (replacing any earlier answer
+    /// for the same question when the user revisited it via tabs) and advance.
     pub fn record_answer(
         &mut self,
         value: String,
         kind: QuestionKind,
     ) -> Option<Vec<UserInputAnswer>> {
         let q_id = self.current_question()?.id.clone();
-        self.answers.push(UserInputAnswer {
-            question_id: q_id,
-            kind,
-            value,
-        });
-
-        if self.is_last_page() {
-            Some(std::mem::take(&mut self.answers))
+        if let Some(existing) = self.answers.iter_mut().find(|a| a.question_id == q_id) {
+            existing.value = value;
+            existing.kind = kind;
         } else {
-            self.current_page += 1;
+            self.answers.push(UserInputAnswer {
+                question_id: q_id,
+                kind,
+                value,
+            });
+        }
+
+        if let Some(next) = (0..self.questions.len()).find(|&ix| {
+            ix > self.current_page
+                && !self
+                    .answers
+                    .iter()
+                    .any(|a| a.question_id == self.questions[ix].id)
+        }) {
+            self.current_page = next;
             self.reset_page();
             None
+        } else if self.answers.len() >= self.questions.len() {
+            Some(std::mem::take(&mut self.answers))
+        } else if let Some(unanswered) = (0..self.questions.len()).find(|&ix| {
+            !self
+                .answers
+                .iter()
+                .any(|a| a.question_id == self.questions[ix].id)
+        }) {
+            self.current_page = unanswered;
+            self.reset_page();
+            None
+        } else {
+            Some(std::mem::take(&mut self.answers))
         }
+    }
+
+    /// Jump directly to a question tab in a multi-question batch.
+    pub fn jump_to_page(&mut self, page: usize) {
+        if page < self.questions.len() && page != self.current_page {
+            self.current_page = page;
+            self.reset_page();
+        }
+    }
+
+    /// Whether question `ix` already has a recorded answer.
+    pub fn is_answered(&self, ix: usize) -> bool {
+        let Some(q) = self.questions.get(ix) else {
+            return false;
+        };
+        self.answers.iter().any(|a| a.question_id == q.id)
+    }
+
+    /// Whether every unanswered question is optional (enables "Skip & use defaults").
+    pub fn can_skip_all(&self) -> bool {
+        self.questions
+            .iter()
+            .filter(|q| !self.answers.iter().any(|a| a.question_id == q.id))
+            .all(|q| !q.required)
+            && !self.questions.iter().any(|q| q.is_permission())
+    }
+
+    /// Fill empty answers for all unanswered optional questions and finish the batch.
+    pub fn skip_all_optional(&mut self) -> Option<Vec<UserInputAnswer>> {
+        if !self.can_skip_all() {
+            return None;
+        }
+        for q in &self.questions {
+            if !self.answers.iter().any(|a| a.question_id == q.id) {
+                self.answers.push(UserInputAnswer {
+                    question_id: q.id.clone(),
+                    kind: q.kind,
+                    value: String::new(),
+                });
+            }
+        }
+        Some(std::mem::take(&mut self.answers))
     }
 }
 
@@ -475,15 +540,19 @@ mod tests {
                     label: "A".to_string(),
                     role: Default::default(),
                     detail: None,
+                    recommended: false,
                 },
                 QuestionOption {
                     id: "opt_b".to_string(),
                     label: "B".to_string(),
                     role: Default::default(),
                     detail: None,
+                    recommended: false,
                 },
             ],
             required: true,
+            header: None,
+            context: None,
             tool: None,
             multi: false,
             other: false,
@@ -498,15 +567,19 @@ mod tests {
                     label: "Yes".to_string(),
                     role: Default::default(),
                     detail: None,
+                    recommended: false,
                 },
                 QuestionOption {
                     id: "no".to_string(),
                     label: "No".to_string(),
                     role: Default::default(),
                     detail: None,
+                    recommended: false,
                 },
             ],
             required: false,
+            header: None,
+            context: None,
             tool: None,
             multi: false,
             other: false,
@@ -536,6 +609,8 @@ mod tests {
             prompt: "?".into(),
             options: vec![],
             required,
+            header: None,
+            context: None,
             tool: None,
             multi: false,
             other: false,

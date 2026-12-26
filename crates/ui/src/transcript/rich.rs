@@ -128,17 +128,21 @@ pub(super) fn render(item: &TranscriptRowItem, s: &Arc<Value>, rc: &RowContext) 
                 )
                 .child(div().truncate().child(text(&s["title"]).to_owned())),
         );
-        for (i, section) in list(&s["sections"]).iter().take(6).enumerate() {
-            let spec = Arc::new(section.clone());
-            let child = TranscriptRowItem {
-                block: TranscriptBlock::Rich {
-                    id: format!("{}-section-{i}", item.row_id()),
-                    spec: spec.clone(),
-                },
-                ..item.clone()
-            };
+        let sections = item.sections.get_or_init(|| {
+            list(&s["sections"])
+                .iter()
+                .take(6)
+                .cloned()
+                .map(Arc::new)
+                .collect()
+        });
+        for (i, spec) in sections.iter().enumerate() {
+            let child = item.with_block(TranscriptBlock::Rich {
+                id: format!("{}-section-{i}", item.row_id()),
+                spec: spec.clone(),
+            });
             let p = progress(live_start(item, rc), rc.now, i as u64 * 16, motion::FAST);
-            let section = section_view(&child, &spec, rc);
+            let section = section_view(&child, spec, rc);
             stack = stack.child(
                 section
                     .relative()

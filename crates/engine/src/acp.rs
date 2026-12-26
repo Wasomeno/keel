@@ -824,6 +824,14 @@ impl Engine {
             doc.append_message(&command.message_id, "user", now)?;
             doc.append_text(&command.message_id, "body", &command.text)?;
             doc.set_attachments(&command.message_id, &command.attachments)?;
+            for mut frame in command.design_refs.clone() {
+                if frame.valid() && frame.belongs_to_chat(chat_id) {
+                    frame.board_chat_id = Some(chat_id.to_owned());
+                    let part_id = format!("design-frame-{}", frame.target_node_id());
+                    let spec = serde_json::json!({"component": "design_frame", "frame": frame}).to_string();
+                    let _ = doc.put_ui(&command.message_id, &part_id, &spec);
+                }
+            }
         }
         let run_id = Uuid::new_v4().to_string();
         let journal = Journal::create_attributed(

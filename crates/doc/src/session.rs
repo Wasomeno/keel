@@ -190,7 +190,7 @@ pub struct MessageView {
 }
 
 /// One ledger entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CommandView {
     pub command_id: Uuid,
     pub kind: String,
@@ -204,6 +204,8 @@ pub struct CommandView {
     pub attachments: Vec<Attachment>,
     /// The bot an `@Bot` send is addressed to. `None` for the main agent.
     pub target_bot: Option<String>,
+    /// Validated Design Frames references attached by the composer.
+    pub design_refs: Vec<keel_proto::design_frames::FrameRef>,
     pub outcome: Option<String>,
     /// False for an implement turn the transcript does not draw. Absent in
     /// older commands, which are shown.
@@ -211,7 +213,7 @@ pub struct CommandView {
 }
 
 /// Typed mirror kept next to the document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionView {
     pub meta: SessionMeta,
     pub messages: Vec<Arc<MessageView>>,
@@ -772,6 +774,37 @@ impl SessionDoc {
         Ok(())
     }
 
+    /// Store virtual plan edits / annotations for a plan row inside the session doc
+    /// so drafts survive restarts without touching the original assistant card.
+    pub fn put_plan_draft(&self, row_id: &str, json: &str) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let drafts = doc.get_map("plan_drafts");
+        drafts.insert(row_id, json)?;
+        doc.commit();
+        Ok(())
+    }
+
+    /// Remove stored draft state for a plan row.
+    pub fn delete_plan_draft(&self, row_id: &str) -> Result<(), DocError> {
+        let doc = &self.inner.doc;
+        let drafts = doc.get_map("plan_drafts");
+        drafts.delete(row_id)?;
+        doc.commit();
+        Ok(())
+    }
+
+    /// All virtual plan drafts persisted in this session, keyed by plan `row_id`.
+    pub fn plan_drafts(&self) -> HashMap<String, String> {
+        let drafts = self.inner.doc.get_map("plan_drafts");
+        let mut out = HashMap::new();
+        drafts.for_each(|key, value| {
+            if let ValueOrContainer::Value(loro::LoroValue::String(text)) = value {
+                out.insert(key.to_string(), text.to_string());
+            }
+        });
+        out
+    }
+
     /// Store a typed, native result summary, replacing an earlier receipt on
     /// the same message rather than counting it again.
     pub fn put_tool_outcome_summary(
@@ -871,6 +904,7 @@ impl SessionDoc {
                 attachments,
                 shown,
                 target_bot,
+                design_refs,
                 ..
             } => {
                 entry.insert("kind", "send")?;
@@ -881,6 +915,14 @@ impl SessionDoc {
                 }
                 if let Some(bot_id) = target_bot.as_deref().filter(|id| !id.trim().is_empty()) {
                     entry.insert("target_bot", bot_id)?;
+                }
+                if !design_refs.is_empty() {
+                    let valid: Vec<_> = design_refs.iter().filter(|f| f.valid()).collect();
+                    if !valid.is_empty() {
+                        let raw = serde_json::to_string(&valid)
+                            .map_err(|err| DocError::Encode(err.to_string()))?;
+                        entry.insert("design_refs", raw.as_str())?;
+                    }
                 }
                 if !shown {
                     entry.insert("shown", false)?;
@@ -1306,6 +1348,17 @@ fn decode_attachments(raw: &str) -> Vec<Attachment> {
         .collect()
 }
 
+fn decode_design_refs(raw: &str) -> Vec<keel_proto::design_frames::FrameRef> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<keel_proto::design_frames::FrameRef>>(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(keel_proto::design_frames::FrameRef::valid)
+        .collect()
+}
+
 fn read_commands(doc: &LoroDoc) -> Vec<CommandView> {
     let list = doc.get_list("commands");
     let mut commands = Vec::with_capacity(list.len());
@@ -1327,6 +1380,7 @@ fn read_commands(doc: &LoroDoc) -> Vec<CommandView> {
             answers: map_str(&entry, "answers"),
             attachments: decode_attachments(&map_str(&entry, "attachments")),
             target_bot: map_opt_str(&entry, "target_bot").filter(|id| !id.trim().is_empty()),
+            design_refs: decode_design_refs(&map_str(&entry, "design_refs")),
             outcome: map_opt_str(&entry, "outcome"),
             shown: match entry.get("shown") {
                 Some(loro::ValueOrContainer::Value(loro::LoroValue::Bool(value))) => value,
@@ -1865,6 +1919,7 @@ mod tests {
             attachments: Vec::new(),
             shown: true,
             target_bot: None,
+            design_refs: Vec::new(),
         }
     }
 
@@ -1888,6 +1943,7 @@ mod tests {
             attachments: vec![good.clone(), bad.clone()],
             shown: true,
             target_bot: Some("scout".into()),
+            design_refs: Vec::new(),
         };
         doc.append_command("phone", "phone", &command, 5)
             .expect("append");

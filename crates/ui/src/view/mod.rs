@@ -32,6 +32,7 @@ mod model_picker;
 mod provider_usage;
 mod model_retry;
 mod overlay_routing;
+mod plan_panel;
 mod projects;
 mod prompt_suggestion;
 mod question;
@@ -186,6 +187,8 @@ struct MsgEntry {
     steps: Vec<crate::turn::Step>,
     /// Images on a user message, shown above its text.
     images: Vec<ImageRef>,
+    /// Validated Design Frames references attached to a user message.
+    design_refs: Vec<crate::frame_tag::FrameTag>,
 }
 
 impl MsgEntry {
@@ -201,6 +204,12 @@ impl MsgEntry {
             }];
         }
         let mut rows = Vec::new();
+        if self.role == "user" && !self.design_refs.is_empty() {
+            rows.push(TranscriptBlock::DesignFrames {
+                id: format!("{id}#user-design-frames"),
+                tags: self.design_refs.clone(),
+            });
+        }
         if !self.images.is_empty() {
             rows.push(TranscriptBlock::Images {
                 id: format!("{id}#images"),
@@ -357,10 +366,14 @@ pub struct KeelWindow {
     selected_permission: keel_proto::PermissionMode,
     /// Plan toggle on the hero, before a chat exists. A chat stores its own.
     plan_mode_draft: bool,
-    /// Plan cards keyed by row id: edits, phase, and the fixture.
+    /// Plan cards keyed by row id: edits, annotations, phase, and the fixture.
     plan_cards: HashMap<String, crate::plan::CardState>,
-    /// Remembered approval mode (manual vs auto) per session/chat id.
-    plan_manual_approval: HashMap<String, bool>,
+    /// Remembered approval mode per session/chat id.
+    plan_approval_modes: HashMap<String, crate::plan::ApprovalMode>,
+    /// Right-panel Plan Spec drawer state.
+    plan_panel: plan_panel::PlanPanelState,
+    /// When set, the composer shows an active "Revising Plan vN" context chip.
+    plan_revising_row: Option<String>,
     /// Debug fixture: keep the injected plan row when the session republishes.
     dev_plan_lock: bool,
     show_permission_menu: bool,
@@ -442,6 +455,9 @@ pub struct KeelWindow {
     timeline_view: Entity<chat_timeline::ChatTimelineView>,
     timeline_sync_key: Option<chat_timeline::TimelineSyncKey>,
     timeline_scroll_until: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
+    sidebar_view: Entity<sidebar::SidebarView>,
+    sidebar_latched: std::rc::Rc<std::cell::Cell<bool>>,
+    sidebar_sync_key: Option<(Tokens, u64)>,
     transcript_list: Entity<transcript_list::TranscriptListView>,
     transcript_sync_key: Option<main_pane::TranscriptSyncKey>,
     mr_hydrated_for: Option<(String, u64)>,
@@ -729,6 +745,7 @@ pub struct KeelWindow {
     /// What was picked from the `@` menu (issues, files, folders): chips
     /// above the input, added to the message on send.
     pending_refs: Vec<MentionItem>,
+    focus_composer_pending: bool,
     refs_leaving: HashMap<String, u64>,
     refs_gen: u64,
     chip_widths: std::rc::Rc<std::cell::RefCell<HashMap<String, f32>>>,
@@ -822,6 +839,7 @@ pub struct KeelWindow {
     sound_menu_scroll_y: Option<gpui::Pixels>,
     system_sounds: Vec<String>,
     sound_preview_epoch: u64,
+    sound_preview: Option<crate::notify::NotifyEvent>,
     /// Settings → Sound import: the last failure.
     import_error: Option<String>,
     /// Non-blocking top-edge sweep triggered by ⌘R (`RefreshApp`).
@@ -1472,17 +1490,23 @@ impl KeelWindow {
             let mut commands = crate::dev_control::commands();
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(command) = commands.recv().await {
-                    if let Some(arg) = command.line.strip_prefix("wheel_frame ") {
+                    let stream = command.line.strip_prefix("wheel_stream_frame ");
+                    if let Some(arg) = command.line.strip_prefix("wheel_frame ").or(stream) {
+                        let start = std::time::Instant::now();
                         // Dispatch outside the root borrow: the wheel listener
                         // may synchronously update the chat's follow state.
-                        let Ok(list) =
-                            this.update_in(cx, |this, _, _| this.transcript.list_state.clone())
-                        else {
+                        let Ok(list) = this.update_in(cx, |this, _, cx| {
+                            if stream.is_some() && this.dev_live {
+                                this.dev_stream_delta();
+                                cx.notify();
+                            }
+                            this.transcript.list_state.clone()
+                        }) else {
                             break;
                         };
-                        let Ok(answer) =
-                            cx.update(|window, cx| dev::wheel_frame(&list, arg, window, cx))
-                        else {
+                        let Ok(answer) = cx.update(|window, cx| {
+                            dev::wheel_frame(&list, arg, stream.map(|_| start), window, cx)
+                        }) else {
                             break;
                         };
                         let _ = command.reply.send(answer);
@@ -1774,6 +1798,12 @@ impl KeelWindow {
                 });
             }
         });
+        let sidebar_host = cx.entity().downgrade();
+        let initial_tokens = state.effective_tokens(false);
+        let sidebar_latched = std::rc::Rc::new(std::cell::Cell::new(false));
+        let sidebar_view = cx.new(|_| {
+            sidebar::SidebarView::new(sidebar_host, initial_tokens, sidebar_latched.clone())
+        });
         let transcript_list = cx.new(|_| {
             transcript_list::TranscriptListView::new(
                 hovered_row.clone(),
@@ -1858,7 +1888,9 @@ impl KeelWindow {
             selected_permission: Default::default(),
             plan_mode_draft: false,
             plan_cards: HashMap::new(),
-            plan_manual_approval: HashMap::new(),
+            plan_approval_modes: HashMap::new(),
+            plan_panel: plan_panel::PlanPanelState::default(),
+            plan_revising_row: None,
             dev_plan_lock: false,
             show_permission_menu: false,
             permission_prev: Default::default(),
@@ -1918,6 +1950,9 @@ impl KeelWindow {
             timeline_view,
             timeline_sync_key: None,
             timeline_scroll_until,
+            sidebar_view,
+            sidebar_latched,
+            sidebar_sync_key: None,
             transcript_list,
             transcript_sync_key: None,
             mr_hydrated_for: None,
@@ -2090,6 +2125,7 @@ impl KeelWindow {
             create_error: None,
             restore_draft: None,
             pending_refs: Vec::new(),
+            focus_composer_pending: false,
             refs_leaving: HashMap::new(),
             refs_gen: 0,
             chip_widths: Default::default(),
@@ -2153,6 +2189,7 @@ impl KeelWindow {
             sound_menu_scroll_y: None,
             system_sounds: Vec::new(),
             sound_preview_epoch: 0,
+            sound_preview: None,
             import_error: None,
             app_refresh: None,
             app_refresh_gen: 0,
@@ -2888,7 +2925,7 @@ impl KeelWindow {
 
         if let Some((pending_chat, text, target_bot, images)) = self.pending_first_message.take() {
             if pending_chat == chat_id {
-                self.send_chat_text(&chat_id, text, ChatSendSource::Explicit(images), target_bot, cx);
+                self.send_chat_text(&chat_id, text, ChatSendSource::Explicit(images), target_bot, Vec::new(), cx);
             } else {
                 self.pending_first_message = Some((pending_chat, text, target_bot, images));
             }
@@ -3105,6 +3142,7 @@ impl KeelWindow {
                         for event in buffered {
                             this.apply_chat_event(event, cx);
                         }
+                        this.load_plan_drafts_for_chat(&chat_id, cx);
                     }
                     Err(err) => this.report("subscribe_chat failed", err.clone()),
                 }
@@ -3404,9 +3442,11 @@ impl KeelWindow {
         }
         if should_play_sound(&settings, crate::platform_notify::app_active())
             && self.sound_gate.allow(std::time::Instant::now())
-            && let Some(path) = crate::background::sound_path(&self.state.data_dir, &settings.sound)
+            && let Some(sound) =
+                crate::background::alert_sound(&self.state.data_dir, &settings.sound, event)
         {
-            crate::platform_notify::play_sound(&path, settings.volume);
+            crate::platform_notify::play_sound(sound, settings.volume);
+            self.sound_preview = None;
         }
         cx.notify();
     }
@@ -3530,6 +3570,16 @@ impl KeelWindow {
             // Steps in stream order; live text ahead of the doc is kept.
             let old = std::mem::take(&mut entry.steps);
             entry.steps = crate::turn::merge_doc(id, old, crate::turn::doc_steps(view));
+        } else if entry.role == "user" {
+            let mut tags = Vec::new();
+            for step in crate::turn::doc_steps(view) {
+                if let crate::turn::DocStep::DesignFrame { tag, .. } = step {
+                    tag.push_into(&mut tags);
+                }
+            }
+            if !tags.is_empty() {
+                entry.design_refs = tags;
+            }
         }
         // Tools and thinking need no parse: show them now.
         self.publish_rows(id);
@@ -3802,6 +3852,7 @@ impl KeelWindow {
                 blocks: MessageBlockState::new(id.to_string()),
                 steps: Vec::new(),
                 images: Vec::new(),
+                design_refs: Vec::new(),
             })
     }
 
@@ -4452,10 +4503,14 @@ impl KeelWindow {
                             .any(|stamp| stamp.at.elapsed() < Duration::from_millis(360));
                     let running = !this.reduced()
                         && (this.running_subagent_count() > 0
-                            || this.transcript.row_motion.traces_active(
+                            || (this.transcript.row_motion.traces_active(
                                 &this.transcript.items,
                                 crate::trace_view::now_ms(),
-                            ));
+                            ) && this.transcript.row_motion.visible(
+                                &this.transcript.list_state,
+                                &this.transcript.items,
+                                crate::trace_view::now_ms(),
+                            )));
                     // The model picker's skeleton, and its crossfade into rows.
                     let picker = this.model_picker_is_open()
                         && (this.demo_model_loader
@@ -4773,7 +4828,7 @@ impl KeelWindow {
         {
             (at, query, true)
         } else if let Some((at, query)) = self.regular_at_query(&text, cursor).or_else(|| {
-            let board = self.full_view_mention_board()?;
+            let board = self.active_design_mention_board()?;
             let owner = self.current_chat.as_deref()?;
             let input = self.composer.read(cx);
             if !input.selected_range().is_empty() {
@@ -4784,7 +4839,9 @@ impl KeelWindow {
                 cursor,
                 input.tokens().iter().map(|span| span.range()),
             )?;
-            (!frame_mentions::rank_frames(board.read(cx).composer_frames(owner), query).is_empty())
+            let selected = board.read(cx).selected_composer_nodes(owner);
+            let selected_ids: Vec<u64> = selected.iter().map(|n| n.target_node_id()).collect();
+            (!frame_mentions::rank_nodes(board.read(cx).composer_nodes(owner), &selected_ids, query).is_empty())
                 .then_some((at, query))
         }) {
             (at, query, false)
@@ -4844,11 +4901,47 @@ impl KeelWindow {
             .or_else(|| crate::mention::mention_query(text, cursor))
     }
 
-    fn full_view_mention_board(&self) -> Option<Entity<crate::design_frames::DesignEditor>> {
-        if !self.design_chat_full_view() {
+    fn active_design_mention_board(&self) -> Option<Entity<crate::design_frames::DesignEditor>> {
+        if self.active_bot().is_some() {
             return None;
         }
         self.existing_design_editor(self.current_chat.as_deref()?)
+    }
+
+    pub(super) fn push_design_refs(
+        &mut self,
+        nodes: Vec<keel_proto::design_frames::FrameRef>,
+        focus_composer: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(owner) = self.current_chat.as_deref() else {
+            return;
+        };
+        let mut changed = false;
+        for node in nodes {
+            if !node.valid() || !node.belongs_to_chat(owner) {
+                continue;
+            }
+            let item = MentionItem::Frame(node);
+            let key = item.key();
+            if self.refs_leaving.remove(&key).is_some() {
+                changed = true;
+            } else if !self.pending_refs.iter().any(|existing| existing.key() == key) {
+                self.pending_refs.push(item);
+                changed = true;
+            }
+        }
+        if focus_composer {
+            self.composer.update(cx, |input, _| {
+                // Focus happens on next render pass if no window ref is here;
+                // callers with Window focus immediately.
+                let _ = input;
+            });
+            self.focus_composer_pending = true;
+        }
+        if changed || focus_composer {
+            cx.notify();
+        }
     }
 
     fn ensure_at_candidates(&mut self, cx: &mut Context<Self>) {
@@ -5028,6 +5121,17 @@ impl KeelWindow {
         let m = self.mention.take().expect("mention checked above");
         let text = if let Some(path) = item.drill_text(drill) {
             path
+        } else if drill
+            && let MentionItem::Frame(ref frame) = item
+            && self
+                .active_design_mention_board()
+                .is_some_and(|board| {
+                    board
+                        .read(cx)
+                        .composer_node_has_children(frame.target_node_id())
+                })
+        {
+            format!("@{}/", frame.name)
         } else {
             match item {
                 // One command per message, first among the cards: it leads the
@@ -5089,10 +5193,13 @@ impl KeelWindow {
         else {
             return;
         };
-        let Some(board) = self.full_view_mention_board() else {
+        let Some(board) = self.active_design_mention_board() else {
             return;
         };
-        let Some(live) = board.read(cx).composer_frame(&owner, picked.id) else {
+        let Some(live) = board
+            .read(cx)
+            .composer_node(&owner, picked.target_node_id())
+        else {
             return;
         };
         self.composer.update(cx, |input, cx| {
@@ -5109,6 +5216,7 @@ impl KeelWindow {
                 frame_mentions::insert(input, at..cursor, &owner, &live, window, cx);
             }
         });
+        self.set_design_hover_highlight(None, cx);
     }
 
     /// Picked references that aren't folding away: what a send includes.
@@ -5162,16 +5270,30 @@ impl KeelWindow {
     }
 
     fn regular_at_matches_with_frames(&self, query: &str, cx: &gpui::App) -> Vec<MentionItem> {
-        let mut items = self.regular_at_matches(query);
+        let mut frame_items = Vec::new();
         if self.active_bot().is_none()
             && let Some(owner) = self.current_chat.as_deref()
-            && let Some(editor) = self.full_view_mention_board()
+            && let Some(editor) = self.active_design_mention_board()
         {
-            items.extend(
-                frame_mentions::rank_frames(editor.read(cx).composer_frames(owner), query)
+            let board = editor.read(cx);
+            let selected = board.selected_composer_nodes(owner);
+            let selected_ids: Vec<u64> = selected.iter().map(|n| n.target_node_id()).collect();
+            frame_items.extend(
+                frame_mentions::rank_nodes(board.composer_nodes(owner), &selected_ids, query)
                     .into_iter()
                     .map(MentionItem::Frame),
             );
+        }
+        let mut items = self.regular_at_matches(query);
+        if self.design_frames_panel_visible() {
+            // Keep Design board items right at the top when actively designing.
+            let insert_at = items
+                .iter()
+                .position(|item| !matches!(item, MentionItem::Bot(_)))
+                .unwrap_or(items.len());
+            items.splice(insert_at..insert_at, frame_items);
+        } else {
+            items.extend(frame_items);
         }
         items
     }
@@ -5277,39 +5399,85 @@ impl KeelWindow {
             return;
         }
         let draft = self.composer.read(cx).content();
-        let tagged = frame_mentions::has_frames(&draft);
-        let typed = if tagged {
+        let inline_tagged = frame_mentions::has_frames(&draft);
+        let strip_frames: Vec<keel_proto::design_frames::FrameRef> = self
+            .live_refs()
+            .filter_map(|item| match item {
+                MentionItem::Frame(frame) => Some(frame.clone()),
+                _ => None,
+            })
+            .collect();
+        let tagged = inline_tagged || !strip_frames.is_empty();
+        let (typed, mut design_refs) = if tagged {
             let owner = self
                 .current_chat
                 .clone()
                 .filter(|chat| self.state.active_tab.as_ref() == Some(chat));
-            let wire = owner
-                .as_deref()
-                .and_then(|owner| {
-                    let editor = self
-                        .existing_design_editor(owner)
-                        .or_else(|| self.design_editor(window, cx))?;
-                    Some(frame_mentions::encode(&draft, owner, |id| {
-                        editor.read(cx).composer_frame(owner, id)
-                    }))
-                })
-                .unwrap_or(Err(frame_mentions::STALE));
-            let Ok(wire) = wire else {
+            let resolved = owner.as_deref().and_then(|owner| {
+                let editor = self
+                    .existing_design_editor(owner)
+                    .or_else(|| self.design_editor(window, cx))?;
+                let (wire, mut refs) = if inline_tagged {
+                    frame_mentions::encode(&draft, owner, |node_id| {
+                        editor.read(cx).composer_node(owner, node_id)
+                    })
+                    .ok()?
+                } else {
+                    (draft.text().trim().to_owned(), Vec::new())
+                };
+                for strip in &strip_frames {
+                    let Some(live) = editor.read(cx).composer_node(owner, strip.target_node_id())
+                    else {
+                        return None;
+                    };
+                    if !live.belongs_to_chat(owner) {
+                        return None;
+                    }
+                    if !refs
+                        .iter()
+                        .any(|r| r.target_node_id() == live.target_node_id())
+                    {
+                        refs.push(live);
+                    }
+                }
+                Some((wire, refs))
+            });
+            let Some((wire, refs)) = resolved else {
                 self.report("Not sent", frame_mentions::STALE);
                 cx.notify();
                 return;
             };
-            wire
+            (wire, refs)
         } else {
-            draft.text().trim().to_owned()
+            (draft.text().trim().to_owned(), Vec::new())
         };
         let live: Vec<MentionItem> = self.live_refs().cloned().collect();
-        let text = with_refs(&typed, &live);
+        let mut text = with_refs(&typed, &live);
         let reply_bot = self
             .reply_draft
             .as_ref()
             .and_then(|reply| reply.bot_id.as_deref());
         let target_bot = send_target(&text, &self.bots.store, reply_bot);
+        if !design_refs.is_empty() {
+            let footer_entries: Vec<String> = design_refs
+                .iter()
+                .map(frame_mentions::format_wire_footer_entry)
+                .collect();
+            let footer = format!(
+                "[Design references on this chat's board:\n{}\n]",
+                footer_entries
+                    .iter()
+                    .map(|entry| format!("- {entry}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            if text.is_empty() {
+                text = footer;
+            } else {
+                text.push_str("\n\n");
+                text.push_str(&footer);
+            }
+        }
         if self.attaching > 0 {
             return; // an image is still being stored; sending now would drop it
         }
@@ -5366,7 +5534,14 @@ impl KeelWindow {
                     None => text,
                 };
                 self.clear_composer(window, cx);
-                self.send_chat_text(&chat_id, text, ChatSendSource::Composer, target_bot, cx);
+                self.send_chat_text(
+                    &chat_id,
+                    text,
+                    ChatSendSource::Composer,
+                    target_bot,
+                    std::mem::take(&mut design_refs),
+                    cx,
+                );
             }
             PrimaryButtonAction::Stop => self.handle_interrupt(cx),
         }
@@ -5462,11 +5637,19 @@ impl KeelWindow {
         let Some(plan) = self.plan_of(row_id) else {
             return false;
         };
-        let mut card = crate::plan::CardState::from_plan(&plan, phase);
-        if let Some(chat_id) = &self.current_chat {
-            if let Some(&manual) = self.plan_manual_approval.get(chat_id) {
-                card.manual = manual;
-            }
+        let mode = self
+            .current_chat
+            .as_ref()
+            .and_then(|chat_id| self.plan_approval_modes.get(chat_id).copied())
+            .unwrap_or(crate::plan::ApprovalMode::AutoEdit);
+        let mut card = crate::plan::CardState::from_plan_with_mode(&plan, phase, mode);
+        if let Some(parent_id) = plan.parent_row_id.as_deref()
+            && let Some(prev) = self.plan_of(parent_id)
+        {
+            card.diff_badge = Some(crate::plan::diff_counts(
+                &prev.to_markdown(None),
+                &plan.to_markdown(None),
+            ));
         }
         self.plan_cards.insert(row_id.to_string(), card);
         true
@@ -5476,57 +5659,80 @@ impl KeelWindow {
         let Some(card) = self.plan_cards.get(row_id) else {
             return;
         };
-        let titles: Vec<String> = card
-            .titles
+        let updates: Vec<(String, Option<String>, Option<String>)> = card
+            .steps
             .iter()
-            .map(|input| input.read(cx).value().to_string())
-            .collect();
-        let notes: Vec<String> = card
-            .notes
-            .iter()
-            .map(|input| input.read(cx).value().to_string())
+            .map(|step| {
+                (
+                    step.id.clone(),
+                    card.title_inputs
+                        .get(&step.id)
+                        .map(|input| input.read(cx).value().to_string()),
+                    card.note_inputs
+                        .get(&step.id)
+                        .map(|input| input.read(cx).value().to_string()),
+                )
+            })
             .collect();
         let Some(card) = self.plan_cards.get_mut(row_id) else {
             return;
         };
-        for (ix, title) in titles.into_iter().enumerate() {
-            if let Some(step) = card.steps.get_mut(ix) {
-                let title = title.trim();
-                if !title.is_empty() {
-                    step.title = title.to_string();
+        let mut empty_title = false;
+        for (step_id, title, note) in updates {
+            if let Some(step) = card.steps.iter_mut().find(|s| s.id == step_id) {
+                if let Some(title) = title {
+                    let trimmed = title.trim();
+                    if trimmed.is_empty() {
+                        empty_title = true;
+                    } else {
+                        step.title = trimmed.to_string();
+                    }
+                }
+                if let Some(note) = note {
+                    step.note = note.trim().to_string();
                 }
             }
         }
-        for (ix, note) in notes.into_iter().enumerate() {
-            if let Some(step) = card.steps.get_mut(ix) {
-                step.note = note.trim().to_string();
-            }
-        }
+        card.validation_error = empty_title
+            .then(|| "Step titles cannot be empty — previous title kept.".to_string());
     }
 
     fn fill_plan_inputs(&mut self, row_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(card) = self.plan_cards.get(row_id) else {
+        let Some((steps, existing_titles, existing_notes)) = self.plan_cards.get(row_id).map(|c| {
+            (
+                c.steps.clone(),
+                c.title_inputs.keys().cloned().collect::<HashSet<_>>(),
+                c.note_inputs.keys().cloned().collect::<HashSet<_>>(),
+            )
+        }) else {
             return;
         };
-        if card.titles.len() == card.steps.len() && !card.steps.is_empty() {
-            return;
-        }
-        let steps = card.steps.clone();
-        let mut titles = Vec::new();
-        let mut notes = Vec::new();
+        let live_ids: HashSet<String> = steps.iter().map(|s| s.id.clone()).collect();
+        let mut new_titles = Vec::new();
+        let mut new_notes = Vec::new();
         for step in &steps {
-            let title = cx.new(|cx| InputState::new(window, cx).placeholder("Step"));
-            let text = step.title.clone();
-            title.update(cx, |input, cx| input.set_value(text, window, cx));
-            let note = cx.new(|cx| InputState::new(window, cx).placeholder("Note"));
-            let text = step.note.clone();
-            note.update(cx, |input, cx| input.set_value(text, window, cx));
-            titles.push(title);
-            notes.push(note);
+            if !existing_titles.contains(&step.id) {
+                let title = cx.new(|cx| InputState::new(window, cx).placeholder("Step title"));
+                let text = step.title.clone();
+                title.update(cx, |input, cx| input.set_value(text, window, cx));
+                new_titles.push((step.id.clone(), title));
+            }
+            if !existing_notes.contains(&step.id) {
+                let note = cx.new(|cx| InputState::new(window, cx).placeholder("Note (optional)"));
+                let text = step.note.clone();
+                note.update(cx, |input, cx| input.set_value(text, window, cx));
+                new_notes.push((step.id.clone(), note));
+            }
         }
         if let Some(card) = self.plan_cards.get_mut(row_id) {
-            card.titles = titles;
-            card.notes = notes;
+            card.title_inputs.retain(|id, _| live_ids.contains(id));
+            card.note_inputs.retain(|id, _| live_ids.contains(id));
+            for (id, inp) in new_titles {
+                card.title_inputs.insert(id, inp);
+            }
+            for (id, inp) in new_notes {
+                card.note_inputs.insert(id, inp);
+            }
         }
     }
 
@@ -5550,62 +5756,125 @@ impl KeelWindow {
                     });
                 self.approve_plan(&row_id, mode, window, cx);
             }
+            PlanOpenDrawer { row_id, mode } => {
+                if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    card.close_menus();
+                }
+                self.open_plan_drawer(row_id, mode, window, cx);
+            }
             PlanEdit { row_id } => {
                 if self.ensure_plan(&row_id, crate::plan::Phase::Editing) {
                     if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                        card.close_menus();
+                        card.edit_backup = Some(card.to_draft());
+                        card.validation_error = None;
                         card.phase = crate::plan::Phase::Editing;
                         card.fade = card.fade.wrapping_add(1);
                     }
                     self.fill_plan_inputs(&row_id, window, cx);
                 }
             }
-            PlanAsk { .. } => {
-                self.composer
-                    .update(cx, |input, cx| input.focus(window, cx));
+            PlanAsk { row_id } => {
+                if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    card.close_menus();
+                }
+                let has_annotations = self
+                    .plan_cards
+                    .get(&row_id)
+                    .is_some_and(|c| !c.annotations.is_empty());
+                if has_annotations {
+                    self.send_plan_annotations(&row_id, window, cx);
+                } else {
+                    self.plan_revising_row = Some(row_id);
+                    self.composer
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
             }
             PlanDone { row_id } => {
                 self.read_plan_inputs(&row_id, cx);
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
                     card.phase = crate::plan::Phase::Ready;
-                    card.titles.clear();
-                    card.notes.clear();
+                    card.edit_backup = None;
+                    card.title_inputs.clear();
+                    card.note_inputs.clear();
+                    card.dirty = true;
+                    card.fade = card.fade.wrapping_add(1);
+                }
+                self.persist_plan_draft(&row_id, cx);
+            }
+            PlanCancelEdit { row_id } => {
+                if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    if let Some(backup) = card.edit_backup.take() {
+                        card.apply_draft(backup);
+                    }
+                    card.phase = crate::plan::Phase::Ready;
+                    card.title_inputs.clear();
+                    card.note_inputs.clear();
+                    card.validation_error = None;
                     card.fade = card.fade.wrapping_add(1);
                 }
             }
             PlanAdd { row_id } => {
                 self.read_plan_inputs(&row_id, cx);
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    let id = format!("s-{}", uuid::Uuid::new_v4().simple());
                     card.steps.push(crate::plan::EditStep {
+                        id,
                         title: "New step".into(),
+                        detail: String::new(),
                         note: String::new(),
-                        kind: crate::plan::Kind::Other,
+                        kind: crate::plan::Kind::Edit,
                         targets: Vec::new(),
                     });
-                    card.titles.clear();
-                    card.notes.clear();
+                    card.dirty = true;
                 }
                 self.fill_plan_inputs(&row_id, window, cx);
             }
             PlanDelete { row_id, index } => {
                 self.read_plan_inputs(&row_id, cx);
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
-                    if index < card.steps.len() {
-                        card.steps.remove(index);
+                    if card.steps.len() > 1 && index < card.steps.len() {
+                        let removed = card.steps.remove(index);
+                        card.title_inputs.remove(&removed.id);
+                        card.note_inputs.remove(&removed.id);
+                        card.dirty = true;
                     }
-                    card.titles.clear();
-                    card.notes.clear();
                     card.drag_from = None;
+                    card.drag_over = None;
                 }
                 self.fill_plan_inputs(&row_id, window, cx);
+            }
+            PlanCycleKind { row_id, index } => {
+                self.read_plan_inputs(&row_id, cx);
+                if let Some(card) = self.plan_cards.get_mut(&row_id)
+                    && let Some(step) = card.steps.get_mut(index)
+                {
+                    step.kind = step.kind.cycle();
+                    card.dirty = true;
+                }
+            }
+            PlanMove { row_id, from, to } => {
+                self.read_plan_inputs(&row_id, cx);
+                if let Some(card) = self.plan_cards.get_mut(&row_id)
+                    && from != to
+                    && from < card.steps.len()
+                    && to < card.steps.len()
+                {
+                    let step = card.steps.remove(from);
+                    card.steps.insert(to, step);
+                    card.dirty = true;
+                }
             }
             PlanDrag { row_id, index } => {
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
                     card.drag_from = Some(index);
+                    card.drag_over = Some(index);
                 }
             }
             PlanDrop { row_id, index } => {
                 self.read_plan_inputs(&row_id, cx);
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    card.drag_over = None;
                     if let Some(from) = card.drag_from.take()
                         && from != index
                         && from < card.steps.len()
@@ -5613,16 +5882,19 @@ impl KeelWindow {
                     {
                         let step = card.steps.remove(from);
                         card.steps.insert(index, step);
+                        card.dirty = true;
                     }
-                    card.titles.clear();
-                    card.notes.clear();
                 }
-                self.fill_plan_inputs(&row_id, window, cx);
             }
             PlanToggle { row_id } => {
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
                     card.expanded = !card.expanded;
                     card.fade = card.fade.wrapping_add(1);
+                }
+            }
+            PlanToggleSteps { row_id } => {
+                if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    card.show_all_steps = !card.show_all_steps;
                 }
             }
             PlanToggleTargets { row_id, step_ix } => {
@@ -5635,32 +5907,86 @@ impl KeelWindow {
                 }
             }
             PlanToggleModeMenu { row_id } => {
-                if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                if self.ensure_plan(&row_id, crate::plan::Phase::Ready)
+                    && let Some(card) = self.plan_cards.get_mut(&row_id)
+                {
+                    card.show_overflow_menu = false;
                     card.show_mode_menu = !card.show_mode_menu;
                 }
             }
-            PlanSetManual { row_id, manual } => {
-                if let Some(card) = self.plan_cards.get_mut(&row_id) {
-                    card.manual = manual;
-                    card.mode = if manual {
-                        crate::plan::ApprovalMode::Ask
-                    } else {
-                        crate::plan::ApprovalMode::AutoEdit
-                    };
+            PlanToggleOverflowMenu { row_id } => {
+                if self.ensure_plan(&row_id, crate::plan::Phase::Ready)
+                    && let Some(card) = self.plan_cards.get_mut(&row_id)
+                {
                     card.show_mode_menu = false;
-                }
-                if let Some(chat_id) = self.current_chat.clone() {
-                    self.plan_manual_approval.insert(chat_id, manual);
+                    card.show_overflow_menu = !card.show_overflow_menu;
                 }
             }
-            PlanSetMode { row_id, mode } => {
+            PlanToggleFreshContext { row_id } => {
+                if self.ensure_plan(&row_id, crate::plan::Phase::Ready)
+                    && let Some(card) = self.plan_cards.get_mut(&row_id)
+                {
+                    card.fresh_context = !card.fresh_context;
+                }
+                self.persist_plan_draft(&row_id, cx);
+            }
+            PlanCloseMenus { row_id } => {
                 if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    card.close_menus();
+                }
+            }
+            PlanSetManual { row_id, manual } => {
+                let mode = if manual {
+                    crate::plan::ApprovalMode::Ask
+                } else {
+                    crate::plan::ApprovalMode::AutoEdit
+                };
+                if self.ensure_plan(&row_id, crate::plan::Phase::Ready)
+                    && let Some(card) = self.plan_cards.get_mut(&row_id)
+                {
                     card.set_mode(mode);
                     card.show_mode_menu = false;
                 }
                 if let Some(chat_id) = self.current_chat.clone() {
-                    self.plan_manual_approval
-                        .insert(chat_id, mode == crate::plan::ApprovalMode::Ask);
+                    self.plan_approval_modes.insert(chat_id, mode);
+                }
+                self.persist_plan_draft(&row_id, cx);
+            }
+            PlanSetMode { row_id, mode } => {
+                if self.ensure_plan(&row_id, crate::plan::Phase::Ready)
+                    && let Some(card) = self.plan_cards.get_mut(&row_id)
+                {
+                    card.set_mode(mode);
+                    card.show_mode_menu = false;
+                }
+                if let Some(chat_id) = self.current_chat.clone() {
+                    self.plan_approval_modes.insert(chat_id, mode);
+                }
+                self.persist_plan_draft(&row_id, cx);
+            }
+            PlanSaveWorkspace { row_id } => {
+                if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    card.close_menus();
+                }
+                self.save_plan_to_workspace(&row_id, cx);
+            }
+            PlanCopyMarkdown { row_id } => {
+                if let Some(card) = self.plan_cards.get_mut(&row_id) {
+                    card.close_menus();
+                }
+                self.copy_plan_markdown(&row_id, cx);
+            }
+            PlanDiscard { row_id } => {
+                if self.ensure_plan(&row_id, crate::plan::Phase::Ready)
+                    && let Some(card) = self.plan_cards.get_mut(&row_id)
+                {
+                    card.close_menus();
+                    card.phase = crate::plan::Phase::Rejected;
+                    card.expanded = false;
+                    card.fade = card.fade.wrapping_add(1);
+                }
+                if self.plan_revising_row.as_deref() == Some(row_id.as_str()) {
+                    self.plan_revising_row = None;
                 }
             }
             _ => {}
@@ -5668,17 +5994,10 @@ impl KeelWindow {
         cx.notify();
     }
 
+    /// Scoped strictly to the active chat's `transcript.items` so pending plans
+    /// in another chat never leak into prompt suggestions, design chat badges,
+    /// or `Cmd+Enter` approval.
     pub(super) fn is_plan_pending(&self) -> bool {
-        for card in self.plan_cards.values() {
-            if matches!(
-                card.phase,
-                crate::plan::Phase::Ready
-                    | crate::plan::Phase::Editing
-                    | crate::plan::Phase::Streaming
-            ) {
-                return true;
-            }
-        }
         for item in self.transcript.items.iter() {
             if let crate::markdown::TranscriptBlock::PlanCard { id, .. } = &item.block {
                 let phase = self
@@ -5700,15 +6019,7 @@ impl KeelWindow {
     }
 
     pub(super) fn pending_plan_row_id(&self) -> Option<String> {
-        for (id, card) in &self.plan_cards {
-            if matches!(
-                card.phase,
-                crate::plan::Phase::Ready | crate::plan::Phase::Editing
-            ) {
-                return Some(id.clone());
-            }
-        }
-        for item in self.transcript.items.iter() {
+        for item in self.transcript.items.iter().rev() {
             if let crate::markdown::TranscriptBlock::PlanCard { id, .. } = &item.block {
                 let phase = self
                     .plan_cards
@@ -5731,16 +6042,30 @@ impl KeelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Never hijack Cmd+Enter while the user is typing revision feedback!
+        if !self.composer.read(cx).value().trim().is_empty() {
+            return false;
+        }
         let Some(row_id) = self.pending_plan_row_id() else {
             return false;
         };
-        let mode = self.plan_cards.get(&row_id).map(|c| c.mode).unwrap_or(
-            if self.plan_cards.get(&row_id).is_some_and(|c| c.manual) {
-                crate::plan::ApprovalMode::Ask
-            } else {
-                crate::plan::ApprovalMode::AutoEdit
-            },
-        );
+        if self
+            .plan_cards
+            .get(&row_id)
+            .is_some_and(|c| c.phase == crate::plan::Phase::Editing)
+        {
+            return false;
+        }
+        let mode = self
+            .plan_cards
+            .get(&row_id)
+            .map(|c| c.mode)
+            .or_else(|| {
+                self.current_chat
+                    .as_ref()
+                    .and_then(|chat_id| self.plan_approval_modes.get(chat_id).copied())
+            })
+            .unwrap_or(crate::plan::ApprovalMode::AutoEdit);
         if let Some(card) = self.plan_cards.get_mut(&row_id) {
             card.fade = 0; // No animation on keyboard actions!
         }
@@ -5771,17 +6096,25 @@ impl KeelWindow {
         if card.steps.is_empty() || !card.phase.buttons_enabled() {
             return;
         }
-        let text = crate::plan::ApprovedPlan::new(row_id, &plan, &card.steps).execution_prompt();
+        let fresh_context = card.fresh_context;
+        let include_notes = !card.annotations.is_empty();
+        let step_titles: Vec<String> = card.steps.iter().map(|s| s.title.clone()).collect();
+        let step_count = step_titles.len();
+        let text = crate::plan::ApprovedPlan::from_card(row_id, &plan, card, include_notes)
+            .execution_prompt();
         card.phase = crate::plan::Phase::Approved;
+        card.close_menus();
         card.expanded = false;
-        card.titles.clear();
-        card.notes.clear();
+        card.title_inputs.clear();
+        card.note_inputs.clear();
+        card.dirty = false;
+        card.progress = Some((0, step_count));
         card.fade = card.fade.wrapping_add(1);
         let perm = mode.to_permission();
         self.selected_permission = perm;
+        self.plan_revising_row = None;
         if let Some(id) = self.current_chat.clone() {
-            self.plan_manual_approval
-                .insert(id.clone(), mode == crate::plan::ApprovalMode::Ask);
+            self.plan_approval_modes.insert(id.clone(), mode);
             if let Some(chat) = self.state.chats.get_mut(&id) {
                 chat.plan_mode = false;
                 chat.permission = perm.as_str().to_string();
@@ -5789,12 +6122,44 @@ impl KeelWindow {
         } else {
             self.plan_mode_draft = false;
         }
+        // Immediately seed the live composer_todo progress tray from the approved steps.
+        self.todo_state
+            .seed_from_plan(format!("plan-approved-{row_id}"), step_titles);
         self.push_chat_options(cx);
         self.dev_plan_lock = false;
         if let Some(chat_id) = self.current_chat.clone() {
             self.composer
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.send_text(&chat_id, text, false, None, cx);
+            if fresh_context && let Some(client) = self.client.clone() {
+                let cid = chat_id.clone();
+                let rid = row_id.to_string();
+                let msg_id = uuid::Uuid::new_v4().to_string();
+                let cmd = keel_proto::UserCommand::Send {
+                    command_id: new_command_id(),
+                    message_id: msg_id,
+                    text,
+                    attachments: Vec::new(),
+                    target_bot: None,
+                    design_refs: Vec::new(),
+                    shown: false,
+                };
+                self.start_prompt_loader(&cid, None, "");
+                cx.spawn(async move |this, cx| {
+                    let _ = client
+                        .call("clear_native_session", serde_json::json!({ "chat_id": cid }))
+                        .await;
+                    let _ = client.queue_command(&cid, cmd).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.plan_panel.status_banner =
+                            Some(("Started execution in a fresh context".into(), false));
+                        let _ = rid;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            } else {
+                self.send_text(&chat_id, text, false, None, cx);
+            }
         }
         cx.notify();
     }
@@ -5814,7 +6179,7 @@ impl KeelWindow {
         } else {
             ChatSendSource::Hidden
         };
-        self.send_chat_text(chat_id, text, source, target_bot, cx);
+        self.send_chat_text(chat_id, text, source, target_bot, Vec::new(), cx);
     }
 
     fn send_chat_text(
@@ -5823,11 +6188,34 @@ impl KeelWindow {
         text: String,
         source: ChatSendSource,
         target_bot: Option<String>,
+        design_refs: Vec<keel_proto::design_frames::FrameRef>,
         cx: &mut Context<Self>,
     ) {
         let shown = !matches!(source, ChatSendSource::Hidden);
-        if shown && !self.plan_on_value() {
-            self.reject_open_plans();
+        let mut text = text;
+        if shown {
+            let trimmed = text.trim();
+            if trimmed == "/plan" {
+                self.select_plan(cx);
+                return;
+            }
+            if let Some(rest) = trimmed.strip_prefix("/plan ") {
+                self.select_plan(cx);
+                text = rest.trim().to_string();
+            }
+            if let Some(rev_row) = self.plan_revising_row.take()
+                && let Some(plan) = self.plan_of(&rev_row)
+            {
+                let prefix = format!(
+                    "[Revising plan \"{}\" (v{}). Keep Plan mode on and emit v{} via `keel-ui__show_plan`.]\n\n",
+                    plan.title,
+                    plan.version,
+                    plan.version + 1
+                );
+                text = format!("{prefix}{text}");
+            } else if !self.plan_on_value() {
+                self.reject_open_plans();
+            }
         }
         let Some(client) = self.client.clone() else {
             return;
@@ -5859,6 +6247,7 @@ impl KeelWindow {
             attachments,
             shown,
             target_bot,
+            design_refs,
         };
         // Dr. Keelee can create a DM without a model. Save the chip's pick
         // before queueing so the first turn cannot race a detached options RPC.
@@ -6400,6 +6789,20 @@ impl KeelWindow {
         if let Some((qid, Some(answers))) = self.with_panel(|p| p.escape()) {
             self.finish_question(qid, answers, None, cx);
         }
+        self.focus_question = true;
+        cx.notify();
+    }
+
+    pub(super) fn skip_all_questions(&mut self, cx: &mut Context<Self>) {
+        if let Some((qid, Some(answers))) = self.with_panel(|p| p.skip_all_optional()) {
+            self.finish_question(qid, answers, None, cx);
+        }
+        self.focus_question = true;
+        cx.notify();
+    }
+
+    pub(super) fn jump_question_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.with_panel(|p| p.jump_to_page(page));
         self.focus_question = true;
         cx.notify();
     }
@@ -8386,7 +8789,7 @@ impl MentionItem {
             MentionItem::Issue(i) => i.web_url.clone(),
             MentionItem::Path(p) => p.clone(),
             MentionItem::Bot(b) => format!("bot:{}", b.id),
-            MentionItem::Frame(frame) => format!("frame:{}", frame.id),
+            MentionItem::Frame(frame) => format!("frame:{}:{}", frame.id, frame.target_node_id()),
             MentionItem::Command(c) => c.insert.clone(),
         }
     }
@@ -8842,6 +9245,7 @@ mod turn_tests {
             blocks: MessageBlockState::new("prompt".into()),
             steps: Vec::new(),
             images: Vec::new(),
+            design_refs: Vec::new(),
         };
         let mut echo = make_entry();
         echo.blocks.set_text(prompt);
@@ -8898,6 +9302,7 @@ mod turn_tests {
                 ..Default::default()
             }])],
             images: Vec::new(),
+            design_refs: Vec::new(),
         };
         ro_entry.blocks.set_text(
             "## What changes\n1. Added zero-amount handling in `src/utils/format-currency.ts`.",
@@ -8920,6 +9325,7 @@ mod turn_tests {
                 ..Default::default()
             }])],
             images: Vec::new(),
+            design_refs: Vec::new(),
         };
         bash_clean
             .blocks
@@ -8944,6 +9350,7 @@ mod turn_tests {
                 ..Default::default()
             }])],
             images: Vec::new(),
+            design_refs: Vec::new(),
         };
         let changes = collect_turn_file_changes(&[&edit_entry], &root, &roots, true, None);
         assert_eq!(changes.len(), 1);

@@ -23,8 +23,8 @@ pub(super) fn tools() -> Value {
         ),
         item(
             TOOLS[1],
-            "Inspect one visible frame and its named editable descendants. Use layer IDs from this result when editing. Use next_offset for more.",
-            object(json!({"frame_id":id,"offset":offset}), &["frame_id"])
+            "Inspect one visible frame and its named editable descendants. Pass layer_id to inspect just a specific component or layer subtree. Use layer IDs from this result when editing. Use next_offset for more.",
+            object(json!({"frame_id":id,"layer_id":id,"offset":offset}), &["frame_id"])
         ),
         item(
             TOOLS[2],
@@ -157,6 +157,8 @@ mod tests {
         assert_eq!(create["required"], json!(["name", "width", "height"]));
         assert!(create["properties"]["x"].is_null());
         assert_eq!(schemas[4]["inputSchema"]["required"], json!(["frame_id"]));
+        assert_eq!(schemas[1]["inputSchema"]["required"], json!(["frame_id"]));
+        assert!(schemas[1]["inputSchema"]["properties"]["layer_id"].is_object());
         assert_eq!(schemas[5]["inputSchema"]["required"], json!(["frame_id"]));
         assert_eq!(
             schemas[5]["inputSchema"]["properties"]["crop"]["required"],

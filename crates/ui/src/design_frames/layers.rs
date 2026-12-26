@@ -205,7 +205,7 @@ impl DesignEditor {
             )
     }
 
-    fn toggle_layer_flag(&mut self, id: Id, lock: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_layer_flag(&mut self, id: Id, lock: bool, w: &mut Window, cx: &mut Context<Self>) {
         let before = self.document.clone();
         let Some(node) = self.document.node_mut(id) else {
             return;
@@ -216,6 +216,7 @@ impl DesignEditor {
             node.hidden = !node.hidden;
         }
         self.finish_edit(before, w, cx);
+        cx.emit(DesignEditorEvent::SelectionChanged);
         self.focus(w, cx);
     }
 }
@@ -283,8 +284,13 @@ fn layer_row(
     } else {
         t.text_muted
     };
+    let group = SharedString::from(format!("layer-row-{id}"));
     div()
         .id(("design-layer", id as usize))
+        .group(group.clone())
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .focusable()
         .role(Role::Button)
         .aria_label(row.name.clone())
@@ -348,6 +354,30 @@ fn layer_row(
         )
         .child(
             row_action(
+                ("layer-reference", id as usize),
+                Icon::ArrowUpRight,
+                "Reference in chat",
+                !row.hidden,
+                selected,
+                t,
+            )
+            .when(!selected, |d| {
+                d.opacity(0.)
+                    .group_hover(group, |s| s.opacity(1.))
+                    .focus_visible(|s| s.opacity(1.))
+            })
+            .when(!row.hidden, |d| {
+                d.hover(|s| s.text_color(c(t.info))).on_click(row_listener(
+                    owner,
+                    move |this, _, _, cx| {
+                        this.reference_single_node(id, cx);
+                        cx.stop_propagation();
+                    },
+                ))
+            }),
+        )
+        .child(
+            row_action(
                 ("layer-visibility", id as usize),
                 if row.hidden { Icon::EyeOff } else { Icon::Eye },
                 if row.own_hidden {
@@ -359,7 +389,17 @@ fn layer_row(
                 row.hidden,
                 t,
             )
-            .on_click(row_listener(owner, move |this, _, w, cx| {
+            .on_mouse_down(
+            MouseButton::Right,
+            row_listener(owner, move |this, event: &MouseDownEvent, w, cx| {
+                if !this.selection_ids().contains(&id) {
+                    this.select(Some(id), w, cx);
+                }
+                this.open_context_menu(event.position, id, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_click(row_listener(owner, move |this, _, w, cx| {
                 this.toggle_layer_flag(id, false, w, cx);
                 cx.stop_propagation();
             })),
@@ -388,6 +428,16 @@ fn layer_row(
                     this.toggle_layer_flag(id, true, w, cx);
                     cx.stop_propagation();
                 }))
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            row_listener(owner, move |this, event: &MouseDownEvent, w, cx| {
+                if !this.selection_ids().contains(&id) {
+                    this.select(Some(id), w, cx);
+                }
+                this.open_context_menu(event.position, id, cx);
+                cx.stop_propagation();
             }),
         )
         .on_click(row_listener(

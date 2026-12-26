@@ -576,6 +576,8 @@ mod tests {
             prompt: "ship it?".to_string(),
             options: Vec::new(),
             required: true,
+            header: None,
+            context: None,
             tool: None,
             multi: false,
             other: false,

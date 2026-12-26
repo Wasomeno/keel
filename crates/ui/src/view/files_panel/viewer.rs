@@ -575,14 +575,11 @@ impl KeelWindow {
             let born = Instant::now();
             let items: Vec<_> = crate::markdown::parse_markdown_blocks("files-md", &text)
                 .into_iter()
-                .map(|block| crate::transcript::TranscriptRowItem {
-                    message_id: "files-md".into(),
-                    role: "assistant".into(),
-                    block,
-                    born,
-                    enter: None,
-                    leaving: None,
-                    activity_paint: None,
+                .map(|block| {
+                    let mut row =
+                        crate::transcript::TranscriptRowItem::new("files-md", "assistant", block);
+                    row.born = born;
+                    row
                 })
                 .collect();
             match &mut self.files.viewer.md {

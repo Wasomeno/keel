@@ -267,6 +267,7 @@ fn send(text: &str) -> UserCommand {
         attachments: Vec::new(),
         shown: true,
         target_bot: None,
+        design_refs: Vec::new(),
     }
 }
 
@@ -568,6 +569,7 @@ fn crash_after_the_mark_inserts_one_aborted_turn() {
             attachments: Vec::new(),
             shown: true,
             target_bot: None,
+            design_refs: Vec::new(),
         },
         5_000,
     )
@@ -631,6 +633,7 @@ fn non_terminal_journal_does_not_add_a_second_abort_message() {
             attachments: Vec::new(),
             shown: true,
             target_bot: None,
+            design_refs: Vec::new(),
         },
         5_000,
     )
@@ -1063,6 +1066,8 @@ async fn question_then_answer_reaches_the_mock() {
         prompt: "ship it?".to_string(),
         options: Vec::new(),
         required: true,
+        header: None,
+        context: None,
         tool: None,
         multi: false,
         other: false,
@@ -1277,6 +1282,8 @@ async fn subscribe_chat_replays_unanswered_questions() {
         prompt: "Allow edit?".to_string(),
         options: Vec::new(),
         required: true,
+        header: None,
+        context: None,
         tool: None,
         multi: false,
         other: false,
@@ -1883,6 +1890,7 @@ fn subscribe_and_live_events_cross_the_duplex() {
         attachments: Vec::new(),
         shown: true,
         target_bot: None,
+        design_refs: Vec::new(),
     };
     let (queued, mut queued_events) = rpc(
         &guard,
@@ -2500,6 +2508,7 @@ fn recovery_stamps_once_and_skips_live_steers_and_old_commands() {
                 attachments: Vec::new(),
                 shown: true,
                 target_bot: None,
+                design_refs: Vec::new(),
             }
         } else {
             UserCommand::Steer {
@@ -3587,6 +3596,7 @@ async fn attached_image_reaches_the_harness_and_the_user_message() {
                 attachments: vec![attachment.clone()],
                 shown: true,
                 target_bot: None,
+                design_refs: Vec::new(),
             },
         )
         .expect("send");
@@ -7925,6 +7935,8 @@ async fn parallel_teammates_isolate_approvals_and_keep_both_handoffs() {
                     prompt: "Allow edit?".into(),
                     options: vec![],
                     required: true,
+                    header: None,
+                    context: None,
                     tool: None,
                     multi: false,
                     other: false,

@@ -29,6 +29,17 @@ impl KeelWindow {
             if self.suggestion_key.is_some() || self.prompt_suggestion.is_some() {
                 self.invalidate_suggestion();
             }
+            let placeholder = if self.plan_revising_row.is_some() {
+                "Describe what to change in this plan…"
+            } else {
+                "Request changes, ask a question, or click View & edit…"
+            };
+            if self.composer_placeholder != placeholder {
+                self.composer_placeholder = placeholder.to_string();
+                self.composer.update(cx, |input, cx| {
+                    input.set_placeholder(placeholder, window, cx)
+                });
+            }
             return;
         }
         let ready = self.current_chat.is_some()
@@ -84,6 +95,8 @@ impl KeelWindow {
         // placeholder while a recommendation is available.
         let placeholder = if self.prompt_suggestion.is_some() {
             ""
+        } else if self.plan_on_value() {
+            "Describe what you want to plan… (read-only)"
         } else if self.projects.home.is_some() {
             "What would you like to work on?"
         } else {

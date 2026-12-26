@@ -1085,13 +1085,10 @@ fn paint(
                 return div();
             }
             let spec = Arc::new(s.clone());
-            let leaf = TranscriptRowItem {
-                block: TranscriptBlock::Rich {
-                    id: path.to_owned(),
-                    spec: spec.clone(),
-                },
-                ..item.clone()
-            };
+            let leaf = item.with_block(TranscriptBlock::Rich {
+                id: path.to_owned(),
+                spec: spec.clone(),
+            });
             super::section_view(&leaf, &spec, rc)
         }
         _ => div(),

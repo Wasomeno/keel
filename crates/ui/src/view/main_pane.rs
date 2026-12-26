@@ -371,7 +371,7 @@ impl Render for KeelWindow {
                     }
                 }),
             )
-            .when(!compact_artifacts, |d| d.children(self.render_sidebar_animated(t, cx)))
+            .when(!compact_artifacts, |d| d.children(self.render_sidebar_animated(t, window, cx)))
             .child(
                 // The still layer: an opaque backing and the hero's picture, which
                 // must not ride the page glide (a sliding full-pane image
@@ -1372,11 +1372,33 @@ impl KeelWindow {
     fn render_sidebar_animated(
         &mut self,
         t: Tokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let collapsed = self.state.ui_settings.sidebar_collapsed;
+        if collapsed && !self.sidebar_toggling() {
+            return None;
+        }
+        let (hash, animating) = self.sidebar_sync_key(cx);
+        if animating {
+            window.request_animation_frame();
+        }
+        let key = (t, hash);
+        let unlatch = self.sidebar_latched.replace(false);
+        if unlatch || animating || self.sidebar_sync_key != Some(key) {
+            self.sidebar_sync_key = (!animating).then_some(key);
+            let element = self.render_sidebar(t, cx).into_any_element();
+            // Do not call `cx.notify()` here: during `KeelWindow::render`,
+            // `invalidate_view` queues `sidebar_view` into `dirty_views` for
+            // the *next* frame, after `pending` is already consumed, causing
+            // a perpetual fallback ping-pong. Updating inside render already
+            // records a foreign write that rebuilds `SidebarView` this frame.
+            self.sidebar_view.update(cx, |view, _cx| {
+                view.set_rendered(t, element);
+            });
+        }
         if !self.sidebar_toggling() {
-            return (!collapsed).then(|| self.render_sidebar(t, cx).into_any_element());
+            return Some(self.sidebar_view.clone().into_any_element());
         }
         // The sidebar pushes the pane: its in-flow width follows the same
         // clock as the reading column (`sidebar_open_now`), so the chat moves
@@ -1397,7 +1419,7 @@ impl KeelWindow {
                         .left_0()
                         .w(px(width))
                         .h_full()
-                        .child(self.render_sidebar(t, cx)),
+                        .child(self.sidebar_view.clone()),
                 )
                 .into_any_element(),
         )
@@ -2656,7 +2678,7 @@ impl KeelWindow {
                     .filter(|m| !m.is_empty())
                     .unwrap_or(self.selected_model.as_str());
                 let plain_thinking = crate::trace_view::is_openai_6_model(chat_model);
-                let sync_key = TranscriptSyncKey {
+                let mut sync_key = TranscriptSyncKey {
                     items_gen,
                     tokens: t,
                     syntax,
@@ -2710,10 +2732,26 @@ impl KeelWindow {
                     plain_thinking,
                 };
                 let frame_now = std::time::Instant::now();
-                let transcript_animating = look.is_some() || loader_row.is_some() || ordinary_exit.is_some();
+                // A settled loader draws from its clock. Its row, seed and
+                // verbs are already in the key. A running turn alone must
+                // not invalidate the whole list on every chrome update.
+                let transcript_animating = look.is_some() || ordinary_exit.is_some();
+                // Still publish fresh props for the next wheel event. When
+                // only an already-unmeasured tail changed, keep the painted
+                // history until the reader actually scrolls to it.
+                let quiet_tail = if self.transcript.quiet_tail_delta && !transcript_animating {
+                    sync_key.items_gen = items_gen.wrapping_sub(1);
+                    let same = self.transcript_sync_key.as_ref() == Some(&sync_key);
+                    sync_key.items_gen = items_gen;
+                    same
+                } else {
+                    false
+                };
+                // The key starts empty and is set when we install props.
+                // Reading the list entity here would subscribe the whole
+                // pane (including both panels) to every wheel notification.
                 let needs_sync = transcript_animating
-                    || self.transcript_sync_key.as_ref() != Some(&sync_key)
-                    || self.transcript_list.read(cx).props.is_none();
+                    || self.transcript_sync_key.as_ref() != Some(&sync_key);
                 if needs_sync {
                     let mention_bots = self.bots.store.bots.clone();
                     let bot_avatars: std::rc::Rc<
@@ -2776,6 +2814,12 @@ impl KeelWindow {
                             }
                             if let RowAction::OpenDesignFrame { frame } = action {
                                 Self::defer_open_design_frame(weak.clone(), handle, frame, cx);
+                                return;
+                            }
+                            if let RowAction::HoverDesignFrame { frame } = action {
+                                let _ = weak.update(cx, |view, cx| {
+                                    view.set_design_hover_highlight(frame.as_ref(), cx);
+                                });
                                 return;
                             }
                             // Opening a file needs the window (the browser pane);
@@ -2862,6 +2906,17 @@ impl KeelWindow {
                             | RowAction::PlanToggleModeMenu { .. }
                             | RowAction::PlanSetManual { .. }
                             | RowAction::PlanSetMode { .. }
+                            | RowAction::PlanOpenDrawer { .. }
+                            | RowAction::PlanToggleSteps { .. }
+                            | RowAction::PlanToggleOverflowMenu { .. }
+                            | RowAction::PlanToggleFreshContext { .. }
+                            | RowAction::PlanMove { .. }
+                            | RowAction::PlanCancelEdit { .. }
+                            | RowAction::PlanCycleKind { .. }
+                            | RowAction::PlanSaveWorkspace { .. }
+                            | RowAction::PlanCopyMarkdown { .. }
+                            | RowAction::PlanDiscard { .. }
+                            | RowAction::PlanCloseMenus { .. }
                             | RowAction::OpenSubagent { .. }
                             | RowAction::CustomizeBot { .. } = &action
                             {
@@ -3026,7 +3081,21 @@ impl KeelWindow {
                                 | RowAction::PlanToggleTargets { .. }
                                 | RowAction::PlanToggleModeMenu { .. }
                                 | RowAction::PlanSetManual { .. }
-                                | RowAction::PlanSetMode { .. } => {}
+                                | RowAction::PlanSetMode { .. }
+                                | RowAction::PlanOpenDrawer { .. }
+                                | RowAction::PlanToggleSteps { .. }
+                                | RowAction::PlanToggleOverflowMenu { .. }
+                                | RowAction::PlanToggleFreshContext { .. }
+                                | RowAction::PlanMove { .. }
+                                | RowAction::PlanCancelEdit { .. }
+                                | RowAction::PlanCycleKind { .. }
+                                | RowAction::PlanSaveWorkspace { .. }
+                                | RowAction::PlanCopyMarkdown { .. }
+                                | RowAction::PlanDiscard { .. }
+                                | RowAction::PlanCloseMenus { .. } => {}
+                                RowAction::HoverDesignFrame { frame } => {
+                                    view.set_design_hover_highlight(frame.as_ref(), cx);
+                                }
                             });
                         }),
                         order: 0,
@@ -3129,7 +3198,9 @@ impl KeelWindow {
                             dm_find_open,
                             dm_find_row,
                         });
-                        cx.notify();
+                        if !quiet_tail {
+                            cx.notify();
+                        }
                     });
                 }
                 d.flex().flex_row().overflow_hidden().child(
@@ -5521,33 +5592,34 @@ mod tests {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         use crate::transcript::TranscriptRowItem;
 
-        let work = |name: &str, state: &str, label: &str| TranscriptRowItem {
-            message_id: "turn".into(),
-            role: "assistant".into(),
-            block: TranscriptBlock::ToolGroup {
-                id: name.into(),
-                tools: vec![ToolEntry {
-                    name: name.into(),
-                    state: state.into(),
-                    label: label.into(),
-                    detail: "/private/arguments".into(),
-                    output_tail: "raw output".into(),
-                    ..Default::default()
-                }],
-                expanded: false,
-                overrides: vec![],
-            },
-            born: std::time::Instant::now(),
-            enter: None,
-            leaving: None,
-            activity_paint: None,
+        let work = |name: &str, state: &str, label: &str| {
+            TranscriptRowItem::new(
+                "turn",
+                "assistant",
+                TranscriptBlock::ToolGroup {
+                    id: name.into(),
+                    tools: vec![ToolEntry {
+                        name: name.into(),
+                        state: state.into(),
+                        label: label.into(),
+                        detail: "/private/arguments".into(),
+                        output_tail: "raw output".into(),
+                        ..Default::default()
+                    }],
+                    expanded: false,
+                    overrides: vec![],
+                },
+            )
         };
         for state in ["done", "cancelled", "error", "stopped"] {
             assert_eq!(live_dm_activity(&[work("read", state, "")]), None);
         }
         assert_eq!(live_dm_activity(&[work("unknown", "running", "")]), None);
         let mut completed = work("view_image", "done", "Working");
-        assert_eq!(super::dm_progress(&[completed.clone()]).as_deref(), Some("Checking the image"));
+        assert_eq!(
+            super::dm_progress(&[completed.clone()]).as_deref(),
+            Some("Checking the image")
+        );
         let drafting = work("", "running", "Drafting the SVG");
         assert_eq!(super::dm_progress(&[completed.clone(), drafting]).as_deref(), Some("Drafting the SVG"));
         completed.role = "user".into();
@@ -5589,28 +5661,29 @@ mod tests {
         };
         let row = |id: &str, role: &str, trace: bool, leaving: bool| {
             let born = std::time::Instant::now();
-            TranscriptRowItem {
-                message_id: id.to_owned(),
-                role: role.to_owned(),
-                block: if trace {
-                    TranscriptBlock::TurnSummary {
-                        id: id.to_owned(),
-                        label: "Thinking".into(),
-                        failed: false,
-                        expanded: false,
-                        live: true,
-                    }
-                } else {
-                    TranscriptBlock::UserMessage {
-                        id: id.to_owned(),
-                        text: "Example".into(),
-                        blocks: vec![],
-                    }
-                },
-                born,
-                enter: None,
-                leaving: leaving.then_some(born),
-                activity_paint: None,
+            {
+                let mut row = TranscriptRowItem::new(
+                    id,
+                    role,
+                    if trace {
+                        TranscriptBlock::TurnSummary {
+                            id: id.to_owned(),
+                            label: "Thinking".into(),
+                            failed: false,
+                            expanded: false,
+                            live: true,
+                        }
+                    } else {
+                        TranscriptBlock::UserMessage {
+                            id: id.to_owned(),
+                            text: "Example".into(),
+                            blocks: vec![],
+                        }
+                    },
+                );
+                row.born = born;
+                row.leaving = leaving.then_some(born);
+                row
             }
         };
         let mut items = vec![

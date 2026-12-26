@@ -1064,6 +1064,16 @@ impl KeelWindow {
         // wraps (eased).
         // Picked references: cards flowing in the text's own row, ahead of the
         // input, which wraps below them once the row is full.
+        if self.focus_composer_pending {
+            self.focus_composer_pending = false;
+            let handle = window.window_handle();
+            let composer = self.composer.clone();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    composer.update(cx, |input, cx| input.focus(window, cx));
+                });
+            });
+        }
         let reduced = self.reduced();
         let chips: Vec<AnyElement> = self
             .pending_refs
@@ -1147,6 +1157,48 @@ impl KeelWindow {
             .children(mention_menu);
         // The full-view board paints one surface for history and the composer.
         // Keep the same input, drop area, menus and controls inside that surface.
+        let plan_on = self.plan_on();
+        let revising_banner = (!hero)
+            .then(|| self.plan_revising_row.clone())
+            .flatten()
+            .and_then(|rid| {
+                let plan = self.plan_of(&rid)?;
+                Some(
+                    div()
+                        .w_full()
+                        .px_3p5()
+                        .pt_2()
+                        .pb_0p5()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(zpx(6.))
+                        .text_size(zpx(11.5))
+                        .child(Icon::ListChecks.el(zpx(12.)).text_color(c(t.text_muted)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(c(t.text_muted))
+                                .child(format!("Revising Plan v{} · {}", plan.version, plan.title)),
+                        )
+                        .child(
+                            div()
+                                .id("composer-cancel-revise")
+                                .cursor_pointer()
+                                .text_color(c(t.text_faint))
+                                .hover(|s| s.text_color(c(t.text)))
+                                .child(Icon::Close.el(zpx(12.)))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.plan_revising_row = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            });
         let panel = if floating {
             panel.flex().flex_col()
         } else {
@@ -1284,6 +1336,7 @@ impl KeelWindow {
                     input.into_any_element()
                 };
                 d.when_some(todo_tray, |d, tray| d.child(tray))
+                    .when_some(revising_banner, |d, banner| d.child(banner))
                     .child(docked_composer_body(t, pending_images, input, bottom_bar))
             }
         });
@@ -1868,26 +1921,106 @@ impl KeelWindow {
                     bot_rows.push(cascade_in(option));
                 }
                 super::MentionItem::Frame(frame) => {
+                    let target_id = frame.target_node_id();
+                    let icon = super::frame_mentions::node_icon(&frame);
+                    let (is_selected, drillable) = self
+                        .active_design_mention_board()
+                        .map(|board| {
+                            let b = board.read(cx);
+                            let selected = b
+                                .selected_composer_nodes(
+                                    self.current_chat.as_deref().unwrap_or_default(),
+                                )
+                                .iter()
+                                .any(|n| n.target_node_id() == target_id);
+                            (selected, b.composer_node_has_children(target_id))
+                        })
+                        .unwrap_or((false, false));
+                    let breadcrumb = frame
+                        .is_nested()
+                        .then(|| frame.frame_name.clone())
+                        .flatten();
+                    let hover_frame = frame.clone();
+                    let a11y_label = match &breadcrumb {
+                        Some(parent) => format!("{}, in {parent}, #{target_id}", frame.name),
+                        None => format!("Frame, {}, #{target_id}", frame.name),
+                    };
                     frame_rows.push(cascade_in(
-                        row(format!("mention-frame-{}", frame.id), active)
-                            .when(leaving.is_none(), |r| r.role(gpui::Role::ListBoxOption)
-                                .aria_selected(active).aria_label(format!("Frame, {}, {}", frame.name, frame.id)))
+                        row(format!("mention-frame-{}-{}", frame.id, target_id), active)
+                            .when(leaving.is_none(), |r| {
+                                r.role(gpui::Role::ListBoxOption)
+                                    .aria_selected(active)
+                                    .aria_label(a11y_label)
+                            })
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_design_hover_highlight(
+                                    (*hovered).then_some(&hover_frame),
+                                    cx,
+                                );
+                            }))
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_color(c(t.text_muted))
-                                    .child(Icon::LayoutTemplate.el(zpx(13.))),
+                                    .text_color(c(if active { t.info } else { t.text_muted }))
+                                    .child(icon.el(zpx(13.))),
                             )
-                            .child(
+                            .child(if breadcrumb.is_some() {
+                                div()
+                                    .flex_none()
+                                    .max_w(zpx(165.))
+                                    .truncate()
+                                    .text_color(c(t.text))
+                                    .child(frame.name)
+                            } else {
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_color(c(t.text))
-                                    .child(frame.name),
+                                    .child(frame.name)
+                            })
+                            .children(breadcrumb.map(|parent| {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .t_small()
+                                    .text_color(c(t.text_faint))
+                                    .child(format!("in {parent}"))
+                            }))
+                            .when(is_selected, |r| {
+                                r.child(
+                                    div()
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded(zpx(3.))
+                                        .bg(c(t.info).opacity(0.14))
+                                        .t_caption()
+                                        .text_color(c(t.info))
+                                        .child("Selected"),
+                                )
+                            })
+                            .when(drillable, |r| {
+                                r.child(
+                                    div()
+                                        .flex_none()
+                                        .px_1()
+                                        .rounded(zpx(3.))
+                                        .bg(c(t.surface))
+                                        .t_caption()
+                                        .text_color(c(t.text_faint))
+                                        .child("Tab"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w(zpx(34.))
+                                    .text_right()
+                                    .t_caption()
+                                    .text_color(c(t.text_faint))
+                                    .child(format!("#{target_id}")),
                             )
-                            .child(div().min_w_0().max_w(zpx(100.)).truncate().t_caption()
-                                .text_color(c(t.text_faint)).child(format!("#{}", frame.id)))
                             .on_click(accept),
                     ));
                 }
@@ -2007,17 +2140,31 @@ impl KeelWindow {
                 groups.extend(rows);
             };
             group("Teammates".into(), bot_rows);
-            if let Some((_, project)) = &self.issue_repo {
-                if self.repo_issues.is_none() {
-                    issue_rows.extend(skeleton_rows("mention-issue-skel", 2, t, reduced));
+            if self.design_frames_panel_visible() {
+                group("Design board".into(), frame_rows);
+                if let Some((_, project)) = &self.issue_repo {
+                    if self.repo_issues.is_none() {
+                        issue_rows.extend(skeleton_rows("mention-issue-skel", 2, t, reduced));
+                    }
+                    group(format!("Issues · {}", project.name), issue_rows);
                 }
-                group(format!("Issues · {}", project.name), issue_rows);
+                if has_files && loading {
+                    file_rows.extend(skeleton_rows("mention-file-skel", 2, t, reduced));
+                }
+                group(project_label.unwrap_or_else(|| "Files and folders".into()), file_rows);
+            } else {
+                if let Some((_, project)) = &self.issue_repo {
+                    if self.repo_issues.is_none() {
+                        issue_rows.extend(skeleton_rows("mention-issue-skel", 2, t, reduced));
+                    }
+                    group(format!("Issues · {}", project.name), issue_rows);
+                }
+                if has_files && loading {
+                    file_rows.extend(skeleton_rows("mention-file-skel", 2, t, reduced));
+                }
+                group(project_label.unwrap_or_else(|| "Files and folders".into()), file_rows);
+                group("Design board".into(), frame_rows);
             }
-            if has_files && loading {
-                file_rows.extend(skeleton_rows("mention-file-skel", 2, t, reduced));
-            }
-            group(project_label.unwrap_or_else(|| "Files and folders".into()), file_rows);
-            group("Frames on this board".into(), frame_rows);
             items.push(div().id("mention-options")
                 .when(leaving.is_none(), |r| r.role(gpui::Role::ListBox).aria_label("Mention suggestions"))
                 .flex_none().w_full().flex().flex_col().children(groups).into_any_element());
@@ -2170,13 +2317,41 @@ impl KeelWindow {
         let leaving = &self.refs_leaving;
         let widths = self.chip_widths.clone();
         let key = item.key();
+        let live_frame_state = if let super::MentionItem::Frame(ref frame) = item {
+            let owner = self.current_chat.as_deref();
+            let live = owner
+                .and_then(|chat| self.existing_design_editor(chat))
+                .map(|editor| editor.read(cx).composer_node(owner.unwrap(), frame.target_node_id()));
+            Some((frame.clone(), live))
+        } else {
+            None
+        };
+        let is_stale_frame = matches!(live_frame_state, Some((_, Some(None))));
+        let frame_for_hover = live_frame_state.as_ref().map(|(frame, live)| {
+            live.as_ref().and_then(|opt| opt.as_ref()).unwrap_or(frame).clone()
+        });
         let (icon, tint, tag, label) = match &item {
-            super::MentionItem::Frame(frame) => (
-                Icon::LayoutTemplate.el(zpx(13.)).into_any_element(),
-                t.info,
-                Some(format!("#{}", frame.id)),
-                frame.name.clone(),
-            ),
+            super::MentionItem::Frame(frame) => {
+                let effective = live_frame_state
+                    .as_ref()
+                    .and_then(|(_, live)| live.as_ref().and_then(|opt| opt.as_ref()))
+                    .unwrap_or(frame);
+                let label = if effective.is_nested()
+                    && let Some(ref parent) = effective.frame_name
+                {
+                    format!("{parent} › {}", effective.name)
+                } else {
+                    effective.name.clone()
+                };
+                (
+                    super::frame_mentions::node_icon(effective)
+                        .el(zpx(13.))
+                        .into_any_element(),
+                    if is_stale_frame { t.warning } else { t.info },
+                    None,
+                    label,
+                )
+            }
             super::MentionItem::Command(cmd) => (
                 (if cmd.skill { Icon::Brain } else { Icon::Tool })
                     .el(zpx(13.))
@@ -2229,6 +2404,9 @@ impl KeelWindow {
         let exit = leaving.get(&key).copied();
         let width = widths.borrow().get(&key).copied();
         let remove = item;
+        let is_design_chip = frame_for_hover.is_some();
+        let hover_frame = frame_for_hover.clone();
+        let click_frame = frame_for_hover.clone();
         let chip = div()
             .id(gpui::ElementId::Name(format!("ref-{key}").into()))
             .relative()
@@ -2244,10 +2422,28 @@ impl KeelWindow {
             .items_center()
             .gap_1p5()
             .rounded(crate::style::r_md())
-            .bg(c(t.surface))
+            .bg(if is_design_chip {
+                c(tint).opacity(if is_stale_frame { 0.14 } else { 0.10 })
+            } else {
+                c(t.surface)
+            })
             .border_1()
-            .border_color(c(t.border))
+            .border_color(if is_design_chip {
+                c(tint).opacity(if is_stale_frame { 0.45 } else { 0.24 })
+            } else {
+                c(t.border)
+            })
             .t_small()
+            .when_some(hover_frame, |d, hf| {
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    this.set_design_hover_highlight((*hovered).then_some(&hf), cx);
+                }))
+            })
+            .when_some(click_frame.filter(|_| !is_stale_frame), |d, cf| {
+                d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_design_frame_result(&cf, window, cx);
+                }))
+            })
             .child(div().flex_none().text_color(c(tint)).child(icon))
             .children(tag.map(|tag| div().flex_none().text_color(c(t.text_faint)).child(tag)))
             .child(
@@ -2256,7 +2452,8 @@ impl KeelWindow {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .text_color(c(t.text))
+                    .text_color(c(if is_design_chip { tint } else { t.text }))
+                    .when(is_stale_frame, |d| d.line_through())
                     .child(label),
             )
             .child(
@@ -2757,10 +2954,9 @@ impl KeelWindow {
                     .flex()
                     .items_center()
                     .whitespace_nowrap()
+                    .text_color(c(t.accent))
                     .child(Icon::ListChecks.el(zpx(PERMISSION_ICON)))
-                    .when(!compact, |d| {
-                        d.child(div().ml(zpx(PERMISSION_GAP)).child("Plan"))
-                    })
+                    .child(div().ml(zpx(PERMISSION_GAP)).child("Plan"))
                     .into_any_element()
             } else {
                 self.permission_roll_label("composer-permission-chip-roll", window, compact)
@@ -2823,7 +3019,7 @@ impl KeelWindow {
                         div()
                             .flex_none()
                             .text_color(c(t.text_faint))
-                            .child("Research, then one plan"),
+                            .child("Explore, clarify, then plan"),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.select_plan(cx);

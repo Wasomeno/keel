@@ -217,7 +217,10 @@ pub(crate) async fn capture(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let child = cmd.spawn().ok()?;
-    tokio::time::timeout(limit, keel_tools::process::wait_with_output(child))
+    tokio::time::timeout(
+        limit,
+        keel_tools::process::wait_with_output(child, 8 * 1024 * 1024),
+    )
         .await
         .ok()?
         .ok()
@@ -1158,6 +1161,7 @@ pub fn plan_readonly_tools() -> &'static [&'static str] {
         "fetch",
         "view_image",
         "skill",
+        "ask_user_questions",
         keel_core::AGENT_TOOL_NAME,
         keel_core::SPAWN_TOOL_NAME,
     ]

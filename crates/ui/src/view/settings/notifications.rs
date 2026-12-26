@@ -18,6 +18,7 @@ use super::controls::{
 use crate::hover_fade::HoverFadeExt;
 use crate::icons::Icon;
 use crate::motion::FoldMotion;
+use crate::notify::NotifyEvent;
 use crate::style::{CONTROL_H, KeelStyled, c, r_md, r_sm, zpx};
 
 /// Render-local state: only the glyph moves, while picker state and focus change immediately.
@@ -175,25 +176,30 @@ impl KeelWindow {
     }
 
     pub(in crate::view) fn preview_sound(&mut self, cx: &mut Context<Self>) {
+        self.preview_event_sound(NotifyEvent::Finished, cx);
+    }
+
+    fn preview_event_sound(&mut self, event: NotifyEvent, cx: &mut Context<Self>) {
         let n = &self.state.ui_settings.notifications;
-        if let Some(path) = crate::background::sound_path(&self.state.data_dir, &n.sound) {
-            crate::platform_notify::play_sound(&path, n.volume.max(0.05));
-            self.sound_preview_epoch = self.sound_preview_epoch.wrapping_add(1);
-            let epoch = self.sound_preview_epoch;
-            cx.notify();
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(850))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.sound_preview_epoch == epoch {
-                        this.sound_preview_epoch = 0;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
+        let Some(duration) = crate::background::alert_sound(&self.state.data_dir, &n.sound, event)
+            .and_then(|sound| crate::platform_notify::play_sound(sound, n.volume.max(0.05)))
+        else {
+            return;
+        };
+        self.sound_preview = Some(event);
+        self.sound_preview_epoch = self.sound_preview_epoch.wrapping_add(1);
+        let epoch = self.sound_preview_epoch;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sound_preview_epoch == epoch {
+                    this.sound_preview = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn choose_sound(&mut self, cx: &mut Context<Self>) {
@@ -241,41 +247,54 @@ impl KeelWindow {
         let switch = |id: &'static str, on: bool| toggle(id.to_string(), on, t);
 
         // 1. Triggers card
-        let trigger_rows = vec![
-            setting_row_info(
-                t,
+        let per_event = matches!(n.sound, SoundChoice::Default);
+        let trigger_rows = [
+            (
+                NotifyEvent::Finished,
                 "Agent finished",
-                None,
-                switch("notify-finished", n.on_finished)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.notify_toggle(|n| n.on_finished = !n.on_finished);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
+                "notify-finished",
+                "preview-finished",
             ),
-            setting_row_info(
-                t,
+            (
+                NotifyEvent::NeedsInput,
                 "Needs your input",
-                None,
-                switch("notify-input", n.on_needs_input)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.notify_toggle(|n| n.on_needs_input = !n.on_needs_input);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
+                "notify-input",
+                "preview-input",
             ),
-            setting_row_info(
-                t,
+            (
+                NotifyEvent::Error,
                 "Turn error",
-                None,
-                switch("notify-error", n.on_error)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.notify_toggle(|n| n.on_error = !n.on_error);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
+                "notify-error",
+                "preview-error",
             ),
-        ];
+        ]
+        .into_iter()
+        .map(|(event, label, id, preview_id)| {
+            let controls = div()
+                .flex()
+                .items_center()
+                .gap(zpx(10.))
+                .when(per_event, |row| {
+                    row.child(
+                        render_sound_preview_btn(preview_id, self.sound_preview == Some(event), t)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.preview_event_sound(event, cx);
+                            })),
+                    )
+                })
+                .child(switch(id, event.enabled(&n)).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.notify_toggle(|n| match event {
+                            NotifyEvent::Finished => n.on_finished = !n.on_finished,
+                            NotifyEvent::NeedsInput => n.on_needs_input = !n.on_needs_input,
+                            NotifyEvent::Error => n.on_error = !n.on_error,
+                        });
+                        cx.notify();
+                    },
+                )));
+            setting_row_info(t, label, None, controls.into_any_element())
+        })
+        .collect::<Vec<_>>();
 
         // 2. Alerts card (Badge, Dock bounce, macOS Banner + permission notice)
         crate::platform_notify::refresh_permission();
@@ -411,7 +430,6 @@ impl KeelWindow {
             options.extend(
                 self.system_sounds
                     .iter()
-                    .filter(|name| name.as_str() != keel_proto::DEFAULT_SOUND)
                     .map(|name| (SoundChoice::System(name.clone()), name.clone())),
             );
             if let SoundChoice::Custom(_) = &n.sound {
@@ -454,7 +472,9 @@ impl KeelWindow {
                             div()
                                 .w(zpx(12.))
                                 .text_color(c(t.accent))
-                                .when(selected, |d| d.child(Icon::Check.sized(crate::icons::IconSize::Xs))),
+                                .when(selected, |d| {
+                                    d.child(Icon::Check.sized(crate::icons::IconSize::Xs))
+                                }),
                         )
                         .child(label)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -504,7 +524,7 @@ impl KeelWindow {
             None
         };
 
-        let is_playing = self.sound_preview_epoch > 0;
+        let is_playing = self.sound_preview.is_some();
         let is_none = matches!(n.sound, SoundChoice::None);
 
         let sound_control_trigger = SoundTrigger {
@@ -547,18 +567,19 @@ impl KeelWindow {
             menu: sound_menu,
         };
 
-        let sound_control =
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(zpx(8.))
-                .child(sound_control_trigger)
-                .when(!is_none, |d| {
-                    d.child(render_sound_preview_btn(is_playing, t).on_click(
+        let sound_control = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(zpx(8.))
+            .child(sound_control_trigger)
+            .when(!is_none && !per_event, |d| {
+                d.child(
+                    render_sound_preview_btn("sound-preview-btn", is_playing, t).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| this.preview_sound(cx)),
-                    ))
-                });
+                    ),
+                )
+            });
 
         let sound_rows = vec![
             setting_row_info(t, "Sound", None, sound_control.into_any_element()),

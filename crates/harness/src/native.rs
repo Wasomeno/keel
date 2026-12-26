@@ -38,7 +38,8 @@ use keel_llm_types::{
 use keel_mcp::{McpConfig, ServerConfig};
 use keel_proto::{
     AgentEvent, HarnessId, OptionRole, PermissionMode, QuestionKind, QuestionOption, SubagentCaps,
-    SubagentRef, SubagentVisibility, TokenUsage, ToolAsk, ToolDiff, TurnStatus, UserInputQuestion,
+    SubagentRef, SubagentVisibility, TokenUsage, ToolAsk, ToolDiff, TurnStatus, UserInputAnswer,
+    UserInputQuestion,
 };
 use keel_tools::{
     PermissionDecision, PermissionGate, PermissionRequest, Tool, ToolContext, ToolFuture,
@@ -878,12 +879,15 @@ async fn run_session(
 
     let steers = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let (gate, perm_rx) = PermissionGate::ask();
+    let (user_q_tx, user_q_rx) = mpsc::channel::<UserQuestionRequest>(4);
+    registry.register(AskUserQuestionsTool::new(user_q_tx));
 
     let scratch_cwd = spec.scratch.then(|| spec.cwd.clone());
     let stopper: Arc<Mutex<Option<SubagentStopper>>> = Arc::default();
     let router_task = tokio::spawn(control_router(
         controls.inbound,
         perm_rx,
+        user_q_rx,
         cancel.clone(),
         Arc::clone(&steers),
         event_tx.clone(),
@@ -919,7 +923,7 @@ async fn run_session(
     let ui_native_tools: Vec<String> = registry
         .names()
         .into_iter()
-        .filter(|name| keel_proto::is_ui_tool(name))
+        .filter(|name| keel_proto::is_ui_tool(name) || *name == "ask_user_questions")
         .map(str::to_string)
         .collect();
 
@@ -1119,12 +1123,14 @@ async fn run_bot_session(
 
     let steers = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let (gate, perm_rx) = PermissionGate::ask();
+    let user_q_rx = mpsc::channel::<UserQuestionRequest>(4).1;
 
     let scratch_cwd = spec.scratch.then(|| spec.cwd.clone());
     let stopper: Arc<Mutex<Option<SubagentStopper>>> = Arc::default();
     let router_task = tokio::spawn(control_router(
         controls.inbound,
         perm_rx,
+        user_q_rx,
         cancel.clone(),
         Arc::clone(&steers),
         event_tx.clone(),
@@ -1337,10 +1343,23 @@ async fn run_bot_session(
     Ok(())
 }
 
+struct UserQuestionRequest {
+    batch_id: String,
+    questions: Vec<UserInputQuestion>,
+    responder: oneshot::Sender<Option<Vec<UserInputAnswer>>>,
+}
+
+struct PendingUserInput {
+    remaining: std::collections::HashSet<String>,
+    answers: Vec<UserInputAnswer>,
+    responder: oneshot::Sender<Option<Vec<UserInputAnswer>>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn control_router(
     mut inbound: mpsc::UnboundedReceiver<ControlMsg>,
     mut perm_rx: mpsc::Receiver<PermissionRequest>,
+    mut user_q_rx: mpsc::Receiver<UserQuestionRequest>,
     cancel: CancellationToken,
     steers: Arc<Mutex<VecDeque<String>>>,
     event_tx: mpsc::UnboundedSender<Result<AgentEvent, HarnessError>>,
@@ -1351,15 +1370,18 @@ async fn control_router(
 ) {
     let mut pending_questions: HashMap<String, oneshot::Sender<PermissionDecision>> =
         HashMap::new();
+    let mut pending_inputs: Vec<PendingUserInput> = Vec::new();
     let mut next_q_id: u64 = 0;
     let mut inbound_open = true;
     let mut permissions_open = true;
+    let mut user_q_open = true;
 
-    while inbound_open || permissions_open {
+    while inbound_open || permissions_open || user_q_open {
         let msg = tokio::select! {
             biased;
             msg = inbound.recv(), if inbound_open => ControlSelect::Inbound(msg),
             req = perm_rx.recv(), if permissions_open => ControlSelect::Permission(req),
+            req = user_q_rx.recv(), if user_q_open => ControlSelect::UserQuestion(req),
         };
 
         match msg {
@@ -1367,6 +1389,9 @@ async fn control_router(
                 cancel.cancel();
                 for (_, tx) in pending_questions.drain() {
                     let _ = tx.send(PermissionDecision::deny("cancelled"));
+                }
+                for pending in pending_inputs.drain(..) {
+                    let _ = pending.responder.send(None);
                 }
             }
             ControlSelect::Inbound(Some(ControlMsg::Answer { answers })) => {
@@ -1382,6 +1407,17 @@ async fn control_router(
                             PermissionDecision::deny("not approved")
                         };
                         let _ = tx.send(decision);
+                    } else if let Some(pos) = pending_inputs
+                        .iter()
+                        .position(|p| p.remaining.contains(&ans.question_id))
+                    {
+                        let pending = &mut pending_inputs[pos];
+                        pending.remaining.remove(&ans.question_id);
+                        pending.answers.push(ans);
+                        if pending.remaining.is_empty() {
+                            let done = pending_inputs.remove(pos);
+                            let _ = done.responder.send(Some(done.answers));
+                        }
                     }
                 }
             }
@@ -1433,6 +1469,8 @@ async fn control_router(
                             QuestionOption::new("no", "Deny").with_role(OptionRole::RejectOnce),
                         ],
                         required: true,
+                        header: None,
+                        context: None,
                         tool: Some(tool_ask),
                         multi: false,
                         other: false,
@@ -1448,6 +1486,26 @@ async fn control_router(
             ControlSelect::Permission(None) => {
                 permissions_open = false;
             }
+            ControlSelect::UserQuestion(Some(req)) => {
+                let remaining = req
+                    .questions
+                    .iter()
+                    .map(|q| q.id.clone())
+                    .collect();
+                pending_inputs.push(PendingUserInput {
+                    remaining,
+                    answers: Vec::with_capacity(req.questions.len()),
+                    responder: req.responder,
+                });
+                let _ = event_tx.send(Ok(AgentEvent::Question {
+                    id: req.batch_id,
+                    questions: req.questions,
+                    subagent: None,
+                }));
+            }
+            ControlSelect::UserQuestion(None) => {
+                user_q_open = false;
+            }
         }
     }
 }
@@ -1455,6 +1513,7 @@ async fn control_router(
 enum ControlSelect {
     Inbound(Option<ControlMsg>),
     Permission(Option<PermissionRequest>),
+    UserQuestion(Option<UserQuestionRequest>),
 }
 
 /// Parse the `[agent:<name>#<id>] ` prefix attached by `keel-core` when a
@@ -1506,6 +1565,7 @@ fn auto_permission(
             | "bot_forget"
             | "web_search"
             | "web_fetch"
+            | "ask_user_questions"
             | AGENT_TOOL_NAME
             | SPAWN_TOOL_NAME
     ) || keel_proto::is_ui_tool(&req.tool)
@@ -2764,6 +2824,242 @@ fn is_keel_mcp_exe(cmd: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Memory Tools & Engine Unix Socket Client
 // ---------------------------------------------------------------------------
+
+struct AskUserQuestionsTool {
+    tx: mpsc::Sender<UserQuestionRequest>,
+}
+
+impl AskUserQuestionsTool {
+    fn new(tx: mpsc::Sender<UserQuestionRequest>) -> Self {
+        Self { tx }
+    }
+}
+
+impl Tool for AskUserQuestionsTool {
+    fn name(&self) -> &str {
+        "ask_user_questions"
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ask_user_questions".to_string(),
+            description: "Ask the user 1 to 4 concise clarifying questions in an interactive dock before drafting a plan or acting on high-leverage ambiguity. Pauses this turn until the user answers or skips, then returns their choices inline. Never ask questions whose answers already exist in the codebase. Give each question a short header (1–3 words), a brief context line explaining why it changes the plan, and 2–5 options with tradeoff details. Mark your best default with recommended: true.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": LABEL_DESC},
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "header": {"type": "string", "description": "Short 1–3 word topic tab label (e.g. Storage, Scope, Auth)"},
+                                "prompt": {"type": "string", "description": "Clear, direct question"},
+                                "context": {"type": "string", "description": "Optional short note on why this changes the plan"},
+                                "multi": {"type": "boolean", "description": "Allow selecting multiple options"},
+                                "allow_other": {"type": "boolean", "description": "Include an Other… custom text field (default true)"},
+                                "required": {"type": "boolean", "description": "Disable skipping (default false)"},
+                                "options": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 5,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {"type": "string"},
+                                            "label": {"type": "string"},
+                                            "detail": {"type": "string", "description": "One-line tradeoff or consequence"},
+                                            "recommended": {"type": "boolean"}
+                                        },
+                                        "required": ["label"]
+                                    }
+                                }
+                            },
+                            "required": ["prompt"]
+                        }
+                    }
+                },
+                "required": ["questions"]
+            }),
+        }
+    }
+
+    fn summarize(&self, arguments: &Value) -> String {
+        let count = arguments
+            .get("questions")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if count == 1 {
+            "Asking 1 clarifying question".to_string()
+        } else {
+            format!("Asking {count} clarifying questions")
+        }
+    }
+
+    fn parallel_safe(&self) -> bool {
+        false
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    fn allowed_in_plan_mode(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(&'a self, arguments: Value, _context: &'a ToolContext) -> ToolFuture<'a> {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let Some(raw_questions) = arguments.get("questions").and_then(Value::as_array) else {
+                return ToolOutcome::error("questions must be an array of 1 to 4 items");
+            };
+            let batch_id = format!("ask-{}", uuid::Uuid::new_v4().simple());
+            let mut questions = Vec::new();
+            for (ix, raw) in raw_questions.iter().take(4).enumerate() {
+                let Some(prompt) = raw
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let raw_opts = raw
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let options: Vec<QuestionOption> = raw_opts
+                    .iter()
+                    .take(5)
+                    .enumerate()
+                    .filter_map(|(ox, opt)| {
+                        let label = opt
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?;
+                        let id = opt
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("opt_{}", ox + 1));
+                        let detail = opt
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let recommended = opt
+                            .get("recommended")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        Some(
+                            QuestionOption::new(id, label)
+                                .with_detail(detail)
+                                .with_recommended(recommended),
+                        )
+                    })
+                    .collect();
+                let kind = if options.is_empty() {
+                    QuestionKind::Input
+                } else {
+                    QuestionKind::Select
+                };
+                let suffix = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("q{}", ix + 1));
+                let mut q = UserInputQuestion::new(
+                    format!("{batch_id}:{suffix}"),
+                    kind,
+                    prompt,
+                    options,
+                    raw.get("required").and_then(Value::as_bool).unwrap_or(false),
+                );
+                q.header = raw
+                    .get("header")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                q.context = raw
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                q.multi = raw.get("multi").and_then(Value::as_bool).unwrap_or(false);
+                q.other = raw
+                    .get("allow_other")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                questions.push(q);
+            }
+            if questions.is_empty() {
+                return ToolOutcome::error("provide at least one question with a non-empty prompt");
+            }
+            let (resp_tx, resp_rx) = oneshot::channel();
+            let req_questions = questions.clone();
+            if tx
+                .send(UserQuestionRequest {
+                    batch_id,
+                    questions: req_questions,
+                    responder: resp_tx,
+                })
+                .await
+                .is_err()
+            {
+                return ToolOutcome::error("user input channel closed");
+            }
+            match resp_rx.await {
+                Ok(Some(answers)) => {
+                    let mut lines = vec!["User answers:".to_string()];
+                    for q in &questions {
+                        let label = q.header.as_deref().unwrap_or(&q.prompt);
+                        let ans = answers
+                            .iter()
+                            .find(|a| a.question_id == q.id)
+                            .map(|a| a.value.trim())
+                            .unwrap_or("");
+                        if ans.is_empty() {
+                            let rec = q
+                                .options
+                                .iter()
+                                .find(|o| o.recommended)
+                                .map(|o| format!(" (recommended default: {})", o.label))
+                                .unwrap_or_default();
+                            lines.push(format!("- {label}: skipped — proceed with default{rec}"));
+                        } else {
+                            let resolved: Vec<String> = ans
+                                .lines()
+                                .map(|part| {
+                                    q.options
+                                        .iter()
+                                        .find(|o| o.id == part)
+                                        .map_or_else(|| part.trim().to_string(), |o| o.label.clone())
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            lines.push(format!("- {label}: {}", resolved.join(", ")));
+                        }
+                    }
+                    ToolOutcome::ok(lines.join("\n"))
+                }
+                Ok(None) | Err(_) => {
+                    ToolOutcome::error("interrupted while waiting for user answers")
+                }
+            }
+        })
+    }
+}
 
 struct MemoryReadTool {
     data_dir: PathBuf,
@@ -8439,10 +8735,12 @@ mod tests {
         let (control, inbound) = mpsc::unbounded_channel();
         let (events, mut event_rx) = mpsc::unbounded_channel();
         let (gate, permission_rx) = PermissionGate::ask();
+        let user_q_rx = mpsc::channel::<UserQuestionRequest>(4).1;
         let cancel = CancellationToken::new();
         let router = tokio::spawn(control_router(
             inbound,
             permission_rx,
+            user_q_rx,
             cancel.clone(),
             Arc::default(),
             events,

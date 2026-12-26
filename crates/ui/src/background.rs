@@ -4,7 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use keel_proto::{DEFAULT_SOUND, SoundChoice};
+use crate::notify::NotifyEvent;
+use keel_proto::SoundChoice;
 use keel_theme::Tokens;
 
 pub const MIDNIGHT: &str = "chat-midnight.jpeg";
@@ -268,11 +269,27 @@ pub fn system_sounds() -> Vec<String> {
     names
 }
 
-/// The file a sound choice plays, if any.
-pub fn sound_path(data_dir: &Path, choice: &SoundChoice) -> Option<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum AlertSound {
+    BuiltIn(&'static [u8]),
+    File(PathBuf),
+}
+
+/// Alerts and settings previews resolve the same sound, even outside an app bundle.
+pub fn alert_sound(
+    data_dir: &Path,
+    choice: &SoundChoice,
+    event: NotifyEvent,
+) -> Option<AlertSound> {
     let path = match choice {
         SoundChoice::None => return None,
-        SoundChoice::Default => Path::new(SYSTEM_SOUNDS).join(format!("{DEFAULT_SOUND}.aiff")),
+        SoundChoice::Default => {
+            return Some(AlertSound::BuiltIn(match event {
+                NotifyEvent::Finished => include_bytes!("../../../assets/sounds/done.wav"),
+                NotifyEvent::NeedsInput => include_bytes!("../../../assets/sounds/needs-input.wav"),
+                NotifyEvent::Error => include_bytes!("../../../assets/sounds/error.wav"),
+            }));
+        }
         SoundChoice::System(name) if !name.contains('/') => {
             Path::new(SYSTEM_SOUNDS).join(format!("{name}.aiff"))
         }
@@ -281,14 +298,14 @@ pub fn sound_path(data_dir: &Path, choice: &SoundChoice) -> Option<PathBuf> {
         }
         _ => return None,
     };
-    path.is_file().then_some(path)
+    path.is_file().then_some(AlertSound::File(path))
 }
 
 /// What the sound picker shows for a choice.
 pub fn sound_label(choice: &SoundChoice) -> String {
     match choice {
         SoundChoice::None => "None".into(),
-        SoundChoice::Default => format!("{DEFAULT_SOUND} (default)"),
+        SoundChoice::Default => "Keel (default)".into(),
         SoundChoice::System(name) => name.clone(),
         SoundChoice::Custom(name) => {
             // "ding-1728450000000.wav" → "ding.wav"
@@ -346,6 +363,27 @@ mod tests {
     }
 
     #[test]
+    fn default_notification_sounds_follow_the_event() {
+        let settings = keel_proto::NotifySettings::default();
+        for (event, name) in [
+            (NotifyEvent::Finished, "done.wav"),
+            (NotifyEvent::NeedsInput, "needs-input.wav"),
+            (NotifyEvent::Error, "error.wav"),
+        ] {
+            let Some(AlertSound::BuiltIn(bytes)) =
+                alert_sound(Path::new(""), &settings.sound, event)
+            else {
+                panic!("missing built-in sound for {event:?}");
+            };
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/sounds")
+                .join(name);
+            assert!(bytes == fs::read(path).unwrap());
+            assert!(bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE");
+        }
+    }
+
+    #[test]
     fn sounds_import_and_resolve() {
         let dir = tmp("sound");
         let src = dir.join("My Ding.wav");
@@ -359,14 +397,33 @@ mod tests {
             sound_label(&SoundChoice::Custom(name.clone())),
             "My-Ding.wav"
         );
-        assert!(sound_path(&dir, &SoundChoice::Custom(name)).is_some());
-        assert!(sound_path(&dir, &SoundChoice::None).is_none());
-        assert!(sound_path(&dir, &SoundChoice::Custom("../x.wav".into())).is_none());
+        for event in [
+            NotifyEvent::Finished,
+            NotifyEvent::NeedsInput,
+            NotifyEvent::Error,
+        ] {
+            assert_eq!(
+                alert_sound(&dir, &SoundChoice::Custom(name.clone()), event),
+                Some(AlertSound::File(sounds_dir(&dir).join(&name)))
+            );
+            assert_eq!(alert_sound(&dir, &SoundChoice::None, event), None);
+            assert_eq!(
+                alert_sound(&dir, &SoundChoice::Custom("../x.wav".into()), event),
+                None
+            );
+        }
         assert!(import_sound(&dir, &dir.join("x.txt")).is_err());
-        assert_eq!(sound_label(&SoundChoice::Default), "Glass (default)");
+        assert_eq!(sound_label(&SoundChoice::Default), "Keel (default)");
         if cfg!(target_os = "macos") {
             assert!(system_sounds().iter().any(|s| s == "Glass"));
-            assert!(sound_path(&dir, &SoundChoice::Default).is_some());
+            assert!(
+                alert_sound(
+                    &dir,
+                    &SoundChoice::System("Glass".into()),
+                    NotifyEvent::Error
+                )
+                .is_some()
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }

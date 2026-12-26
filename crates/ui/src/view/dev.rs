@@ -8,6 +8,14 @@ use serde_json::json;
 use super::KeelWindow;
 use super::composer_view::Picker;
 
+thread_local! {
+    pub(super) static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LIST_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SIDEBAR_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SIDEBAR_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LIST_ANIMATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn wheel_frame_args(
     arg: &str,
     width: f32,
@@ -56,6 +64,7 @@ mod wheel_frame_tests {
 pub(super) fn wheel_frame(
     list: &gpui::ListState,
     arg: &str,
+    started: Option<std::time::Instant>,
     window: &mut Window,
     cx: &mut gpui::App,
 ) -> String {
@@ -67,7 +76,12 @@ pub(super) fn wheel_frame(
     let position = at
         .map(|(x, y)| gpui::point(gpui::px(x), gpui::px(y)))
         .unwrap_or_else(|| list.viewport_bounds().center());
-    let start = std::time::Instant::now();
+    ROW_BUILDS.set(0);
+    LIST_RENDERS.set(0);
+    SIDEBAR_RENDERS.set(0);
+    SIDEBAR_FALLBACKS.set(0);
+    LIST_ANIMATING.set(false);
+    let start = started.unwrap_or_else(std::time::Instant::now);
     window.dispatch_event(
         gpui::PlatformInput::Scroll(gpui::ScrollEvent {
             position,
@@ -80,7 +94,15 @@ pub(super) fn wheel_frame(
     window.draw(cx).clear(cx);
     let us = start.elapsed().as_micros();
     let top = list.logical_scroll_top();
-    json!({"us": us, "row": top.item_ix, "offset": f32::from(top.offset_in_item)}).to_string()
+    let mp = window.mouse_position();
+    json!({"us": us, "row": top.item_ix, "offset": f32::from(top.offset_in_item),
+        "built": ROW_BUILDS.get(), "renders": LIST_RENDERS.get(),
+        "sidebar_renders": SIDEBAR_RENDERS.get(),
+        "sidebar_fallbacks": SIDEBAR_FALLBACKS.get(),
+        "list_anim": LIST_ANIMATING.get(),
+        "mouse": [f32::from(mp.x), f32::from(mp.y)],
+        "height": f32::from(list.viewport_bounds().size.height)})
+    .to_string()
 }
 
 /// `trace on`: one row per frame of the layout the chat column gets (the
@@ -168,6 +190,42 @@ impl GeoTrace {
 }
 
 impl KeelWindow {
+    // Append to a separate synthetic reply without jumping back to the tail.
+    // Exercise the same publication and remeasurement as an incoming delta.
+    pub(super) fn dev_stream_delta(&mut self) {
+        const ID: &str = "stream-fixture-delta";
+        let Some(last) = self.transcript.items.last() else {
+            return;
+        };
+        if last.message_id != "stream-fixture" && last.message_id != ID {
+            return;
+        }
+        let mut content = match &last.block {
+            crate::markdown::TranscriptBlock::Paragraph { content, .. }
+                if last.message_id == ID =>
+            {
+                content.clone()
+            }
+            _ => String::new(),
+        };
+        content.push_str(" next");
+        let animate = self.transcript.animate_new;
+        self.transcript.animate_new = true;
+        self.transcript.publish_message(
+            ID,
+            "assistant",
+            vec![crate::markdown::TranscriptBlock::Paragraph {
+                id: format!("{ID}#0"),
+                content,
+                spans: Vec::new(),
+            }],
+            &[],
+            true,
+            crate::transcript::RowTransition::Automatic,
+        );
+        self.transcript.animate_new = animate;
+    }
+
     pub(super) fn dev_command(
         &mut self,
         line: &str,
@@ -1008,6 +1066,7 @@ impl KeelWindow {
                         super::right_panel::RightTabKind::File => "file",
                         super::right_panel::RightTabKind::Subagents => "subagents",
                         super::right_panel::RightTabKind::Sidechat(_) => "sidechat",
+                        super::right_panel::RightTabKind::Plan(_) => "plan",
                         super::right_panel::RightTabKind::Browser(_) => "browser",
                         super::right_panel::RightTabKind::Terminal(_) => "terminal",
                     }),
@@ -1142,6 +1201,14 @@ impl KeelWindow {
                 // `live_stream_file <path>` reads raw markdown directly from a file.
                 let id = "stream-fixture";
                 if cmd == "live_stream" && arg == "clear" {
+                    self.transcript.publish_message(
+                        "stream-fixture-delta",
+                        "assistant",
+                        vec![],
+                        &[],
+                        false,
+                        crate::transcript::RowTransition::Instant,
+                    );
                     self.transcript.publish_message(
                         id,
                         "assistant",
@@ -1371,6 +1438,16 @@ impl KeelWindow {
                 return "mode menu toggled".into();
             }
         }
+        if arg == "drawer" || arg == "drawer_edit" || arg == "drawer_diff" {
+            let row_id = "plan-fixture".to_string();
+            let mode = match arg {
+                "drawer_edit" => crate::plan::DrawerMode::Edit,
+                "drawer_diff" => crate::plan::DrawerMode::Diff,
+                _ => crate::plan::DrawerMode::Preview,
+            };
+            self.open_plan_drawer(row_id, mode, window, cx);
+            return format!("drawer opened ({arg})");
+        }
         let phase = match arg {
             "streaming" => crate::plan::Phase::Streaming,
             "ready" => crate::plan::Phase::Ready,
@@ -1401,18 +1478,14 @@ impl KeelWindow {
             .get(&row_id)
             .map(|c| c.steps.clone())
             .unwrap_or(state.steps);
-        let item = crate::transcript::TranscriptRowItem {
-            message_id: "plan-fixture".into(),
-            role: "assistant".into(),
-            block: crate::markdown::TranscriptBlock::PlanCard {
+        let item = crate::transcript::TranscriptRowItem::new(
+            "plan-fixture",
+            "assistant",
+            crate::markdown::TranscriptBlock::PlanCard {
                 id: row_id,
                 plan: plan.clone(),
             },
-            born: std::time::Instant::now(),
-            enter: None,
-            leaving: None,
-            activity_paint: None,
-        };
+        );
         self.dev_plan_lock = true;
         self.transcript.set_rows(vec![item]);
         self.transcript.scroll_to_row(0);
