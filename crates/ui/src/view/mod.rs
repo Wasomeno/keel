@@ -4082,7 +4082,32 @@ impl KeelWindow {
         } else {
             rows.extend(document_rows(file_changes));
         }
-        rows = present_turn_rows(&head, rows, summary, layout, open, streaming);
+        let mut shown_components = HashSet::new();
+        if !is_bot_turn
+            && streaming
+            && summary.as_ref().is_some_and(is_thinking_summary)
+        {
+            for item in self
+                .transcript
+                .items
+                .iter()
+                .rev()
+                .take_while(|item| item.message_id == head)
+            {
+                if item.leaving.is_none() && is_component_row(&item.block) {
+                    shown_components.insert(item.row_id().to_string());
+                }
+            }
+        }
+        rows = present_turn_rows_keeping(
+            &head,
+            rows,
+            summary,
+            layout,
+            open,
+            streaming,
+            &shown_components,
+        );
         if let Some(published) = stopped_reply {
             retain_published_reply(&mut rows, &published);
         }
@@ -10556,6 +10581,131 @@ mod turn_tests {
     }
 
     #[test]
+    fn components_wait_while_turn_is_still_thinking_and_stay_after_reveal() {
+        use crate::markdown::{ToolEntry, TranscriptBlock};
+        use crate::turn::{Step, push_rows};
+
+        let diagram = Step::Diagram {
+            id: "diagram".into(),
+            flow: crate::flow::Flow {
+                source: "flowchart TD\nA --> B".into(),
+                mermaid: true,
+            },
+        };
+        let mut thinking_rows = Vec::new();
+        push_rows(
+            "m",
+            &[Step::Reasoning("Mapping the loop".into()), diagram.clone()],
+            &|_| false,
+            &mut thinking_rows,
+        );
+        thinking_rows.push(crate::markdown::code_block(
+            Some("mermaid".into()),
+            "flowchart TD\nB --> C".into(),
+            true,
+        ));
+        thinking_rows[2].set_id("m#fence".into());
+        thinking_rows.push(TranscriptBlock::Rich {
+            id: "m#ui-stats".into(),
+            spec: Default::default(),
+        });
+
+        let ids =
+            |rows: &[TranscriptBlock]| rows.iter().map(|r| r.id().to_string()).collect::<Vec<_>>();
+
+        for open in [false, true] {
+            let summary = super::worked_summary(&thinking_rows, "m#worked".into(), open, true);
+            let projected = super::present_turn_rows(
+                "m",
+                thinking_rows.clone(),
+                summary,
+                super::TurnLayout::Agent,
+                open,
+                true,
+            );
+            let expected = if open {
+                vec!["m#worked", "m#reasoning0"]
+            } else {
+                vec!["m#worked"]
+            };
+            assert_eq!(ids(&projected), expected);
+        }
+
+        // Sidechat fold also holds components while still thinking.
+        let summary = super::worked_summary(&thinking_rows, "m#worked".into(), false, true).unwrap();
+        let folded = super::fold_turn_rows(thinking_rows.clone(), summary, false, true);
+        assert_eq!(ids(&folded), ["m#worked"]);
+
+        // Once reply prose starts ("Writing"), components reveal with it.
+        let mut writing_rows = thinking_rows.clone();
+        writing_rows.push(TranscriptBlock::Paragraph {
+            id: "m#t0".into(),
+            content: "Here is how the loop works.".into(),
+            spans: Vec::new(),
+        });
+        let summary = super::worked_summary(&writing_rows, "m#worked".into(), false, true);
+        let projected = super::present_turn_rows(
+            "m",
+            writing_rows.clone(),
+            summary,
+            super::TurnLayout::Agent,
+            false,
+            true,
+        );
+        assert_eq!(
+            ids(&projected),
+            ["m#worked", "m#ui-diagram", "m#fence", "m#ui-stats", "m#t0"]
+        );
+
+        // If another tool runs after reveal, already-shown components stay put.
+        let mut later_tool_rows = writing_rows;
+        later_tool_rows.push(TranscriptBlock::ToolGroup {
+            id: "m#tools1".into(),
+            tools: vec![ToolEntry {
+                tool_id: "t1".into(),
+                name: "bash".into(),
+                state: "running".into(),
+                ..Default::default()
+            }],
+            expanded: false,
+            overrides: Vec::new(),
+        });
+        let shown = ["m#ui-diagram", "m#fence", "m#ui-stats"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let summary = super::worked_summary(&later_tool_rows, "m#worked".into(), false, true);
+        let projected = super::present_turn_rows_keeping(
+            "m",
+            later_tool_rows,
+            summary,
+            super::TurnLayout::Agent,
+            false,
+            true,
+            &shown,
+        );
+        assert_eq!(
+            ids(&projected),
+            ["m#worked", "m#ui-diagram", "m#fence", "m#ui-stats", "m#t0"]
+        );
+
+        // When the turn settles without prose, components appear cleanly.
+        let summary = super::worked_summary(&thinking_rows, "m#worked".into(), false, false);
+        let settled = super::present_turn_rows(
+            "m",
+            thinking_rows,
+            summary,
+            super::TurnLayout::Agent,
+            false,
+            false,
+        );
+        assert_eq!(
+            ids(&settled),
+            ["m#worked", "m#ui-diagram", "m#fence", "m#ui-stats"]
+        );
+    }
+
+    #[test]
     fn narration_folds_once_a_step_follows_it() {
         use crate::markdown::{ToolEntry, TranscriptBlock};
         let tool = |id: &str, state: &str| TranscriptBlock::ToolGroup {
@@ -12317,13 +12467,70 @@ fn teammate_media(row: &TranscriptBlock) -> bool {
     }
 }
 
+/// Rendered components (diagrams, charts, rich cards, etc.) that wait while
+/// the turn is still in a live thinking/working phase instead of showing up
+/// bare beneath "Thinking".
+fn is_component_row(row: &TranscriptBlock) -> bool {
+    match row {
+        TranscriptBlock::Code {
+            language: Some(lang),
+            ..
+        } => matches!(lang.trim(), "mermaid" | "diagram"),
+        TranscriptBlock::Rich { .. }
+        | TranscriptBlock::DecisionBrief { .. }
+        | TranscriptBlock::Chart { .. }
+        | TranscriptBlock::Choices { .. }
+        | TranscriptBlock::Tests { .. }
+        | TranscriptBlock::MrCard { .. }
+        | TranscriptBlock::Steps { .. }
+        | TranscriptBlock::Compare { .. }
+        | TranscriptBlock::PlanCard { .. }
+        | TranscriptBlock::Images { .. } => true,
+        TranscriptBlock::Shots { id, .. } => id
+            .split_once('#')
+            .is_some_and(|(_, part)| part.starts_with("ui-")),
+        _ => false,
+    }
+}
+
+fn is_thinking_summary(summary: &TranscriptBlock) -> bool {
+    matches!(
+        summary,
+        TranscriptBlock::TurnSummary {
+            live: true,
+            label,
+            ..
+        } if label != "Writing"
+    )
+}
+
 fn present_turn_rows(
+    head: &str,
+    rows: Vec<TranscriptBlock>,
+    summary: Option<TranscriptBlock>,
+    layout: TurnLayout,
+    open: bool,
+    streaming: bool,
+) -> Vec<TranscriptBlock> {
+    present_turn_rows_keeping(
+        head,
+        rows,
+        summary,
+        layout,
+        open,
+        streaming,
+        &HashSet::new(),
+    )
+}
+
+fn present_turn_rows_keeping(
     head: &str,
     mut rows: Vec<TranscriptBlock>,
     summary: Option<TranscriptBlock>,
     layout: TurnLayout,
     open: bool,
     streaming: bool,
+    shown_components: &HashSet<String>,
 ) -> Vec<TranscriptBlock> {
     // Regular chat streams callouts in place. Bot replies collect them at the end.
     let callouts: Vec<_> = rows
@@ -12367,6 +12574,12 @@ fn present_turn_rows(
                 if !id.ends_with("#verification")));
         }
     } else if let Some(summary) = summary {
+        // Hold unshown components (diagrams, cards, etc.) while the turn is
+        // still thinking or running tools so they never appear bare beneath
+        // "Thinking". Keep any component that was already revealed.
+        if streaming && is_thinking_summary(&summary) {
+            rows.retain(|row| !is_component_row(row) || shown_components.contains(row.id()));
+        }
         // Public text stays where it arrived, even if another tool follows.
         // Only work belongs behind the disclosure in a regular session.
         let work = |row: &TranscriptBlock| is_step_row(row) || is_approval_receipt_row(row);
@@ -12426,6 +12639,7 @@ fn fold_turn_rows(
     open: bool,
     streaming: bool,
 ) -> Vec<TranscriptBlock> {
+    let hold_components = streaming && is_thinking_summary(&summary);
     let reply_start = rows.iter().rposition(is_step_row).map_or(0, |ix| ix + 1);
     // Give receipts that arrived late a place above the final answer. They
     // never move the boundary that separates tool narration from that answer.
@@ -12447,6 +12661,9 @@ fn fold_turn_rows(
     for (ix, row) in rows.into_iter().enumerate() {
         if ix == first {
             out.push(summary.clone());
+        }
+        if hold_components && is_component_row(&row) {
+            continue;
         }
         if !folds(ix, &row) {
             out.push(row);

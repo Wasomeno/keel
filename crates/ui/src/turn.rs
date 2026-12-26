@@ -646,9 +646,9 @@ pub fn push_text(steps: &mut Vec<Step>, message_id: &str, delta: &str, new_step:
         state.full_text.push_str(delta);
         return;
     }
-    let mut state = MessageBlockState::new(text_id(message_id, text_count(&steps[..end])));
+    let mut state = MessageBlockState::new(text_id(message_id, text_count(steps)));
     state.full_text.push_str(delta);
-    steps.insert(end, Step::Text(state));
+    steps.push(Step::Text(state));
 }
 
 impl Step {
@@ -693,7 +693,7 @@ pub fn push_reasoning(steps: &mut Vec<Step>, delta: &str, new_step: bool) {
         body.push_str(delta);
         return;
     }
-    steps.insert(end, Step::Reasoning(delta.to_string()));
+    steps.push(Step::Reasoning(delta.to_string()));
 }
 
 /// Append one message's rows to a turn's rows, in step order. A tool step
@@ -1759,6 +1759,25 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert!(matches!(&steps[0], Step::Text(state) if state.full_text.ends_with("More text")));
         assert!(matches!(steps[1], Step::Chart { .. }));
+    }
+
+    #[test]
+    fn new_text_and_reasoning_after_a_diagram_keep_doc_order() {
+        let view = serde_json::json!({"parts": [
+            {"kind": "reasoning", "id": "r0", "body": "Planning the diagram"},
+            {"kind": "ui", "id": "diagram", "spec": {"component": "diagram", "format": "mermaid", "source": "flowchart TD\nA --> B"}},
+        ]});
+        let mut steps = merge_doc("m", Vec::new(), doc_steps(&view));
+        push_reasoning(&mut steps, "Still thinking", true);
+        assert_eq!(steps.len(), 3);
+        assert!(matches!(&steps[1], Step::Diagram { .. }));
+        assert!(matches!(&steps[2], Step::Reasoning(body) if body == "Still thinking"));
+
+        push_text(&mut steps, "m", "Here is", true);
+        push_text(&mut steps, "m", " the flow.", false);
+        assert_eq!(steps.len(), 4);
+        assert!(matches!(&steps[1], Step::Diagram { .. }));
+        assert!(matches!(&steps[3], Step::Text(state) if state.full_text == "Here is the flow."));
     }
 
     #[test]
